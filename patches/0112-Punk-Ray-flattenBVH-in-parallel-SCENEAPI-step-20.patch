@@ -1,0 +1,111 @@
+From deb3ab4b9036e5160f5320d87d36b2e592c88dd8 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 00:06:48 +0100
+Subject: [PATCH 112/112] Punk Ray: flattenBVH in parallel (SCENEAPI step 20)
+
+Build nodes carry their subtree's node count (set in InitLeaf and
+InitInterior, so both SAH and HLBVH), so every node's place in the
+linear array is known and big subtrees are flattened in parallel. The
+same layout: renders bit-identical. Top-level build: 1M splats 0.075 ->
+0.057 s, shaderballs 0.155 -> 0.115 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cpu/aggregates.cpp | 28 +++++++++++++++++++---------
+ src/pbrt/cpu/aggregates.h   |  4 +++-
+ 2 files changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index 5a41900..f257daf 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -119,6 +119,7 @@ struct BVHBuildNode {
+         nPrimitives = n;
+         bounds = b;
+         children[0] = children[1] = nullptr;
++        subtreeNodes = 1;
+         ++leafNodes;
+         ++totalLeafNodes;
+         totalPrimitives += n;
+@@ -130,12 +131,14 @@ struct BVHBuildNode {
+         bounds = Union(c0->bounds, c1->bounds);
+         splitAxis = axis;
+         nPrimitives = 0;
++        subtreeNodes = 1 + c0->subtreeNodes + c1->subtreeNodes;
+         ++interiorNodes;
+     }
+ 
+     Bounds3f bounds;
+     BVHBuildNode *children[2];
+     int splitAxis, firstPrimOffset, nPrimitives;
++    int subtreeNodes;  // Punk Ray (SCENEAPI step 20): for flattenBVH
+ };
+ 
+ // LinearBVHNode Definition
+@@ -213,9 +216,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
+         primCount = int(primitives.size());
+         std::vector<Primitive>().swap(primitives);
+     }
+-    int offset = 0;
+-    flattenBVH(root, &offset);
+-    CHECK_EQ(totalNodes.load(), offset);
++    CHECK_EQ(totalNodes.load(), root->subtreeNodes);
++    flattenBVH(root, 0);
+ }
+ 
+ // Punk Ray (SCENEAPI step 19): the allocator is passed down and nodes are
+@@ -537,10 +539,11 @@ BVHBuildNode *BVHAggregate::emitLBVH(BVHBuildNode *&buildNodes,
+     }
+ }
+ 
+-int BVHAggregate::flattenBVH(BVHBuildNode *node, int *offset) {
+-    LinearBVHNode *linearNode = &nodes[*offset];
++void BVHAggregate::flattenBVH(BVHBuildNode *node, int offset) {
++    // The same depth-first layout as before: the first child right after its
++    // parent, the second after the first child's subtree.
++    LinearBVHNode *linearNode = &nodes[offset];
+     linearNode->bounds = node->bounds;
+-    int nodeOffset = (*offset)++;
+     if (node->nPrimitives > 0) {
+         CHECK(!node->children[0] && !node->children[1]);
+         CHECK_LT(node->nPrimitives, 65536);
+@@ -550,10 +553,17 @@ int BVHAggregate::flattenBVH(BVHBuildNode *node, int *offset) {
+         // Create interior flattened BVH node
+         linearNode->axis = node->splitAxis;
+         linearNode->nPrimitives = 0;
+-        flattenBVH(node->children[0], offset);
+-        linearNode->secondChildOffset = flattenBVH(node->children[1], offset);
++        const int second = offset + 1 + node->children[0]->subtreeNodes;
++        linearNode->secondChildOffset = second;
++        if (node->subtreeNodes > 32 * 1024)
++            ParallelFor(0, 2, [&](int i) {
++                flattenBVH(node->children[i], i == 0 ? offset + 1 : second);
++            });
++        else {
++            flattenBVH(node->children[0], offset + 1);
++            flattenBVH(node->children[1], second);
++        }
+     }
+-    return nodeOffset;
+ }
+ 
+ Bounds3f BVHAggregate::Bounds() const {
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index 6b95467..7e3959c 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -65,7 +65,9 @@ class BVHAggregate {
+     BVHBuildNode *buildUpperSAH(Allocator alloc,
+                                 std::vector<BVHBuildNode *> &treeletRoots, int start,
+                                 int end, std::atomic<int> *totalNodes) const;
+-    int flattenBVH(BVHBuildNode *node, int *offset);
++    // Punk Ray (SCENEAPI step 20): writes node's subtree at nodes[offset...]
++    // (big subtrees in parallel).
++    void flattenBVH(BVHBuildNode *node, int offset);
+ 
+     // BVHAggregate Private Members
+     int maxPrimsInNode;
+-- 
+2.43.0
+

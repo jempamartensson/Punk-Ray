@@ -1475,3 +1475,22 @@ first split over all primitives.
 
 **Tests:** `pbrt_test` 471/471 CPU, 472/472 GPU; ASan `PunkRayAPI*`, BVH and aggregate tests
 30/30; Typhoon at baseline.
+
+### Step 20 (2026-12-06): flattenBVH in parallel, pbrt patch 112
+
+pbrt: `cpu/aggregates.cpp`, `cpu/aggregates.h`. Commits: pbrt fork `deb3ab4` (patch 112);
+Punk Ray: the commit with this entry.
+
+**Done:** build nodes carry their subtree's node count (set in `InitLeaf`/`InitInterior`, so
+SAH and HLBVH both), so each node's place in the linear array is known and subtrees over 32k
+nodes are flattened in parallel. The same layout: renders bit-identical.
+
+**Result:** top-level build 1M splats 0.075 -> 0.057 s, shaderballs 0.155 -> 0.115 s (was 0.18
+and 0.42 s before step 19).
+
+**Tried and dropped:** the top nodes' passes (bounds, binning, partition) in parallel chunks
+from 256k primitives: slower (shaderballs' root node 17.5 -> 36 ms, likely page faults on the
+partition's fresh buffer). The serial top splits are ~25-40 ms of what is left.
+
+**Tests:** `pbrt_test` 471/471 CPU, 472/472 GPU; ASan `PunkRayAPI*`, BVH and aggregate tests
+30/30; Typhoon at baseline.
