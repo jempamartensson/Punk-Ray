@@ -863,9 +863,15 @@ protected:
     void _InitRepr(TfToken const &reprToken, HdDirtyBits *dirtyBits) override {}
 
 private:
-    std::string _nvdb;   // converted density (+ temperature) grids
-    GfRange3d _bbox;     // density's active voxels, volume object space
-    bool _hasTemperature = false;
+    // Its field bindings (Sync), resolved again when the scene is written
+    // (PERFPLAN P1.7: a field's file can change without the volume being
+    // synced); under _mutex.
+    std::vector<HdVolumeFieldDescriptor> _fields;
+    void _ResolveFields(HdRenderIndex &index) const;
+    mutable std::string _fieldKey;   // the files and grids _nvdb was made from
+    mutable std::string _nvdb;       // converted density (+ temperature) grids
+    mutable GfRange3d _bbox;         // density's active voxels, volume object space
+    mutable bool _hasTemperature = false;
 };
 
 // ---------------------------------------------------------------------------

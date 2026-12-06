@@ -91,15 +91,35 @@ void HdPunkRayVolume::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
     if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id))
         _SyncDisplayColor(sceneDelegate);
 
-    // Fields (always re-read: a field's file can change without the volume
-    // being marked dirty). The density field is the one named "density", or
-    // the first; "temperature" is optional. A Karma pyro material names its
-    // own density and fire (emission) fields; its medium parameters are read
-    // when the scene is written (material edits don't resync the volume).
+    // Fields: their bindings, resolved now and again when the scene is
+    // written (_ResolveFields). Always converted again here: a field's file
+    // can change without the volume being marked dirty.
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _fields = sceneDelegate->GetVolumeFieldDescriptors(id);
+        _fieldKey.clear();
+        _ResolveFields(sceneDelegate->GetRenderIndex());
+    }
+
+    _UpdateInstancer(sceneDelegate, dirtyBits);
+    HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), GetInstancerId());
+    _SyncInstancing(sceneDelegate);
+    *dirtyBits &= ~HdChangeTracker::AllSceneDirtyBits;
+}
+
+// The density field is the one named "density", or the first; "temperature"
+// is optional. A Karma pyro material names its own density and fire (emission)
+// fields; its medium parameters are read when the scene is written (material
+// edits don't resync the volume). PERFPLAN P1.7: also called by Write, since a
+// field's file can change without the volume being synced (a VDB sequence's
+// frames): converted again when the files or grids differ from the last ones.
+// Under _mutex.
+void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
+{
     TfToken densityName = _tokens->density, temperatureName = _tokens->temperature;
     if (!GetMaterialId().IsEmpty()) {
-        if (auto *m = static_cast<HdPunkRayMaterial *>(sceneDelegate->GetRenderIndex().GetSprim(
-                HdPrimTypeTokens->material, GetMaterialId()))) {
+        if (auto *m = static_cast<HdPunkRayMaterial *>(
+                index.GetSprim(HdPrimTypeTokens->material, GetMaterialId()))) {
             const HdPunkRayMaterialDesc desc = m->GetDesc();
             if (!desc.volumeParams.empty()) {
                 densityName = desc.densityField;
@@ -109,9 +129,8 @@ void HdPunkRayVolume::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
         }
     }
     std::string densityFile, densityGrid, temperatureFile, temperatureGrid;
-    for (const HdVolumeFieldDescriptor &fd : sceneDelegate->GetVolumeFieldDescriptors(id)) {
-        auto *field = dynamic_cast<HdPunkRayField *>(
-            sceneDelegate->GetRenderIndex().GetBprim(fd.fieldPrimType, fd.fieldId));
+    for (const HdVolumeFieldDescriptor &fd : _fields) {
+        auto *field = dynamic_cast<HdPunkRayField *>(index.GetBprim(fd.fieldPrimType, fd.fieldId));
         if (!field)
             continue;
         std::string file, grid;
@@ -126,12 +145,17 @@ void HdPunkRayVolume::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
             densityGrid = grid;
         }
     }
+    std::string key = densityFile + '\n' + densityGrid + '\n' + temperatureFile + '\n' +
+                      temperatureGrid;
+    if (key == _fieldKey)
+        return;
+    _fieldKey = std::move(key);
     std::string nvdb;
     GfRange3d bbox;
     bool hasTemperature = false;
     if (densityFile.rfind("op:", 0) == 0) {
         PUNKRAY_WARN("hdPunkRay: %s: in-memory Houdini volumes (%s) aren't supported; write the "
-                "VDB to disk (e.g. with a File Cache) to render it", id.GetText(),
+                "VDB to disk (e.g. with a File Cache) to render it", GetId().GetText(),
                 densityFile.c_str());
     } else if (!densityFile.empty()) {
         // The temperature grid only goes along when it's in the same file.
@@ -141,23 +165,16 @@ void HdPunkRayVolume::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
                                    &nvdb, &bbox))
             nvdb.clear();
     }
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _nvdb = nvdb;
-        _bbox = bbox;
-        _hasTemperature = hasTemperature && !nvdb.empty();
-    }
-
-    _UpdateInstancer(sceneDelegate, dirtyBits);
-    HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(), GetInstancerId());
-    _SyncInstancing(sceneDelegate);
-    *dirtyBits &= ~HdChangeTracker::AllSceneDirtyBits;
+    _nvdb = nvdb;
+    _bbox = bbox;
+    _hasTemperature = hasTemperature && !nvdb.empty();
 }
 
 void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVector const &renderTags,
                          HdPunkRayWriteContext &ctx) const
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    _ResolveFields(index);
     if (!_visible || _nvdb.empty() || _bbox.IsEmpty())
         return;
     if (!renderTags.empty() &&

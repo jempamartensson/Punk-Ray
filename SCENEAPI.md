@@ -1716,3 +1716,53 @@ Its text key and text use the kept camera while the current one is close for tho
 degree jump dices again. **Images:** at 256 spp the kept dicing's image equals fresh
 dicing's for 1-1.5 degree drifts (pbrt's tessellation changes in steps). Typhoon at
 baseline, 380 renders byte-identical.
+
+### PERFPLAN P1.7 (2026-12-06): media in place, GPU curves, pbrt patch 120
+
+Delegate: `hdPunkRay/{volume.cpp,hdPunkRay.h}`. pbrt: `punkrayapi.cpp`, `cpu/render.{h,cpp}`, `media.h`, `scene.cpp`, `cpu/aggregates.cpp`,
+`gpu/memory.h`, `gpu/hiprt.{h,cpp}`, `punkrayclient.h`, `punkrayapi_test.cpp`.
+
+**Survey first.** Edits of curves, points, splats, implicit surfaces and subdivision meshes
+were already made again alone on a kept world (P1.5 takes any static top-level shape; a
+subdivision mesh's points edit even refits, P1.6). What still rebuilt the world: volumes (a
+medium's parameters and transform were in the world key), and curves on the GPU were slow
+enough to look like it.
+
+**Media in place.** A medium's parameters and transform go to `WorldDesc::media` (its type
+stays in the key), with where its transform starts (`mediumXformAt`). `CanKeepWorld` lists
+the changed ones; `LightsBuild` makes each again in its own memory with `Medium::Create` and
+puts it in place of the world's (`PunkRayReplaceCPUMedium`: same class, its bytes copied over
+the old object, so shapes, lights and the camera keep pointing to it; the made object is
+never destroyed, its memory freed when the medium is made again). A move (only the bytes
+after the transform changed) sets the transform alone (`PunkRaySetCPUMediumTransform`; grid,
+RGB grid, cloud and NanoVDB media, which keep their bounds and majorants in medium space).
+The commit report says "media". Pyro (29 MB VDB) move: commit 34 ms (world) -> 2-3 ms CPU,
+~0.12 s (world) -> 7 ms GPU; a pyro material edit makes the NanoVDB medium again (reads the
+file): 30-40 ms.
+
+**GPU curves.** The delegate writes one pbrt curve per hair (3000 in the hair example). On
+GPU runs every object of a shape was its own `hipMallocManaged` (three per curve segment,
+behind one HIP lock): the world took 7.9 s (CPU 0.23 s). Shapes, and their BVHs' node and
+primitive arrays, now come from `PunkRayShapeAllocator`: per thread, a bump allocator over
+256 KiB blocks of tracked memory (aligned in memory; more than 64 KiB goes to the tracked
+memory), started over with `GPUVisibleNew`'s buffers. Freeing an edit's 600 curves had also
+been 1290 frees (0.1 s). And HIPRT built a geometry per changed shape after the first edit
+(600 curves: 0.22 s; all 3006 at the first edit: 1 s); when building the changed shapes
+would cost more than twice one geometry over all prims (about 1000 prims per geometry),
+`HiprtShapes::Update` builds that one geometry (`whole`; 30k leaves in 6 ms;
+`PUNKRAY_HIPRT_WHOLE=0`: never). Hair GPU world 7.9 -> 0.2 s, a lock's points edit commit
+2.1 s -> 0.05 s.
+
+**VDB swaps (delegate, `volume.cpp`).** A field's new file (a VDB sequence's next frame)
+didn't reach pbrt: the volume converted its fields only in its own Sync, which Hydra doesn't
+call when only a field changed (the field bumped `fieldVersion`, so the text was written
+again, with the old file). The volume now keeps its field bindings and resolves them again
+when it writes (`_ResolveFields`; converted when the files or grids differ). Swapping the
+cloud's VDB: a "media" commit, 7-16 ms after its first conversion.
+
+**Test:** `PunkRayAPI.MediumEdits`: a uniform grid (parameters, and moves with its box), a
+homogeneous medium and a NanoVDB fog sphere written by the test (parameters, moves), each at
+its own edits, the last image against a cold build's (bit-identical with
+`PUNKRAY_PROMOTE=0`; with promotion the moved boxes are instances, `CloseImage` at 64 spp).
+CPU volpath and wavefront, GPU. Mutations (no transform set; no copy; each for NanoVDB alone)
+fail it.
