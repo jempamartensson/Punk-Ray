@@ -1,7 +1,7 @@
 From c76b0b1e9307ecee2d0b5696e05a4e411be6dc60 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 29 Nov 2026 12:41:47 +0100
-Subject: [PATCH 056/113] OpenImageDenoise denoising and first-hit guides (for
+Subject: [PATCH 056/115] OpenImageDenoise denoising and first-hit guides (for
  hdPbrt, GPUPLAN L3)
 
 RGBFilm "bool hdpbrtdenoiseaux" records per-pixel mean first-hit albedo and

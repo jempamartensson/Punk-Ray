@@ -1,7 +1,7 @@
 From 63e897216a9f36eaabe50a63b554039598a478a2 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 1 Dec 2026 08:24:36 +0100
-Subject: [PATCH 070/113] Punk Ray: warnings and errors to the display server's
+Subject: [PATCH 070/115] Punk Ray: warnings and errors to the display server's
  problem list
 
 GPUPLAN L11.3. Warning, Error and ErrorExit also report the message as

@@ -1524,3 +1524,61 @@ renders agree (means within 2.5e-5).
 material (fails if the build doesn't wait) and not filled without one. `pbrt_test` 472/472
 CPU, 473/473 GPU; ASan 38/38; Typhoon at baseline (6 transmission renders change by
 a few diverging paths: mean abs <= 1.8e-4).
+
+### Correction to step 21's numbers (2026-12-06)
+
+Step 21's "0.85 -> 0.29 s" compared two different scenes. The 0.85 s was measured through a
+wrapper script for `PUNKRAY_EXECUTABLE`; the delegate looks for `punkray-imgtool` next to the
+executable, didn't find it there, and dropped shaderballs' dome light. The 0.29 s was measured
+with the dome light. Measured alike (delegate, CPU, shaderballs world build):
+
+| | dome light | no dome light |
+|---|---|---|
+| step 20 (before step 21) | 0.96-1.03 s | 0.80-0.85 s |
+| step 21 | 0.29-0.30 s | 0.30-0.33 s |
+| steps 22 + 23 | 0.27-0.30 s | 0.12-0.13 s |
+
+With the dome light, its serial setup (2048x2048 map read and sampling distribution, ~0.15 s)
+comes before the shapes and hid step 21's background fill. Wrapper scripts need
+`punkray-imgtool` next to them.
+
+### Step 22 (2026-12-06): shapes' primitives in parallel, pbrt patch 114
+
+pbrt: `scene.cpp`. Commits: pbrt fork `b6be181` (patch 114); Punk Ray: the commit with this
+entry.
+
+The keep-shapes world build made each shape's primitives (a `GeometricPrimitive` per triangle)
+in a serial loop: 2.9M on shaderballs, 0.057 s. Now in parallel over the shapes
+(`GeometricPrimitive`s come from per-thread arenas): 0.008 s. Shaderballs world without the
+albedo fill and dome light 0.168 -> 0.12 s.
+
+### Step 23 (2026-12-06): albedo tables made at build time, pbrt patch 115
+
+pbrt: `punkrayalbedo.h` (new), `cmd/punkray_albedo_gen.cpp` (new), `CMakeLists.txt`,
+`bxdfs.cpp`, `bxdfs.h`, `materials.cpp`; step 21's changes to `cpu/render.cpp` and
+`wavefront/integrator.cpp` reverted. Test `AlbedoTablesBuilt` (replaces
+`AlbedoTablesWorldBuild`). Commits: pbrt fork `aa79395` (patch 115); Punk Ray: the commit with
+this entry.
+
+**Why:** step 21's fill still cost 0.21 s on all cores per render process, competing with the
+shapes and BVH builds where nothing serial hides it (no dome light: world 0.30 s with the fill,
+0.12 s without). Jens chose build-time tables over a disk cache or fewer samples.
+
+**Done:** `punkray_albedo_gen`, a host tool built without the GPU definitions (like
+`rgb2spec_opt`; stubs for the statistics hooks of `CHECK_RARE`), fills the tables with the code
+in `punkrayalbedo.h` (0.4 s) and writes them as hex floats into a generated
+`punkrayalbedo_tables.cpp` in the build directory (1.5 MB, not committed).
+`PunkRayInitDielectricAlbedo` only uploads the tables for GPU runs. The Charlie and Ashikhmin
+helpers moved from `bxdfs.h` to `punkrayalbedo.h`.
+
+**Result:** nothing computed at run time. Every render of a build uses the same tables (step
+21's runtime fill depended on how the compiler inlined it). The CPU build's tables are
+bit-identical to step 21's; the HIP and ASan builds' differ by up to 2.4e-5 and 8e-5
+(other compilers or flags). Shaderballs without a dome light 0.30 -> 0.12-0.13 s (with step
+22); with one 0.29 -> 0.27-0.30 s.
+
+**Tests:** `AlbedoTablesBuilt`: sampled entries computed at run time match the built tables
+(1e-5 relative) and lookups aren't zero. `pbrt_test` 472/472 CPU, 473/473 GPU; ASan 34/34;
+Typhoon at baseline.
+
+**Next:** the dome light's serial setup (~0.15 s on shaderballs).
