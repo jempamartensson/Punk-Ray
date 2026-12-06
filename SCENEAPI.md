@@ -1656,3 +1656,37 @@ constructor). test_scene: 12 runs, one image, byte-identical to the build from b
 (12 runs on the step-24 code: 10 different images, 2 aborts). New test
 `PiecewiseConstant2D.PunkRayParallelRowsOneThreadAllocator` fails on the step-24 code.
 Suites: CPU 473/473, GPU 474/474, ASan 77/77; Typhoon at baseline, 380 renders byte-identical.
+
+### PERFPLAN P1.6 (2026-12-06): deformation refit, pbrt patch 119
+
+pbrt: `cpu/aggregates.{h,cpp}`, `scene.{h,cpp}`, `shapes.h`, `cpu/render.{h,cpp}`,
+`wavefront/{aggregate,integrator,wavefront}.{h,cpp}`, `gpu/hiprt.{h,cpp}`, `punkrayapi.cpp`,
+`punkrayclient.h`, `punkrayapi_test.cpp`. Commit: pbrt fork `a3b4354` (patch 119).
+
+A shape whose description differs from the kept one only in the hashes of its "P" and "N"
+buffers (Describe records where they are, `shapeGeomAt`) is a deformation. A mesh shape
+("trianglemesh", "plymesh") that isn't an emitter, isn't displaced, diced, a graph mesh or
+motion-blurred, and that owns its mesh is refit in place:
+
+- The first deformation of a shape remakes it as before (P1.5): its arrays are then its own
+  (`ownMeshes`; a move promotes it and clears that).
+- Later ones wait for the GPU, make the new shape with `Shape::Create` in temporary memory
+  (freed right after), copy its render-space points, normals and tangents into the kept
+  `TriangleMesh`, and refit the shape's BVH (`BVHAggregate::PunkRayRefit`: leaves from their
+  primitives, interior nodes bottom-up, the top subtrees in parallel). A refit tree whose
+  summed interior area is over `PUNKRAY_REFIT_GROWTH` (2) times the first refit's is
+  remade. The top level is rebuilt as for any shape edit.
+- HIPRT keeps each geometry's partition on the host. A refit shape's geometry is updated with
+  `hiprtBuildOperationUpdate` from the new vertices and boxes. HIPRT can't update BVHs with
+  spatial splits (the `quality` builder), so its first refit builds the geometry with
+  `hiprtBuildFlagBitDisableSpatialSplits`, later ones update it.
+- `CommitReport::rebuilt` gets "refit" after "shapes". `PUNKRAY_REFIT=0` turns refits off.
+
+**Timings** (commit, `pixelSamples=1`): 2M-triangle grid, CPU 0.17 -> 0.05 s, GPU 0.32 ->
+0.11 s (HIPRT update 0.045 s vs a 0.13 s build); shaderballs gold ball (3038 points) CPU
+0.016 -> 0.009 s, GPU 0.03 -> 0.021 s. RSS over 41 grid edits is the same as without refit.
+
+**Tests:** new `PunkRayAPI.DeformRefit` (CPU volpath, CPU wavefront, GPU): six deformations,
+byte-identical to a cold build, with and without the growth fallback; it fails when the BVH
+refit is skipped. CPU 474/474, GPU 475/475 (`auto`, `device`), ASan `PunkRayAPI*` 32/32;
+repeated runs identical.

@@ -1,7 +1,7 @@
 From 6a8aed1afb1001d27b4431627c03a07339e1d101 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 16:43:31 +0100
-Subject: [PATCH 103/118] Punk Ray: commit and render stage timings in verbose
+Subject: [PATCH 103/119] Punk Ray: commit and render stage timings in verbose
  logs (PERFPLAN P1.5a)
 
 "Punk Ray timing:" lines (--log-level verbose): a commit's stop, describe,

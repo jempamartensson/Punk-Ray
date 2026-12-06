@@ -1,7 +1,7 @@
 From aedaac98723eb2a9614bab3cb0f2fa5e7f45d52a Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 21:19:46 +0100
-Subject: [PATCH 111/118] Punk Ray: SAH BVH build scales with threads (SCENEAPI
+Subject: [PATCH 111/119] Punk Ray: SAH BVH build scales with threads (SCENEAPI
  step 19)
 
 Each node took a shared lock in ThreadLocal::Get and bumped two shared

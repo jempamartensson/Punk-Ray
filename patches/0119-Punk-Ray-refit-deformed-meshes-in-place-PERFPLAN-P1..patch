@@ -1,0 +1,1154 @@
+From a3b4354908ce1f71ef3298238d87a27116a945e1 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 11:43:14 +0100
+Subject: [PATCH 119/119] Punk Ray: refit deformed meshes in place (PERFPLAN
+ P1.6)
+
+A mesh shape whose "P"/"N" buffer data alone changed, and that owns its
+mesh (made again alone before), gets the new render-space vertices
+written into its TriangleMesh and its BVH refit (rebuilt when the tree
+gets over 2x looser, PUNKRAY_REFIT_GROWTH). HIPRT updates the shape's
+geometry (hiprtBuildOperationUpdate); its first refit builds it without
+spatial splits, which HIPRT can't update. CommitReport lists "refit".
+PUNKRAY_REFIT=0 turns it off. New test PunkRayAPI.DeformRefit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cpu/aggregates.cpp       |  46 +++++++++
+ src/pbrt/cpu/aggregates.h         |  11 +++
+ src/pbrt/cpu/render.cpp           |   9 ++
+ src/pbrt/cpu/render.h             |   5 +
+ src/pbrt/gpu/hiprt.cpp            | 159 +++++++++++++++++++++++-------
+ src/pbrt/gpu/hiprt.h              |  13 ++-
+ src/pbrt/punkrayapi.cpp           | 119 +++++++++++++++++++++-
+ src/pbrt/punkrayapi_test.cpp      | 153 ++++++++++++++++++++++++++++
+ src/pbrt/punkrayclient.h          |   2 +-
+ src/pbrt/scene.cpp                |  46 +++++++++
+ src/pbrt/scene.h                  |   9 ++
+ src/pbrt/shapes.h                 |   2 +
+ src/pbrt/wavefront/aggregate.cpp  |   9 +-
+ src/pbrt/wavefront/aggregate.h    |   6 +-
+ src/pbrt/wavefront/integrator.cpp |  10 +-
+ src/pbrt/wavefront/integrator.h   |   4 +-
+ src/pbrt/wavefront/wavefront.cpp  |  16 ++-
+ src/pbrt/wavefront/wavefront.h    |  10 +-
+ 18 files changed, 577 insertions(+), 52 deletions(-)
+
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index f257daf..1a022e0 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -22,6 +22,8 @@
+ #include <pbrt/util/stats.h>
+ 
+ #include <algorithm>
++#include <atomic>
++#include <functional>
+ #include <tuple>
+ 
+ namespace pbrt {
+@@ -209,6 +211,7 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
+     {
+         Allocator alloc = GPUVisibleAllocator();
+         nodes = alloc.allocate_object<LinearBVHNode>(totalNodes);
++        punkrayNodeCount = totalNodes;
+         Primitive *p = alloc.allocate_object<Primitive>(primitives.size());
+         for (size_t i = 0; i < primitives.size(); ++i)
+             p[i] = primitives[i];
+@@ -571,6 +574,49 @@ Bounds3f BVHAggregate::Bounds() const {
+     return nodes[0].bounds;
+ }
+ 
++// Punk Ray (PERFPLAN P1.6)
++double BVHAggregate::PunkRayInteriorArea() const {
++    // (Nodes are in depth-first order: any split into ranges works.)
++    std::atomic<double> sum{0};
++    ParallelFor(0, punkrayNodeCount, [&](int64_t b, int64_t e) {
++        double s = 0;
++        for (int64_t i = b; i < e; ++i)
++            if (nodes[i].nPrimitives == 0)
++                s += nodes[i].bounds.SurfaceArea();
++        double cur = sum.load();
++        while (!sum.compare_exchange_weak(cur, cur + s))
++            ;
++    });
++    return sum.load();
++}
++
++bool BVHAggregate::PunkRayRefit(Float maxGrowth) {
++    CHECK(nodes);
++    if (punkrayBuiltArea == 0)
++        punkrayBuiltArea = PunkRayInteriorArea();  // the geometry it was built for
++    // Depth-first layout: node i's first child is i + 1, its second
++    // secondChildOffset. Subtrees near the root go in parallel.
++    std::function<Bounds3f(int, int)> refit = [&](int i, int depth) -> Bounds3f {
++        LinearBVHNode &node = nodes[i];
++        Bounds3f b;
++        if (node.nPrimitives > 0) {
++            for (int j = 0; j < node.nPrimitives; ++j)
++                b = Union(b, prims[node.primitivesOffset + j].Bounds());
++        } else if (depth < 10) {
++            Bounds3f c[2];
++            const int child[2] = {i + 1, node.secondChildOffset};
++            ParallelFor(0, 2, [&](int64_t k) { c[k] = refit(child[k], depth + 1); });
++            b = Union(c[0], c[1]);
++        } else
++            b = Union(refit(i + 1, depth + 1), refit(node.secondChildOffset, depth + 1));
++        node.bounds = b;
++        return b;
++    };
++    refit(0, 0);
++    const double area = PunkRayInteriorArea();
++    return area <= maxGrowth * punkrayBuiltArea;
++}
++
+ PBRT_CPU_GPU pstd::optional<ShapeIntersection> BVHAggregate::Intersect(const Ray &ray,
+                                                           Float tMax) const {
+     if (!nodes)
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index 7e3959c..b102b9b 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -83,8 +83,19 @@ class BVHAggregate {
+     // Punk Ray (GPUPLAN H3b): the leaves HIPRT traverses.
+     const Primitive *PunkRayPrims() const { return prims; }
+     int PunkRayPrimCount() const { return primCount; }
++    // Punk Ray (PERFPLAN P1.6): the nodes' bounds made again from the
++    // primitives' (same tree; for primitives whose geometry moved in place).
++    // False when the tree has got too loose for them: the summed area of its
++    // interior nodes over maxGrowth times what it was before the first refit
++    // (the caller builds a new one; the refit tree is still correct).
++    bool PunkRayRefit(Float maxGrowth);
+     SplitMethod splitMethod;
+     LinearBVHNode *nodes = nullptr;
++
++  private:
++    int punkrayNodeCount = 0;
++    double punkrayBuiltArea = 0;  // PunkRayRefit's reference, at its first call
++    double PunkRayInteriorArea() const;
+ };
+ 
+ struct KdTreeNode;
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 6e5de3d..bf9c079 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -404,6 +404,15 @@ void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
+         PunkRayCreateTopLevel(world->shapeRoots, world->otherRoots, *world->accelParams);
+ }
+ 
++Primitive PunkRayCPUShapeRoot(const PunkRayCPUWorld *world, int index) {
++    return world->shapeRoots.at(index);
++}
++
++bool PunkRayDeformCPUShape(PunkRayCPUWorld *world, Primitive root, ShapeSceneEntity &shape,
++                           Float maxGrowth) {
++    return PunkRayDeformShapeRoot(root, shape, world->textures, maxGrowth);
++}
++
+ std::vector<Light> &PunkRayCPULights(PunkRayCPUWorld *world) {
+     return world->lights;
+ }
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index 8a41a3b..b209a4e 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -120,6 +120,11 @@ void PunkRayInstallCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+                                  const std::vector<Light> &made);
+ void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
+                              const std::vector<std::pair<int, Primitive>> &roots);
++// PERFPLAN P1.6: the root of shape index, and PunkRayDeformShapeRoot with the
++// world's textures (world: any world's lights, PunkRayWavefrontLights too).
++Primitive PunkRayCPUShapeRoot(const PunkRayCPUWorld *world, int index);
++bool PunkRayDeformCPUShape(PunkRayCPUWorld *world, Primitive root, ShapeSceneEntity &shape,
++                           Float maxGrowth);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 1103aed..bc8ac05 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -14,6 +14,7 @@
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/log.h>
+ #include <pbrt/util/memory.h>
++#include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/progressreporter.h>
+ #include <pbrt/gpu/memory.h>
+@@ -21,10 +22,12 @@
+ #include <pbrt/shapes.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ 
+ #include <cstdlib>
+ #include <filesystem>
+ #include <mutex>
++#include <set>
+ #include <vector>
+ 
+ // The custom-function hooks the HIPRT device library (linked as bitcode)
+@@ -180,8 +183,9 @@ static void DestroyWorldScene(hiprtScene sc) {
+         HIPRT_CHECK(hiprtDestroyScene(HiprtContext(), sc));
+ }
+ 
+-// One HIPRT geometry (triangle mesh or AABB list) built on the GPU.
+-static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput &input) {
++// refittable (PERFPLAN P1.6): HIPRT updates only BVHs without spatial splits
++// (--bvh-quality quality's builder makes them otherwise).
++static hiprtBuildOptions BuildOptions(bool refittable = false) {
+     hiprtBuildOptions options;
+     // --bvh-quality (GPUPLAN H3.8).
+     if (Options->bvhQuality == "fast")
+@@ -192,23 +196,37 @@ static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput
+         options.buildFlags = hiprtBuildFlagBitPreferHighQualityBuild;
+     else
+         ErrorExit("--bvh-quality %s: expected fast, balanced or quality.", Options->bvhQuality);
++    if (refittable)
++        options.buildFlags |= hiprtBuildFlagBitDisableSpatialSplits;
++    return options;
++}
++
++// One HIPRT geometry (triangle mesh or AABB list) built on the GPU, or with
++// update (PERFPLAN P1.6) geom refit for input's new vertices or boxes (the
++// same counts as its build's, which was refittable).
++static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput &input,
++                                   hiprtGeometry update = nullptr, bool refittable = false) {
++    const hiprtBuildOptions options = BuildOptions(refittable || update);
+     size_t tempSize;
+     HIPRT_CHECK(hiprtGetGeometryBuildTemporaryBufferSize(context, input, options, tempSize));
+     hiprtDevicePtr temp = nullptr;
+     if (tempSize)
+         GPU_CHECK(gpuMalloc(&temp, tempSize));
+-    hiprtGeometry geom;
+-    HIPRT_CHECK(hiprtCreateGeometry(context, input, options, geom));
+-    HIPRT_CHECK(hiprtBuildGeometry(context, hiprtBuildOperationBuild, input, options, temp, 0,
+-                                   geom));
++    hiprtGeometry geom = update;
++    if (!geom)
++        HIPRT_CHECK(hiprtCreateGeometry(context, input, options, geom));
++    HIPRT_CHECK(hiprtBuildGeometry(
++        context, update ? hiprtBuildOperationUpdate : hiprtBuildOperationBuild, input,
++        options, temp, 0, geom));
+     GPU_CHECK(gpuDeviceSynchronize());
+     if (temp)
+         GPU_CHECK(gpuFree(temp));
+     return geom;
+ }
+ 
+-static hiprtGeometry BuildWorldGeometry(hiprtContext context, hiprtGeometryBuildInput &input) {
+-    hiprtGeometry geom = BuildGeometry(context, input);
++static hiprtGeometry BuildWorldGeometry(hiprtContext context, hiprtGeometryBuildInput &input,
++                                        bool refittable = false) {
++    hiprtGeometry geom = BuildGeometry(context, input, nullptr, refittable);
+     std::lock_guard<std::mutex> lock(worldObjectsMutex);
+     worldGeometries.push_back(geom);
+     return geom;
+@@ -303,31 +321,68 @@ struct HiprtGeometries {
+     std::vector<int> triPrim, customPrim;
+ };
+ 
+-static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *prims, int n) {
++struct HiprtBox {
++    float lo[4], hi[4];
++};
++
++static HiprtBox BoxOf(Primitive prim) {
++    Bounds3f b = prim.Bounds();
++    return HiprtBox{{float(b.pMin.x), float(b.pMin.y), float(b.pMin.z), 0.f},
++                    {float(b.pMax.x), float(b.pMax.y), float(b.pMax.z), 0.f}};
++}
++
++// With refit (PERFPLAN P1.6), *refit's partition is kept and its geometries
++// (built refittable) updated from the prims' current vertices and bounds;
++// false (nothing changed) when a hardware triangle no longer is one.
++static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *prims, int n,
++                                       const HiprtGeometries *refit = nullptr,
++                                       bool *refitOk = nullptr, bool refittable = false) {
+     HiprtGeometries out;
+     const bool hwTriangles = !(PunkRayGetenv("HIPRT_TRIANGLES") &&
+                                std::string(PunkRayGetenv("HIPRT_TRIANGLES")) == "0");
+     std::vector<int> &triPrim = out.triPrim, &customPrim = out.customPrim;
+ 
+     // Partition: hardware triangles (render-space soup) and custom leaves.
+-    struct Box {
+-        float lo[4], hi[4];
+-    };
++    using Box = HiprtBox;
+     std::vector<hiprtFloat3> verts;
+     std::vector<Box> boxes;
+-    for (int i = 0; i < n; ++i) {
+-        Point3f v[3];
+-        if (hwTriangles && HardwareTriangle(prims[i], v)) {
+-            for (int k = 0; k < 3; ++k)
+-                verts.push_back({float(v[k].x), float(v[k].y), float(v[k].z)});
+-            triPrim.push_back(i);
+-        } else {
+-            Bounds3f b = prims[i].Bounds();
+-            boxes.push_back(Box{{float(b.pMin.x), float(b.pMin.y), float(b.pMin.z), 0.f},
+-                                {float(b.pMax.x), float(b.pMax.y), float(b.pMax.z), 0.f}});
+-            customPrim.push_back(i);
++    if (refit) {
++        out = *refit;
++        verts.resize(3 * triPrim.size());
++        boxes.resize(customPrim.size());
++        std::atomic<bool> ok{true};
++        ParallelFor(0, int64_t(triPrim.size()), [&](int64_t b, int64_t e) {
++            for (int64_t t = b; t < e; ++t) {
++                Point3f v[3];
++                if (!HardwareTriangle(prims[triPrim[t]], v)) {
++                    ok = false;
++                    return;
++                }
++                for (int k = 0; k < 3; ++k)
++                    verts[3 * t + k] = {float(v[k].x), float(v[k].y), float(v[k].z)};
++            }
++        });
++        if (!ok) {
++            *refitOk = false;
++            return out;
++        }
++        ParallelFor(0, int64_t(customPrim.size()), [&](int64_t b, int64_t e) {
++            for (int64_t c = b; c < e; ++c)
++                boxes[c] = BoxOf(prims[customPrim[c]]);
++        });
++        *refitOk = true;
++    } else
++        for (int i = 0; i < n; ++i) {
++            Point3f v[3];
++            if (hwTriangles && HardwareTriangle(prims[i], v)) {
++                for (int k = 0; k < 3; ++k)
++                    verts.push_back({float(v[k].x), float(v[k].y), float(v[k].z)});
++                triPrim.push_back(i);
++            } else {
++                boxes.push_back(BoxOf(prims[i]));
++                customPrim.push_back(i);
++            }
+         }
+-    }
+     if (!triPrim.empty()) {
+         std::vector<hiprtInt3> tris(triPrim.size());
+         for (size_t t = 0; t < tris.size(); ++t)
+@@ -350,7 +405,10 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         input.type = hiprtPrimitiveTypeTriangleMesh;
+         input.primitive.triangleMesh = mesh;
+         input.geomType = 0;
+-        out.tri = BuildWorldGeometry(context, input);
++        if (refit)
++            BuildGeometry(context, input, refit->tri);
++        else
++            out.tri = BuildWorldGeometry(context, input, refittable);
+         GPU_CHECK(gpuFree(dV));
+         GPU_CHECK(gpuFree(dT));
+     }
+@@ -368,7 +426,10 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         input.type = hiprtPrimitiveTypeAABBList;
+         input.primitive.aabbList = list;
+         input.geomType = 0;
+-        out.custom = BuildWorldGeometry(context, input);
++        if (refit)
++            BuildGeometry(context, input, refit->custom);
++        else
++            out.custom = BuildWorldGeometry(context, input, refittable);
+         GPU_CHECK(gpuFree(dBoxes));
+     }
+     return out;
+@@ -487,20 +548,36 @@ void HiprtShapes::Release(Entry &e) {
+     e = Entry();  // (inst, proto too)
+ }
+ 
+-void HiprtShapes::Build(Entry &e, const Primitive *prims, int n) {
++void HiprtShapes::Build(Entry &e, const Primitive *prims, int n, bool refittable) {
+     e.built = true;
++    e.refittable = refittable;
+     if (n <= 0)
+         return;
+-    HiprtGeometries g = BuildGeometries(HiprtContext(), prims, n);
++    HiprtGeometries g = BuildGeometries(HiprtContext(), prims, n, nullptr, nullptr, refittable);
+     e.prims = prims;
+     e.tri = g.tri;
+     e.custom = g.custom;
++    e.triPrim = g.triPrim;
++    e.customPrim = g.customPrim;
+     if (g.tri)
+         e.triIndex = WorldBuffer(g.triPrim.data(), g.triPrim.size());
+     if (g.custom)
+         e.customIndex = WorldBuffer(g.customPrim.data(), g.customPrim.size());
+ }
+ 
++bool HiprtShapes::Refit(Entry &e) {
++    if (!e.refittable || e.inst || (!e.tri && !e.custom))
++        return false;
++    HiprtGeometries g;
++    g.tri = e.tri;
++    g.custom = e.custom;
++    g.triPrim = e.triPrim;
++    g.customPrim = e.customPrim;
++    bool ok = false;
++    BuildGeometries(HiprtContext(), e.prims, 0, &g, &ok);
++    return ok;
++}
++
+ HiprtAccel HiprtShapes::Flat(Primitive top, const std::vector<Primitive> &shapeRoots,
+                              const std::vector<Primitive> &otherRoots) {
+     std::vector<Primitive> prims;
+@@ -520,7 +597,8 @@ HiprtAccel HiprtShapes::Flat(Primitive top, const std::vector<Primitive> &shapeR
+ }
+ 
+ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shapeRoots,
+-                               const std::vector<Primitive> &otherRoots) {
++                               const std::vector<Primitive> &otherRoots,
++                               const std::vector<int> &refit) {
+     HiprtAccel accel;
+     if (!top || HiprtDisabled())
+         return accel;
+@@ -546,10 +624,21 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+     const bool instanceFrames = !(instEnv && std::string(instEnv) == "0");
+     int built = 0;
+     int moved = 0;
++    int refitted = 0;
++    std::set<int> refitSet(refit.begin(), refit.end());
+     for (size_t i = 0; i < shapeRoots.size(); ++i) {
+         Entry &e = entries[i];
+-        if (e.built && e.root == shapeRoots[i])
+-            continue;
++        if (e.built && e.root == shapeRoots[i]) {
++            // PERFPLAN P1.6: geometry moved in place.
++            if (!refitSet.count(int(i)))
++                continue;
++            if (Refit(e)) {
++                ++refitted;
++                continue;
++            }
++            // (Not refittable: built again below, refittable.)
++        }
++        const bool refittable = refitSet.count(int(i)) > 0;
+         // PERFPLAN P1.5b: a promoted shape moved again: only its frame.
+         const TransformedPrimitive *tp =
+             shapeRoots[i] ? shapeRoots[i].CastOrNullptr<TransformedPrimitive>() : nullptr;
+@@ -584,7 +673,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             e.root = shapeRoots[i];
+         }
+         if (const BVHAggregate *bvh = e.root.CastOrNullptr<BVHAggregate>())
+-            Build(e, bvh->PunkRayPrims(), bvh->PunkRayPrimCount());
++            Build(e, bvh->PunkRayPrims(), bvh->PunkRayPrimCount(), refittable);
+         else {
+             e.copy = WorldBuffer(&e.root, 1);
+             Build(e, e.copy, 1);
+@@ -659,9 +748,9 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+         accel.customInstIndex = (const int *const *)(d + customPrims.size());
+     }
+     accel.root = top;
+-    LOG_VERBOSE("HIPRT: %d shapes built, %d moved, %d triangle and %d custom instances, "
+-                "%.3f s (geometries %.3f s, scenes %.3f s)",
+-                built, moved, int(triGeoms.size()), int(customGeoms.size()),
++    LOG_VERBOSE("HIPRT: %d shapes built, %d moved, %d refit, %d triangle and %d custom "
++                "instances, %.3f s (geometries %.3f s, scenes %.3f s)",
++                built, moved, refitted, int(triGeoms.size()), int(customGeoms.size()),
+                 timer.ElapsedSeconds(),
+                 geomSeconds, timer.ElapsedSeconds() - geomSeconds);
+     return accel;
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index d46d0dd..fd1924f 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -202,8 +202,12 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n);
+ // NewWorldHiprtShapes (freed with the world).
+ class HiprtShapes {
+   public:
++    // PERFPLAN P1.6: refit, shape indices whose roots were refit in place
++    // since the last Update (same root): their geometries are updated
++    // (HIPRT's refit) instead of being built again.
+     HiprtAccel Update(Primitive top, const std::vector<Primitive> &shapeRoots,
+-                      const std::vector<Primitive> &otherRoots);
++                      const std::vector<Primitive> &otherRoots,
++                      const std::vector<int> &refit = {});
+ 
+   private:
+     struct Entry {
+@@ -218,6 +222,10 @@ class HiprtShapes {
+         // (kept while the prototype is), the frame the instance's.
+         const TransformedPrimitive *inst = nullptr;
+         Primitive proto;
++        // PERFPLAN P1.6: the prims index of each hardware triangle and custom
++        // leaf (host copies of triIndex, customIndex), for a refit.
++        std::vector<int> triPrim, customPrim;
++        bool refittable = false;  // built without spatial splits
+     };
+     std::vector<Entry> entries;
+     Entry others;
+@@ -229,7 +237,8 @@ class HiprtShapes {
+     hiprtFuncTable funcTable = nullptr;
+     void *tables = nullptr;
+     static void Release(Entry &e);
+-    static void Build(Entry &e, const Primitive *prims, int n);
++    static void Build(Entry &e, const Primitive *prims, int n, bool refittable = false);
++    static bool Refit(Entry &e);
+ };
+ HiprtShapes *NewWorldHiprtShapes();
+ 
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index a054ae4..ecec5bb 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -378,6 +378,11 @@ struct Scene::Impl {
+         // instance definition's (its own memory). Later moves only replace the
+         // TransformedPrimitive over it.
+         std::map<int64_t, size_t> shapeXformAt;
++        // PERFPLAN P1.6: WorldDesc::shapeGeomAt, and the shapes whose roots
++        // own their meshes (made again alone, not moved since): a
++        // deformation writes the new vertices into them and refits.
++        std::map<int64_t, std::vector<size_t>> shapeGeomAt;
++        std::set<int64_t> ownMeshes;
+         struct Promoted {
+             pbrt::Primitive proto;
+             std::shared_ptr<LightMemory> mem;
+@@ -515,6 +520,9 @@ struct Scene::Impl {
+         // in those bytes (P1.5b: a move changes only what follows).
+         std::map<int64_t, std::string> shapes;
+         std::map<int64_t, size_t> shapeXformAt;
++        // PERFPLAN P1.6: where the hashes of a shape's "P" and "N" buffers
++        // are in those bytes (a deformation changes only them).
++        std::map<int64_t, std::vector<size_t>> shapeGeomAt;
+     };
+     WorldDesc Describe() const;
+     // SCENEAPI step 13b: Describe's bytes of each object, kept between
+@@ -530,6 +538,7 @@ struct Scene::Impl {
+         std::string area;          // shapes: in-place area light
+         bool hasOwn = false, hasArea = false;
+         size_t xformAt = 0;        // shapes: where the transform starts in `own`
++        std::vector<size_t> geomAt;  // shapes: P and N buffer hashes in `own`
+     };
+     struct DescCache {
+         bool valid = false;
+@@ -587,6 +596,7 @@ struct Scene::Impl {
+     std::set<int64_t> materialsChanged;  // likewise
+     std::set<int64_t> texturesChanged;   // likewise
+     std::set<int64_t> shapesChanged;     // likewise
++    size_t shapesRefit = 0;  // PERFPLAN P1.6: of those, deformations refit
+     bool lightsChanged = false;           // LightsBuild's, for the report
+     // A shape whose area lights FullBuild records for updates in place: a
+     // static top-level shape (not in a prototype, at most one key).
+@@ -1090,6 +1100,7 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+     WorldDesc desc;
+     std::map<int64_t, std::string> *area = &desc.area;
+     KeyWriter k;
++    std::vector<size_t> *geomAt = nullptr;  // PERFPLAN P1.6
+     auto params = [&](const Params &p) {
+         k.U64(p.entries.size());
+         for (const Params::Entry &e : p.entries) {
+@@ -1109,6 +1120,8 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+                 const BufferObj &b = buffers.at(e.buffer);
+                 k.U64(uint64_t(b.type));
+                 k.U64(b.count);
++                if (geomAt && (e.name == "P" || e.name == "N"))
++                    geomAt->push_back(k.s.size());
+                 k.U64(BufferHash(b));
+             } else
+                 k.U64(~uint64_t(0));
+@@ -1250,6 +1263,7 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             if (c->hasOwn) {
+                 desc.shapes[n] = c->own;
+                 desc.shapeXformAt[n] = c->xformAt;
++                desc.shapeGeomAt[n] = c->geomAt;
+             }
+             continue;
+         }
+@@ -1275,7 +1289,11 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             std::swap(whole, k);
+         }
+         k.Str(sh.type);
++        std::vector<size_t> shapeGeom;
++        if (inPlace)
++            geomAt = &shapeGeom;
+         params(sh.params);
++        geomAt = nullptr;
+         const ShapeBinding &b = sh.binding;
+         k.I64(b.material ? Ord(b.material.id) : -1);
+         k.U64(b.areaLight.has_value());
+@@ -1307,6 +1325,8 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             piece.own = whole.s;
+             piece.hasOwn = true;
+             piece.xformAt = desc.shapeXformAt[n];
++            piece.geomAt = shapeGeom;
++            desc.shapeGeomAt[n] = std::move(shapeGeom);
+             desc.shapes[n] = std::move(whole.s);
+         }
+         if (auto ar = area->find(n); ar != area->end()) {
+@@ -1648,12 +1668,95 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     std::set<int64_t> moved;
+     for (const auto &mv : moves)
+         moved.insert(mv.first);
++    // PERFPLAN P1.6: a deformation (only the "P" and "N" buffers' data
++    // changed; not an emitter, displaced or motion-blurred mesh) of a shape
++    // that owns its mesh: the new vertices written into the mesh and its BVH
++    // refit (HIPRT: updated), the new shape made in memory freed right after.
++    // A shape that doesn't fit, or whose refit tree got more than
++    // PUNKRAY_REFIT_GROWTH (2) times looser, is made again below.
++    // PUNKRAY_REFIT=0: deformations are made again.
++    const char *refitEnv = getenv("PUNKRAY_REFIT");
++    const bool refitOn = !(refitEnv && std::string(refitEnv) == "0");
++    const char *growthEnv = getenv("PUNKRAY_REFIT_GROWTH");
++    const pbrt::Float maxGrowth = growthEnv ? pbrt::Float(atof(growthEnv)) : pbrt::Float(2);
++    auto isDeform = [&](int64_t o, const ShapeObj &sh) {
++        if (!refitOn || sh.binding.areaLight || !world->ownMeshes.count(o) ||
++            (sh.type != "plymesh" && sh.type != "trianglemesh"))
++            return false;
++        for (const Params::Entry &e : sh.params.entries)
++            if (e.name == "displacement" || e.name.rfind("punkraydice", 0) == 0 ||
++                e.name.rfind("punkraygraph", 0) == 0 ||
++                e.name == "punkrayvectordisplacement" ||
++                e.name.rfind("punkraymotion", 0) == 0)
++                return false;
++        auto ga = world->shapeGeomAt.find(o);
++        auto gb = desc.shapeGeomAt.find(o);
++        if (ga == world->shapeGeomAt.end() || gb == desc.shapeGeomAt.end() ||
++            ga->second.empty() || ga->second != gb->second)
++            return false;
++        const std::string &a = world->shapeBytes.at(o), &b = desc.shapes.at(o);
++        if (a.size() != b.size())
++            return false;
++        size_t from = 0;  // the same bytes but the hashes (8 bytes each)
++        for (size_t at : ga->second) {
++            if (a.compare(from, at - from, b, from, at - from) != 0)
++                return false;
++            from = at + sizeof(uint64_t);
++        }
++        return a.compare(from, std::string::npos, b, from, std::string::npos) == 0;
++    };
++    std::set<int64_t> deformed;
++    shapesRefit = 0;
++    std::vector<std::pair<int, pbrt::Primitive>> refitRoots;
++    std::vector<int> refitIndices;
++    {
++        std::vector<int64_t> cand;
++        std::vector<pbrt::ShapeSceneEntity> candEntities;
++        int64_t o = 0;
++        for (const auto &[id, sh] : shapes) {
++            if (shapesChanged.count(o) && !moved.count(o) && isDeform(o, sh)) {
++                std::vector<pbrt::AnimatedShapeSceneEntity> animated;
++                AddShape(*world, sh, &candEntities, &animated, /*remake=*/true);
++                CHECK(animated.empty());
++                cand.push_back(o);
++            }
++            ++o;
++        }
++        if (!cand.empty()) {
++            if (world->wavefront)
++                pbrt::PunkRayWavefrontWaitGPU();  // the GPU reads the meshes
++            std::vector<pbrt::Primitive> now(cand.size());
++            for (size_t i = 0; i < cand.size(); ++i) {
++                const int index = world->shapeIndex.at(cand[i]);
++                now[i] = world->cpu ? pbrt::PunkRayCPUShapeRoot(world->cpu, index)
++                                    : pbrt::PunkRayWavefrontShapeRoot(world->wavefront, index);
++            }
++            std::vector<char> ok(cand.size(), 0);
++            pbrt::PunkRayCPUWorld *lw = world->Lights();
++            LightMemory dm;
++            dm.Begin();
++            pbrt::ParallelFor(0, int64_t(cand.size()), [&](int64_t i) {
++                ok[i] = pbrt::PunkRayDeformCPUShape(lw, now[i], candEntities[i], maxGrowth);
++            });
++            dm.End();
++            dm.Free();
++            for (size_t i = 0; i < cand.size(); ++i)
++                if (ok[i]) {
++                    deformed.insert(cand[i]);
++                    const int index = world->shapeIndex.at(cand[i]);
++                    refitRoots.push_back({index, now[i]});
++                    refitIndices.push_back(index);
++                }
++            shapesRefit = deformed.size();
++            pbrt::PunkRayLap("shapes: deformed in place", &lap);
++        }
++    }
+     std::vector<pbrt::ShapeSceneEntity> entities;
+     std::vector<std::optional<pbrt::SceneEntity>> areaEntities;
+     std::vector<int64_t> ords;
+     int64_t ord = 0;
+     for (const auto &[id, sh] : shapes) {
+-        if (shapesChanged.count(ord) && !moved.count(ord)) {
++        if (shapesChanged.count(ord) && !moved.count(ord) && !deformed.count(ord)) {
+             std::vector<pbrt::AnimatedShapeSceneEntity> animated;
+             const size_t before = entities.size();
+             AddShape(*world, sh, &entities, &animated, /*remake=*/true);
+@@ -1696,6 +1799,8 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+                          pbrt::PunkRayInstanceOf(world->promoted.at(o).proto,
+                                                  RenderFromObject(k.t[0]) * *worldFromRender)});
+     }
++    // The refit roots (the same: the top level over their new bounds).
++    roots.insert(roots.end(), refitRoots.begin(), refitRoots.end());
+     m->End();
+     for (std::optional<pbrt::SceneEntity> &a : areaEntities)
+         if (a)
+@@ -1713,7 +1818,7 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     if (world->cpu)
+         pbrt::PunkRayReplaceCPUShapes(world->cpu, roots);
+     else
+-        pbrt::PunkRayWavefrontReplaceShapes(world->wavefront, roots);
++        pbrt::PunkRayWavefrontReplaceShapes(world->wavefront, roots, refitIndices);
+     top.End();
+     pbrt::PunkRayLap("shapes: top level (and HIPRT)", &lap);
+     if (world->wavefront) {
+@@ -1732,10 +1837,17 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+         world->shapeMem[o] = m;    // the previous remake's, if its last
+         world->shapeBytes[o] = desc.shapes.at(o);
+         world->shapeXformAt[o] = desc.shapeXformAt.at(o);
++        world->shapeGeomAt[o] = desc.shapeGeomAt.at(o);
++        world->ownMeshes.insert(o);  // (PunkRayOwnMemory: arrays of its own)
+     }
+     for (const auto &[o, sh] : moves) {
+         world->shapeMem[o] = m;
+         world->shapeBytes[o] = desc.shapes.at(o);
++        world->ownMeshes.erase(o);
++    }
++    for (int64_t o : deformed) {  // (its memory and root stay)
++        world->shapeBytes[o] = desc.shapes.at(o);
++        world->shapeGeomAt[o] = desc.shapeGeomAt.at(o);
+     }
+     if (!moves.empty())
+         pbrt::PunkRayLap("shapes: moved instances", &lap);
+@@ -1757,6 +1869,7 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+     w.textureBytes = std::move(desc.textures);
+     w.shapeBytes = std::move(desc.shapes);
+     w.shapeXformAt = std::move(desc.shapeXformAt);
++    w.shapeGeomAt = std::move(desc.shapeGeomAt);
+     w.lightMem.resize(w.lightBytes.size());
+     w.worldFromRender = *worldFromRender;
+     w.nonAreaLights = lights.size();
+@@ -2392,6 +2505,8 @@ Status Scene::Commit(CommitReport *report) {
+             timed("commit: shapes", impl->ShapesBuild(desc))) {
+             if (!impl->shapesChanged.empty())
+                 r.rebuilt.push_back("shapes");
++            if (impl->shapesRefit)
++                r.rebuilt.push_back("refit");  // PERFPLAN P1.6
+             if (!impl->texturesChanged.empty())
+                 r.rebuilt.push_back("textures");
+             if (!impl->materialsChanged.empty())
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index f80746d..f738d92 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1966,6 +1966,159 @@ TEST(PunkRayAPI, ShapeEdits) {
+     Options->wavefront = false;
+ }
+ 
++// PERFPLAN P1.6: a mesh deformed again and again (new "P" and "N" buffer
++// data, the same topology): the first deformation makes it again (its own
++// arrays), later ones write the new vertices into it and refit its BVH
++// (HIPRT: updates its geometry). The last image is a cold build's. With
++// PUNKRAY_REFIT_GROWTH=1 the refit trees count as too loose: made again.
++static void RunDeform(const char *growth) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_deform_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    const int n = 120;
++    std::vector<int> tri;
++    for (int y = 0; y < n; ++y)
++        for (int x = 0; x < n; ++x) {
++            const int a = y * (n + 1) + x;
++            for (int i : {a, a + 1, a + n + 2, a, a + n + 2, a + n + 1})
++                tri.push_back(i);
++        }
++    auto points = [&](int e) {
++        auto p = std::make_shared<std::vector<Point3f>>();
++        for (int y = 0; y <= n; ++y)
++            for (int x = 0; x <= n; ++x) {
++                const Float u = Float(x) / n, v = Float(y) / n;
++                p->push_back({2 * u - 1, 2 * v - 1,
++                              (0.1f + 0.03f * e) * std::sin(9 * u + 0.4f * e) * std::cos(7 * v)});
++            }
++        return p;
++    };
++    auto normals = [&](int e) {
++        auto nn = std::make_shared<std::vector<Normal3f>>();
++        const Float a = 0.1f + 0.03f * e;
++        for (int y = 0; y <= n; ++y)
++            for (int x = 0; x <= n; ++x) {
++                const Float u = Float(x) / n, v = Float(y) / n;
++                // z(u, v) over x = 2u - 1, y = 2v - 1.
++                const Float dzdx = a * 9 * std::cos(9 * u + 0.4f * e) * std::cos(7 * v) / 2;
++                const Float dzdy = -a * 7 * std::sin(9 * u + 0.4f * e) * std::sin(7 * v) / 2;
++                nn->push_back(Normal3f(Normalize(Vector3f(-dzdx, -dzdy, 1))));
++            }
++        return nn;
++    };
++    struct Made {
++        std::unique_ptr<api::Scene> scene;
++        api::BufferHandle pb, nb;
++    };
++    auto make = [&](int e, const std::string &image) {
++        Made m;
++        api::SceneOptions opts;
++        opts.device = Options->useGPU ? "gpu" : "cpu";
++        api::Status st;
++        m.scene = api::Scene::Create(opts, &st);
++        EXPECT_TRUE(bool(m.scene)) << st.message;
++        if (!m.scene)
++            return m;
++        api::Scene &sc = *m.scene;
++        Transform lookAt = LookAt(Point3f(0.5f, -3, 3), Point3f(0, 0, 0), Vector3f(0, 0, 1));
++        sc.CreateCamera("perspective", api::Params().Float("fov", 45),
++                        api::XformKeys::FromObjectFromWorld({}, {api::FromPbrt(lookAt.GetMatrix())}));
++        sc.SetSampler("independent", api::Params().Int("pixelsamples", 2));
++        sc.SetIntegrator("volpath", api::Params().Int("maxdepth", 3));
++        sc.SetFilm("rgb", api::Params()
++                              .Int("xresolution", 40)
++                              .Int("yresolution", 30)
++                              .String("filename", dir + "/" + image));
++        sc.CreateLight("infinite", api::Params().Rgb("L", api::RGB(0.2, 0.2, 0.25)));
++        sc.CreateLight("distant", api::Params()
++                                      .Point3("from", {api::Point3f{1, -2, 4}})
++                                      .Point3("to", {api::Point3f{0, 0, 0}})
++                                      .Rgb("L", api::RGB(3, 3, 3)));
++        api::MaterialHandle mat = sc.CreateMaterial(
++            "diffuse", api::Params().Rgb("reflectance", api::RGB(0.7, 0.5, 0.3)));
++        auto P = points(e);
++        auto N = normals(e);
++        m.pb = sc.CreateBuffer(api::ElemType::Point3, P->size(),
++                               std::shared_ptr<const void>(P, P->data()));
++        m.nb = sc.CreateBuffer(api::ElemType::Normal3, N->size(),
++                               std::shared_ptr<const void>(N, N->data()));
++        api::BufferHandle ib = sc.CopyBuffer(api::ElemType::Int, tri.size(), tri.data());
++        api::ShapeBinding b;
++        b.material = mat;
++        EXPECT_TRUE(bool(sc.CreateShape(
++            "trianglemesh", api::Params().Buffer("P", m.pb).Buffer("N", m.nb).Buffer("indices", ib),
++            b)));
++        api::ShapeBinding ball;
++        ball.material = mat;
++        ball.xform = api::FromPbrt(Translate(Vector3f(0.4f, 0.2f, 0.5f)).GetMatrix());
++        EXPECT_TRUE(bool(sc.CreateShape("sphere", api::Params().Float("radius", 0.25f), ball)));
++        return m;
++    };
++    const int edits = 6;
++    {
++        Made cold = make(edits, "cold.pfm");
++        ASSERT_TRUE(bool(cold.scene));
++        ASSERT_TRUE(cold.scene->Commit().ok);
++        ASSERT_TRUE(cold.scene->Render(nullptr).ok);
++        EXPECT_TRUE(cold.scene->Wait().ok);
++    }
++    if (growth)
++        setenv("PUNKRAY_REFIT_GROWTH", growth, 1);
++    Made kept = make(0, "kept.pfm");
++    ASSERT_TRUE(bool(kept.scene));
++    for (int e = 0; e <= edits; ++e) {
++        SCOPED_TRACE(StringPrintf("edit %d", e));
++        if (e > 0) {
++            auto P = points(e);
++            auto N = normals(e);
++            ASSERT_TRUE(kept.scene
++                            ->UpdateBuffer(kept.pb, std::shared_ptr<const void>(P, P->data()),
++                                           P->size())
++                            .ok);
++            ASSERT_TRUE(kept.scene
++                            ->UpdateBuffer(kept.nb, std::shared_ptr<const void>(N, N->data()),
++                                           N->size())
++                            .ok);
++        }
++        api::Scene::CommitReport report;
++        ASSERT_TRUE(kept.scene->Commit(&report).ok);
++        if (e > 0) {
++            ASSERT_FALSE(report.rebuilt.empty());
++            EXPECT_EQ("shapes", report.rebuilt[0]);
++            const bool refit = std::find(report.rebuilt.begin(), report.rebuilt.end(),
++                                         "refit") != report.rebuilt.end();
++            // The first deformation makes the mesh again; the refit tree is
++            // too loose with growth 1 (the second refit's at the latest).
++            if (e == 1 || (growth && e > 2))
++                EXPECT_FALSE(refit);
++            else if (!growth)
++                EXPECT_TRUE(refit);
++        }
++        ASSERT_TRUE(kept.scene->Render(nullptr).ok);
++        EXPECT_TRUE(kept.scene->Wait().ok);
++    }
++    unsetenv("PUNKRAY_REFIT_GROWTH");
++    std::string why;
++    EXPECT_TRUE(SameImage(dir + "/cold.pfm", dir + "/kept.pfm", &why)) << why;
++    kept.scene.reset();
++    punkrayWorldFromRender.reset();
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, DeformRefit) {
++    if (!PunkRayCacheAcrossWorlds())
++        return;
++    for (bool wavefront : {false, true}) {
++        if (wavefront && Options->useGPU)
++            break;
++        Options->wavefront = wavefront;
++        RunDeform(nullptr);
++        RunDeform("1");
++    }
++    Options->wavefront = false;
++}
++
+ // CPU volpath, CPU wavefront, and the GPU with pbrt_test --gpu.
+ TEST(PunkRayAPI, LightsOnlyCommit) {
+     // With the L2 arena (--gpu-memory device) every world change rebuilds.
+diff --git a/src/pbrt/punkrayclient.h b/src/pbrt/punkrayclient.h
+index 3bed021..c841087 100644
+--- a/src/pbrt/punkrayclient.h
++++ b/src/pbrt/punkrayclient.h
+@@ -398,7 +398,7 @@ class SceneInterface {
+     // alone rebind the kept world (patch 63). Stops a running render first.
+     struct CommitReport {
+         bool fullRebuild = false;
+-        std::vector<std::string> rebuilt;  // "world", "view"
++        std::vector<std::string> rebuilt;  // "world", "view", "shapes", "refit" (P1.6), ...
+         double seconds = 0;
+     };
+     virtual Status Commit(CommitReport *report = nullptr) = 0;
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 6b816e7..a3608f8 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1938,6 +1938,52 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+     return BVHAggregate::Create(std::move(prims), accelParams);
+ }
+ 
++bool PunkRayDeformShapeRoot(Primitive root, ShapeSceneEntity &sh,
++                            const NamedTextures &textures, Float maxGrowth) {
++    BVHAggregate *bvh = root ? root.CastOrNullptr<BVHAggregate>() : nullptr;
++    if (!bvh || bvh->PunkRayPrimCount() < 2)
++        return false;
++    auto meshOf = [](Primitive prim) -> const TriangleMesh * {
++        Shape shape;
++        if (const GeometricPrimitive *g = prim.CastOrNullptr<GeometricPrimitive>())
++            shape = g->PunkRayShape();
++        else if (const SimplePrimitive *p = prim.CastOrNullptr<SimplePrimitive>())
++            shape = p->PunkRayShape();
++        const Triangle *tri = shape ? shape.CastOrNullptr<Triangle>() : nullptr;
++        return tri ? tri->PunkRayMesh() : nullptr;
++    };
++    const TriangleMesh *old = meshOf(bvh->PunkRayPrims()[0]);
++    if (!old || old->nTriangles != bvh->PunkRayPrimCount() || old->nPoses != 1)
++        return false;
++#ifdef PBRT_BUILD_GPU_RENDERER
++    Allocator alloc = Options->useGPU ? Allocator(&CUDATrackedMemoryResource::singleton)
++                                      : Allocator();
++#else
++    Allocator alloc;
++#endif
++    pstd::vector<pbrt::Shape> shapes =
++        Shape::Create(sh.name, sh.renderFromObject, sh.objectFromRender,
++                      sh.reverseOrientation, sh.parameters, textures.ShapeFloatTextures(),
++                      &sh.loc, alloc);
++    sh.parameters.FreeParameters();
++    const Triangle *t0 = shapes.empty() ? nullptr : shapes[0].CastOrNullptr<Triangle>();
++    const TriangleMesh *made = t0 ? t0->PunkRayMesh() : nullptr;
++    if (!made || int(shapes.size()) != old->nTriangles || made->nPoses != 1 ||
++        made->nTriangles != old->nTriangles || made->nVertices != old->nVertices ||
++        bool(made->n) != bool(old->n) || bool(made->s) != bool(old->s))
++        return false;
++    // The same values a new mesh gets (its constructor's transforms).
++    TriangleMesh *mesh = const_cast<TriangleMesh *>(old);
++    ParallelFor(0, mesh->nVertices, [&](int64_t b, int64_t e) {
++        std::copy(made->p + b, made->p + e, const_cast<Point3f *>(mesh->p) + b);
++        if (made->n)
++            std::copy(made->n + b, made->n + e, const_cast<Normal3f *>(mesh->n) + b);
++        if (made->s)
++            std::copy(made->s + b, made->s + e, const_cast<Vector3f *>(mesh->s) + b);
++    });
++    return bvh->PunkRayRefit(maxGrowth);
++}
++
+ Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
+                                 const std::vector<Primitive> &otherRoots,
+                                 const ParameterDictionary &accelParams) {
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index f076163..9863f90 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -312,6 +312,15 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+ Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
+                                 const std::vector<Primitive> &otherRoots,
+                                 const ParameterDictionary &accelParams);
++// PERFPLAN P1.6: a deformed mesh (sh: the shape with new vertex positions and
++// normals, the same topology) written into root's mesh and root refit, root
++// being a BVH over the triangles of one mesh whose arrays are its own (made
++// with PunkRayOwnMemory). sh is made in the default allocator's memory, which
++// the caller frees after. False, with root unchanged, when sh doesn't fit
++// root's mesh; false after writing when the refit tree got too loose
++// (BVHAggregate::PunkRayRefit): either way the caller makes the shape again.
++bool PunkRayDeformShapeRoot(Primitive root, ShapeSceneEntity &sh,
++                            const NamedTextures &textures, Float maxGrowth);
+ 
+ class BasicScene {
+   public:
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 0a99c95..174c7b7 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1248,6 +1248,8 @@ class Triangle {
+             p[i] = mesh->p[v[i]];
+         return true;
+     }
++    // Punk Ray (PERFPLAN P1.6): its mesh (host only), for a deformation.
++    const TriangleMesh *PunkRayMesh() const { return (*allMeshes)[meshIndex]; }
+ 
+   private:
+     // Triangle Private Methods
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 2d0a19d..6882c3d 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -53,7 +53,7 @@ CPUAggregate::CPUAggregate(
+     PunkRayBuildHiprt();
+ }
+ 
+-void CPUAggregate::PunkRayBuildHiprt() {
++void CPUAggregate::PunkRayBuildHiprt(const std::vector<int> &refit) {
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+     // Punk Ray (GPUPLAN H3b): GPU runs traverse with HIPRT.
+     if (Options->useGPU && !Options->gpuHybrid) {
+@@ -61,14 +61,15 @@ void CPUAggregate::PunkRayBuildHiprt() {
+             if (!punkrayHiprtShapes)
+                 punkrayHiprtShapes = NewWorldHiprtShapes();
+             hiprt = punkrayHiprtShapes->Update(aggregate, punkrayShapeRoots,
+-                                               punkrayOtherRoots);
++                                               punkrayOtherRoots, refit);
+         } else if (const BVHAggregate *bvh = aggregate.CastOrNullptr<BVHAggregate>())
+             hiprt = BuildHiprtAccel(aggregate, bvh->PunkRayPrims(), bvh->PunkRayPrimCount());
+     }
+ #endif
+ }
+ 
+-void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots) {
++void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots,
++                                        const std::vector<int> &refit) {
+     CHECK(punkrayAccelParams);
+     for (const auto &[index, root] : roots)
+         punkrayShapeRoots.at(index) = root;
+@@ -76,7 +77,7 @@ void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primiti
+     aggregate =
+         PunkRayCreateTopLevel(punkrayShapeRoots, punkrayOtherRoots, *punkrayAccelParams);
+     LOG_VERBOSE("Punk Ray timing: shapes: top-level BVH %.4f s", timer.ElapsedSeconds());
+-    PunkRayBuildHiprt();
++    PunkRayBuildHiprt(refit);
+ }
+ 
+ PunkRayTracer CPUAggregate::Tracer() const {
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index baba218..f0a9be5 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -101,12 +101,14 @@ class CPUAggregate : public WavefrontAggregate {
+     // top-level roots (by shape index; then animated shapes and instances);
+     // replaced roots make the top level (and HIPRT) again.
+     bool PunkRayKeepsShapes() const { return punkrayAccelParams != nullptr; }
+-    void PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots);
++    void PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots,
++                              const std::vector<int> &refit = {});
++    Primitive PunkRayShapeRoot(int index) const { return punkrayShapeRoots.at(index); }
+ 
+   private:
+     std::vector<Primitive> punkrayShapeRoots, punkrayOtherRoots;
+     const ParameterDictionary *punkrayAccelParams = nullptr;
+-    void PunkRayBuildHiprt();
++    void PunkRayBuildHiprt(const std::vector<int> &refit = {});
+     Primitive aggregate;
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+     // Punk Ray (GPUPLAN H3b): HIPRT over the root BVH's primitives (GPU runs).
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index e5b5f3f..a8eef65 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -436,8 +436,14 @@ bool WavefrontPathIntegrator::PunkRayKeepsShapes() const {
+     return ca && ca->PunkRayKeepsShapes();
+ }
+ 
++Primitive WavefrontPathIntegrator::PunkRayShapeRoot(int index) const {
++    const CPUAggregate *ca = dynamic_cast<const CPUAggregate *>(aggregate);
++    CHECK(ca);
++    return ca->PunkRayShapeRoot(index);
++}
++
+ void WavefrontPathIntegrator::PunkRayReplaceShapes(
+-    const std::vector<std::pair<int, Primitive>> &roots) {
++    const std::vector<std::pair<int, Primitive>> &roots, const std::vector<int> &refit) {
+     Timer timer;
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (Options->useGPU)
+@@ -446,7 +452,7 @@ void WavefrontPathIntegrator::PunkRayReplaceShapes(
+     LOG_VERBOSE("Punk Ray timing: shapes: wait for the GPU %.4f s", timer.ElapsedSeconds());
+     CPUAggregate *ca = dynamic_cast<CPUAggregate *>(aggregate);
+     CHECK(ca);
+-    ca->PunkRayReplaceShapes(roots);
++    ca->PunkRayReplaceShapes(roots, refit);
+ }
+ 
+ void WavefrontPathIntegrator::PunkRayTakeLights(Allocator alloc) {
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 54c240f..2de4022 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -218,7 +218,9 @@ class WavefrontPathIntegrator {
+     // built again in the default allocator. PunkRayTakeLights after, for the
+     // new bounds.
+     bool PunkRayKeepsShapes() const;
+-    void PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots);
++    void PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots,
++                              const std::vector<int> &refit = {});
++    Primitive PunkRayShapeRoot(int index) const;
+     // PERFPLAN P1.4: whether material m (made again) is evaluated by the
+     // kernels this integrator launches (its tag's basic or universal
+     // evaluation, subsurface).
+diff --git a/src/pbrt/wavefront/wavefront.cpp b/src/pbrt/wavefront/wavefront.cpp
+index 7a20a37..b7f20d8 100644
+--- a/src/pbrt/wavefront/wavefront.cpp
++++ b/src/pbrt/wavefront/wavefront.cpp
+@@ -68,8 +68,20 @@ bool PunkRayWavefrontKeepsShapes(WavefrontPathIntegrator *integrator) {
+ }
+ 
+ void PunkRayWavefrontReplaceShapes(WavefrontPathIntegrator *integrator,
+-                                   const std::vector<std::pair<int, Primitive>> &roots) {
+-    integrator->PunkRayReplaceShapes(roots);
++                                   const std::vector<std::pair<int, Primitive>> &roots,
++                                   const std::vector<int> &refit) {
++    integrator->PunkRayReplaceShapes(roots, refit);
++}
++
++Primitive PunkRayWavefrontShapeRoot(WavefrontPathIntegrator *integrator, int index) {
++    return integrator->PunkRayShapeRoot(index);
++}
++
++void PunkRayWavefrontWaitGPU() {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU)
++        GPUWait();
++#endif
+ }
+ 
+ void PunkRayDeleteWavefront(WavefrontPathIntegrator *integrator) {
+diff --git a/src/pbrt/wavefront/wavefront.h b/src/pbrt/wavefront/wavefront.h
+index d460e90..71924a7 100644
+--- a/src/pbrt/wavefront/wavefront.h
++++ b/src/pbrt/wavefront/wavefront.h
+@@ -39,8 +39,16 @@ bool PunkRayWavefrontMaterialFits(WavefrontPathIntegrator *integrator, Material
+ // PERFPLAN P1.5: WavefrontPathIntegrator::PunkRayKeepsShapes, PunkRayReplaceShapes.
+ class Primitive;
+ bool PunkRayWavefrontKeepsShapes(WavefrontPathIntegrator *integrator);
++// PERFPLAN P1.6: refit, the shape indices whose roots were refit in place
++// (PunkRayDeformShapeRoot; their roots are in roots too): HIPRT updates their
++// geometries instead of building them again.
+ void PunkRayWavefrontReplaceShapes(WavefrontPathIntegrator *integrator,
+-                                   const std::vector<std::pair<int, Primitive>> &roots);
++                                   const std::vector<std::pair<int, Primitive>> &roots,
++                                   const std::vector<int> &refit = {});
++Primitive PunkRayWavefrontShapeRoot(WavefrontPathIntegrator *integrator, int index);
++// GPU runs: waits until the GPU is done with the world (before the host
++// writes memory it reads). Nothing otherwise.
++void PunkRayWavefrontWaitGPU();
+ // Renders and writes the image (unless stopped).
+ void PunkRayRenderWavefront(WavefrontPathIntegrator *integrator);
+ 
+-- 
+2.43.0
+
