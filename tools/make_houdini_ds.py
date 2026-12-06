@@ -80,6 +80,11 @@ SETTINGS = [
      'outside the view is diced 4x more coarsely.'),
     ('pbrt:dicingMaxTriangles', 'Dicing Max Triangles', 'int', 20000000, (100000, 100000000),
      'Geometry', 'Triangle budget per displaced mesh: past it the mesh is diced more coarsely.'),
+    ('pbrt:dicingCameraTolerance', 'Dicing Camera Tolerance', 'float', 0.25, (0, 1), 'Geometry',
+     'How far the camera may move before displaced meshes are diced again (interactive '
+     "renders): a mesh keeps its dicing while its nearest point's pixel size changes by less "
+     'than this fraction and the view stays within the diced margin. 0 = dice again at every '
+     'camera change.'),
     ('pbrt:volumeDensity', 'Volume Density Scale', 'float', 1.0, (0, 10), 'Volumes',
      'Density scale for volumes without a pyro shader.'),
     ('pbrt:volumeAlbedo', 'Volume Albedo', 'float', 0.9, (0, 1), 'Volumes',

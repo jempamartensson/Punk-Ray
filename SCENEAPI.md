@@ -1690,3 +1690,29 @@ motion-blurred, and that owns its mesh is refit in place:
 byte-identical to a cold build, with and without the growth fallback; it fails when the BVH
 refit is skipped. CPU 474/474, GPU 475/475 (`auto`, `device`), ASan `PunkRayAPI*` 32/32;
 repeated runs identical.
+
+### PERFPLAN P1.6 dicing (2026-12-06): camera moves keep displaced meshes' dicing
+
+Delegate only: `hdPunkRay/{hdPunkRay.h,geom.cpp,mesh.cpp,curves.cpp,renderDelegate.cpp}`, the
+Houdini parameter files, README.
+
+Displaced meshes are diced for the camera (pbrt patch 39), and the dice camera was part of
+each displaced geom's text key, so every camera move diced them all again (0.24 s CPU,
+0.30 s GPU on the displaced shaderball). Now each displaced geom keeps the camera it was diced
+for (`HdPunkRayDiceCamera`: pixel size, position, view, window, its text) and its world bounds
+(the prim's extent, or its points' when none is authored, under its transform and instances).
+Its text key and text use the kept camera while the current one is close for those bounds:
+
+- the pixel footprint at the bounds' nearest point is within 1/(1+t) to (1+t)^2 of the kept
+  one (t = `pbrt:dicingCameraTolerance`, default 0.25; finer by more than that dices again,
+  coarser only wastes triangles);
+- the new screen window's corners, seen from the kept camera, stay inside the kept window
+  plus pbrt's 10% margin (where it dices at the full rate), less the move's parallax at the
+  nearest point;
+- orthographic cameras: only the same camera. t = 0 dices again at every change (as before).
+
+**Timings** (displaced shaderball, camera inside the room, 2 degree orbit steps): commit
+0.24-0.31 s -> 3-7 ms; time to the new image CPU 0.45 -> 0.18 s, GPU 0.54 -> 0.28 s. A 6
+degree jump dices again. **Images:** at 256 spp the kept dicing's image equals fresh
+dicing's for 1-1.5 degree drifts (pbrt's tessellation changes in steps). Typhoon at
+baseline, 380 renders byte-identical.

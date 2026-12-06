@@ -77,6 +77,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((displacement, "pbrt:displacement"))       \
     ((dicingRate, "pbrt:dicingRate"))           \
     ((dicingMaxTriangles, "pbrt:dicingMaxTriangles")) \
+    ((dicingCameraTolerance, "pbrt:dicingCameraTolerance")) \
     ((pbrtExecutable, "pbrt:executable"))       \
     ((workingSpace, "pbrt:workingSpace"))
 
@@ -193,15 +194,22 @@ std::string HdPunkRay_Quote(const std::string &s);
 std::string HdPunkRay_Matrix(const GfMatrix4d &m);
 std::string HdPunkRay_Rgb(const GfVec3f &c);
 
+// Screen-space dicing of displaced meshes (pbrt patch 39): the camera a
+// mesh is diced for.
+struct HdPunkRayDiceCamera {
+    // The size of a pixel (radians at the camera, or world units for an
+    // orthographic camera), and the camera position in world space.
+    float pixel = 0.f;
+    bool ortho = false;
+    GfVec3d pos{0, 0, 0};
+    GfMatrix4d view{1.0};                // camera from world
+    double window[4] = {0, 0, 0, 0};     // screen window x0 x1 y0 y1
+    std::string text;  // " \"float punkraydiceview\" [...] \"float punkraydicewindow\" [...]"
+};
+
 struct HdPunkRayWriteContext {
     std::set<SdfPath> texturesWritten;
-    // Screen-space dicing of displaced meshes (pbrt patch 39): the size of a
-    // pixel (radians at the camera, or world units for an orthographic
-    // camera), and the camera position in world space.
-    float dicePixel = 0.f;
-    bool diceOrtho = false;
-    GfVec3d cameraPos{0, 0, 0};
-    std::string diceView;  // " \"float punkraydiceview\" [...] \"float punkraydicewindow\" [...]"
+    HdPunkRayDiceCamera dice;  // the camera's (see HdPunkRayGeom::_DiceCamera)
     int objectCounter = 0;
     int volumeCounter = 0;
     size_t numMeshes = 0, numInstances = 0;
@@ -477,6 +485,15 @@ protected:
     void _TextChanged() { ++_textVersion; }
     std::atomic<uint64_t> _textVersion{1};
     mutable bool _wroteDisplaced = false;
+    // PERFPLAN P1.6: a displaced mesh stays diced for the camera it was diced
+    // for (_dice) while the current one is close enough for its world bounds
+    // (pbrt:dicingCameraTolerance), so camera moves don't dice it again.
+    mutable HdPunkRayDiceCamera _dice;
+    mutable bool _diceValid = false;
+    mutable GfRange3d _diceBounds;
+    GfRange3d _extent;  // object space (meshes and curves: their Syncs)
+    void _SyncExtent(HdSceneDelegate *sd);
+    HdPunkRayDiceCamera const &_DiceCamera(HdPunkRayWriteContext const &ctx) const;
     // The context of the Write in progress (for _Shapes; _mutex held).
     mutable HdPunkRayWriteContext *_writeCtx = nullptr;
     // SCENEAPI steps 14 and 16: this Write sends data as buffers (the

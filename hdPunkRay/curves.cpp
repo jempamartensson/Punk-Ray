@@ -75,6 +75,7 @@ void HdPunkRayCurves::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
         (*dirtyBits & (HdChangeTracker::DirtyWidths | HdChangeTracker::DirtyNormals))) {
         _SyncDisplayColor(sceneDelegate);
         _BuildShapes(sceneDelegate);
+        _SyncExtent(sceneDelegate);  // PERFPLAN P1.6 (dicing)
     }
 
     _UpdateInstancer(sceneDelegate, dirtyBits);

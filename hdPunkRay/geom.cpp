@@ -7,12 +7,14 @@
 #include "pxr/base/gf/transform.h"
 #include "pxr/base/gf/rotation.h"
 #include "pxr/base/gf/quatd.h"
+#include "pxr/base/gf/bbox3d.h"
 
 #include "pxr/imaging/hd/sceneDelegate.h"
 #include "pxr/imaging/hd/renderIndex.h"
 #include "pxr/imaging/hd/tokens.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -548,6 +550,88 @@ GfMatrix4d HdPunkRayGeom::WorldXformAt(float t) const
     return HdPunkRay_XformAt(_xform, t);
 }
 
+void HdPunkRayGeom::_SyncExtent(HdSceneDelegate *sd)
+{
+    SdfPath const &id = _Prim().GetId();
+    GfRange3d extent = sd->GetExtent(id);
+    if (extent.IsEmpty()) {  // (not authored)
+        const VtValue v = sd->Get(id, HdTokens->points);
+        if (v.IsHolding<VtVec3fArray>())
+            for (const GfVec3f &p : v.UncheckedGet<VtVec3fArray>())
+                extent.UnionWith(GfVec3d(p));
+    }
+    std::lock_guard<std::mutex> lock(_mutex);
+    _extent = extent;
+}
+
+namespace {
+
+// The distance from p to box b (0 inside).
+double DistanceTo(const GfVec3d &p, const GfRange3d &b)
+{
+    double s = 0;
+    for (int i = 0; i < 3; ++i) {
+        const double d = std::max({b.GetMin()[i] - p[i], 0.0, p[i] - b.GetMax()[i]});
+        s += d * d;
+    }
+    return std::sqrt(s);
+}
+
+// Whether a mesh within bounds diced for camera a can stay diced so for
+// camera b (tolerance tol > 0). pbrt dices edges by their size in pixels at
+// their distance (finely inside the screen window plus a margin of 10% of
+// its size, 4x coarser outside). Kept when, for the bounds' nearest point,
+// b's pixel footprint is at least a's / (1 + tol) (and at most (1 + tol)^2
+// times it: coarser would only waste triangles), and b's window, seen from a
+// (rotated, plus the parallax of the move at that distance), stays within
+// a's margin (diced as finely as the window). Orthographic cameras: only the
+// same camera.
+bool DiceClose(const HdPunkRayDiceCamera &a, const HdPunkRayDiceCamera &b,
+               const GfRange3d &bounds, double tol)
+{
+    if (a.ortho || b.ortho)
+        return a.ortho == b.ortho && a.pixel == b.pixel && a.view == b.view &&
+               std::equal(a.window, a.window + 4, b.window);
+    if (bounds.IsEmpty() || a.pixel <= 0 || b.pixel <= 0)
+        return false;
+    const double eps = 1e-3 * bounds.GetSize().GetLength() + 1e-9;
+    const double da = std::max(DistanceTo(a.pos, bounds), eps);
+    const double db = std::max(DistanceTo(b.pos, bounds), eps);
+    const double ratio = (double(b.pixel) * db) / (double(a.pixel) * da);
+    if (ratio < 1 / (1 + tol) || ratio > (1 + tol) * (1 + tol))
+        return false;
+    // Window corners of b as directions in a's camera space.
+    const double mx = 0.1 * (a.window[1] - a.window[0]), my = 0.1 * (a.window[3] - a.window[2]);
+    const double parallax = (b.pos - a.pos).GetLength() / std::min(da, db);
+    const double slack = std::min(mx, my) - parallax;
+    if (slack < 0)
+        return false;
+    const GfMatrix4d worldFromB = b.view.GetInverse();
+    for (int cx = 0; cx < 2; ++cx)
+        for (int cy = 0; cy < 2; ++cy) {
+            const GfVec3d w = worldFromB.TransformDir(GfVec3d(b.window[cx], b.window[2 + cy], -1));
+            const GfVec3d v = a.view.TransformDir(w);
+            if (v[2] >= 0)
+                return false;
+            const double x = v[0] / -v[2], y = v[1] / -v[2];
+            if (x < a.window[0] - slack || x > a.window[1] + slack || y < a.window[2] - slack ||
+                y > a.window[3] + slack)
+                return false;
+        }
+    return true;
+}
+
+}  // namespace
+
+HdPunkRayDiceCamera const &HdPunkRayGeom::_DiceCamera(HdPunkRayWriteContext const &ctx) const
+{
+    const float tol =
+        _delegate->GetSetting<float>(HdPunkRaySettingsTokens->dicingCameraTolerance, 0.25f);
+    if (_diceValid && tol > 0 && DiceClose(_dice, ctx.dice, _diceBounds, tol))
+        return _dice;
+    return ctx.dice;
+}
+
 std::string HdPunkRayGeom::TextKey(HdRenderIndex &index, HdPunkRayWriteContext const &ctx) const
 {
     HdRprim const &prim = _Prim();
@@ -567,11 +651,12 @@ std::string HdPunkRayGeom::TextKey(HdRenderIndex &index, HdPunkRayWriteContext c
         id = pi->GetParentId();
     }
     if (_wroteDisplaced) {
+        const HdPunkRayDiceCamera &dc = _DiceCamera(ctx);
         char b[128];
-        snprintf(b, sizeof(b), "|%.9g %d %.17g %.17g %.17g", ctx.dicePixel, int(ctx.diceOrtho),
-                 ctx.cameraPos[0], ctx.cameraPos[1], ctx.cameraPos[2]);
+        snprintf(b, sizeof(b), "|%.9g %d %.17g %.17g %.17g", dc.pixel, int(dc.ortho), dc.pos[0],
+                 dc.pos[1], dc.pos[2]);
         k += b;
-        k += ctx.diceView;
+        k += dc.text;
     }
     return k;
 }
@@ -629,9 +714,27 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
     // True displacement (pbrt patch 39), diced in screen space. Curves become
     // tube meshes for it (GPUPLAN L14 A), before their primvars are asked for.
     const bool displaced = (!mat.displacementTexture.empty() || !mat.displacementGraph.empty()) &&
-                           ctx.dicePixel > 0 &&
+                           ctx.dice.pixel > 0 &&
                            _delegate->GetSetting<bool>(HdPunkRaySettingsTokens->displacement, true);
     _wroteDisplaced = displaced;
+    if (displaced) {
+        // PERFPLAN P1.6: the world bounds the dice camera is kept for.
+        GfRange3d world;
+        if (!_extent.IsEmpty()) {
+            auto add = [&](const GfMatrix4d &m) {
+                world.UnionWith(GfBBox3d(_extent, m).ComputeAlignedRange());
+            };
+            if (_instanced && !inst.empty())
+                for (const GfMatrix4d &m : inst[0])
+                    add(m * xf[0]);
+            else
+                add(xf[0]);
+        }
+        _diceBounds = world;
+        _dice = _DiceCamera(ctx);
+        _diceValid = true;
+    }
+    const HdPunkRayDiceCamera &dice = _dice;
     _PrepareWrite(displaced);
     // Per-vertex primvars for "punkrayprimvar" textures (meshes and tubes;
     // other shapes give _PrimvarFile nothing and the textures their defaults).
@@ -762,8 +865,8 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
     } else if (displaced) {
         if (!mat.displacementGraph.empty()) {
             extra << " \"string punkraygraph\" " << HdPunkRay_Quote(mat.displacementGraph)
-                  << " \"float punkraygraphcamera\" [" << ctx.cameraPos[0] << " "
-                  << ctx.cameraPos[1] << " " << ctx.cameraPos[2] << "]";
+                  << " \"float punkraygraphcamera\" [" << dice.pos[0] << " " << dice.pos[1]
+                  << " " << dice.pos[2] << "]";
             if (!mat.displacementGraphImages.empty()) {
                 extra << " \"string punkraygraphimages\" [";
                 for (const std::string &f : mat.displacementGraphImages)
@@ -792,12 +895,12 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
             _dicingMaxTriangles > 0
                 ? _dicingMaxTriangles
                 : _delegate->GetSetting<int>(HdPunkRaySettingsTokens->dicingMaxTriangles, 20000000);
-        extra << " \"float punkraydicepixel\" " << ctx.dicePixel << " \"float punkraydicerate\" "
+        extra << " \"float punkraydicepixel\" " << dice.pixel << " \"float punkraydicerate\" "
               << std::min(std::max(0.05f, rate), 1e4f) << " \"integer punkraydicemaxtris\" "
               << std::max(1000, maxTris);
-        if (ctx.diceOrtho)
+        if (dice.ortho)
             extra << " \"bool punkraydiceortho\" true";
-        extra << ctx.diceView;
+        extra << dice.text;
         if (mat.displacementVector) {
             const GfVec3f &vs = mat.displacementVectorScale, &vb = mat.displacementVectorBias;
             extra << " \"bool punkrayvectordisplacement\" true \"float punkrayvdispscale\" ["
@@ -877,7 +980,7 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
             double best = 1e300;
             for (size_t i = 0; i < inst[0].size(); ++i) {
                 const GfMatrix4d m = xf[0] * inst[0][i];
-                const double d = (m.ExtractTranslation() - ctx.cameraPos).GetLengthSq();
+                const double d = (m.ExtractTranslation() - dice.pos).GetLengthSq();
                 if (d < best) {
                     best = d;
                     nearest = m;

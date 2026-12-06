@@ -83,6 +83,8 @@ Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:integrator`, `pbrt:
 `pbrt:volumeDensity` (1), `pbrt:volumeAlbedo` (0.9), `pbrt:volumeTemperatureScale` (0: no emission),
 `pbrt:displacement` (true displacement, default on), `pbrt:dicingRate` (displaced triangle edge
 length in pixels, default 2), `pbrt:dicingMaxTriangles` (per displaced mesh, default 20M),
+`pbrt:dicingCameraTolerance` (how far the camera moves before displaced meshes are diced again,
+default 0.25; 0 = at every camera change),
 `pbrt:materialPreview` (render materials' UsdPreviewSurface instead of their MaterialX or Karma
 Material Builder graph, to compare; default off), `pbrt:exportPath`,
 `pbrt:device` (`cpu` or `gpu`: `punkray-hip` next to `pbrt`, wavefront integrator, so

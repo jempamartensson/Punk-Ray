@@ -270,6 +270,8 @@ void HdPunkRayRenderDelegate::_Init()
         VtValue(2.f));
     add("Dicing Max Triangles (per displaced mesh)", HdPunkRaySettingsTokens->dicingMaxTriangles,
         VtValue(20000000));
+    add("Dicing Camera Tolerance (0 = dice again at every camera change)",
+        HdPunkRaySettingsTokens->dicingCameraTolerance, VtValue(0.25f));
     add("Material Preview (UsdPreviewSurface instead of MaterialX / Karma graphs)",
         HdPunkRaySettingsTokens->materialPreview, VtValue(false));
     // GPUPLAN H4: gpu runs punkray-hip --gpu (wavefront integrator; falls back to
@@ -1562,18 +1564,23 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     HdPunkRayWriteContext ctx;
     // Screen-space dicing: the screen window is in tan units (fov 90) or
     // camera-space units (orthographic), so its width over xres is a pixel.
-    ctx.dicePixel = float((sx1 - sx0) / width);
-    ctx.diceOrtho = ortho;
-    ctx.cameraPos = view.GetInverse().ExtractTranslation();
+    ctx.dice.pixel = float((sx1 - sx0) / width);
+    ctx.dice.ortho = ortho;
+    ctx.dice.pos = view.GetInverse().ExtractTranslation();
+    ctx.dice.view = view;
+    ctx.dice.window[0] = sx0;
+    ctx.dice.window[1] = sx1;
+    ctx.dice.window[2] = sy0;
+    ctx.dice.window[3] = sy1;
     {
         // Camera from render space (pbrt's CameraWorld: world moved so the
         // camera is at the origin), for coarser dicing outside the view.
         GfMatrix4d renderToWorld(1.0);
-        renderToWorld.SetTranslate(ctx.cameraPos);
+        renderToWorld.SetTranslate(ctx.dice.pos);
         char w[160];
         snprintf(w, sizeof(w), " \"float punkraydicewindow\" [%.9g %.9g %.9g %.9g]", sx0, sx1,
                  sy0, sy1);
-        ctx.diceView = " \"float punkraydiceview\" " + HdPunkRay_Matrix(renderToWorld * view) + w;
+        ctx.dice.text = " \"float punkraydiceview\" " + HdPunkRay_Matrix(renderToWorld * view) + w;
     }
     punkray::TimingNote("header and lights written");
     // The world's chunks (chunked): lights, materials' textures, geoms.

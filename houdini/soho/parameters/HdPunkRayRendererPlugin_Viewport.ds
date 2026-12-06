@@ -309,6 +309,19 @@
     }
 
     parm {
+        name    "xn__pbrtdicingCameraTolerance_qhb"
+        label   "Dicing Camera Tolerance"
+        type    float
+        size    1
+        default { 0.25 }
+        range   { 0 1 }
+        help    "How far the camera may move before displaced meshes are diced again (interactive renders): a mesh keeps its dicing while its nearest point's pixel size changes by less than this fraction and the view stays within the diced margin. 0 = dice again at every camera change."
+        parmtag { "spare_category" "Geometry" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+    }
+
+    parm {
         name    "xn__pbrtvolumeDensity_p3a"
         label   "Volume Density Scale"
         type    float

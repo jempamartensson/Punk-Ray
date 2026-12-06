@@ -111,8 +111,10 @@ void HdPunkRayMesh::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *renderPa
         HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id) ||
         (*dirtyBits & HdChangeTracker::DirtyNormals) ||
         HdChangeTracker::IsDisplayStyleDirty(*dirtyBits, id);
-    if (geomDirty)
+    if (geomDirty) {
         _WritePly(sceneDelegate, *dirtyBits);
+        _SyncExtent(sceneDelegate);  // PERFPLAN P1.6 (dicing)
+    }
 
     _UpdateInstancer(sceneDelegate, dirtyBits);
     HdInstancer::_SyncInstancerAndParents(sceneDelegate->GetRenderIndex(),
