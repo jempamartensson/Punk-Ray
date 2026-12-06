@@ -1614,3 +1614,26 @@ shapes.
 **Tests:** `pbrt_test` 472/472 CPU, 473/473 GPU; ASan (`PunkRayAPI*`, piecewise, image, light
 tests) 76/76; Typhoon at baseline, all 380 materials, linking and usdlux renders
 byte-identical.
+
+### Fix (2026-12-06): device-mode faults after a one-shot GPU render, pbrt patch 117
+
+pbrt: `gpu/memory.cpp`, `punkrayapi_test.cpp`. Commit: pbrt fork `f7852ca` (patch 117).
+
+Open since P1.1: under `--gpu-memory device`, six `pbrt_test` cases that make a one-shot
+render and then an API scene in one process (ParityWithText, ParityWithTextWavefront,
+ConvertedScenes, HostText, BuilderParity, TextScene) faulted at address 0 in the API world's
+first kernel (closest hits).
+
+**Cause:** the one-shot render's upload freezes the scene arena (later allocations are managed
+memory, and the host must not write arena memory). `GPUVisibleNew`'s per-thread buffers still
+held the rest of their arena blocks, and the API world's primitives were made in them: written
+on the host after the upload, so the device saw zeros. The buffers only started over when an
+API world was freed, so the first API world in a process was the one hit. (Unfreezing the
+arena at the first API world, tried in P1.1, wasn't enough.)
+
+**Fix:** freezing the arena starts `GPUVisibleNew`'s buffers over (`PunkRayNewAllocators`), and
+so does `ArenaReset`, which hands the memory past its mark out again. ParityWithText expects a
+material edit to keep the world only without the arena (`CanKeepWorld` rebuilds it there).
+
+**Tests:** `pbrt_test --gpu` 473/473 with `--gpu-memory device`, `managed` and `auto`; CPU
+472/472; ASan `PunkRayAPI*` 26/26; Typhoon at baseline.

@@ -1,7 +1,7 @@
 From a9df1187ff148354a4d1619daf93e5e44ad7f60e Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 17:21:08 +0100
-Subject: [PATCH 104/116] Punk Ray: HIP keeps the kernels' scratch allocated
+Subject: [PATCH 104/117] Punk Ray: HIP keeps the kernels' scratch allocated
  (HSA_SCRATCH_SINGLE_LIMIT)
 
 The wavefront kernels need more scratch (up to ~9 KB per thread, dynamic

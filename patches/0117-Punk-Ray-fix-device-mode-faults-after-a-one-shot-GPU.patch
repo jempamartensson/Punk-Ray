@@ -1,0 +1,78 @@
+From f7852ca91af008be21f50d4f6e3f0cff81aed4c6 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 10:22:07 +0100
+Subject: [PATCH 117/117] Punk Ray: fix device-mode faults after a one-shot GPU
+ render
+
+With --gpu-memory device, the first API world after a one-shot render
+(pbrt_test: ParityWithText, ParityWithTextWavefront, ConvertedScenes,
+HostText, BuilderParity, TextScene) faulted at address 0 in its first
+kernel. The one-shot render's upload froze the scene arena, but
+GPUVisibleNew's per-thread buffers still held the rest of their arena
+blocks, and the API world's primitives were made there: written on the
+host after the upload, never copied to the device. Their buffers only
+started over when an API world was freed.
+
+Freezing the arena now starts the buffers over (PunkRayNewAllocators),
+as does ArenaReset, whose memory past the mark is handed out again.
+ParityWithText no longer expects a material edit to keep the world
+under the arena, where CanKeepWorld rebuilds it.
+
+pbrt_test --gpu passes in all three --gpu-memory modes (device: 473/473,
+before: these six faulted).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/gpu/memory.cpp      | 5 +++++
+ src/pbrt/punkrayapi_test.cpp | 9 ++++++---
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index 14e5290..f36eefe 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -127,6 +127,10 @@ void CUDATrackedMemoryResource::Upload(bool final) {
+     GPU_CHECK(hipDeviceSynchronize());
+     if (final && !arenaFrozen) {
+         arenaFrozen = true;
++        // GPUVisibleNew's per-thread buffers may hold the rest of an arena
++        // block: objects made in it now would never reach the device (the first
++        // API world after a one-shot render read null pointers in kernels).
++        PunkRayNewAllocators();
+         LOG_VERBOSE("GPU scene arena: %d MiB uploaded; later allocations are managed",
+                     int(arenaUsed >> 20));
+     }
+@@ -232,6 +236,7 @@ void CUDATrackedMemoryResource::ArenaReset(size_t mark) {
+     bytesAllocated -= arenaUsed - mark;
+     arenaUsed = mark;
+     arenaFrozen = false;
++    PunkRayNewAllocators();  // buffers past the mark are handed out again
+ }
+ #else
+ size_t CUDATrackedMemoryResource::ArenaMark() { return 0; }
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 749404f..f80746d 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -303,11 +303,14 @@ static void RunParity(bool wavefront) {
+     ASSERT_TRUE(scene->Render(nullptr).ok);
+     scene->Wait();
+ 
+-    // A material's parameters change in place (PERFPLAN P1.4).
++    // A material's parameters change in place (PERFPLAN P1.4); with the L2
++    // arena (--gpu-memory device) the world is built again.
+     ASSERT_TRUE(scene->SetParams(red, api::Params().Rgb("reflectance", api::RGB(0.1, 0.8, 0.1))).ok);
+     ASSERT_TRUE(scene->Commit(&report).ok);
+-    EXPECT_FALSE(report.fullRebuild);
+-    EXPECT_EQ("materials", report.rebuilt.empty() ? "" : report.rebuilt[0]);
++    if (PunkRayCacheAcrossWorlds()) {
++        EXPECT_FALSE(report.fullRebuild);
++        EXPECT_EQ("materials", report.rebuilt.empty() ? "" : report.rebuilt[0]);
++    }
+     ASSERT_TRUE(scene->Render(nullptr).ok);
+     scene->Wait();
+ 
+-- 
+2.43.0
+

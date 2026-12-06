@@ -1,7 +1,7 @@
 From 0f35c43d31de01d640d2a67368f9afd3eaf66e80 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 4 Dec 2026 16:02:33 +0100
-Subject: [PATCH 089/116] Punk Ray: scene API, step 4a (pbrt-free client
+Subject: [PATCH 089/117] Punk Ray: scene API, step 4a (pbrt-free client
  library, camera-from-world keys, Params::Parse)
 
 punkrayclient.h/.cpp: SceneInterface, Params, handles, value types,
