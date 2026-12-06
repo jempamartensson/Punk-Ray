@@ -1,0 +1,125 @@
+From 6d384f13ff99d20f75d9ff0ac34ff3d523f91736 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 10:47:25 +0100
+Subject: [PATCH 118/118] Punk Ray: fix the dome light distribution race from
+ step 24
+
+Step 24 built PiecewiseConstant2D's rows in parallel, each allocating its
+arrays from the light's allocator. Image infinite lights get the scene's
+per-thread monotonic buffer (threadAllocators), which only one thread may
+use: with maps of 64k pixels or more the distribution came out corrupted
+at random. A 2048x2048 dome (test_scene) gave a different image on every
+CLI run and sometimes failed a check in EqualAreaSquareToSphere.
+
+The rows are now allocated on the calling thread and filled in parallel
+(PiecewiseConstant1D's sized constructor and PunkRaySet, the same
+arithmetic as its constructor). test_scene renders are identical across
+runs and to the build from before step 24. New test:
+PiecewiseConstant2D.PunkRayParallelRowsOneThreadAllocator (fails on the
+step-24 code).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/util/sampling.cpp | 35 +++++++++++++++++++++++++++++++----
+ src/pbrt/util/sampling.h   | 19 ++++++++++++++++++-
+ 2 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/src/pbrt/util/sampling.cpp b/src/pbrt/util/sampling.cpp
+index a6b41d7..f75f41b 100644
+--- a/src/pbrt/util/sampling.cpp
++++ b/src/pbrt/util/sampling.cpp
+@@ -657,15 +657,42 @@ std::string SummedAreaTable::ToString() const {
+     return StringPrintf("[ SummedAreaTable sum: %s ]", sum);
+ }
+ 
++// Punk Ray (SCENEAPI step 24): rows made in parallel from an allocator only
++// one thread may use (a scene's per-thread monotonic buffer, as image infinite
++// lights get) equal rows made with a thread-safe one.
++TEST(PiecewiseConstant2D, PunkRayParallelRowsOneThreadAllocator) {
++    const int nu = 512, nv = 512;  // above the parallel threshold
++    std::vector<Float> f(size_t(nu) * nv);
++    RNG rng;
++    for (Float &v : f)
++        v = rng.Uniform<Float>() * rng.Uniform<Float>();
++    PiecewiseConstant2D ref(f, nu, nv);
++    for (int iter = 0; iter < 4; ++iter) {
++        pstd::pmr::monotonic_buffer_resource mono(64 * 1024);
++        PiecewiseConstant2D d(f, nu, nv, Allocator(&mono));
++        EXPECT_EQ(ref.Integral(), d.Integral());
++        int mismatches = 0;
++        for (int i = 0; i < 64; ++i)
++            for (int j = 0; j < 64; ++j) {
++                Point2f u((i + 0.5f) / 64, (j + 0.5f) / 64);
++                Float pa, pb;
++                Point2f a = ref.Sample(u, &pa), b = d.Sample(u, &pb);
++                mismatches += (a != b || pa != pb);
++            }
++        EXPECT_EQ(0, mismatches);
++    }
++}
++
+ void PunkRayConditionalRows(pstd::vector<PiecewiseConstant1D> *rows,
+                             pstd::span<const Float> func, int nu, int nv, Float min,
+                             Float max, Allocator alloc) {
++    // Allocated here, on this thread (alloc may be a thread's own monotonic
++    // buffer: allocating from the loop's threads corrupted the dome light's
++    // distribution), filled in parallel.
+     rows->reserve(nv);
+     for (int v = 0; v < nv; ++v)
+-        rows->emplace_back(alloc);
+-    auto make = [&](int v) {
+-        (*rows)[v] = PiecewiseConstant1D(func.subspan(size_t(v) * nu, nu), min, max, alloc);
+-    };
++        rows->emplace_back(size_t(nu), min, max, alloc);
++    auto make = [&](int v) { (*rows)[v].PunkRaySet(func.subspan(size_t(v) * nu, nu)); };
+     if (size_t(nu) * nv < 64 * 1024)
+         for (int v = 0; v < nv; ++v)
+             make(v);
+diff --git a/src/pbrt/util/sampling.h b/src/pbrt/util/sampling.h
+index 48cfa79..86826a7 100644
+--- a/src/pbrt/util/sampling.h
++++ b/src/pbrt/util/sampling.h
+@@ -627,6 +627,22 @@ class PiecewiseConstant1D {
+     PiecewiseConstant1D(pstd::span<const Float> f, Float min, Float max,
+                         Allocator alloc = {})
+         : func(f.begin(), f.end(), alloc), cdf(f.size() + 1, alloc), min(min), max(max) {
++        PunkRayFinish();
++    }
++
++    // Punk Ray (SCENEAPI step 24): n values to come from PunkRaySet, which
++    // makes the distribution the constructor above makes (allocating first:
++    // scene allocators may not be thread-safe, filling may be parallel).
++    PiecewiseConstant1D(size_t n, Float min, Float max, Allocator alloc)
++        : func(n, alloc), cdf(n + 1, alloc), min(min), max(max) {}
++    void PunkRaySet(pstd::span<const Float> f) {
++        CHECK_EQ(f.size(), func.size());
++        std::copy(f.begin(), f.end(), func.begin());
++        PunkRayFinish();
++    }
++
++  private:
++    void PunkRayFinish() {
+         CHECK_GT(max, min);
+         // Take absolute value of _func_
+         for (Float &f : func)
+@@ -634,7 +650,7 @@ class PiecewiseConstant1D {
+ 
+         // Compute integral of step function at $x_i$
+         cdf[0] = 0;
+-        size_t n = f.size();
++        size_t n = func.size();
+         for (size_t i = 1; i < n + 1; ++i) {
+             CHECK_GE(func[i - 1], 0);
+             cdf[i] = cdf[i - 1] + func[i - 1] * (max - min) / n;
+@@ -650,6 +666,7 @@ class PiecewiseConstant1D {
+                 cdf[i] /= funcInt;
+     }
+ 
++  public:
+     PBRT_CPU_GPU
+     Float Integral() const { return funcInt; }
+     PBRT_CPU_GPU
+-- 
+2.43.0
+

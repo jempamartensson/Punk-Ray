@@ -1,7 +1,7 @@
 From fd8bf19eb30d2bf7b3cfa086ebcc21dc4f78c896 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Wed, 2 Dec 2026 15:48:23 +0100
-Subject: [PATCH 083/117] Hair: per-lobe roughness and tints (MaterialX
+Subject: [PATCH 083/118] Hair: per-lobe roughness and tints (MaterialX
  chiang_hair_bsdf)
 
 HairBxDF takes a longitudinal variance v and azimuthal s per lobe (R, TT,

@@ -1,7 +1,7 @@
 From 4d822a62e1d2105a10a833bd5f0c32defb095016 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 4 Dec 2026 20:29:51 +0100
-Subject: [PATCH 092/117] Punk Ray: freeable CPU worlds (PERFPLAN P1.1, CPU
+Subject: [PATCH 092/118] Punk Ray: freeable CPU worlds (PERFPLAN P1.1, CPU
  part)
 
 A full rebuild in punkray::Scene now frees the previous world on the CPU

@@ -1637,3 +1637,22 @@ material edit to keep the world only without the arena (`CanKeepWorld` rebuilds 
 
 **Tests:** `pbrt_test --gpu` 473/473 with `--gpu-memory device`, `managed` and `auto`; CPU
 472/472; ASan `PunkRayAPI*` 26/26; Typhoon at baseline.
+
+### Fix (2026-12-06): step 24's dome light distribution race, pbrt patch 118
+
+pbrt: `util/sampling.h`, `util/sampling.cpp`. Commit: pbrt fork `6d384f1` (patch 118).
+
+Found while running PERFPLAN P9's experiment: a CLI render of test_scene (2048x2048 dome map)
+gave a different image on every run and sometimes failed a check in
+`EqualAreaSquareToSphere`. Step 24 built `PiecewiseConstant2D`'s rows in parallel, each
+allocating from the light's allocator; image infinite lights get the scene's per-thread
+monotonic buffer (`threadAllocators`), which only one thread may use. Maps under 64k pixels
+were still built serially, which is why Typhoon (small dome maps) stayed byte-identical; the
+shaderballs image compare planned for step 24 wasn't done, only its timing.
+
+**Fix:** the rows are allocated on the calling thread and filled in parallel
+(`PiecewiseConstant1D`'s sized constructor and `PunkRaySet`: the same arithmetic as its
+constructor). test_scene: 12 runs, one image, byte-identical to the build from before step 24
+(12 runs on the step-24 code: 10 different images, 2 aborts). New test
+`PiecewiseConstant2D.PunkRayParallelRowsOneThreadAllocator` fails on the step-24 code.
+Suites: CPU 473/473, GPU 474/474, ASan 77/77; Typhoon at baseline, 380 renders byte-identical.
