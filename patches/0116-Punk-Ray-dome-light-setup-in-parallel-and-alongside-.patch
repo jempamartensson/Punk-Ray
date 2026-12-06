@@ -1,0 +1,365 @@
+From 4eaccd35ebd40fb6a0fa35097f8932ae72352975 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 09:51:40 +0100
+Subject: [PATCH 116/116] Punk Ray: dome light setup in parallel and alongside
+ the shapes (SCENEAPI step 24)
+
+An image infinite light's setup took ~0.15 s on shaderballs (2048x2048
+map), all in serial passes before the shapes were made. Now in parallel:
+the infinite and NaN checks, the working-space conversion, the channel
+selection copy and PiecewiseConstant2D's rows (each row as before:
+the same distributions); OpenEXR decodes with threads. And the world
+builds (CPU; wavefront except with OptiX) wait for non-area lights only
+after the aggregate (CreateLights' nonAreaLater,
+PunkRayFinishNonAreaLights), so the map is prepared while the shapes are
+built. Lights stay in the same order.
+
+Shaderballs' world in the delegate with its dome light 0.27-0.30 ->
+0.155-0.165 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cpu/render.cpp           |  6 +++-
+ src/pbrt/lights.cpp               | 22 +++++++-----
+ src/pbrt/scene.cpp                | 12 ++++---
+ src/pbrt/scene.h                  |  9 ++++-
+ src/pbrt/util/image.cpp           | 60 ++++++++++++++++++++-----------
+ src/pbrt/util/sampling.cpp        | 17 +++++++++
+ src/pbrt/util/sampling.h          | 15 +++++---
+ src/pbrt/wavefront/integrator.cpp | 20 +++++++++--
+ 8 files changed, 118 insertions(+), 43 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index a4cb854..6e5de3d 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -195,7 +195,10 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+     world->media = scene.CreateMedia();
+     world->textures = scene.CreateTextures();
+     std::map<int, pstd::vector<Light> *> shapeIndexToAreaLights;
+-    world->lights = scene.CreateLights(world->textures, &shapeIndexToAreaLights);
++    // Punk Ray (SCENEAPI step 24): the other lights (an image infinite
++    // light's map) finish while the shapes are built.
++    world->lights = scene.CreateLights(world->textures, &shapeIndexToAreaLights,
++                                       /*nonAreaLater=*/true);
+     world->areaLights = shapeIndexToAreaLights;
+     std::map<std::string, pbrt::Material> namedMaterials;
+     std::vector<pbrt::Material> materials;
+@@ -203,6 +206,7 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+     world->namedMaterials = namedMaterials;
+     world->accel = scene.CreateAggregate(world->textures, shapeIndexToAreaLights,
+                                          world->media, namedMaterials, materials);
++    scene.PunkRayFinishNonAreaLights(&world->lights);
+     if (scene.punkrayKeepShapes) {
+         world->materials = materials;
+         world->shapeRoots = std::move(scene.punkrayShapeRoots);
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 1448dbd..dea7567 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -1134,15 +1134,19 @@ static void PunkRayEmissionToWorkingSpace(Image *image, const ImageChannelDesc &
+     const SquareMatrix<3> m = PunkRayAdaptRGBColorSpace(**cs, *working);
+     if (image->Format() != PixelFormat::Float)
+         *image = image->ConvertToFormat(PixelFormat::Float);
+-    for (int y = 0; y < image->Resolution().y; ++y)
+-        for (int x = 0; x < image->Resolution().x; ++x) {
+-            const Point2i p(x, y);
+-            RGB v(image->GetChannel(p, rgbDesc.offset[0]), image->GetChannel(p, rgbDesc.offset[1]),
+-                  image->GetChannel(p, rgbDesc.offset[2]));
+-            v = ClampZero(Mul<RGB>(m, v));
+-            for (int c = 0; c < 3; ++c)
+-                image->SetChannel(p, rgbDesc.offset[c], v[c]);
+-        }
++    // (Punk Ray, SCENEAPI step 24: rows in parallel.)
++    ParallelFor(0, image->Resolution().y, [&](int64_t y0, int64_t y1) {
++        for (int y = y0; y < y1; ++y)
++            for (int x = 0; x < image->Resolution().x; ++x) {
++                const Point2i p(x, y);
++                RGB v(image->GetChannel(p, rgbDesc.offset[0]),
++                      image->GetChannel(p, rgbDesc.offset[1]),
++                      image->GetChannel(p, rgbDesc.offset[2]));
++                v = ClampZero(Mul<RGB>(m, v));
++                for (int c = 0; c < 3; ++c)
++                    image->SetChannel(p, rgbDesc.offset[c], v[c]);
++            }
++    });
+     *cs = working;
+ }
+ 
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 42a2c75..6b816e7 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1548,7 +1548,7 @@ NamedTextures BasicScene::CreateTextures() {
+ 
+ std::vector<Light> BasicScene::CreateLights(
+     const NamedTextures &textures,
+-    std::map<int, pstd::vector<Light> *> *shapeIndexToAreaLights) {
++    std::map<int, pstd::vector<Light> *> *shapeIndexToAreaLights, bool nonAreaLater) {
+     auto findMedium = [this](const std::string &s, const FileLoc *loc) -> Medium {
+         if (s.empty())
+             return nullptr;
+@@ -1765,13 +1765,17 @@ std::vector<Light> BasicScene::CreateLights(
+ 
+     LOG_VERBOSE("Finished area lights");
+ 
++    if (!nonAreaLater)
++        PunkRayFinishNonAreaLights(&lights);
++    return lights;
++}
++
++void BasicScene::PunkRayFinishNonAreaLights(std::vector<Light> *lights) {
+     LOG_VERBOSE("Starting to consume non-area light futures");
+     std::lock_guard<std::mutex> lock(lightMutex);
+     for (auto &job : lightJobs)
+-        lights.push_back(job->GetResult());
++        lights->push_back(job->GetResult());
+     LOG_VERBOSE("Finished consuming non-area light futures");
+-
+-    return lights;
+ }
+ 
+ // Punk Ray (PERFPLAN P1.5): one static shape's primitives from its made shapes,
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index b20b79f..f076163 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -397,9 +397,16 @@ class BasicScene {
+                          std::map<std::string, Material> *namedMaterials,
+                          std::vector<Material> *materials);
+ 
++    // Punk Ray (SCENEAPI step 24): with nonAreaLater, the lights that aren't
++    // area lights (made by jobs started as the scene was described: image
++    // infinite lights read and prepare their maps) are left to finish while
++    // the caller builds the shapes; PunkRayFinishNonAreaLights appends them
++    // (after the area lights, as without it).
+     std::vector<Light> CreateLights(
+         const NamedTextures &textures,
+-        std::map<int, pstd::vector<Light> *> *shapeIndexToAreaLights);
++        std::map<int, pstd::vector<Light> *> *shapeIndexToAreaLights,
++        bool nonAreaLater = false);
++    void PunkRayFinishNonAreaLights(std::vector<Light> *lights);
+ 
+     std::map<std::string, Medium> CreateMedia();
+ 
+diff --git a/src/pbrt/util/image.cpp b/src/pbrt/util/image.cpp
+index 134d583..2e0d428 100644
+--- a/src/pbrt/util/image.cpp
++++ b/src/pbrt/util/image.cpp
+@@ -23,6 +23,9 @@
+ 
+ #ifndef PBRT_IS_GPU_CODE
+ // Work around conflict with "half".
++#include <atomic>
++#include <mutex>
++#include <thread>
+ #include <ImfChannelList.h>
+ #include <ImfChromaticitiesAttribute.h>
+ #include <ImfFloatAttribute.h>
+@@ -34,6 +37,7 @@
+ #include <ImfOutputFile.h>
+ #include <ImfStringAttribute.h>
+ #include <ImfStringVectorAttribute.h>
++#include <ImfThreading.h>
+ #endif
+ 
+ #include <algorithm>
+@@ -134,28 +138,32 @@ void ForExtent(const Bounds2i &extent, WrapMode2D wrapMode, const Image &image,
+ }
+ 
+ // Image Method Definitions
++// Punk Ray (SCENEAPI step 24): rows in parallel.
++template <typename F>
++static bool PunkRayAnyValue(const Image &image, F test) {
++    std::atomic<bool> found{false};
++    ParallelFor(0, image.Resolution().y, [&](int64_t y0, int64_t y1) {
++        for (int y = y0; y < y1 && !found.load(std::memory_order_relaxed); ++y)
++            for (int x = 0; x < image.Resolution().x; ++x)
++                for (int c = 0; c < image.NChannels(); ++c)
++                    if (test(image.GetChannel({x, y}, c))) {
++                        found = true;
++                        return;
++                    }
++    });
++    return found;
++}
++
+ bool Image::HasAnyInfinitePixels() const {
+     if (format == PixelFormat::U256)
+         return false;
+-
+-    for (int y = 0; y < resolution.y; ++y)
+-        for (int x = 0; x < resolution.x; ++x)
+-            for (int c = 0; c < NChannels(); ++c)
+-                if (IsInf(GetChannel({x, y}, c)))
+-                    return true;
+-    return false;
++    return PunkRayAnyValue(*this, [](Float v) { return IsInf(v); });
+ }
+ 
+ bool Image::HasAnyNaNPixels() const {
+     if (format == PixelFormat::U256)
+         return false;
+-
+-    for (int y = 0; y < resolution.y; ++y)
+-        for (int x = 0; x < resolution.x; ++x)
+-            for (int c = 0; c < NChannels(); ++c)
+-                if (IsNaN(GetChannel({x, y}, c)))
+-                    return true;
+-    return false;
++    return PunkRayAnyValue(*this, [](Float v) { return IsNaN(v); });
+ }
+ 
+ Image Image::GaussianFilter(const ImageChannelDesc &desc, int halfWidth,
+@@ -1057,6 +1065,13 @@ static Imf::FrameBuffer imageToFrameBuffer(const Image &image,
+ }
+ 
+ static ImageAndMetadata ReadEXR(const std::string &name, Allocator alloc) {
++    // Punk Ray (SCENEAPI step 24): OpenEXR decodes line blocks on threads of
++    // its own (it had none: a 2048x2048 dome map took 35 ms).
++    static std::once_flag exrThreads;
++    std::call_once(exrThreads, [] {
++        Imf::setGlobalThreadCount(
++            std::min(16, std::max(1, int(std::thread::hardware_concurrency()))));
++    });
+     try {
+         Imf::InputFile file(name.c_str());
+         Imath::Box2i dw = file.header().dataWindow();
+@@ -1397,13 +1412,16 @@ Image Image::SelectChannels(const ImageChannelDesc &desc, Allocator alloc) const
+             }
+         break;
+     case PixelFormat::Float:
+-        for (int y = 0; y < resolution.y; ++y)
+-            for (int x = 0; x < resolution.x; ++x) {
+-                const float *src = (const float *)RawPointer({x, y});
+-                float *dst = (float *)image.RawPointer({x, y});
+-                for (size_t i = 0; i < desc.offset.size(); ++i)
+-                    dst[i] = src[desc.offset[i]];
+-            }
++        // (Punk Ray, SCENEAPI step 24: rows in parallel.)
++        ParallelFor(0, resolution.y, [&](int64_t y0, int64_t y1) {
++            for (int y = y0; y < y1; ++y)
++                for (int x = 0; x < resolution.x; ++x) {
++                    const float *src = (const float *)RawPointer({x, y});
++                    float *dst = (float *)image.RawPointer({x, y});
++                    for (size_t i = 0; i < desc.offset.size(); ++i)
++                        dst[i] = src[desc.offset[i]];
++                }
++        });
+         break;
+     default:
+         LOG_FATAL("Unhandled PixelFormat");
+diff --git a/src/pbrt/util/sampling.cpp b/src/pbrt/util/sampling.cpp
+index 1043880..a6b41d7 100644
+--- a/src/pbrt/util/sampling.cpp
++++ b/src/pbrt/util/sampling.cpp
+@@ -12,6 +12,7 @@
+ #include <pbrt/util/float.h>
+ #include <pbrt/util/lowdiscrepancy.h>
+ #include <pbrt/util/math.h>
++#include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/pstd.h>
+ #include <pbrt/util/scattering.h>
+@@ -656,4 +657,20 @@ std::string SummedAreaTable::ToString() const {
+     return StringPrintf("[ SummedAreaTable sum: %s ]", sum);
+ }
+ 
++void PunkRayConditionalRows(pstd::vector<PiecewiseConstant1D> *rows,
++                            pstd::span<const Float> func, int nu, int nv, Float min,
++                            Float max, Allocator alloc) {
++    rows->reserve(nv);
++    for (int v = 0; v < nv; ++v)
++        rows->emplace_back(alloc);
++    auto make = [&](int v) {
++        (*rows)[v] = PiecewiseConstant1D(func.subspan(size_t(v) * nu, nu), min, max, alloc);
++    };
++    if (size_t(nu) * nv < 64 * 1024)
++        for (int v = 0; v < nv; ++v)
++            make(v);
++    else
++        ParallelFor(0, nv, [&](int64_t v) { make(int(v)); });
++}
++
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/sampling.h b/src/pbrt/util/sampling.h
+index 9583ded..48cfa79 100644
+--- a/src/pbrt/util/sampling.h
++++ b/src/pbrt/util/sampling.h
+@@ -696,6 +696,12 @@ class PiecewiseConstant1D {
+     Float funcInt = 0;
+ };
+ 
++// Punk Ray (SCENEAPI step 24): *rows = the PiecewiseConstant1D of each of
++// func's nv rows of nu values, made in parallel.
++void PunkRayConditionalRows(pstd::vector<PiecewiseConstant1D> *rows,
++                            pstd::span<const Float> func, int nu, int nv, Float min,
++                            Float max, Allocator alloc);
++
+ // PiecewiseConstant2D Definition
+ class PiecewiseConstant2D {
+   public:
+@@ -740,11 +746,10 @@ class PiecewiseConstant2D {
+                         Allocator alloc = {})
+         : domain(domain), pConditionalV(alloc), pMarginal(alloc) {
+         CHECK_EQ(func.size(), (size_t)nu * (size_t)nv);
+-        pConditionalV.reserve(nv);
+-        for (int v = 0; v < nv; ++v)
+-            // Compute conditional sampling distribution for $\tilde{v}$
+-            pConditionalV.emplace_back(func.subspan(v * nu, nu), domain.pMin[0],
+-                                       domain.pMax[0], alloc);
++        // Compute conditional sampling distribution for $\tilde{v}$
++        // (Punk Ray, SCENEAPI step 24: rows in parallel, sampling.cpp.)
++        PunkRayConditionalRows(&pConditionalV, func, nu, nv, domain.pMin[0], domain.pMax[0],
++                               alloc);
+ 
+         // Compute marginal sampling distribution $p[\tilde{v}]$
+         pstd::vector<Float> marginalFunc;
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index f880232..e5b5f3f 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -130,14 +130,24 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+ 
+     infiniteLights = alloc.new_object<pstd::vector<Light>>(alloc);
+ 
+-    for (Light l : scene.CreateLights(textures, &shapeIndexToAreaLights)) {
++    auto addLight = [&](Light l) {
+         // Punk Ray (patch 10, W5): by type, as volpath: a distant light with an
+         // angular size ("punkrayangle") is an infinite light escaping rays hit.
+         if (l.Type() == LightType::Infinite)
+             infiniteLights->push_back(l);
+ 
+         allLights.push_back(l);
+-    }
++    };
++    // Punk Ray (SCENEAPI step 24): the other lights (an image infinite
++    // light's map) finish while the aggregate is built (not with OptiX, whose
++    // build mustn't run alongside CPU writes to managed memory).
++#if defined(PBRT_GPU_CUDA)
++    const bool nonAreaLater = false;
++#else
++    const bool nonAreaLater = true;
++#endif
++    for (Light l : scene.CreateLights(textures, &shapeIndexToAreaLights, nonAreaLater))
++        addLight(l);
+     LOG_VERBOSE("Done creating lights");
+ 
+     LOG_VERBOSE("Starting to create materials");
+@@ -183,6 +193,12 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     } else
+         aggregate = new CPUAggregate(scene, textures, shapeIndexToAreaLights, media,
+                                      namedMaterials, materials);
++    if (nonAreaLater) {
++        std::vector<Light> rest;
++        scene.PunkRayFinishNonAreaLights(&rest);
++        for (Light l : rest)
++            addLight(l);
++    }
+ 
+     // Preprocess the light sources
+     for (Light light : allLights)
+-- 
+2.43.0
+

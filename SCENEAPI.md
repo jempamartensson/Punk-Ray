@@ -1582,3 +1582,35 @@ bit-identical to step 21's; the HIP and ASan builds' differ by up to 2.4e-5 and 
 Typhoon at baseline.
 
 **Next:** the dome light's serial setup (~0.15 s on shaderballs).
+
+### Step 24 (2026-12-06): dome light setup in parallel and alongside the shapes, pbrt patch 116
+
+pbrt: `lights.cpp`, `scene.cpp`, `scene.h`, `cpu/render.cpp`, `wavefront/integrator.cpp`,
+`util/image.cpp`, `util/sampling.cpp`, `util/sampling.h`. Commits: pbrt fork `4eaccd3` (patch
+116); Punk Ray: the commit with this entry.
+
+**Measured first** (shaderballs, 2048x2048 float RGB dome map, ZIP): the light's setup took
+~0.15 s, in serial passes the world build waited for before it made any shape. EXR read 35 ms,
+infinite and NaN checks 30 ms, working-space conversion 30 ms, channel selection copy 13 ms,
+two `PiecewiseConstant2D` 16 ms each, sampling distribution and average 7 ms.
+
+**Done:**
+- In parallel over rows: the infinite and NaN checks, the working-space conversion,
+  `SelectChannels`' float copy and `PiecewiseConstant2D`'s conditional rows
+  (`PunkRayConditionalRows`; each row computed as before). OpenEXR gets a thread count
+  (`Imf::setGlobalThreadCount`, up to 16; little gain on this map). All give the same values.
+- The world builds (CPU, and wavefront except with OptiX) wait for the lights that aren't area
+  lights only after the aggregate (`CreateLights(..., nonAreaLater)`,
+  `PunkRayFinishNonAreaLights`): their jobs start when the scene is described, so the map is
+  read and prepared while the shapes are built. Lights stay in the same order.
+- Tried and dropped: using the read image as it is instead of `SelectChannels`' copy. Image
+  readers don't all allocate with the allocator they're given, so on GPU runs the map wasn't
+  GPU-visible (`LightsOnlyCommit` hit an illegal memory access).
+
+**Result:** shaderballs' world in the delegate with its dome light 0.27-0.30 -> 0.155-0.165 s
+(without it 0.12-0.13 s): the dome now costs little more than the CPU time it shares with the
+shapes.
+
+**Tests:** `pbrt_test` 472/472 CPU, 473/473 GPU; ASan (`PunkRayAPI*`, piecewise, image, light
+tests) 76/76; Typhoon at baseline, all 380 materials, linking and usdlux renders
+byte-identical.

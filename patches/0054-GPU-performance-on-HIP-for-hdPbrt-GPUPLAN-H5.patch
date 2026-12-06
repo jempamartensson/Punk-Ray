@@ -1,7 +1,7 @@
 From 8788c377fd3d4a19d523769500226623176aaca3 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 29 Nov 2026 00:42:49 +0100
-Subject: [PATCH 054/115] GPU performance on HIP (for hdPbrt, GPUPLAN H5)
+Subject: [PATCH 054/116] GPU performance on HIP (for hdPbrt, GPUPLAN H5)
 
 Static, alpha-free top-level triangles go in a HIPRT triangle geometry: the
 hardware picks the closest candidate, pbrt's own Intersect on it makes the
