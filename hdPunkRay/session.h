@@ -129,6 +129,9 @@ private:
         int fd = -1;
         std::string key, log;
         bool api = false;  // `--serve --api`; once connected its fd is the API's
+        // PERFPLAN P1.8: pbrt in this process (libpunkray.so on _inprocThread;
+        // pid is ours, nothing to kill or reap).
+        bool inproc = false;
     };
 
     // Starts pbrt with args; stdinFd (or /dev/null when < 0) as stdin and
@@ -139,6 +142,12 @@ private:
     // socket on stdin.
     Proc _SpawnServe(const std::vector<std::string> &args, const std::string &key,
                      const std::string &logFile, bool api = false);
+    // PERFPLAN P1.8 (PUNKRAY_IN_PROCESS=1): the API server as libpunkray.so
+    // in this process, on _inprocThread, instead of a `--serve --api` child.
+    static bool _InProcess();
+    Proc _StartInProcess(const std::vector<std::string> &args, const std::string &key,
+                         const std::string &logFile);
+    std::thread _inprocThread;
     // Clears the image buffers for a render of width x height.
     void _ResetImage(int width, int height, const std::string &outputPfm);
     void _StopApi();

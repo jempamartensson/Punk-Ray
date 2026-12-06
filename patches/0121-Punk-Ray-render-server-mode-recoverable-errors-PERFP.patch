@@ -1,0 +1,1111 @@
+From a73c83ddc917fff69828105208af6b69735f577f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 16:34:33 +0100
+Subject: [PATCH 121/121] Punk Ray: render-server mode, recoverable errors
+ (PERFPLAN P1.8)
+
+libpunkray.so (libpunkray-hip.so), CMake target punkray_inproc: pbrt.cpp
+as a shared library whose only exports are punkray_inproc_version and
+punkray_inproc_serve (punkrayinproc.h), which serves the scene API stream
+on a socket the host holds, as `punkray --serve --api` does. A version
+script, --exclude-libs and -Bsymbolic keep pbrt and the libraries linked
+into it statically inside. punkray-inproc-test checks it from a host
+linking only the client.
+
+ErrorExit throws PunkRayFatalError while a PunkRayRecoverScope lives;
+parallel loops and async jobs carry it to the thread that waits for them.
+Scene::Commit returns it as its error after draining the pool, restoring
+the default allocator, dropping the view and the world and freeing the
+GPU capture sets the commit began; the next Commit builds the world.
+
+Tests: PunkRayAPI.RecoverableErrors, punkray-inproc-test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ CMakeLists.txt                       |  26 +++
+ src/pbrt/cmd/pbrt.cpp                |  83 +++++++++-
+ src/pbrt/cmd/punkray_inproc_test.cpp | 228 +++++++++++++++++++++++++++
+ src/pbrt/cmd/punkrayinproc.map       |   7 +
+ src/pbrt/gpu/memory.cpp              |  22 +++
+ src/pbrt/gpu/memory.h                |   4 +
+ src/pbrt/punkrayapi.cpp              |  41 +++++
+ src/pbrt/punkrayapi.h                |   1 +
+ src/pbrt/punkrayapi_test.cpp         | 112 +++++++++++++
+ src/pbrt/punkrayinproc.h             |  38 +++++
+ src/pbrt/util/error.cpp              |  12 ++
+ src/pbrt/util/error.h                |  16 ++
+ src/pbrt/util/parallel.cpp           |  75 ++++++++-
+ src/pbrt/util/parallel.h             |  51 ++++--
+ 14 files changed, 695 insertions(+), 21 deletions(-)
+ create mode 100644 src/pbrt/cmd/punkray_inproc_test.cpp
+ create mode 100644 src/pbrt/cmd/punkrayinproc.map
+ create mode 100644 src/pbrt/punkrayinproc.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 55dd54b..664efd4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1189,6 +1189,32 @@ add_sanitizers (pbrt_exe)
+ 
+ set_property (TARGET pbrt_exe PROPERTY FOLDER "cmd")
+ 
++# Punk Ray (PERFPLAN P1.8): libpunkray.so, pbrt inside a host process (a render
++# server). punkray_inproc_serve (punkrayinproc.h) runs `punkray ... --serve
++# --api` on a socket the host holds, on the host's thread. Only
++# punkray_inproc_* is exported: pbrt and the libraries linked into it
++# statically (Ptex, libdeflate, double-conversion, ...) stay hidden, so a host
++# that links its own versions isn't affected.
++if (NOT WIN32 AND NOT APPLE AND NOT PBRT_SYCL_ENABLED)
++  add_library (punkray_inproc SHARED src/pbrt/cmd/pbrt.cpp)
++  target_compile_definitions (punkray_inproc PRIVATE ${PBRT_DEFINITIONS} PUNKRAY_INPROC)
++  target_compile_options (punkray_inproc PRIVATE ${PBRT_CXX_FLAGS})
++  target_include_directories (punkray_inproc PRIVATE src src/ext)
++  target_link_libraries (punkray_inproc PRIVATE ${ALL_PBRT_LIBS} pbrt_opt pbrt_warnings)
++  target_link_options (punkray_inproc PRIVATE
++    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pbrt/cmd/punkrayinproc.map"
++    "LINKER:--exclude-libs,ALL" "LINKER:-Bsymbolic" "LINKER:--no-undefined")
++  set_target_properties (punkray_inproc PROPERTIES
++    OUTPUT_NAME $<IF:$<BOOL:${PBRT_HIP_ENABLED}>,punkray-hip,punkray>
++    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/pbrt/cmd/punkrayinproc.map")
++  # A host linking the client only: punkray-inproc-test <lib> <punkray> <dir> [--gpu]
++  add_executable (punkray_inproc_test src/pbrt/cmd/punkray_inproc_test.cpp)
++  target_link_libraries (punkray_inproc_test PRIVATE punkray_client ${CMAKE_DL_LIBS}
++                         ${CMAKE_THREAD_LIBS_INIT})
++  set_target_properties (punkray_inproc_test PROPERTIES OUTPUT_NAME punkray-inproc-test
++                         ENABLE_EXPORTS ON)
++endif ()
++
+ ######################
+ # imgtool
+ 
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index f8aceca..94142ab 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -7,6 +7,9 @@
+ 
+ #include <pbrt/punkraylimits.h>
+ #include <pbrt/punkrayremote.h>
++#ifdef PUNKRAY_INPROC
++#include <pbrt/punkrayinproc.h>
++#endif
+ #include <pbrt/punkraytrace.h>
+ #include <pbrt/pbrt.h>
+ 
+@@ -37,7 +40,9 @@
+ #include <pbrt/util/stats.h>
+ 
+ #include <condition_variable>
++#include <cstring>
+ #include <deque>
++#include <mutex>
+ #include <fcntl.h>
+ #include <fstream>
+ #include <iostream>
+@@ -508,7 +513,45 @@ static void PunkRaySendStatistics() {
+     }
+ }
+ 
++// Punk Ray (PERFPLAN P1.8): libpunkray.so's server socket (-1 in punkray).
++static int punkrayInprocFd = -1;
++#ifdef PUNKRAY_INPROC
++// Punk Ray (PERFPLAN P1.8): libpunkray.so's entry points (punkrayinproc.h).
++static int PunkRayInprocMain(int argc, char *argv[]);
++
++extern "C" __attribute__((visibility("default"))) int punkray_inproc_version(void) {
++    return PUNKRAY_INPROC_VERSION;
++}
++
++extern "C" __attribute__((visibility("default"))) int punkray_inproc_serve(
++    const char *const *argv, int fd) {
++    static std::mutex running;
++    std::unique_lock<std::mutex> lock(running, std::try_to_lock);
++    if (!lock.owns_lock())
++        return 3;
++    static char name[] = "punkray", serveArg[] = "--serve", apiArg[] = "--api";
++    std::vector<char *> args = {argv && argv[0] ? const_cast<char *>(argv[0]) : name};
++    bool haveServe = false, haveApi = false;
++    for (int i = 1; argv && argv[0] && argv[i]; ++i) {
++        args.push_back(const_cast<char *>(argv[i]));
++        haveServe |= strcmp(argv[i], "--serve") == 0;
++        haveApi |= strcmp(argv[i], "--api") == 0;
++    }
++    if (!haveServe)
++        args.push_back(serveArg);
++    if (!haveApi)
++        args.push_back(apiArg);
++    args.push_back(nullptr);
++    punkrayInprocFd = fd;
++    return PunkRayInprocMain(int(args.size()) - 1, args.data());
++}
++
++static int PunkRayInprocMain(int argc, char *argv[]) {
++    constexpr bool inproc = true;
++#else
+ int main(int argc, char *argv[]) {
++    constexpr bool inproc = false;
++#endif
+     PunkRayMarkRenderStart();  // Punk Ray (L16): time limits count from here
+     // Convert command-line arguments to vector of strings
+     std::vector<std::string> args = GetCommandLineArguments(argv);
+@@ -638,7 +681,7 @@ int main(int argc, char *argv[]) {
+     }
+ 
+     // Print welcome banner
+-    if (!options.quiet && !format && !toPly && !options.upgrade && !toApiTrace) {
++    if (!options.quiet && !format && !toPly && !options.upgrade && !toApiTrace && !inproc) {
+ #ifdef PBRT_DEBUG_BUILD
+         LOG_VERBOSE("Running debug build");
+ #endif
+@@ -692,7 +735,7 @@ int main(int argc, char *argv[]) {
+     options.logLevel = LogLevelFromString(logLevel);
+ 
+     // Punk Ray: when launched by the Hydra delegate, exit if the parent process dies
+-    if (const char *pp = getenv("PBRT_PARENT_PID")) {
++    if (const char *pp = inproc ? nullptr : getenv("PBRT_PARENT_PID")) {
+         pid_t parent = (pid_t)atoi(pp);
+         std::thread([parent]() {
+             while (true) {
+@@ -719,6 +762,38 @@ int main(int argc, char *argv[]) {
+         options.displayServer.clear();
+     }
+ 
++#ifdef PUNKRAY_INPROC
++    // PERFPLAN P1.8: pbrt is initialized once per process, with the first
++    // call's arguments (the display server aside: each call names its own).
++    {
++        static std::string initKey;
++        std::string key;
++        for (size_t i = 0; i < args.size(); ++i) {
++            if (args[i] == "--display-server" || args[i] == "-display-server")
++                ++i;
++            else if (args[i].rfind("--display-server=", 0) != 0)
++                key += args[i] + '\n';
++        }
++        if (!initKey.empty() && key != initKey) {
++            fprintf(stderr, "libpunkray: pbrt runs here with other arguments; start a new "
++                            "process for these.\n");
++            return 2;
++        }
++        if (!initKey.empty()) {
++            PunkRayEnableDisplayStats(displayStats);
++            punkray::ServeOptions so;
++            so.displayServer = serveDisplay;
++            so.device = Options->useGPU ? "gpu" : "cpu";
++            so.quiet = Options->quiet;
++            punkray::Status s = punkray::ServeApi(punkrayInprocFd, so);
++            if (!s)
++                fprintf(stderr, "libpunkray: %s\n", s.message.c_str());
++            return s ? 0 : 1;
++        }
++        initKey = key;
++    }
++#endif
++
+     // Initialize pbrt
+     PunkRayEnableDisplayStats(displayStats);
+     if (displayStats)
+@@ -737,9 +812,11 @@ int main(int argc, char *argv[]) {
+             so.displayServer = serveDisplay;
+             so.device = Options->useGPU ? "gpu" : "cpu";
+             so.quiet = Options->quiet;
+-            punkray::Status s = punkray::ServeApi(0, so);
++            punkray::Status s = punkray::ServeApi(inproc ? punkrayInprocFd : 0, so);
+             if (!s)
+                 fprintf(stderr, "punkray --serve --api: %s\n", s.message.c_str());
++            if (inproc)
++                return s ? 0 : 1;
+             fflush(stdout);
+             fflush(stderr);
+             std::_Exit(s ? 0 : 1);
+diff --git a/src/pbrt/cmd/punkray_inproc_test.cpp b/src/pbrt/cmd/punkray_inproc_test.cpp
+new file mode 100644
+index 0000000..9b6454f
+--- /dev/null
++++ b/src/pbrt/cmd/punkray_inproc_test.cpp
+@@ -0,0 +1,228 @@
++// Punk Ray (PERFPLAN P1.8): libpunkray.so in a host process.
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++//
++// punkray-inproc-test <libpunkray.so> <punkray executable> <work dir> [--gpu]
++//
++// A host that links only the scene API client (punkrayclient.h) loads the
++// library and checks that:
++// - a scene rendered through it equals the punkray executable's render of the
++//   same text, byte for byte;
++// - a recoverable error (a bad parameter) comes back as the Commit's error and
++//   the next Commit renders the same image again;
++// - a second session in the same process (pbrt initialized once) renders the
++//   same image; one with other arguments is refused (2), and so is a second
++//   one while one runs (3);
++// - pbrt's symbols stay inside: this host defines (and exports) a function
++//   pbrt calls, pbrt::RunningThreads, which aborts when called.
++
++#include <pbrt/punkraybuilder.h>
++#include <pbrt/punkrayclient.h>
++#include <pbrt/punkrayinproc.h>
++
++#include <dlfcn.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace pbrt {
++// Interposition check: libpunkray must keep calling its own.
++__attribute__((visibility("default"), noinline)) int RunningThreads() {
++    fprintf(stderr, "FAIL: libpunkray called the host's pbrt::RunningThreads\n");
++    abort();
++}
++}  // namespace pbrt
++
++namespace {
++
++int failures = 0;
++#define CHECK_TRUE(c, ...)                                     \
++    do {                                                       \
++        if (!(c)) {                                            \
++            fprintf(stderr, "FAIL line %d: %s ", __LINE__, #c); \
++            fprintf(stderr, __VA_ARGS__);                      \
++            fprintf(stderr, "\n");                             \
++            ++failures;                                        \
++        }                                                      \
++    } while (0)
++
++using ServeFn = int (*)(const char *const *, int);
++
++std::string Scene(const std::string &film, const std::string &extra) {
++    return R"(
++Film "rgb" "integer xresolution" 48 "integer yresolution" 32 "string filename" ")" +
++           film + R"("
++Sampler "independent" "integer pixelsamples" 8
++Integrator "volpath" "integer maxdepth" 4
++Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  0 -0.5 5 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++LightSource "infinite" "rgb L" [0.2 0.2 0.25]
++AttributeBegin
++  Translate 1 3 -1
++  LightSource "point" "rgb I" [6 6 6]
++AttributeEnd
++Material "diffuse" "rgb reflectance" [0.5 0.4 0.3] )" +
++           extra + R"(
++Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++  "point3 P" [-3 -0.01 -3  3 -0.01 -3  3 -0.01 3  -3 -0.01 3]
++Material "conductor"
++Shape "sphere" "float radius" 0.6
++)";
++}
++
++std::string ReadFile(const std::string &path) {
++    std::ifstream f(path, std::ios::binary);
++    return std::string(std::istreambuf_iterator<char>(f), {});
++}
++
++struct Session {
++    int fds[2] = {-1, -1};
++    std::thread thread;
++    int rc = -1;
++    std::unique_ptr<punkray::RemoteScene> scene;
++
++    Session(ServeFn serve, const std::vector<std::string> &args, const char *device) {
++        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0)
++            return;
++        thread = std::thread([this, serve, args]() {
++            std::vector<const char *> argv;
++            for (const std::string &a : args)
++                argv.push_back(a.c_str());
++            argv.push_back(nullptr);
++            rc = serve(argv.data(), fds[1]);
++            close(fds[1]);
++        });
++        punkray::SceneOptions so;
++        so.device = device;
++        punkray::Status st;
++        scene = punkray::RemoteScene::Connect(fds[0], so, {}, &st);
++        if (!scene)
++            fprintf(stderr, "connect: %s\n", st.message.c_str());
++    }
++    int Close() {
++        scene.reset();  // closes the socket: the server returns
++        if (thread.joinable())
++            thread.join();
++        return rc;
++    }
++};
++
++punkray::Status Render(punkray::SceneInterface &scene, punkray::TextScene &ts,
++                       const std::string &text, bool first) {
++    punkray::Status st = first ? ts.Update(text) : ts.Replace(text);
++    if (!st)
++        return st;
++    if (!(st = scene.Commit()))
++        return st;
++    if (!(st = scene.Render(nullptr)))
++        return st;
++    return scene.Wait();
++}
++
++}  // namespace
++
++int main(int argc, char *argv[]) {
++    if (argc < 4) {
++        fprintf(stderr, "usage: %s libpunkray.so punkray workdir [--gpu]\n", argv[0]);
++        return 2;
++    }
++    const std::string lib = argv[1], exe = argv[2], dir = argv[3];
++    const bool gpu = argc > 4 && std::string(argv[4]) == "--gpu";
++    const char *device = gpu ? "gpu" : "cpu";
++    std::vector<std::string> args = {"punkray", "--nthreads", "4", "--quiet"};
++    if (gpu)
++        args.push_back("--gpu");
++
++    // The executable's image.
++    const std::string sceneFile = dir + "/scene.pbrt";
++    std::ofstream(sceneFile) << Scene(dir + "/exe.pfm", "");
++    std::string cmd = exe + " --nthreads 4 --quiet" + (gpu ? " --gpu" : "") + " " + sceneFile;
++    CHECK_TRUE(system(cmd.c_str()) == 0, "%s", cmd.c_str());
++    const std::string exeImage = ReadFile(dir + "/exe.pfm");
++    CHECK_TRUE(!exeImage.empty(), "no image from %s", exe.c_str());
++
++    void *h = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
++    if (!h) {
++        fprintf(stderr, "FAIL: dlopen: %s\n", dlerror());
++        return 1;
++    }
++    auto version = (int (*)())dlsym(h, "punkray_inproc_version");
++    auto serve = (ServeFn)dlsym(h, "punkray_inproc_serve");
++    CHECK_TRUE(version && serve, "entry points missing");
++    if (!version || !serve)
++        return 1;
++    CHECK_TRUE(version() == PUNKRAY_INPROC_VERSION, "version %d", version());
++    // Nothing of pbrt's is exported.
++    CHECK_TRUE(!dlsym(h, "_ZN4pbrt14RunningThreadsEv") && !dlsym(h, "_ZN4pbrt7InitPBRTERKNS_11PBRTOptionsE"),
++               "pbrt symbols are visible");
++
++    // Session 1: the executable's image; an error and a recovery.
++    {
++        Session s(serve, args, device);
++        CHECK_TRUE(bool(s.scene), "session 1 did not connect");
++        if (s.scene) {
++            punkray::TextScene ts(*s.scene, "srgb");
++            punkray::Status st = Render(*s.scene, ts, Scene(dir + "/inproc1.pfm", ""), true);
++            CHECK_TRUE(st.ok, "%s", st.message.c_str());
++            CHECK_TRUE(ReadFile(dir + "/inproc1.pfm") == exeImage,
++                       "in-process image differs from the executable's");
++            st = Render(*s.scene, ts, Scene(dir + "/bad.pfm", "\"float bogus\" 1"), false);
++            CHECK_TRUE(!st.ok && st.message.find("unused parameter") != std::string::npos,
++                       "bad parameter: %s", st.message.c_str());
++            st = Render(*s.scene, ts, Scene(dir + "/inproc2.pfm", ""), false);
++            CHECK_TRUE(st.ok, "after the error: %s", st.message.c_str());
++            CHECK_TRUE(ReadFile(dir + "/inproc2.pfm") == exeImage,
++                       "image after the error differs");
++
++            // While this session runs: a second one is refused.
++            std::vector<const char *> a2;
++            for (const std::string &a : args)
++                a2.push_back(a.c_str());
++            a2.push_back(nullptr);
++            int sv[2];
++            if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
++                CHECK_TRUE(serve(a2.data(), sv[1]) == 3, "concurrent session not refused");
++                close(sv[0]);
++                close(sv[1]);
++            }
++        }
++        CHECK_TRUE(s.Close() == 0, "session 1 returned %d", s.rc);
++    }
++    // Session 2: pbrt as initialized, the same image.
++    {
++        Session s(serve, args, device);
++        CHECK_TRUE(bool(s.scene), "session 2 did not connect");
++        if (s.scene) {
++            punkray::TextScene ts(*s.scene, "srgb");
++            punkray::Status st = Render(*s.scene, ts, Scene(dir + "/inproc3.pfm", ""), true);
++            CHECK_TRUE(st.ok, "%s", st.message.c_str());
++            CHECK_TRUE(ReadFile(dir + "/inproc3.pfm") == exeImage, "session 2 image differs");
++        }
++        CHECK_TRUE(s.Close() == 0, "session 2 returned %d", s.rc);
++    }
++    // Other arguments: refused.
++    {
++        std::vector<std::string> other = args;
++        other[2] = "2";
++        std::vector<const char *> a;
++        for (const std::string &x : other)
++            a.push_back(x.c_str());
++        a.push_back(nullptr);
++        int sv[2];
++        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
++            CHECK_TRUE(serve(a.data(), sv[1]) == 2, "other arguments not refused");
++            close(sv[0]);
++            close(sv[1]);
++        }
++    }
++    printf("%s: %d failures\n", failures ? "FAILED" : "PASSED", failures);
++    return failures ? 1 : 0;
++}
+diff --git a/src/pbrt/cmd/punkrayinproc.map b/src/pbrt/cmd/punkrayinproc.map
+new file mode 100644
+index 0000000..bb65bbc
+--- /dev/null
++++ b/src/pbrt/cmd/punkrayinproc.map
+@@ -0,0 +1,7 @@
++/* Punk Ray (PERFPLAN P1.8): libpunkray.so exports only its C entry points. */
++{
++  global:
++    punkray_inproc_*;
++  local:
++    *;
++};
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index f36eefe..424d5f5 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include <pbrt/gpu/memory.h>
+ 
++#include <set>
++
+ #include <pbrt/options.h>
+ 
+ #include <pbrt/gpu/util.h>
+@@ -190,6 +192,26 @@ void CUDATrackedMemoryResource::EndCapture(int id) {
+                       captureSets.end());
+ }
+ 
++int CUDATrackedMemoryResource::CaptureMark() {
++    std::lock_guard<std::mutex> lock(mutex);
++    return nextCaptureSet;
++}
++
++void CUDATrackedMemoryResource::FreeCapturesAfter(int mark) {
++    std::set<int> sets;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        for (int s : captureSets)
++            if (s > mark)
++                sets.insert(s);
++        for (const auto &[p, a] : allocations)
++            if (a.set > mark)
++                sets.insert(a.set);
++    }
++    for (int s : sets)
++        FreeCaptured(s);
++}
++
+ void CUDATrackedMemoryResource::FreeCaptured(int id) {
+     std::vector<std::pair<void *, size_t>> ptrs;
+     {
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index f9aba6a..0cb55cb 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -87,6 +87,10 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+     // allocations go to the set below); FreeCaptured(id) frees it later.
+     void EndCapture(int id);
+     void FreeCaptured(int id);
++    // Punk Ray (PERFPLAN P1.8): the last set id begun; FreeCapturesAfter(mark)
++    // frees every set begun after it (open or closed) with its allocations.
++    int CaptureMark();
++    void FreeCapturesAfter(int mark);
+     // L2 arena (PERFPLAN P1.1): its used size, and going back to such a mark
+     // (unfrozen; the arena memory past it is reused). No-ops without an arena.
+     size_t ArenaMark();
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 25e978b..3f5535e 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -402,6 +402,10 @@ struct Scene::Impl {
+     int gpuWorldSet = 0;
+     size_t arenaMark = 0;
+     void FreeWorld();
++    // PERFPLAN P1.8: after a Commit threw (PunkRayFatalError): the world and
++    // the view are dropped, what the commit made is freed (as far as it is
++    // known), and the next Commit builds the world again.
++    void Recover(pstd::pmr::memory_resource *resource, int gpuMark);
+     // A camera/film/sampler change on a kept world (patch 63): the scene with
+     // only those, allocated through `capture` and freed at the next commit.
+     std::unique_ptr<pbrt::BasicScene> view;
+@@ -2554,7 +2558,44 @@ Status Scene::SetRenderOrigin(Point3f p) {
+     return {};
+ }
+ 
++void Scene::Impl::Recover(pstd::pmr::memory_resource *resource, int gpuMark) {
++    pbrt::PunkRayDrainParallelWork();  // jobs still running use the world
++    pstd::pmr::set_default_resource(resource);
++    pbrt::PunkRayNewAllocators();
++    pbrt::PunkRaySetOwnMemory(false);
++    EndView();
++    FreeWorld();
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (pbrt::Options->useGPU)
++        pbrt::CUDATrackedMemoryResource::singleton.FreeCapturesAfter(gpuMark);
++#endif
++    worldDirty = viewDirty = true;
++    describeAll = true;
++    edited.clear();
++}
++
++// PERFPLAN P1.8: pbrt's fatal errors (ErrorExit: a bad parameter, a missing
++// file) during a commit come back as its error; the process lives on.
+ Status Scene::Commit(CommitReport *report) {
++    // The default resource outside the API's: a view's capture (the default
++    // while a view lives) may be gone when the error comes.
++    pstd::pmr::memory_resource *resource =
++        impl->capturing ? impl->prevResource : pstd::pmr::get_default_resource();
++    int gpuMark = 0;
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (pbrt::Options->useGPU)
++        gpuMark = pbrt::CUDATrackedMemoryResource::singleton.CaptureMark();
++#endif
++    try {
++        pbrt::PunkRayRecoverScope recover;
++        return commit(report);
++    } catch (const pbrt::PunkRayFatalError &e) {
++        impl->Recover(resource, gpuMark);
++        return Status::Error(std::string("Commit: ") + e.what());
++    }
++}
++
++Status Scene::commit(CommitReport *report) {
+     auto start = std::chrono::steady_clock::now();
+     auto lap = start;
+     if (IsRendering()) {
+diff --git a/src/pbrt/punkrayapi.h b/src/pbrt/punkrayapi.h
+index 1dc59a1..9706936 100644
+--- a/src/pbrt/punkrayapi.h
++++ b/src/pbrt/punkrayapi.h
+@@ -158,6 +158,7 @@ class Scene : public SceneInterface {
+ 
+   private:
+     Scene();
++    Status commit(CommitReport *report);  // PERFPLAN P1.8: Commit inside its guard
+     Status setParams(uint64_t id, Params p, bool replace) override;
+     Status setTransform(uint64_t id, XformKeys xform) override;
+     Status deleteObject(uint64_t id) override;
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index ed2113e..cbc3aaa 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -2201,6 +2201,118 @@ TEST(PunkRayAPI, CurveEdits) {
+     Options->wavefront = false;
+ }
+ 
++// PERFPLAN P1.8: pbrt's fatal errors (ErrorExit) during a Commit come back
++// as its error, on a first build and on a kept world (a light, a material, a
++// shape made again; a PLY file read in an async job, a shape made in a
++// parallel loop). The process lives on and the next Commit builds the world
++// again: its image is a cold build's.
++static void RunRecoverableErrors() {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_recover_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    auto sceneText = [&](const std::string &light, const std::string &material,
++                         const std::string &shape) {
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/x.pfm"
++Sampler "independent" "integer pixelsamples" 4
++Integrator "volpath" "integer maxdepth" 3
++Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  0 -0.5 5 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++LightSource "infinite" "rgb L" [0.2 0.2 0.2]
++AttributeBegin
++  Translate 1 3 -1
++  LightSource "point" "rgb I" [6 6 6] %s
++AttributeEnd
++Material "diffuse" "rgb reflectance" [0.5 0.4 0.3] %s
++Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++  "point3 P" [-3 -0.01 -3  3 -0.01 -3  3 -0.01 3  -3 -0.01 3]
++Material "diffuse" "rgb reflectance" [0.2 0.5 0.7]
++%s
++)",
++                            dir.c_str(), light.c_str(), material.c_str(), shape.c_str());
++    };
++    const std::string sphere = "Shape \"sphere\" \"float radius\" 0.6";
++    const std::string good = sceneText("", "", sphere);
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    {
++        api::Status st;
++        std::unique_ptr<api::Scene> cold = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(cold)) << st.message;
++        api::TextScene ts(*cold, "srgb");
++        ASSERT_TRUE(ts.Update(good).ok);
++        Options->imageFile = dir + "/cold.pfm";
++        ASSERT_TRUE(cold->Commit().ok);
++        ASSERT_TRUE(cold->Render(nullptr).ok);
++        EXPECT_TRUE(cold->Wait().ok);
++    }
++    struct Case {
++        const char *what, *expect;
++        std::string text;
++    } cases[] = {
++        {"first build, bad material", "unused parameter", sceneText("", "\"float bogus\" 1", sphere)},
++        {"bad light", "unused parameter", sceneText("\"float bogus\" 1", "", sphere)},
++        {"bad material", "unused parameter", sceneText("", "\"float bogus\" 1", sphere)},
++        {"missing PLY", "nothere.ply",
++         sceneText("", "", "Shape \"plymesh\" \"string filename\" \"" + dir + "/nothere.ply\"")},
++        {"bad shape parameter", "unused parameter",
++         sceneText("", "", sphere + " \"float bogus\" 2")},
++        {"unknown shape", "bogus", sceneText("", "", "Shape \"bogus\"")},
++    };
++    pstd::pmr::memory_resource *defaultResource = pstd::pmr::get_default_resource();
++    api::Status st;
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(scene)) << st.message;
++    api::TextScene ts(*scene, "srgb");
++    bool first = true;
++    for (const Case &c : cases) {
++        SCOPED_TRACE(c.what);
++        if (!first) {
++            // A world to keep (or to fail to edit).
++            ASSERT_TRUE(ts.Replace(good).ok);
++            Options->imageFile = dir + "/kept.pfm";
++            ASSERT_TRUE(scene->Commit().ok);
++            ASSERT_TRUE(scene->Render(nullptr).ok);
++            EXPECT_TRUE(scene->Wait().ok);
++            ASSERT_TRUE(ts.Replace(c.text).ok);
++        } else
++            ASSERT_TRUE(ts.Update(c.text).ok);
++        first = false;
++        api::Status s = scene->Commit();
++        EXPECT_FALSE(s.ok);
++        EXPECT_NE(std::string::npos, s.message.find(c.expect)) << s.message;
++        EXPECT_FALSE(scene->Render(nullptr).ok);  // no world
++        // The good scene again: a full build, the cold image.
++        ASSERT_TRUE(ts.Replace(good).ok);
++        Options->imageFile = dir + "/kept.pfm";
++        api::Scene::CommitReport report;
++        ASSERT_TRUE(scene->Commit(&report).ok);
++        EXPECT_TRUE(report.fullRebuild);
++        ASSERT_TRUE(scene->Render(nullptr).ok);
++        EXPECT_TRUE(scene->Wait().ok);
++        std::string why;
++        EXPECT_TRUE(SameImage(dir + "/cold.pfm", dir + "/kept.pfm", &why)) << why;
++    }
++    scene.reset();
++    // The default allocator is the one from before (not a freed capture's).
++    EXPECT_EQ(defaultResource, pstd::pmr::get_default_resource());
++    punkrayWorldFromRender.reset();
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, RecoverableErrors) {
++    for (bool wavefront : {false, true}) {
++        if (wavefront && Options->useGPU)
++            break;
++        Options->wavefront = wavefront;
++        RunRecoverableErrors();
++    }
++    Options->wavefront = false;
++}
++
+ // PERFPLAN P1.6: a mesh deformed again and again (new "P" and "N" buffer
+ // data, the same topology): the first deformation makes it again (its own
+ // arrays), later ones write the new vertices into it and refit its BVH
+diff --git a/src/pbrt/punkrayinproc.h b/src/pbrt/punkrayinproc.h
+new file mode 100644
+index 0000000..c73b4be
+--- /dev/null
++++ b/src/pbrt/punkrayinproc.h
+@@ -0,0 +1,38 @@
++// Punk Ray (PERFPLAN P1.8): pbrt inside a host process.
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++//
++// libpunkray.so (libpunkray-hip.so: GPU builds) is pbrt for a host that runs
++// it in its own process: a render server, not an artist's application (a
++// renderer crash or an unrecoverable error ends the process; recoverable ones
++// come back as a Commit's error). The host loads it with dlopen and connects
++// a punkray::RemoteScene (punkrayclient.h) to one end of a socketpair; a
++// thread of the host calls punkray_inproc_serve on the other end. Only these
++// C functions are exported; pbrt's symbols and those of the libraries linked
++// into it stay inside.
++#ifndef PBRT_PUNKRAYINPROC_H
++#define PBRT_PUNKRAYINPROC_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// The interface's version: PUNKRAY_INPROC_VERSION.
++#define PUNKRAY_INPROC_VERSION 1
++int punkray_inproc_version(void);
++
++// Runs the scene API server on fd as `argv[0] argv[1]... --serve --api` would
++// (argv ends with a null pointer; argv[0] is ignored; "--serve" and "--api"
++// are added when missing) and returns when fd's other end closes: 0, or 1 for
++// a malformed stream. pbrt is initialized at the first call, with that call's
++// arguments; a later call with other arguments returns 2 at once (one pbrt per
++// process: start a new process for another device). One call at a time; a
++// second one while another runs returns 3. Unrecoverable errors (and malformed
++// arguments) end the process, as they end `punkray`.
++int punkray_inproc_serve(const char *const *argv, int fd);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  // PBRT_PUNKRAYINPROC_H
+diff --git a/src/pbrt/util/error.cpp b/src/pbrt/util/error.cpp
+index dcc81b3..40931bc 100644
+--- a/src/pbrt/util/error.cpp
++++ b/src/pbrt/util/error.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <cstdio>
+ #include <cstdlib>
++#include <atomic>
+ #include <mutex>
+ #include <string>
+ 
+@@ -68,9 +69,20 @@ void Error(const FileLoc *loc, const char *message) {
+     processError("Error", loc, message);
+ }
+ 
++// Punk Ray (PERFPLAN P1.8)
++static std::atomic<int> punkRayRecoverDepth{0};
++PunkRayRecoverScope::PunkRayRecoverScope() {
++    ++punkRayRecoverDepth;
++}
++PunkRayRecoverScope::~PunkRayRecoverScope() {
++    --punkRayRecoverDepth;
++}
++
+ void ErrorExit(const FileLoc *loc, const char *message) {
+     PunkRayDisplayProblem("error", message);  // sent by the disconnect below
+     processError("Error", loc, message);
++    if (punkRayRecoverDepth.load() > 0)
++        throw PunkRayFatalError(loc ? loc->ToString() + ": " + message : std::string(message));
+     DisconnectFromDisplayServer();
+ #ifdef PBRT_IS_OSX
+     exit(1);
+diff --git a/src/pbrt/util/error.h b/src/pbrt/util/error.h
+index 4db9f9f..3af89aa 100644
+--- a/src/pbrt/util/error.h
++++ b/src/pbrt/util/error.h
+@@ -10,6 +10,7 @@
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/pstd.h>
+ 
++#include <stdexcept>
+ #include <string>
+ #include <string_view>
+ 
+@@ -32,6 +33,21 @@ void Warning(const FileLoc *loc, const char *message);
+ void Error(const FileLoc *loc, const char *message);
+ [[noreturn]] void ErrorExit(const FileLoc *loc, const char *message);
+ 
++// Punk Ray (PERFPLAN P1.8): while a PunkRayRecoverScope lives (on any thread),
++// ErrorExit throws PunkRayFatalError instead of ending the process, so a host
++// that runs pbrt (a render server) reports the error and goes on. Parallel
++// loops and async jobs carry it to the thread that waits for them; anywhere
++// else it ends the process as before (std::terminate).
++struct PunkRayFatalError : std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
++struct PunkRayRecoverScope {
++    PunkRayRecoverScope();
++    ~PunkRayRecoverScope();
++    PunkRayRecoverScope(const PunkRayRecoverScope &) = delete;
++    PunkRayRecoverScope &operator=(const PunkRayRecoverScope &) = delete;
++};
++
+ template <typename... Args>
+ inline void Warning(const char *fmt, Args &&...args);
+ template <typename... Args>
+diff --git a/src/pbrt/util/parallel.cpp b/src/pbrt/util/parallel.cpp
+index aeb5b75..5e9b43c 100644
+--- a/src/pbrt/util/parallel.cpp
++++ b/src/pbrt/util/parallel.cpp
+@@ -11,8 +11,11 @@
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ 
+ #include <algorithm>
++#include <atomic>
++#include <exception>
+ #include <iterator>
+ #include <list>
++#include <mutex>
+ #include <thread>
+ #include <vector>
+ 
+@@ -89,12 +92,14 @@ void ThreadPool::WorkOrWait(std::unique_lock<std::mutex> *lock, bool isEnqueuing
+     if (job) {
+         // Execute work for _job_
+         job->activeWorkers++;
++        ++runningSteps;
+         job->RunStep(lock);
+         // Handle post-job-execution details
+         DCHECK(!lock->owns_lock());
+         lock->lock();
+         job->activeWorkers--;
+-        if (job->Finished())
++        --runningSteps;
++        if (job->Finished() || runningSteps == 0)
+             jobListCondition.notify_all();
+ 
+     } else
+@@ -102,6 +107,32 @@ void ThreadPool::WorkOrWait(std::unique_lock<std::mutex> *lock, bool isEnqueuing
+         jobListCondition.wait(*lock);
+ }
+ 
++void ThreadPool::Drain() {
++    std::unique_lock<std::mutex> lock(mutex);
++    while (true) {
++        ParallelJob *job = jobList;
++        while (job && !job->HaveWork())
++            job = job->next;
++        if (job) {
++            job->activeWorkers++;
++            ++runningSteps;
++            job->RunStep(&lock);
++            lock.lock();
++            job->activeWorkers--;
++            --runningSteps;
++            jobListCondition.notify_all();
++        } else if (runningSteps > 0)
++            jobListCondition.wait(lock);
++        else
++            return;
++    }
++}
++
++void PunkRayDrainParallelWork() {
++    if (ParallelJob::threadPool)
++        ParallelJob::threadPool->Drain();
++}
++
+ void ThreadPool::RemoveFromJobList(ParallelJob *job) {
+     DCHECK(!job->removed);
+ 
+@@ -128,11 +159,13 @@ bool ThreadPool::WorkOrReturn() {
+ 
+     // Execute work for _job_
+     job->activeWorkers++;
++    ++runningSteps;
+     job->RunStep(&lock);
+     DCHECK(!lock.owns_lock());
+     lock.lock();
+     job->activeWorkers--;
+-    if (job->Finished())
++    --runningSteps;
++    if (job->Finished() || runningSteps == 0)
+         jobListCondition.notify_all();
+ 
+     return true;
+@@ -217,6 +250,12 @@ class ParallelForLoop1D : public ParallelJob {
+                             nextIndex, endIndex, chunkSize);
+     }
+ 
++    // Punk Ray (PERFPLAN P1.8): the first exception a step threw (later
++    // steps are skipped); ParallelFor throws it again when the loop is done.
++    std::exception_ptr error;
++    std::atomic<bool> failed{false};
++    std::mutex errorMutex;
++
+   private:
+     // ParallelForLoop1D Private Members
+     std::function<void(int64_t, int64_t)> func;
+@@ -242,6 +281,10 @@ class ParallelForLoop2D : public ParallelJob {
+                             extent, nextStart, chunkSize);
+     }
+ 
++    std::exception_ptr error;  // Punk Ray (P1.8), as ParallelForLoop1D's
++    std::atomic<bool> failed{false};
++    std::mutex errorMutex;
++
+   private:
+     std::function<void(Bounds2i)> func;
+     const Bounds2i extent;
+@@ -262,7 +305,16 @@ void ParallelForLoop1D::RunStep(std::unique_lock<std::mutex> *lock) {
+ 
+     // Release lock and execute loop iterations in _[indexStart, indexEnd)_
+     lock->unlock();
+-    func(indexStart, indexEnd);
++    if (failed.load())
++        return;
++    try {
++        func(indexStart, indexEnd);
++    } catch (...) {
++        std::lock_guard<std::mutex> l(errorMutex);
++        if (!error)
++            error = std::current_exception();
++        failed = true;
++    }
+ }
+ 
+ void ParallelForLoop2D::RunStep(std::unique_lock<std::mutex> *lock) {
+@@ -284,7 +336,16 @@ void ParallelForLoop2D::RunStep(std::unique_lock<std::mutex> *lock) {
+     lock->unlock();
+ 
+     // Run the loop iteration
+-    func(b);
++    if (failed.load())
++        return;
++    try {
++        func(b);
++    } catch (...) {
++        std::lock_guard<std::mutex> l(errorMutex);
++        if (!error)
++            error = std::current_exception();
++        failed = true;
++    }
+ }
+ 
+ // Parallel Function Definitions
+@@ -302,6 +363,9 @@ void ParallelFor(int64_t start, int64_t end, std::function<void(int64_t, int64_t
+     // Help out with parallel loop iterations in the current thread
+     while (!loop.Finished())
+         ParallelJob::threadPool->WorkOrWait(&lock, true);
++    lock.unlock();
++    if (loop.error)
++        std::rethrow_exception(loop.error);
+ }
+ 
+ void ParallelFor2D(const Bounds2i &extent, std::function<void(Bounds2i)> func) {
+@@ -327,6 +391,9 @@ void ParallelFor2D(const Bounds2i &extent, std::function<void(Bounds2i)> func) {
+     // Help out with parallel loop iterations in the current thread
+     while (!loop.Finished())
+         ParallelJob::threadPool->WorkOrWait(&lock, true);
++    lock.unlock();
++    if (loop.error)
++        std::rethrow_exception(loop.error);
+ }
+ 
+ ///////////////////////////////////////////////////////////////////////////
+diff --git a/src/pbrt/util/parallel.h b/src/pbrt/util/parallel.h
+index 6f73427..4a337b5 100644
+--- a/src/pbrt/util/parallel.h
++++ b/src/pbrt/util/parallel.h
+@@ -22,6 +22,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <exception>
+ #include <cstdint>
+ #include <functional>
+ #include <future>
+@@ -332,6 +333,10 @@ class ThreadPool {
+     void RemoveFromJobList(ParallelJob *job);
+ 
+     void WorkOrWait(std::unique_lock<std::mutex> *lock, bool isEnqueuingThread);
++    // Punk Ray (PERFPLAN P1.8): runs queued work on this thread and waits
++    // until no job has work or runs a step (after an error, before what the
++    // jobs use is freed).
++    void Drain();
+     bool WorkOrReturn();
+ 
+     void Disable();
+@@ -352,9 +357,12 @@ class ThreadPool {
+     bool disabled = false;
+     ParallelJob *jobList = nullptr;
+     std::condition_variable jobListCondition;
++    int runningSteps = 0;  // Punk Ray (P1.8): steps running now (under mutex)
+ };
+ 
+ bool DoParallelWork();
++// Punk Ray (PERFPLAN P1.8): ThreadPool::Drain on the pool, if there is one.
++void PunkRayDrainParallelWork();
+ 
+ // AsyncJob Definition
+ template <typename T>
+@@ -370,26 +378,27 @@ class AsyncJob : public ParallelJob {
+         started = true;
+         lock->unlock();
+         // Execute asynchronous work and notify waiting threads of its completion
+-        T r = func();
+-        std::unique_lock<std::mutex> ul(mutex);
+-        result = r;
+-        cv.notify_all();
++        Run();
+     }
+ 
+     bool IsReady() const {
+         std::lock_guard<std::mutex> lock(mutex);
+-        return result.has_value();
++        return result.has_value() || error;
+     }
+ 
+     T GetResult() {
+         Wait();
+         std::lock_guard<std::mutex> lock(mutex);
++        if (error)
++            std::rethrow_exception(error);
+         return *result;
+     }
+ 
+     pstd::optional<T> TryGetResult(std::mutex *extMutex) {
+         {
+             std::lock_guard<std::mutex> lock(mutex);
++            if (error)
++                std::rethrow_exception(error);
+             if (result)
+                 return result;
+         }
+@@ -404,26 +413,40 @@ class AsyncJob : public ParallelJob {
+         while (!IsReady() && DoParallelWork())
+             ;
+         std::unique_lock<std::mutex> lock(mutex);
+-        if (!result.has_value())
+-            cv.wait(lock, [this]() { return result.has_value(); });
++        if (!result.has_value() && !error)
++            cv.wait(lock, [this]() { return result.has_value() || error; });
+     }
+ 
+-    void DoWork() {
+-        T r = func();
+-        std::unique_lock<std::mutex> l(mutex);
+-        CHECK(!result.has_value());
+-        result = r;
+-        cv.notify_all();
+-    }
++    void DoWork() { Run(); }
+ 
+     std::string ToString() const {
+         return StringPrintf("[ AsyncJob started: %s ]", started);
+     }
+ 
+   private:
++    // Punk Ray (PERFPLAN P1.8): an exception (PunkRayFatalError) is kept and
++    // thrown again to whoever gets the result.
++    void Run() {
++        pstd::optional<T> r;
++        std::exception_ptr e;
++        try {
++            r = func();
++        } catch (...) {
++            e = std::current_exception();
++        }
++        std::unique_lock<std::mutex> ul(mutex);
++        CHECK(!result.has_value() && !error);
++        if (e)
++            error = e;
++        else
++            result = std::move(r);
++        cv.notify_all();
++    }
++
+     // AsyncJob Private Members
+     std::function<T(void)> func;
+     bool started = false;
++    std::exception_ptr error;
+     pstd::optional<T> result;
+     mutable std::mutex mutex;
+     std::condition_variable cv;
+-- 
+2.43.0
+

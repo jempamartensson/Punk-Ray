@@ -1766,3 +1766,88 @@ its own edits, the last image against a cold build's (bit-identical with
 `PUNKRAY_PROMOTE=0`; with promotion the moved boxes are instances, `CloseImage` at 64 spp).
 CPU volpath and wavefront, GPU. Mutations (no transform set; no copy; each for NanoVDB alone)
 fail it.
+
+### PERFPLAN P1.8 (2026-12-06): render-server mode, pbrt patch 121
+
+pbrt fork `a73c83d` (patch 121): `cmd/pbrt.cpp`, `punkrayinproc.h` (new), `cmd/punkrayinproc.map` (new),
+`cmd/punkray_inproc_test.cpp` (new), `util/error.{h,cpp}`, `util/parallel.{h,cpp}`,
+`gpu/memory.{h,cpp}`, `punkrayapi.{h,cpp}`, `CMakeLists.txt`, test in `punkrayapi_test.cpp`.
+Delegate: `hdPunkRay/session.{h,cpp}`, `scripts/build.sh`, README, BUILD_NOTES.
+
+**libpunkray.so.** CMake target `punkray_inproc` (`libpunkray.so`; `libpunkray-hip.so` in
+GPU builds) is `pbrt.cpp` built as a shared library with `PUNKRAY_INPROC`. Its two C entry
+points (`punkrayinproc.h`): `punkray_inproc_version()` and
+`punkray_inproc_serve(argv, fd)`, which runs what `punkray argv... --serve --api` runs, on
+the given socket, and returns when its other end closes. pbrt is initialized at the first
+call; a later call with other arguments (the display server aside) returns 2, a call while
+another runs 3. A version script exports only `punkray_inproc_*`, `--exclude-libs,ALL` and
+`-Bsymbolic` keep the statically linked libraries (Ptex, libdeflate, double-conversion,
+utf8proc, glfw, ...) and pbrt's own calls inside: `nm -D` shows 2 symbols (6204 without the
+script). OpenEXR 3.1, zlib and OIDN stay shared libraries (system sonames; OpenEXR's
+namespaces are versioned, and Houdini's are `*_sidefx`). Shared libraries need
+position-independent code: `build/pbrt-hip` is configured with
+`CMAKE_POSITION_INDEPENDENT_CODE=ON` now, as `build/pbrt` was (`scripts/build.sh` too).
+
+**Deviations to agree on.**
+- In-process the host still talks the record stream over a socketpair (a
+  `RemoteScene`), not direct `SceneInterface` calls into the library: only C functions
+  cross the boundary (no C++ ABI to keep equal between a host's compiler and pbrt's), and
+  the path is the one the child process takes, so parity holds by construction. Buffers of
+  64 KiB and more already travel as memfd descriptors. Direct calls can come later if the
+  stream ever measures as a cost.
+- Symbols are hidden at link time (version script), not by compiling pbrt with
+  `-fvisibility=hidden`, which would need pbrt's objects twice.
+
+**The delegate.** `PUNKRAY_IN_PROCESS=1` (or the library's path): `_SpawnServe` for the API
+loads `lib<executable>.so` from next to pbrt's executable once (`RTLD_LOCAL`), opens a
+socketpair and calls `punkray_inproc_serve` on a session thread. The process is "ours"
+(`Proc::inproc`, pid = getpid(), which is also what pbrt's display titles and stats carry):
+nothing is killed or reaped; killing it closes the connection (after a Commit in flight
+returns) and joins the thread. No warm spare. A Stop that pbrt doesn't answer in 2 s (a
+Commit in progress) doesn't kill it: the worker won't start that render, and the next
+StartApi waits for the Commit. Ignored, with a message, inside Houdini's interactive
+application (`/proc/self/exe` named houdini, houdinifx, houdinicore, happrentice, hindie,
+hescape): Houdini stays on the child process until ARCHITECTURE.md A6.
+
+**Recoverable errors.** pbrt ends the process in `ErrorExit` (`quick_exit`): a bad or
+unused parameter, a missing file, an unknown type. In a render server that would cost the
+host. Now, while a `PunkRayRecoverScope` lives (counted, process-wide), `ErrorExit` prints
+its message and throws `PunkRayFatalError`. `ParallelFor`/`ParallelFor2D` catch a step's
+exception (later steps are skipped) and throw it on the calling thread when the loop is
+done; `AsyncJob` keeps it and throws it from `GetResult`/`TryGetResult`. `Scene::Commit`
+holds the scope, and on the error: `ThreadPool::Drain` (jobs still running use the
+world), the default allocator back to the one from before the API's (when a view lived
+at the start, the one from before its capture: the capture may be gone by then), the view
+and the world freed, GPU capture sets begun during the commit freed
+(`CUDATrackedMemoryResource::CaptureMark`/`FreeCapturesAfter`), and the next Commit is a
+full build. The Commit returns "Commit: <pbrt's message>"; over the stream the delegate
+reports it as before (it then takes a new server). Still ending the process: `CHECK`
+failures, errors during a render, errors on threads outside the pool. Memory a failed
+commit leaves behind: about 2 KB (RSS over 240 failing commits against the same loop
+without errors, CPU).
+
+**Bug found while testing:** the first `Recover` restored the default allocator it saw at
+the start of the Commit. With a view alive that was the view's capture, which `FullBuild`
+had already freed: later allocations went to a dead resource, and `LightsOnlyCommit`
+crashed after the new test. The test now checks the default allocator at its end.
+
+**Tests:**
+- `PunkRayAPI.RecoverableErrors` (CPU volpath and wavefront, GPU auto/device/managed):
+  a bad material on the first build; then on a kept world a bad light parameter, a bad
+  material parameter, a missing PLY file (read in an async job), a bad shape parameter and
+  an unknown shape type (made in a parallel loop). Each Commit returns the error, Render
+  refuses, the good scene again is a full build bit-identical to a cold one, and the
+  default allocator is the one from before. Mutations (no world freed; the stale allocator)
+  fail it.
+- `punkray-inproc-test <lib> <exe> <dir> [--gpu]`, a host linking only `punkray_client`:
+  the library's image is byte-identical to the executable's (CPU and GPU), an error and the
+  render after it, a second session with the same arguments (same image), refused other
+  arguments and concurrent sessions, no pbrt symbols visible, and the host's own exported
+  `pbrt::RunningThreads` (which aborts) never called by the library. Without the version
+  script it fails both of the last two.
+- Delegate in hython, shaderballs, 6 light edits, `PUNKRAY_IN_PROCESS=1` vs the child
+  process: final images byte-identical on CPU and GPU; no child process (its log stays
+  empty).
+- `pbrt_test`: CPU 477/477; GPU auto 478/478, device 478/478, managed `PunkRayAPI*` 30/30.
+  ASan: the new test, the edit tests and `Parallel.*` clean.
+- Typhoon at baseline (34/8/0, 2/2/1, 326/328), 380 renders byte-identical.

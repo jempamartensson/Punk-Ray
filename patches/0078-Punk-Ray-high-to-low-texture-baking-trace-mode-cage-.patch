@@ -1,7 +1,7 @@
 From bf8a7a608c0f73fb0e718b95e4dd6b55fd3635d0 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 1 Dec 2026 21:08:25 +0100
-Subject: [PATCH 078/120] Punk Ray: high-to-low texture baking (trace mode,
+Subject: [PATCH 078/121] Punk Ray: high-to-low texture baking (trace mode,
  cage, MikkTSpace bake maps)
 
 punkraybake "string mode" "trace": rays along the low normal (or cage line)

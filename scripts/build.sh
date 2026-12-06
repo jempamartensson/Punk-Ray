@@ -49,7 +49,7 @@ fi
 cmake -G Ninja -S "$WORK/pbrt-v4" -B "$WORK/build/pbrt" -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPBRT_BUILD_NATIVE_EXECUTABLE=ON \
       -DPBRT_OIDN_PATH="$OIDN_DIR"
-ninja -C "$WORK/build/pbrt" -j$J pbrt_exe imgtool
+ninja -C "$WORK/build/pbrt" -j$J pbrt_exe imgtool punkray_inproc
 
 # 2. hdPunkRay for Houdini 22
 cmake -G Ninja -S "$ROOT" -B "$WORK/build/punkray-houdini" -DPUNKRAY_FLAVOR=houdini \
@@ -91,14 +91,17 @@ if [ "${GPU:-0}" = 1 ]; then
   cmake -G Ninja -S "$WORK/pbrt-v4" -B "$WORK/build/pbrt-hip" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_COMPILER="$ROCM/llvm/bin/clang++" -DCMAKE_C_COMPILER="$ROCM/llvm/bin/clang" \
         -DPBRT_GPU_BACKEND=HIP -DGPU_TARGETS="$GPU_TARGETS" -DPBRT_HIPRT_PATH="$WORK/hiprt" \
-        -DPBRT_OIDN_PATH="$OIDN_DIR"
-  ninja -C "$WORK/build/pbrt-hip" -j$J pbrt_exe
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPBRT_OIDN_PATH="$OIDN_DIR"
+  ninja -C "$WORK/build/pbrt-hip" -j$J pbrt_exe punkray_inproc
 fi
 
-# punkray + punkray-imgtool next to each plugin (the delegate looks there first)
+# punkray + punkray-imgtool next to each plugin (the delegate looks there first);
+# libpunkray.so (libpunkray-hip.so): pbrt in a host process (PUNKRAY_IN_PROCESS=1)
 for f in $flavors; do
   ln -sfn "$WORK/build/pbrt/punkray" "$PREFIX/$f/punkray"
+  ln -sfn "$WORK/build/pbrt/libpunkray.so" "$PREFIX/$f/libpunkray.so"
   [ "${GPU:-0}" = 1 ] && ln -sfn "$WORK/build/pbrt-hip/punkray-hip" "$PREFIX/$f/punkray-hip"
+  [ "${GPU:-0}" = 1 ] && ln -sfn "$WORK/build/pbrt-hip/libpunkray-hip.so" "$PREFIX/$f/libpunkray-hip.so"
   ln -sfn "$WORK/build/pbrt/punkray-imgtool" "$PREFIX/$f/punkray-imgtool"
   # The VDB -> NanoVDB converter is built with the Houdini flavor; share it.
   [ "$f" = houdini ] || ln -sfn "$PREFIX/houdini/punkray_vdb2nvdb" "$PREFIX/$f/punkray_vdb2nvdb"

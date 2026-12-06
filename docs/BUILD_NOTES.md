@@ -57,6 +57,14 @@ on a camera move. `PUNKRAY_SCENE_API=0`, `PUNKRAY_PERSISTENT=0` or a build witho
 A changed world (anything beyond the view) goes to the running pbrt
 (`TextScene::Replace`; pbrt frees the old world, PERFPLAN P1.1), on the CPU and the GPU.
 `PUNKRAY_WORLD_IN_PLACE=0` takes a new process instead (on the GPU, the warm spare).
+`PUNKRAY_IN_PROCESS=1` (PERFPLAN P1.8) runs the same server in the host's process instead:
+`lib<executable>.so` next to pbrt's executable (`libpunkray.so`, `libpunkray-hip.so`; or the
+variable's value as a path) is loaded once and its `punkray_inproc_serve` runs on a thread of
+the delegate's session, over a socket pair. Its symbols stay inside (only
+`punkray_inproc_*` is exported). pbrt is initialized once per process: another device or
+thread count needs a new host process. No warm spare; pbrt's output goes to the host's
+stdout and stderr. Ignored inside Houdini's interactive application (a pbrt crash would end
+the session); meant for render servers (Punk-Manager, ARCHITECTURE.md A1).
 When only lights, materials' parameters or textures changed, pbrt keeps the world (shapes,
 BVH) and makes only the changed ones again, on the CPU and on the GPU (SCENEAPI.md steps 6a
 to 8; not with `--gpu-memory device`). Textures used for displacement still rebuild.

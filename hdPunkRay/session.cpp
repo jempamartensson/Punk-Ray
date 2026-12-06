@@ -13,6 +13,7 @@
 
 #include <arpa/inet.h>
 #include <chrono>
+#include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
@@ -278,6 +279,8 @@ PbrtSession::Proc PbrtSession::_SpawnServe(const std::vector<std::string> &args,
                                            const std::string &key,
                                            const std::string &logFile, bool api)
 {
+    if (api && _InProcess())
+        return _StartInProcess(args, key, logFile);
     Proc p;
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0)
@@ -299,8 +302,127 @@ PbrtSession::Proc PbrtSession::_SpawnServe(const std::vector<std::string> &args,
     return p;
 }
 
+// PERFPLAN P1.8: whether the scene API server runs in this process
+// (PUNKRAY_IN_PROCESS=1, or the library's path). Never inside Houdini's
+// interactive application: a renderer crash would take the session down.
+bool PbrtSession::_InProcess()
+{
+    static const bool on = []() {
+        const char *e = getenv("PUNKRAY_IN_PROCESS");
+        if (!e || !*e || std::string(e) == "0")
+            return false;
+        char exe[4096];
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        std::string name = n > 0 ? std::string(exe, size_t(n)) : std::string();
+        name = name.substr(name.find_last_of('/') + 1);
+        for (const char *app : {"houdini", "houdinifx", "houdinicore", "happrentice", "hindie",
+                                "hescape"})
+            if (name == app) {
+                fprintf(stderr, "hdPunkRay: PUNKRAY_IN_PROCESS is ignored in %s (pbrt runs "
+                                "as a child process here).\n", app);
+                return false;
+            }
+        return true;
+    }();
+    return on;
+}
+
+PbrtSession::Proc PbrtSession::_StartInProcess(const std::vector<std::string> &args,
+                                               const std::string &key,
+                                               const std::string &logFile)
+{
+    using ServeFn = int (*)(const char *const *, int);
+    using VersionFn = int (*)();
+    // The library: PUNKRAY_IN_PROCESS's path, or lib<executable>.so next to
+    // the executable (libpunkray.so, libpunkray-hip.so). Loaded once, kept.
+    static std::mutex loadMutex;
+    static std::map<std::string, ServeFn> loaded;
+    const std::string env = getenv("PUNKRAY_IN_PROCESS");
+    const std::string &exe = args[0];
+    const size_t slash = exe.find_last_of('/');
+    const std::string lib = env.find('/') != std::string::npos
+                                ? env
+                                : (slash == std::string::npos ? std::string("./")
+                                                              : exe.substr(0, slash + 1)) +
+                                      "lib" + exe.substr(slash + 1) + ".so";
+    Proc p;
+    // Its output: the host's stdout and stderr; the log gets the API's messages.
+    if (FILE *f = fopen(logFile.c_str(), "wb"))
+        fclose(f);
+    auto failed = [&](const std::string &why) {
+        fprintf(stderr, "hdPunkRay: in-process pbrt: %s\n", why.c_str());
+        if (FILE *f = fopen(logFile.c_str(), "ab")) {
+            fprintf(f, "Error: in-process pbrt: %s\n", why.c_str());
+            fclose(f);
+        }
+        return Proc();
+    };
+    ServeFn serve = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(loadMutex);
+        auto it = loaded.find(lib);
+        if (it != loaded.end())
+            serve = it->second;
+        else {
+            void *h = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!h)
+                return failed(dlerror());
+            auto version = (VersionFn)dlsym(h, "punkray_inproc_version");
+            serve = (ServeFn)dlsym(h, "punkray_inproc_serve");
+            if (!version || !serve || version() != 1)
+                return failed(lib + ": not a libpunkray of interface version 1");
+            loaded[lib] = serve;
+        }
+    }
+    if (_inprocThread.joinable())
+        _inprocThread.join();  // the last one's server (its connection is closed)
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0)
+        return failed(strerror(errno));
+    std::vector<std::string> serveArgs = args;
+    serveArgs.push_back("--serve");
+    serveArgs.push_back("--api");
+    const int serverFd = fds[1];
+    _inprocThread = std::thread([serve, serveArgs, serverFd, logFile]() {
+        std::vector<const char *> argv;
+        for (const std::string &a : serveArgs)
+            argv.push_back(a.c_str());
+        argv.push_back(nullptr);
+        const int rc = serve(argv.data(), serverFd);
+        close(serverFd);
+        if (rc != 0)
+            if (FILE *f = fopen(logFile.c_str(), "ab")) {
+                fprintf(f, "Error: in-process pbrt: %s\n",
+                        rc == 2 ? "pbrt runs in this process with other options (device, "
+                                  "threads); restart the host for these"
+                                : rc == 3 ? "another render session uses pbrt in this process"
+                                          : "malformed scene API stream");
+                fclose(f);
+            }
+    });
+    p.pid = getpid();
+    p.fd = fds[0];
+    p.key = key;
+    p.log = logFile;
+    p.api = true;
+    p.inproc = true;
+    return p;
+}
+
 void PbrtSession::_Kill(Proc *p)
 {
+    if (p->inproc) {
+        // The connection closes (after a Commit in flight returns): the
+        // server stops its render and returns.
+        if (p == &_active)
+            _DropApi();
+        if (p->fd >= 0)
+            close(p->fd);
+        if (_inprocThread.joinable())
+            _inprocThread.join();
+        *p = Proc();
+        return;
+    }
     if (p->pid > 0) {
         kill(p->pid, SIGKILL);
         int status = 0;
@@ -500,7 +622,10 @@ void PbrtSession::Stop()
             while (!_finished.load() && _Now() < end)
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             lock.lock();
-            if (!_finished.load())
+            // PERFPLAN P1.8: pbrt in this process can't be killed; it is
+            // still committing (the worker won't start its render), and the
+            // next StartApi waits for that.
+            if (!_finished.load() && !_active.inproc)
                 _Kill(&_active);
         } else if (_active.fd >= 0) {
             // A persistent pbrt stops between tiles/passes and keeps its world.
@@ -550,7 +675,7 @@ void PbrtSession::_Reap(bool block)
 {
     std::lock_guard<std::mutex> lock(_procMutex);
     pid_t pid = _active.pid;
-    if (pid <= 0)
+    if (pid <= 0 || _active.inproc)
         return;
     int status = 0;
     pid_t r = waitpid(pid, &status, block ? 0 : WNOHANG);
@@ -914,6 +1039,8 @@ bool PbrtSession::StartApi(const std::string &pbrtExe, const std::string &sceneT
     Stop();
     if (_listenFd < 0)
         return false;
+    if (_InProcess())
+        warmSpare = false;  // PERFPLAN P1.8: one pbrt, in this process
     _ResetImage(width, height, outputPfm);
     _outputPfm = outputPfm;
     unlink(outputPfm.c_str());

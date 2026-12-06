@@ -125,7 +125,9 @@ sending it through the scene API; also what `PUNKRAY_PERSISTENT=0` does),
 rebuilding it in the running one), `PUNKRAY_TEXTURE_CACHE_MB` (pbrt keeps image textures
 between scene changes while their file is unchanged, up to this many MB, default a quarter
 of the RAM; 0 keeps none), `PUNKRAY_TIMING=1` (prints each render's phases to stderr: scene
-text, sent, pbrt's commit, first pixels).
+text, sent, pbrt's commit, first pixels), `PUNKRAY_IN_PROCESS=1` (pbrt runs inside the host
+process as `libpunkray.so`, next to `punkray`, or the path given, instead of as a child
+process: for render servers, not for an artist's application; ignored inside Houdini's).
 
 ## Supported
 
