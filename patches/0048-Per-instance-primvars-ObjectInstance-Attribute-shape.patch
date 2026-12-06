@@ -1,7 +1,7 @@
 From f2f3ed52246d2be9929082a95867bbf1132543af Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 28 Nov 2026 11:06:23 +0100
-Subject: [PATCH 048/112] Per-instance primvars: ObjectInstance Attribute
+Subject: [PATCH 048/113] Per-instance primvars: ObjectInstance Attribute
  "shape" "string hdpbrtinstanceprimvars" / "float
  hdpbrtinstanceprimvarvalues"; instance primitives (and instanced emitters)
  put them in the hit's primvar lookup ahead of the prototype's (for hdPbrt)

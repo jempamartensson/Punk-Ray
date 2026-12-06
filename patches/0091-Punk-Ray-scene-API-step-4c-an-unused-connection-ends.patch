@@ -1,7 +1,7 @@
 From de6012de3acc154029dfbab0390ff72e3cdafb2b Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 4 Dec 2026 19:43:08 +0100
-Subject: [PATCH 091/112] Punk Ray: scene API, step 4c (an unused connection
+Subject: [PATCH 091/113] Punk Ray: scene API, step 4c (an unused connection
  ends the server cleanly)
 
 punkray --serve --api read its stream header with end-of-file an error,

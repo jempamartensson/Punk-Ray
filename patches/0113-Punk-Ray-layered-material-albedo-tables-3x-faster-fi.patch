@@ -1,0 +1,458 @@
+From 0bcf159852e9738c39e767b1462966ec9e949f53 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 08:46:57 +0100
+Subject: [PATCH 113/113] Punk Ray: layered-material albedo tables 3x faster,
+ filled during the world build (SCENEAPI step 21)
+
+The tables took 0.64 s once per process, before any shape was made:
+shaderballs' world build was 0.85 s, 0.64 s of it the first
+punkraylayered material. The four sums per entry now share one pass over
+the VNDF samples (same order and expressions; up to 6e-6 relative
+difference from FMA contraction) in parallel over (eta, roughness):
+0.21 s. Inside a world build (PunkRayDeferredAlbedo) materials start the
+fill on a thread of their own and the build waits for it, and uploads
+for GPU runs, once the aggregate is made. Shaderballs' world build in
+the delegate 0.85 -> 0.29 s.
+
+Table state is a mutex and a ready flag (was a once_flag) so tests can
+reset it. Test AlbedoTablesWorldBuild: ready after a world build with a
+layered material (fails without the wait), not filled without one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/bxdfs.cpp                | 164 +++++++++++++++++++++---------
+ src/pbrt/bxdfs.h                  |  14 +++
+ src/pbrt/cpu/render.cpp           |  28 +++--
+ src/pbrt/materials.cpp            |   4 +-
+ src/pbrt/punkrayapi_test.cpp      |  55 ++++++++++
+ src/pbrt/wavefront/integrator.cpp |   5 +
+ 6 files changed, 209 insertions(+), 61 deletions(-)
+
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index a979f0e..bcfec88 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include <pbrt/bxdfs.h>
+ 
++#include <future>
++#include <mutex>
++
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/backend.h>
+ #endif
+@@ -1386,7 +1389,6 @@ struct PunkRayAlbedoTables {
+ };
+ // Filled once on the CPU (PunkRayInitDielectricAlbedo).
+ PunkRayAlbedoTables punkrayTables;
+-std::once_flag punkrayAlbedoOnce;
+ 
+ Float AlbedoEtaAt(int i) {
+     // Denser near eta 1, where the albedo changes fastest.
+@@ -1420,12 +1422,20 @@ PBRT_CPU_GPU static inline const PunkRayAlbedoTables &PunkRayTables() {
+ #endif
+ }
+ 
+-void PunkRayInitDielectricAlbedo() {
+-    std::call_once(punkrayAlbedoOnce, [] {
++// Punk Ray (SCENEAPI step 21): the CPU tables are filled by
++// PunkRayFillAlbedoTables, on a thread of their own while a world builds
++// (PunkRayDeferredAlbedo); PunkRayInitDielectricAlbedo waits for them and
++// uploads them for GPU runs.
++static void PunkRayFillAlbedoTables() {
++    {
+         constexpr int n = 48;  // n x n stratified VNDF samples per entry
+-        ParallelFor(0, kAlbedoEta, [&](int64_t ie) {
++        // Punk Ray (SCENEAPI step 21): one pass over the samples for the four
++        // sums (each accumulated in the same order as when they were four
++        // loops: the same tables), in parallel over (eta, roughness).
++        ParallelFor(0, kAlbedoEta * kAlbedoRough, [&](int64_t i) {
++            const int ie = int(i / kAlbedoRough), ir = int(i % kAlbedoRough);
+             Float eta = AlbedoEtaAt(ie);
+-            for (int ir = 0; ir < kAlbedoRough; ++ir) {
++            {
+                 Float r = Float(ir) / (kAlbedoRough - 1);
+                 Float alpha = std::max<Float>(r * r, 1e-4f);
+                 TrowbridgeReitzDistribution distrib(alpha, alpha);
+@@ -1443,53 +1453,40 @@ void PunkRayInitDielectricAlbedo() {
+                         continue;
+                     }
+                     Vector3f wo(SafeSqrt(1 - c * c), 0, c);
+-                    double sum = 0;
+-                    for (int a = 0; a < n; ++a)
+-                        for (int b = 0; b < n; ++b) {
+-                            Point2f u((a + 0.5f) / n, (b + 0.5f) / n);
+-                            Vector3f wm = distrib.Sample_wm(wo, u);
+-                            Vector3f wi = Reflect(wo, wm);
+-                            if (wi.z <= 0)
+-                                continue;
+-                            // f cos / pdf for VNDF sampling = F G2 / G1(wo)
+-                            sum += FrDielectric(AbsDot(wo, wm), eta) *
+-                                   distrib.G(wo, wi) / distrib.G1(wo);
+-                        }
+-                    punkrayTables.albedo[ie][ir][ic] = float(sum / (n * n));
+-                    double sumIn = 0;
++                    const Float g1 = distrib.G1(wo);
++                    // sum, sumIn: reflection albedo from outside and inside.
++                    // e[side]: R + T, VNDF sampled: per microfacet normal,
++                    // F G2 / G1 for reflection, (1 - F) G2 / G1 for
++                    // transmission (energy, no 1/eta^2).
++                    double sum = 0, sumIn = 0, e[2] = {0, 0};
+                     for (int a = 0; a < n; ++a)
+                         for (int b = 0; b < n; ++b) {
+                             Point2f u((a + 0.5f) / n, (b + 0.5f) / n);
+                             Vector3f wm = distrib.Sample_wm(wo, u);
+                             Vector3f wi = Reflect(wo, wm);
+-                            if (wi.z <= 0)
+-                                continue;
+-                            sumIn += FrDielectric(AbsDot(wo, wm), 1 / eta) *
+-                                     distrib.G(wo, wi) / distrib.G1(wo);
+-                        }
+-                    punkrayTables.albedoIn[ie][ir][ic] = float(std::min(sumIn / (n * n), 1.0));
+-                    // R + T from both sides, VNDF sampled: per microfacet
+-                    // normal, F G2 / G1 for reflection, (1 - F) G2 / G1 for
+-                    // transmission (energy, no 1/eta^2).
+-                    for (int side = 0; side < 2; ++side) {
+-                        Float etaRel = side == 0 ? eta : 1 / eta;
+-                        double e = 0;
+-                        for (int a = 0; a < n; ++a)
+-                            for (int b = 0; b < n; ++b) {
+-                                Point2f u((a + 0.5f) / n, (b + 0.5f) / n);
+-                                Vector3f wm = distrib.Sample_wm(wo, u);
++                            Float g = wi.z > 0 ? distrib.G(wo, wi) : 0;
++                            if (wi.z > 0) {
++                                // f cos / pdf for VNDF sampling = F G2 / G1(wo)
++                                sum += FrDielectric(AbsDot(wo, wm), eta) * g / g1;
++                                sumIn += FrDielectric(AbsDot(wo, wm), 1 / eta) * g / g1;
++                            }
++                            for (int side = 0; side < 2; ++side) {
++                                Float etaRel = side == 0 ? eta : 1 / eta;
+                                 Float F = FrDielectric(Dot(wo, wm), etaRel);
+-                                Vector3f wr = Reflect(wo, wm);
+-                                if (wr.z > 0)
+-                                    e += F * distrib.G(wo, wr) / distrib.G1(wo);
++                                if (wi.z > 0)
++                                    e[side] += F * g / g1;
+                                 Vector3f wt;
+                                 Float etap;
+                                 if (F < 1 && Refract(wo, (Normal3f)wm, etaRel, &etap, &wt) &&
+                                     wt.z < 0)
+-                                    e += (1 - F) * distrib.G(wo, wt) / distrib.G1(wo);
++                                    e[side] += (1 - F) * distrib.G(wo, wt) / g1;
+                             }
+-                        punkrayTables.rt[side][ie][ir][ic] = float(std::min(e / (n * n), 1.0));
+-                    }
++                        }
++                    punkrayTables.albedo[ie][ir][ic] = float(sum / (n * n));
++                    punkrayTables.albedoIn[ie][ir][ic] = float(std::min(sumIn / (n * n), 1.0));
++                    for (int side = 0; side < 2; ++side)
++                        punkrayTables.rt[side][ie][ir][ic] =
++                            float(std::min(e[side] / (n * n), 1.0));
+                 }
+             }
+         });
+@@ -1514,20 +1511,87 @@ void PunkRayInitDielectricAlbedo() {
+                 punkrayTables.sheen[ia][ic] = float(std::min(sum / (m * m), 1.0));
+             }
+         });
++    }
++}
++
++namespace {
++// Guards the fill's state; the tables are read without it once ready.
++std::mutex punkrayFillMutex;
++bool punkrayFillStarted = false;
++std::future<void> punkrayFill;
++std::atomic<bool> punkrayTablesReady{false};
++std::atomic<int> punkrayAlbedoDefer{0};
++}  // namespace
++
++static void PunkRayStartDielectricAlbedo() {
++    std::lock_guard<std::mutex> lock(punkrayFillMutex);
++    if (punkrayFillStarted)
++        return;
++    punkrayFillStarted = true;
++    punkrayFill = std::async(std::launch::async, PunkRayFillAlbedoTables);
++}
++
++void PunkRayInitDielectricAlbedo() {
++    if (punkrayTablesReady.load(std::memory_order_acquire))
++        return;
++    std::lock_guard<std::mutex> lock(punkrayFillMutex);
++    if (punkrayTablesReady.load(std::memory_order_relaxed))
++        return;
++    if (punkrayFill.valid())
++        punkrayFill.get();
++    else if (!punkrayFillStarted) {
++        punkrayFillStarted = true;
++        PunkRayFillAlbedoTables();
++    }
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-        if (Options->useGPU) {
+-            PunkRayAlbedoTables *t;
+-            GPU_CHECK(gpuMallocManaged(&t, sizeof(PunkRayAlbedoTables)));
+-            *t = punkrayTables;
++    if (Options->useGPU) {
++        PunkRayAlbedoTables *t;
++        GPU_CHECK(gpuMallocManaged(&t, sizeof(PunkRayAlbedoTables)));
++        *t = punkrayTables;
+ #if defined(PBRT_GPU_SYCL)
+-            const void *ct = t;
++        const void *ct = t;
+ #else
+-            const PunkRayAlbedoTables *ct = t;
++        const PunkRayAlbedoTables *ct = t;
+ #endif
+-            GPU_CHECK(gpuMemcpyToSymbol(punkrayTablesGPU, &ct, sizeof(ct)));
+-        }
++        GPU_CHECK(gpuMemcpyToSymbol(punkrayTablesGPU, &ct, sizeof(ct)));
++    }
+ #endif
+-    });
++    punkrayTablesReady.store(true, std::memory_order_release);
++}
++
++void PunkRayUseDielectricAlbedo() {
++    if (punkrayAlbedoDefer.load() > 0)
++        PunkRayStartDielectricAlbedo();
++    else
++        PunkRayInitDielectricAlbedo();
++}
++
++PunkRayDeferredAlbedo::PunkRayDeferredAlbedo() {
++    ++punkrayAlbedoDefer;
++}
++
++PunkRayDeferredAlbedo::~PunkRayDeferredAlbedo() {
++    --punkrayAlbedoDefer;
++    bool started;
++    {
++        std::lock_guard<std::mutex> lock(punkrayFillMutex);
++        started = punkrayFillStarted;
++    }
++    if (started)
++        PunkRayInitDielectricAlbedo();
++}
++
++bool PunkRayDielectricAlbedoReady() {
++    return punkrayTablesReady.load(std::memory_order_acquire);
++}
++
++void PunkRayResetDielectricAlbedoForTesting() {
++    std::lock_guard<std::mutex> lock(punkrayFillMutex);
++    if (punkrayFill.valid())
++        punkrayFill.get();
++    punkrayFillStarted = false;
++    punkrayTablesReady.store(false);
++    punkrayTables = PunkRayAlbedoTables{};
+ }
+ 
+ PBRT_CPU_GPU Float PunkRayDielectricAlbedoInside(Float cosTheta, Float alpha, Float eta) {
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index f2ceac3..b1a7151 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -1334,6 +1334,20 @@ class NormalizedFresnelBxDF {
+ // and of the Charlie sheen lobe over cos(theta_o) and alpha.
+ // PunkRayInitDielectricAlbedo() must run (on the CPU) before lookups.
+ void PunkRayInitDielectricAlbedo();
++// Punk Ray (SCENEAPI step 21): materials call this. Inside a world build (a
++// PunkRayDeferredAlbedo alive) the tables are filled on a thread of their own
++// and the build waits for them at its end; otherwise as
++// PunkRayInitDielectricAlbedo.
++void PunkRayUseDielectricAlbedo();
++struct PunkRayDeferredAlbedo {
++    PunkRayDeferredAlbedo();
++    ~PunkRayDeferredAlbedo();  // waits for (and uploads) tables started meanwhile
++    PunkRayDeferredAlbedo(const PunkRayDeferredAlbedo &) = delete;
++    PunkRayDeferredAlbedo &operator=(const PunkRayDeferredAlbedo &) = delete;
++};
++bool PunkRayDielectricAlbedoReady();
++// Tests: forget (and zero) the tables. CPU runs only.
++void PunkRayResetDielectricAlbedoForTesting();
+ PBRT_CPU_GPU Float PunkRayDielectricAlbedo(Float cosTheta, Float alpha, Float eta);
+ // The same seen from inside the eta side (Fresnel at 1 / eta, TIR included).
+ PBRT_CPU_GPU Float PunkRayDielectricAlbedoInside(Float cosTheta, Float alpha, Float eta);
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index a4cb854..e6b967b 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -6,6 +6,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/render.h>
++#include <pbrt/bxdfs.h>
+ 
+ #include <pbrt/cameras.h>
+ #include <pbrt/cpu/aggregates.h>
+@@ -47,11 +48,16 @@ void RenderCPU(BasicScene &parsedScene) {
+     LOG_VERBOSE("Starting materials");
+     std::map<std::string, pbrt::Material> namedMaterials;
+     std::vector<pbrt::Material> materials;
+-    parsedScene.CreateMaterials(textures, &namedMaterials, &materials);
+-    LOG_VERBOSE("Finished materials");
+-
+-    Primitive accel = parsedScene.CreateAggregate(textures, shapeIndexToAreaLights, media,
+-                                                  namedMaterials, materials);
++    Primitive accel;
++    {
++        // Punk Ray (SCENEAPI step 21): material tables filled meanwhile.
++        PunkRayDeferredAlbedo deferAlbedo;
++        parsedScene.CreateMaterials(textures, &namedMaterials, &materials);
++        LOG_VERBOSE("Finished materials");
++
++        accel = parsedScene.CreateAggregate(textures, shapeIndexToAreaLights, media,
++                                            namedMaterials, materials);
++    }
+ 
+     Camera camera = parsedScene.GetCamera();
+     Film film = camera.GetFilm();
+@@ -199,10 +205,14 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+     world->areaLights = shapeIndexToAreaLights;
+     std::map<std::string, pbrt::Material> namedMaterials;
+     std::vector<pbrt::Material> materials;
+-    scene.CreateMaterials(world->textures, &namedMaterials, &materials);
+-    world->namedMaterials = namedMaterials;
+-    world->accel = scene.CreateAggregate(world->textures, shapeIndexToAreaLights,
+-                                         world->media, namedMaterials, materials);
++    {
++        // Punk Ray (SCENEAPI step 21): material tables filled meanwhile.
++        PunkRayDeferredAlbedo deferAlbedo;
++        scene.CreateMaterials(world->textures, &namedMaterials, &materials);
++        world->namedMaterials = namedMaterials;
++        world->accel = scene.CreateAggregate(world->textures, shapeIndexToAreaLights,
++                                             world->media, namedMaterials, materials);
++    }
+     if (scene.punkrayKeepShapes) {
+         world->materials = materials;
+         world->shapeRoots = std::move(scene.punkrayShapeRoots);
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index f62258b..aa20469 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -79,7 +79,7 @@ DielectricMaterial *DielectricMaterial::Create(
+     // "punkraymultiscatter": microfacet multiple-scattering energy compensation.
+     bool multiScatter = parameters.GetOneBool("punkraymultiscatter", false);
+     if (topWeight > 0 || multiScatter)
+-        PunkRayInitDielectricAlbedo();
++        PunkRayUseDielectricAlbedo();
+     DielectricMaterial *m = alloc.new_object<DielectricMaterial>(
+         uRoughness, vRoughness, eta, displacement, normalMap, remapRoughness, tint, topWeight,
+         multiScatter);
+@@ -713,7 +713,7 @@ std::string PunkRayLayeredMaterial::ToString() const {
+ PunkRayLayeredMaterial *PunkRayLayeredMaterial::Create(
+     const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+-    PunkRayInitDielectricAlbedo();
++    PunkRayUseDielectricAlbedo();
+     SpectrumTexture reflectance = parameters.GetSpectrumTexture(
+         "reflectance", nullptr, SpectrumType::Albedo, alloc);
+     if (!reflectance)
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 6b14d94..9962f3e 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <pbrt/pbrt.h>
+ 
++#include <pbrt/bxdfs.h>
+ #include <pbrt/cameras.h>
+ #include <pbrt/cpu/render.h>
+ #include <pbrt/paramdict.h>
+@@ -2777,6 +2778,60 @@ Camera "perspective" "float fov" 45
+     std::filesystem::remove_all(dir);
+ }
+ 
++// SCENEAPI step 21: a world build with layered materials fills their albedo
++// tables meanwhile and has them ready when it returns; one without doesn't
++// fill them at all.
++TEST(PunkRayAPI, AlbedoTablesWorldBuild) {
++    if (Options->useGPU || !PunkRayCacheAcrossWorlds())
++        return;
++    PunkRayInitDielectricAlbedo();
++    const Float want = PunkRayDielectricAlbedo(0.5f, 0.1f, 1.5f);
++    ASSERT_GT(want, 0);
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_albedo_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    Options->imageFile = dir + "/a.pfm";
++    const std::string header = StringPrintf(R"(Film "rgb" "integer xresolution" 8 "integer yresolution" 8 "string filename" "%s/a.pfm"
++Sampler "independent" "integer pixelsamples" 1
++Integrator "volpath" "integer maxdepth" 2
++Camera "perspective" "float fov" 45
++)",
++                                            dir.c_str());
++    for (bool layered : {false, true}) {
++        PunkRayResetDielectricAlbedoForTesting();
++        EXPECT_FALSE(PunkRayDielectricAlbedoReady());
++        EXPECT_EQ(0, PunkRayDielectricAlbedo(0.5f, 0.1f, 1.5f));
++        {
++            api::SceneOptions opts;
++            api::Status st;
++            std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++            ASSERT_TRUE(bool(scene)) << st.message;
++            api::ChunkScene chunks(*scene, "srgb");
++            std::string geo = "AttributeBegin\nTranslate 0 0 4\n";
++            geo += layered ? "Material \"punkraylayered\" \"float roughness\" 0.3\n"
++                           : "Material \"diffuse\"\n";
++            geo += "Shape \"sphere\" \"float radius\" 1\nAttributeEnd\n";
++            api::Status u = chunks.Update(
++                header, {{"light", "LightSource \"infinite\" \"rgb L\" [1 1 1]\n", {}},
++                         {"geo", geo, {}}});
++            ASSERT_TRUE(u.ok) << u.message;
++            ASSERT_TRUE(scene->Commit().ok);
++            // The world is built: the tables are ready (or not needed).
++            EXPECT_EQ(layered, PunkRayDielectricAlbedoReady());
++            if (layered)
++                EXPECT_EQ(want, PunkRayDielectricAlbedo(0.5f, 0.1f, 1.5f));
++            ASSERT_TRUE(scene->Render(nullptr).ok);
++            EXPECT_TRUE(scene->Wait().ok);
++        }
++        punkrayWorldFromRender.reset();
++    }
++    // Leave them ready for later tests.
++    PunkRayInitDielectricAlbedo();
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
+ TEST(PunkRayAPI, ChunkSplats) {
+     if (!PunkRayCacheAcrossWorlds())
+         return;
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index f880232..d613d4a 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -7,6 +7,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/punkrayenv.h>
++#include <pbrt/bxdfs.h>
+ #include <pbrt/wavefront/integrator.h>
+ 
+ #include <pbrt/cpu/render.h>
+@@ -143,6 +144,9 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     LOG_VERBOSE("Starting to create materials");
+     std::map<std::string, pbrt::Material> namedMaterials;
+     std::vector<pbrt::Material> materials;
++    // Punk Ray (SCENEAPI step 21): material tables filled meanwhile, waited
++    // for (and uploaded) once the aggregate is made.
++    auto deferAlbedo = std::make_unique<PunkRayDeferredAlbedo>();
+     scene.CreateMaterials(textures, &namedMaterials, &materials);
+ 
+     haveBasicEvalMaterial.fill(false);
+@@ -183,6 +187,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     } else
+         aggregate = new CPUAggregate(scene, textures, shapeIndexToAreaLights, media,
+                                      namedMaterials, materials);
++    deferAlbedo.reset();
+ 
+     // Preprocess the light sources
+     for (Light light : allLights)
+-- 
+2.43.0
+

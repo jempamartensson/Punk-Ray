@@ -1494,3 +1494,33 @@ partition's fresh buffer). The serial top splits are ~25-40 ms of what is left.
 
 **Tests:** `pbrt_test` 471/471 CPU, 472/472 GPU; ASan `PunkRayAPI*`, BVH and aggregate tests
 30/30; Typhoon at baseline.
+
+### Step 21 (2026-12-06): layered-material albedo tables 3x faster, filled during the world build, pbrt patch 113
+
+pbrt: `bxdfs.cpp`, `bxdfs.h`, `materials.cpp`, `cpu/render.cpp`, `wavefront/integrator.cpp`,
+test `AlbedoTablesWorldBuild`. Commits: pbrt fork `0bcf159` (patch 113); Punk Ray: the commit
+with this entry.
+
+**Measured first:** shaderballs' world build in the delegate was 0.85 s, and only 0.16 s of
+it was shapes. 0.64 s was the first `punkraylayered` material: it computes the GGX albedo
+tables for energy compensation, once per process. So every new render process pays it: the
+first viewport render, every husk render.
+
+**Done:**
+- The four sums per table entry share one pass over the VNDF samples, in parallel over
+  (eta, roughness) rather than over the 25 eta rows only: 0.64 -> 0.21 s. Each sum is
+  accumulated in the same order with the same expressions, but GCC's FMA contraction
+  differs: up to 6e-6 relative in `albedo`/`albedoIn` (`rt` and sheen are identical).
+- Inside a world build (`PunkRayDeferredAlbedo`, CPU and wavefront), materials start the fill
+  on a thread of its own, and the build waits for it (and uploads it for GPU runs) once the
+  aggregate is made, so the fill overlaps shapes and BVH. Outside a world build (tests,
+  in-place material edits) materials fill the tables before returning, as before.
+- The table state is a mutex and a ready flag (was a `once_flag`), so tests can reset it.
+
+**Result:** shaderballs' world build in the delegate 0.85 -> 0.29 s. CPU and GPU shaderballs
+renders agree (means within 2.5e-5).
+
+**Tests:** `AlbedoTablesWorldBuild`: the tables are ready after a world build with a layered
+material (fails if the build doesn't wait) and not filled without one. `pbrt_test` 472/472
+CPU, 473/473 GPU; ASan 38/38; Typhoon at baseline (6 transmission renders change by
+a few diverging paths: mean abs <= 1.8e-4).

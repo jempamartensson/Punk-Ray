@@ -1,7 +1,7 @@
 From 4399e1bd4d922d26e979694146ef52cb4d63cff1 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 1 Dec 2026 07:12:33 +0100
-Subject: [PATCH 069/112] Punk Ray: render stage and progress to the display
+Subject: [PATCH 069/113] Punk Ray: render stage and progress to the display
  server (--display-stats)
 
 GPUPLAN L11.1. Key/value stats as display directive 100 ("pid" first),
