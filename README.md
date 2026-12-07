@@ -269,6 +269,14 @@ drives a live Solaris viewport and flipbooks it (see the Tests section of the bu
 running it in a headless compositor). `tests/restart/camera_moves.py` checks the persistent
 pbrt's camera-only fast path (no Houdini needed); `tests/restart/restart_timing.py` times camera
 moves through Hydra.
+`tests/soak/soak.py` is a long live session through Hydra (hython, no GUI): seeded random
+edits of every kind (lights, materials, transforms, deformation, curves, instancers, camera,
+visibility, prims added and removed, settings, edits during a render), each rendered to the end,
+with pbrt's memory logged and a cold render of the same stage compared every `SOAK_CHECK` edits
+(`SOAK_SABOTAGE=1` checks that the comparison fails when it should).
+`tests/viewport/vp_edits.py` scrubs light, material, transform and deformation edits through a
+live Solaris viewport; its flipbook of the last frame is compared with a session opened at that
+frame.
 
 ## Third-party code
 

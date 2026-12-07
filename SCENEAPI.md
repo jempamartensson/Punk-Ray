@@ -1851,3 +1851,93 @@ crashed after the new test. The test now checks the default allocator at its end
 - `pbrt_test`: CPU 477/477; GPU auto 478/478, device 478/478, managed `PunkRayAPI*` 30/30.
   ASan: the new test, the edit tests and `Parallel.*` clean.
 - Typhoon at baseline (34/8/0, 2/2/1, 326/328), 380 renders byte-identical.
+
+### P1 hardening (2026-12-06): long sessions, pbrt patch 122
+
+pbrt patch 122: `punkrayapi.cpp`, `scene.{h,cpp}`, `paramdict.h`, `film.{h,cpp}`,
+`base/film.h`, `gpu/memory.h`, `gpu/backend.{h,cpp}`, `util/parallel.{h,cpp}`,
+`util/progressreporter.cpp`, `wavefront/integrator.{h,cpp}`, `cmd/pbrt.cpp`; tests in
+`punkrayapi_test.cpp`, `util/parallel_test.cpp`. Delegate side: `tests/soak/soak.py` and
+`tests/viewport/vp_edits.py` (new), README.
+
+**The soak.** `tests/soak/soak.py` (hython, headless UsdImagingGL) makes random seeded edits
+to a scene with every prim kind the delegate edits in place (light intensity, color and
+move, material color and roughness, material binding, transform, deformation, curves, an
+instancer, camera, visibility, prims added and removed, render settings, renders
+interrupted) and every `SOAK_CHECK` edits compares the converged image with a cold render
+of the same stage in a new process (mean relative difference under `SOAK_TOL`). It logs per
+edit the time, pbrt's RSS, VRAM and GTT, pbrt's pid and a hash of the film
+(`soak.csv`, `checks.csv`). `SOAK_SABOTAGE` makes a check fail on purpose (it found a
+check comparing a cached layer with itself). An hour each on the binaries of patch 121:
+CPU child 21945 edits, GPU child 12172, CPU in-process 25536: no check failed (rel ~1e-5),
+but:
+- pbrt's CPU process grew linearly, 35 -> 573 MiB (about 27 KB per edit);
+- the GPU child crashed twice (the delegate went on with its warm spare): once in
+  `ProgressReporter::Done` ("invalid resource handle") and once with a segfault;
+- the GPU in-process run ended with a segfault at edit 85 (taking hython with it), not
+  reproduced in 2400 edits under gdb afterwards.
+
+**Fixed:**
+- *Commits with no render between them crashed* (gdb, a loop of commits): `SetOptions`
+  makes the camera and sampler in async jobs, and the next Commit freed the view while the
+  camera job still ran. `Impl::SetOptions` now waits for both, and `~BasicScene` (new)
+  waits for and deletes every async job it started (`PunkRayKeepJob`;
+  `PunkRayWaitJobDone`/`ThreadPool::WaitJobDone`; pbrt never deleted them: ~0.2 KB each).
+  The delegate reaches this path when a Stop comes before a render.
+- *GPU events:* `ProgressReporter` created a GPU event per sample pass and never destroyed
+  them; after some thousands of renders HIP failed. The destructor now waits for the
+  recorded ones and destroys all (`gpuEventDestroy`, also on SYCL). `Done()` waited on
+  `gpuEvents[gpuEventsFinishedOffset]` while the progress thread advanced that plain `int`
+  and queried the same event (a data race, two threads on one HIP event); it now waits for
+  the last recorded event only (one stream, so in order) and the index, now atomic, is the
+  progress thread's alone.
+- *Memory each render left:* a CPU render makes its light sampler and per-thread sampler
+  clones with the default allocator; now a per-render `PunkRayCaptureResource`, freed
+  after the render (~1.7 KB per render).
+- *Scene parameters:* the film, filter, camera and sampler parameters (freed after
+  `SetOptions` makes them), the integrator's, accelerator's, materials', area lights',
+  textures' (freed with the scene), lights' and media's (freed by their jobs once made),
+  and the dictionaries of material, texture and medium edits were never freed (~2-4 KB per
+  view rebind or edit). `ParameterDictionary::nOwnedParams` was uninitialized for a
+  default-constructed dictionary (an unset accelerator's free then deleted garbage).
+- *Small objects pbrt allocated with `new` and never freed:* the scene's per-thread
+  `monotonic_buffer_resource` objects and `GPUVisibleNew`'s (now placed in their upstream
+  memory), `PunkRayShapeAllocator`'s per-thread resource (now one per thread, started over
+  each epoch), each emissive shape's light vector (now in the scene's memory), the film's
+  filename string (`Film::PunkRayReleaseStrings`), the wavefront integrator's aggregate
+  (`~WavefrontPathIntegrator`, new: ~0.5 KB per GPU world).
+- An upstream test read a loop variable out of scope (`ThreadLocal.Consistency`, ASan).
+
+**Found with:** LeakSanitizer on the soak's server (a wrapper as `PUNKRAY_EXECUTABLE`
+starts the ASan `punkray` as a grandchild, so the delegate's SIGKILL leaves it to see its
+socket close; `PUNKRAY_LSAN_AT_EXIT=1` runs the leak check before `--serve --api`'s
+`_Exit`, ASan builds only), and for the HIP build (no ASan) an `LD_PRELOAD` tracker that
+keeps a backtrace per live allocation. After the fixes: 300 mixed edits leave the same
+48 KB as no edits (two seeds), and every mode of the loop test is flat.
+
+**Test:** `PunkRayAPI.MemoryFlat` (CPU, GPU auto and device): renders only, light edits,
+camera moves, commits with no render between them, world rebuilds, 150 each after a
+warm-up; glibc's in-use heap floor (the least over the first and the last fifth, at least 10
+iterations each) must not grow 96 KB. Ten-iteration windows were flaky: the threads' 1 MiB
+malloc blocks can land in one window and not the other, +1 MiB in about half of full-suite
+runs. Without the per-render memory it grows 484 KB (renders) and 283 KB (worlds) and
+fails. GPU runs also print tracked allocations (flat). `PUNKRAY_MEMFLAT_N` sets the count.
+
+**Live viewport:** `tests/viewport/vp_edits.py` (sun turns frames 1-12, material color
+13-24, a cube moves 25-36, a mesh deforms 37-48; one frame every 300 ms, most renders
+interrupted) then frame 48 against a cold start at 48 (`VPE_START=48`): same image on CPU
+and GPU (means within 1e-4; the CPU and GPU scrubs are equal in the 8-bit flipbook), one
+pbrt process for the whole scrub (GPU: plus its spare); picks 7/7.
+
+**Open:**
+- Under `--gpu-memory device` a light edit still leaves ~300 bytes of host heap; no
+  allocation site in Punk Ray code holds even 40 of them (HIP runtime bookkeeping, spread
+  over many stacks).
+- An hour each on patch 122 before the `Done()` fix: CPU child 24461 edits, GPU child
+  13628, CPU in-process 24181 clean; GPU in-process segfaulted at edit 13779 in
+  `hipEventSynchronize` from `ProgressReporter::Done` (hython's GL thread faulted in Mesa
+  at the same time). With the fix: GPU in-process 41876 edits (2.25 h) and GPU child 25004
+  (1.5 h), no failure. The race is the likely cause but it was never reproduced on demand.
+- CPU child RSS creeps (~43 to 52 MiB over 22k edits): not a leak. LSan finds the same
+  48 KB after 1500 edits as after 300, and over 10000 edits glibc's in-use heap stays at
+  3-5 MB and RSS after `malloc_trim` has no trend (freed memory glibc keeps).

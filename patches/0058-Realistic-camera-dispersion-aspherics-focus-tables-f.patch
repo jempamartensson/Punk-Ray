@@ -1,7 +1,7 @@
 From 9af2b273d08e73badc90c1a3c88001e1758bc6e2 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 29 Nov 2026 15:55:43 +0100
-Subject: [PATCH 058/121] Realistic camera: dispersion, aspherics, focus
+Subject: [PATCH 058/122] Realistic camera: dispersion, aspherics, focus
  tables, f-stops (for hdPbrt, GPUPLAN L6)
 
 Lens files starting with "# hdpbrt-lens 2" add per element vd= (Cauchy

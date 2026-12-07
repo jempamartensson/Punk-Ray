@@ -1,0 +1,841 @@
+From d6d18c808554bb77ec2289119eb6e83d38933e09 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 19:40:23 +0100
+Subject: [PATCH 122/122] Punk Ray: long-session hardening (PERFPLAN P1
+ hardening)
+
+Found with hour-long soaks through Hydra, LeakSanitizer on the server
+and an allocation tracker for the HIP build.
+
+- Commits with no render between them: Impl::SetOptions waits for the
+  camera and sampler jobs; ~BasicScene waits for and deletes every async
+  job it started (PunkRayKeepJob, ThreadPool::WaitJobDone).
+- ProgressReporter destroys its GPU events (gpuEventDestroy, also SYCL);
+  after thousands of renders HIP failed with "invalid resource handle".
+- Per-render memory (light sampler, sampler clones) in a capture freed
+  after the render.
+- Scene parameter dictionaries freed once used (film, filter, camera,
+  sampler, integrator, accelerator, materials, area lights, textures,
+  lights, media, and material/texture/medium edits);
+  ParameterDictionary::nOwnedParams initialized.
+- GPUVisibleNew's resource objects placed in their upstream memory;
+  PunkRayShapeAllocator one resource per thread, started over each epoch;
+  emissive shapes' light vectors in scene memory; the film's filename
+  (Film::PunkRayReleaseStrings); ~WavefrontPathIntegrator deletes the
+  aggregate.
+- ThreadLocal.Consistency read a loop variable out of scope (ASan).
+
+Test: PunkRayAPI.MemoryFlat (renders, light edits, camera moves, commits
+without renders, world rebuilds: the heap floor must not grow).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/base/film.h               |   4 +
+ src/pbrt/cmd/pbrt.cpp              |   9 +++
+ src/pbrt/film.cpp                  |   5 ++
+ src/pbrt/film.h                    |   1 +
+ src/pbrt/gpu/backend.cpp           |   4 +
+ src/pbrt/gpu/backend.h             |   2 +
+ src/pbrt/gpu/memory.h              |  29 +++++--
+ src/pbrt/paramdict.h               |   4 +-
+ src/pbrt/punkrayapi.cpp            |  39 ++++++++-
+ src/pbrt/punkrayapi_test.cpp       | 123 +++++++++++++++++++++++++++++
+ src/pbrt/scene.cpp                 |  79 +++++++++++++-----
+ src/pbrt/scene.h                   |  15 ++++
+ src/pbrt/util/parallel.cpp         |  11 +++
+ src/pbrt/util/parallel.h           |   9 ++-
+ src/pbrt/util/parallel_test.cpp    |   4 +-
+ src/pbrt/util/progressreporter.cpp |  20 ++++-
+ src/pbrt/util/progressreporter.h   |   2 +-
+ src/pbrt/wavefront/integrator.cpp  |   7 ++
+ src/pbrt/wavefront/integrator.h    |   3 +
+ 19 files changed, 332 insertions(+), 38 deletions(-)
+
+diff --git a/src/pbrt/base/film.h b/src/pbrt/base/film.h
+index 129ba73..c1d47f5 100644
+--- a/src/pbrt/base/film.h
++++ b/src/pbrt/base/film.h
+@@ -57,6 +57,10 @@ class Film : public TaggedPointer<RGBFilm, GBufferFilm, SpectralFilm> {
+     PBRT_CPU_GPU inline Filter GetFilter() const;
+     PBRT_CPU_GPU inline const PixelSensor *GetPixelSensor() const;
+     std::string GetFilename() const;
++    // Punk Ray (P1 hardening): frees the filename's heap storage. Films live
++    // in allocator memory and are never destroyed; the BasicScene that made
++    // one calls this when it goes.
++    void PunkRayReleaseStrings();
+ 
+     using TaggedPointer::TaggedPointer;
+ 
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 94142ab..d5aa906 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -5,6 +5,9 @@
+ //   HIPRT, GPU memory arena, warm spare process, persistent session, Punk Ray binaries.
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
++#ifdef __SANITIZE_ADDRESS__
++#include <sanitizer/lsan_interface.h>
++#endif
+ #include <pbrt/punkraylimits.h>
+ #include <pbrt/punkrayremote.h>
+ #ifdef PUNKRAY_INPROC
+@@ -819,6 +822,12 @@ int main(int argc, char *argv[]) {
+                 return s ? 0 : 1;
+             fflush(stdout);
+             fflush(stderr);
++#ifdef __SANITIZE_ADDRESS__
++            // P1 hardening: _Exit skips LeakSanitizer; this runs it (ASan
++            // builds, on request: a soak's leaks at the server's end).
++            if (getenv("PUNKRAY_LSAN_AT_EXIT"))
++                __lsan_do_recoverable_leak_check();
++#endif
+             std::_Exit(s ? 0 : 1);
+         }
+         PunkRayServe(serveDisplay, persistent);  // doesn't return
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 4dea514..3485d41 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -70,6 +70,11 @@ std::string Film::ToString() const {
+     return DispatchCPU(ts);
+ }
+ 
++void Film::PunkRayReleaseStrings() {
++    auto release = [&](auto ptr) { ptr->PunkRayReleaseStrings(); };
++    DispatchCPU(release);
++}
++
+ std::string Film::GetFilename() const {
+     auto get = [&](auto ptr) { return ptr->GetFilename(); };
+     return DispatchCPU(get);
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index ee7b71e..65bd8db 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -373,6 +373,7 @@ class FilmBase {
+     PBRT_CPU_GPU
+     const PixelSensor *GetPixelSensor() const { return sensor; }
+     std::string GetFilename() const { return filename; }
++    void PunkRayReleaseStrings() { std::string().swap(filename); }
+ 
+     PBRT_CPU_GPU
+     SampledWavelengths SampleWavelengths(Float u) const {
+diff --git a/src/pbrt/gpu/backend.cpp b/src/pbrt/gpu/backend.cpp
+index 6505723..9a43f72 100644
+--- a/src/pbrt/gpu/backend.cpp
++++ b/src/pbrt/gpu/backend.cpp
+@@ -139,6 +139,10 @@ gpuError_t gpuEventCreate(gpuEvent_t *event) {
+     *event = new GPUEventImpl;
+     return gpuSuccess;
+ }
++gpuError_t gpuEventDestroy(gpuEvent_t event) {
++    delete event;
++    return gpuSuccess;
++}
+ gpuError_t gpuEventRecord(gpuEvent_t event, gpuStream_t) {
+     return SYCLTry("event", [&] {
+         event->event = GPUQueue().ext_oneapi_submit_barrier();
+diff --git a/src/pbrt/gpu/backend.h b/src/pbrt/gpu/backend.h
+index a389d05..d27cfda 100644
+--- a/src/pbrt/gpu/backend.h
++++ b/src/pbrt/gpu/backend.h
+@@ -62,6 +62,7 @@ gpuError_t gpuGetDevice(int *device);
+ gpuError_t gpuGetDeviceCount(int *count);
+ 
+ gpuError_t gpuEventCreate(gpuEvent_t *event);
++gpuError_t gpuEventDestroy(gpuEvent_t event);
+ gpuError_t gpuEventRecord(gpuEvent_t event, gpuStream_t stream = nullptr);
+ gpuError_t gpuEventQuery(gpuEvent_t event);
+ gpuError_t gpuEventSynchronize(gpuEvent_t event);
+@@ -131,6 +132,7 @@ inline gpuError_t gpuMemcpyFromSymbol(
+ #define gpuErrorNotReady PBRT_GPU_API(ErrorNotReady)
+ #define gpuError_t PBRT_GPU_API(Error_t)
+ #define gpuEventCreate PBRT_GPU_API(EventCreate)
++#define gpuEventDestroy PBRT_GPU_API(EventDestroy)
+ #define gpuEventElapsedTime PBRT_GPU_API(EventElapsedTime)
+ #define gpuEventQuery PBRT_GPU_API(EventQuery)
+ #define gpuEventRecord PBRT_GPU_API(EventRecord)
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index 0cb55cb..bc81c4c 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -48,6 +48,10 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+ 
+     void PrefetchToGPU() const;
+     size_t BytesAllocated() const { return bytesAllocated; }
++    size_t NumAllocations() const {
++        std::lock_guard<std::mutex> lock(mutex);
++        return allocations.size();
++    }
+ 
+     // Punk Ray (GPUPLAN L2, option B): with --gpu-memory device (HIP), scene
+     // memory comes from an arena reserved at one virtual address on both the
+@@ -157,8 +161,8 @@ inline bool PunkRayCacheAcrossWorlds() {
+ // buffers only align to 16 bytes, so over-aligned types (BVH nodes) and
+ // arrays use GPUVisibleAllocator. PERFPLAN P1.1: the buffers start over for
+ // each world or memory of objects made again (PunkRayAllocatorEpoch) or a new
+-// default allocator, so freed buffers are never used again (the old resource
+-// objects leak: a few dozen bytes per thread and epoch).
++// default allocator, so freed buffers are never used again (the resource
++// objects live in the upstream memory and go with it).
+ template <typename T, typename... Args>
+ T *GPUVisibleNew(Args &&...args) {
+     static_assert(alignof(T) <= 16, "GPUVisibleNew: over-aligned type");
+@@ -172,7 +176,11 @@ T *GPUVisibleNew(Args &&...args) {
+     static thread_local int resourceGeneration = -1;
+     const int generation = PunkRayAllocatorEpoch();
+     if (!resource || resourceUpstream != upstream || resourceGeneration != generation) {
+-        resource = new pstd::pmr::monotonic_buffer_resource(1024 * 1024, upstream);
++        // The resource object in upstream memory too, freed with its blocks
++        // (with `new` it leaked: 64 bytes per thread and epoch).
++        void *mem = upstream->allocate(sizeof(pstd::pmr::monotonic_buffer_resource),
++                                       alignof(pstd::pmr::monotonic_buffer_resource));
++        resource = new (mem) pstd::pmr::monotonic_buffer_resource(1024 * 1024, upstream);
+         resourceUpstream = upstream;
+         resourceGeneration = generation;
+     }
+@@ -206,6 +214,9 @@ class PunkRayThreadGPUResource : public pstd::pmr::memory_resource {
+     bool do_is_equal(const memory_resource &other) const noexcept override {
+         return this == &other;
+     }
++    // Starts over with a new block at the next allocation (the old blocks
++    // belong to a freed world's memory).
++    void StartOver() { cur = end = 0; }
+ 
+   private:
+     uintptr_t cur = 0, end = 0;
+@@ -220,14 +231,18 @@ class PunkRayThreadGPUResource : public pstd::pmr::memory_resource {
+ inline Allocator PunkRayShapeAllocator() {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (Options->useGPU) {
+-        static thread_local PunkRayThreadGPUResource *resource = nullptr;
++        // One per thread, started over each epoch (P1 hardening: a new one
++        // each epoch leaked 24 bytes per thread and world). Allocators of
++        // earlier epochs only free big allocations through it, which go to
++        // the tracked memory whatever its blocks are.
++        static thread_local PunkRayThreadGPUResource resource;
+         static thread_local int resourceGeneration = -1;
+         const int generation = PunkRayAllocatorEpoch();
+-        if (!resource || resourceGeneration != generation) {
+-            resource = new PunkRayThreadGPUResource;  // (leaks, as GPUVisibleNew's)
++        if (resourceGeneration != generation) {
++            resource.StartOver();
+             resourceGeneration = generation;
+         }
+-        return Allocator(resource);
++        return Allocator(&resource);
+     }
+ #endif
+     return {};
+diff --git a/src/pbrt/paramdict.h b/src/pbrt/paramdict.h
+index 1d6571a..8dc595f 100644
+--- a/src/pbrt/paramdict.h
++++ b/src/pbrt/paramdict.h
+@@ -228,7 +228,9 @@ class ParameterDictionary {
+     // ParameterDictionary Private Members
+     ParsedParameterVector params;
+     const RGBColorSpace *colorSpace = nullptr;
+-    int nOwnedParams;
++    // Punk Ray (P1 hardening): 0 when default-constructed (was uninitialized;
++    // FreeParameters on an unset entity deleted garbage).
++    int nOwnedParams = 0;
+ };
+ 
+ // TextureParameterDictionary Definition
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 3f5535e..f30319c 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -885,11 +885,24 @@ void Scene::Impl::SetOptions(pbrt::BasicScene &scene) const {
+                  // The builder's default film interprets colours as sRGB.
+                  : pbrt::SceneEntity("rgb", ParameterDictionary({}, pbrt::RGBColorSpace::sRGB),
+                                      apiLoc);
+-    scene.SetOptions(Entity(filter, "gaussian"), filmEntity, CameraEntity(),
+-                     Entity(sampler, "zsobol"), Entity(integrator, "volpath"),
+-                     Entity(accelerator, "bvh"));
++    pbrt::SceneEntity filterEntity = Entity(filter, "gaussian");
++    pbrt::SceneEntity samplerEntity = Entity(sampler, "zsobol");
++    pbrt::CameraSceneEntity cameraEntity = CameraEntity();
++    scene.SetOptions(filterEntity, filmEntity, cameraEntity, samplerEntity,
++                     Entity(integrator, "volpath"), Entity(accelerator, "bvh"));
++    // P1 hardening: the film, filter, camera and sampler are made from these
++    // parameters (the camera and sampler in async jobs: done here), which
++    // pbrt never frees (about 2 KB per view rebind). The integrator's and
++    // accelerator's are the scene's (each render reads the integrator's):
++    // ~BasicScene frees them.
++    scene.GetCamera();
++    scene.GetSampler();
++    for (pbrt::SceneEntity *e : {&filmEntity, &filterEntity, &samplerEntity,
++                                 static_cast<pbrt::SceneEntity *>(&cameraEntity)})
++        e->parameters.FreeParameters();
+ }
+ 
++
+ void Scene::Impl::AddShape(World &w, const ShapeObj &sh,
+                            std::vector<pbrt::ShapeSceneEntity> *statics,
+                            std::vector<pbrt::AnimatedShapeSceneEntity> *animated,
+@@ -1540,6 +1553,7 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+         pbrt::PunkRayMadeTexture made = pbrt::PunkRayMakeCPUTexture(
+             lw, TextureName(id), tx.spectrum, tx.type, dict,
+             RenderFromObject(tx.xform).startTransform, &apiLoc, alloc);
++        dict.FreeParameters();  // (P1 hardening: never freed before)
+         m.End();
+         fits = made.ok;
+         texs.emplace_back(ord, TextureName(id), made, std::move(m));
+@@ -1556,6 +1570,7 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+         ParameterDictionary dict = Dict(mt.params, mt.type);
+         pbrt::Material made =
+             pbrt::PunkRayMakeCPUMaterial(lw, MaterialName(id), dict, &apiLoc, alloc);
++        dict.FreeParameters();
+         m.End();
+         fits = made && (!world->wavefront ||
+                         pbrt::PunkRayWavefrontMaterialFits(world->wavefront, made));
+@@ -1588,6 +1603,7 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+         pbrt::Allocator alloc = mm.m.Begin();
+         ParameterDictionary dict = Dict(md.params);  // (no "type": Create reads none)
+         mm.made = pbrt::Medium::Create(md.type, dict, mm.renderFromMedium, &apiLoc, alloc);
++        dict.FreeParameters();
+         mm.m.End();
+         fits = pbrt::PunkRayCPUMediumFits(lw, mm.name, mm.made);
+     }
+@@ -2105,6 +2121,11 @@ bool Scene::Impl::ViewBuild() {
+     if (MediumHandle m = EffectiveCameraObj().medium)
+         AddMedia(*view, m.id);
+     SetOptions(*view);
++    // SetOptions makes the camera and sampler in async jobs: done now, in the
++    // view's memory. A Commit that came before they ran (no Render between
++    // two Commits) freed the view under them (crash, P1 hardening soak).
++    view->GetCamera();
++    view->GetSampler();
+     if (world->wavefront && !pbrt::PunkRayRebindWavefront(world->wavefront, *view)) {
+         EndView();
+         return false;
+@@ -2694,8 +2715,18 @@ Status Scene::Render(ImageSink *sink) {
+         auto lap = std::chrono::steady_clock::now();
+         if (d.world->wavefront)
+             pbrt::PunkRayRenderWavefront(d.world->wavefront);
+-        else
++        else {
++            // What a CPU render makes with the default allocator (the
++            // integrator's light sampler, the samplers cloned per thread) is
++            // never freed by pbrt: freed with the render (about 1.7 KB per
++            // render otherwise; P1 hardening soak).
++            pbrt::PunkRayCaptureResource renderMemory;
++            pstd::pmr::memory_resource *outside =
++                pstd::pmr::set_default_resource(&renderMemory);
+             pbrt::PunkRayRenderCPUWorld(cameraScene, d.world->cpu);
++            pstd::pmr::set_default_resource(outside);
++            renderMemory.FreeAll();
++        }
+         pbrt::PunkRayLap("render", &lap);
+         d.renderStatus = {};
+         if (sink) {
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index cbc3aaa..54a70c4 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -2303,6 +2303,129 @@ Material "diffuse" "rgb reflectance" [0.2 0.5 0.7]
+     std::filesystem::remove_all(dir);
+ }
+ 
++// P1 hardening: memory stays flat over many renders and commits (a soak found
++// ~27 KB lost per edit: per-render integrator objects, scene parameters, async
++// jobs, resource objects), and commits with no render between them work (the
++// camera's async job outlived its view: crash). Measures glibc's in-use heap
++// per phase; under ASan mallinfo2 reads 0 and LeakSanitizer is the check.
++TEST(PunkRayAPI, MemoryFlat) {
++    const std::string dir =
++        (std::filesystem::temp_directory_path() / StringPrintf("punkray_mem_%d", getpid()))
++            .string();
++    std::filesystem::create_directories(dir);
++    auto text = [&](int light, bool moved, int depth) {
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" 64 "integer yresolution" 48 "string filename" "%s/m.pfm"
++Sampler "independent" "integer pixelsamples" 1
++Integrator "volpath" "integer maxdepth" %d
++Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  %s -0.5 5 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++LightSource "infinite" "rgb L" [0.2 0.2 0.2]
++AttributeBegin
++  Translate 1 3 -1
++  LightSource "point" "rgb I" [%d 6 6]
++AttributeEnd
++Texture "checks" "spectrum" "checkerboard" "float uscale" 4 "float vscale" 4
++Material "diffuse" "texture reflectance" "checks"
++Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++  "point3 P" [-3 -0.01 -3  3 -0.01 -3  3 -0.01 3  -3 -0.01 3]
++  "point2 uv" [0 0 1 0 1 1 0 1]
++AttributeBegin
++  AreaLightSource "diffuse" "rgb L" [2 2 2]
++  Translate -1.5 1.5 0
++  Shape "sphere" "float radius" 0.2
++AttributeEnd
++Material "coateddiffuse" "rgb reflectance" [0.5 0.4 0.3]
++Shape "sphere" "float radius" 0.6
++)",
++                            dir.c_str(), depth, moved ? "0.1" : "0", light);
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(scene)) << st.message;
++    api::TextScene ts(*scene, "srgb");
++    ASSERT_TRUE(ts.Update(text(5, false, 5)).ok);
++    ASSERT_TRUE(scene->Commit().ok);
++    auto render = [&]() {
++        ASSERT_TRUE(scene->Render(nullptr).ok);
++        EXPECT_TRUE(scene->Wait().ok);
++    };
++    enum Phase { RenderOnly, Light, Camera, CommitOnly, World };
++    for (Phase phase : {RenderOnly, Light, Camera, CommitOnly, World}) {
++        SCOPED_TRACE(phase);
++        ASSERT_TRUE(ts.Replace(text(5, false, 5)).ok);  // each phase from the same world
++        ASSERT_TRUE(scene->Commit().ok);
++        render();
++        // The heap's floor: the least in use over the first and over the last
++        // fifth of the measured iterations (which threads hold a live 1 MiB
++        // buffer block of the current world varies: whole MiB up and down
++        // from one iteration to the next, and over 10 iterations the floor
++        // still missed it in about half the full-suite runs; a leak raises
++        // the floor).
++        size_t startMin = SIZE_MAX, endMin = SIZE_MAX, trackedStart = 0, trackedBytesStart = 0;
++        const int warmUp = 30;
++        const int n = getenv("PUNKRAY_MEMFLAT_N") ? atoi(getenv("PUNKRAY_MEMFLAT_N")) : 150;
++        const int window = std::max(10, n / 5);
++        for (int i = 0; i < warmUp + n; ++i) {
++            if (i == warmUp) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++                trackedStart = CUDATrackedMemoryResource::singleton.NumAllocations();
++                trackedBytesStart = CUDATrackedMemoryResource::singleton.BytesAllocated();
++#endif
++            }
++            switch (phase) {
++            case RenderOnly:
++                break;
++            case Light:
++                ASSERT_TRUE(ts.Replace(text(5 + i % 7, false, 5)).ok);
++                break;
++            case Camera:
++                ASSERT_TRUE(ts.Update(text(5, i % 2, 5)).ok);
++                break;
++            case CommitOnly:  // a view, then lights, with no render between
++                ASSERT_TRUE(ts.Replace(text(5 + i % 3, i % 2, 5)).ok);
++                break;
++            case World:
++                ASSERT_TRUE(ts.Replace(text(5, false, 5 + i % 2)).ok);
++                break;
++            }
++            if (phase != RenderOnly)
++                ASSERT_TRUE(scene->Commit().ok);
++            if (phase != CommitOnly || i + 1 == warmUp + n)
++                render();
++            const size_t inUse = mallinfo2().uordblks;
++            if (i >= warmUp && i < warmUp + window)
++                startMin = std::min(startMin, inUse);
++            if (i >= warmUp + n - window)
++                endMin = std::min(endMin, inUse);
++        }
++        const long grown = long(endMin) - long(startMin);
++        printf("MemoryFlat phase %d: heap %+ld bytes over %d iterations\n", int(phase),
++               grown, n);
++#ifdef PBRT_BUILD_GPU_RENDERER
++        if (Options->useGPU) {
++            // Tracked GPU memory: as many allocations and bytes as after the
++            // warm-up (each world's and light edit's memory freed with it).
++            const long nGrown = long(CUDATrackedMemoryResource::singleton.NumAllocations()) -
++                                long(trackedStart);
++            const long bytesGrown =
++                long(CUDATrackedMemoryResource::singleton.BytesAllocated()) -
++                long(trackedBytesStart);
++            printf("MemoryFlat phase %d: tracked %+ld allocations, %+ld bytes\n",
++                   int(phase), nGrown, bytesGrown);
++        }
++#endif
++        // Before the fixes: 250 KB (renders) to over 1 MB (worlds) here.
++        EXPECT_LT(grown, 96 * 1024 * std::max(1, n / 150))
++            << "heap grew " << grown << " bytes in " << n << " iterations";
++    }
++    scene.reset();
++    std::filesystem::remove_all(dir);
++}
++
+ TEST(PunkRayAPI, RecoverableErrors) {
+     for (bool wavefront : {false, true}) {
+         if (wavefront && Options->useGPU)
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index b52472d..68b94da 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -974,16 +974,16 @@ void BasicScene::SetOptions(SceneEntity filter, SceneEntity film,
+     LOG_VERBOSE("Finished creating filter and film");
+ 
+     // Enqueue asynchronous job to create sampler
+-    samplerJob = RunAsync([sampler, this]() {
++    samplerJob = PunkRayKeepJob(RunAsync([sampler, this]() {
+         LOG_VERBOSE("Starting to create sampler");
+         Allocator alloc = threadAllocators.Get();
+         Point2i res = this->film.FullResolution();
+         return Sampler::Create(sampler.name, sampler.parameters, res, &sampler.loc,
+                                alloc);
+-    });
++    }));
+ 
+     // Enqueue asynchronous job to create camera
+-    cameraJob = RunAsync([camera, this]() {
++    cameraJob = PunkRayKeepJob(RunAsync([camera, this]() {
+         LOG_VERBOSE("Starting to create camera");
+         Allocator alloc = threadAllocators.Get();
+         Medium cameraMedium = GetMedium(camera.medium, &camera.loc);
+@@ -992,7 +992,7 @@ void BasicScene::SetOptions(SceneEntity filter, SceneEntity film,
+                                   camera.cameraTransform, this->film, &camera.loc, alloc);
+         LOG_VERBOSE("Finished creating camera");
+         return c;
+-    });
++    }));
+ }
+ 
+ void BasicScene::AddMedium(MediumSceneEntity medium) {
+@@ -1002,7 +1002,7 @@ void BasicScene::AddMedium(MediumSceneEntity medium) {
+         return;
+     }
+     // Define _create_ lambda function for _Medium_ creation
+-    auto create = [medium, this]() {
++    auto create = [medium, this]() mutable {
+         std::string type = medium.parameters.GetOneString("type", "");
+         // Check for missing medium ``type'' or animated medium transform
+         if (type.empty())
+@@ -1011,13 +1011,15 @@ void BasicScene::AddMedium(MediumSceneEntity medium) {
+             Warning(&medium.loc, "Animated transformation provided for medium. Only the "
+                                  "start transform will be used.");
+ 
+-        return Medium::Create(type, medium.parameters,
+-                              medium.renderFromObject.startTransform, &medium.loc,
+-                              threadAllocators.Get());
++        Medium m = Medium::Create(type, medium.parameters,
++                                  medium.renderFromObject.startTransform, &medium.loc,
++                                  threadAllocators.Get());
++        medium.parameters.FreeParameters();  // Punk Ray (P1 hardening): pbrt never did
++        return m;
+     };
+ 
+     std::lock_guard<std::mutex> lock(mediaMutex);
+-    mediumJobs[medium.name] = RunAsync(create);
++    mediumJobs[medium.name] = PunkRayKeepJob(RunAsync(create));
+ }
+ 
+ Medium BasicScene::GetMedium(const std::string &name, const FileLoc *loc) {
+@@ -1078,12 +1080,44 @@ BasicScene::BasicScene()
+           if (Options->useGPU)
+               baseResource = &CUDATrackedMemoryResource::singleton;
+ #endif
++          // Punk Ray (P1 hardening): the resource object itself in the
++          // default resource too (a world's or view's memory), freed with
++          // its blocks; with `new` it was never freed (about 3.6 KB per view
++          // rebind, one per thread).
++          pstd::pmr::memory_resource *home = pstd::pmr::get_default_resource();
++          void *mem = home->allocate(sizeof(pstd::pmr::monotonic_buffer_resource),
++                                     alignof(pstd::pmr::monotonic_buffer_resource));
+           pstd::pmr::monotonic_buffer_resource *resource =
+-              new pstd::pmr::monotonic_buffer_resource(1024 * 1024, baseResource);
++              new (mem) pstd::pmr::monotonic_buffer_resource(1024 * 1024, baseResource);
+           return Allocator(resource);
+       }) {
+ }
+ 
++BasicScene::~BasicScene() {
++    for (ParallelJob *job : punkrayJobs) {
++        PunkRayWaitJobDone(job);
++        delete job;
++    }
++    if (film)
++        film.PunkRayReleaseStrings();
++    // The parameters of what it keeps (pbrt never freed them: a few hundred
++    // bytes per material, texture or light, per world).
++    integrator.parameters.FreeParameters();
++    accelerator.parameters.FreeParameters();
++    for (auto &[name, e] : namedMaterials)
++        e.parameters.FreeParameters();
++    for (SceneEntity &e : materials)
++        e.parameters.FreeParameters();
++    for (SceneEntity &e : areaLights)
++        e.parameters.FreeParameters();
++    for (auto *list : {&serialFloatTextures, &serialSpectrumTextures, &asyncSpectrumTextures})
++        for (auto &[name, e] : *list)
++            e.parameters.FreeParameters();
++    // (punkrayImageFloatTextures shares its parameters with these lists.)
++    for (TextureSceneEntity &e : punkrayAsyncFloatTextures)
++        e.parameters.FreeParameters();
++}
++
+ void BasicScene::AddNamedMaterial(std::string name, SceneEntity material) {
+     if (punkrayRecord) {
+         std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
+@@ -1130,7 +1164,7 @@ void BasicScene::startLoadingNormalMaps(const ParameterDictionary &parameters) {
+ 
+         return normalMap;
+     };
+-    normalMapJobs[filename] = RunAsync(create, filename);
++    normalMapJobs[filename] = PunkRayKeepJob(RunAsync(create, filename));
+ }
+ 
+ void BasicScene::AddFloatTexture(std::string name, TextureSceneEntity texture) {
+@@ -1171,6 +1205,7 @@ void BasicScene::AddFloatTexture(std::string name, TextureSceneEntity texture) {
+         return;
+     }
+     loadingTextureFilenames.insert(filename);
++    punkrayAsyncFloatTextures.push_back(texture);  // (its parameters freed with the scene)
+ 
+     auto create = [=](TextureSceneEntity texture) {
+         Allocator alloc = threadAllocators.Get();
+@@ -1182,7 +1217,7 @@ void BasicScene::AddFloatTexture(std::string name, TextureSceneEntity texture) {
+         return FloatTexture::Create(texture.name, renderFromTexture, texDict,
+                                     &texture.loc, alloc, Options->useGPU);
+     };
+-    floatTextureJobs[name] = RunAsync(create, texture);
++    floatTextureJobs[name] = PunkRayKeepJob(RunAsync(create, texture));
+ }
+ 
+ void BasicScene::AddSpectrumTexture(std::string name, TextureSceneEntity texture) {
+@@ -1233,7 +1268,7 @@ void BasicScene::AddSpectrumTexture(std::string name, TextureSceneEntity texture
+                                        SpectrumType::Albedo, &texture.loc, alloc,
+                                        Options->useGPU);
+     };
+-    spectrumTextureJobs[name] = RunAsync(create, texture);
++    spectrumTextureJobs[name] = PunkRayKeepJob(RunAsync(create, texture));
+ }
+ 
+ void BasicScene::AddLight(LightSceneEntity light) {
+@@ -1249,13 +1284,15 @@ void BasicScene::AddLight(LightSceneEntity light) {
+         Warning(&light.loc,
+                 "Animated lights aren't supported. Using the start transform.");
+ 
+-    auto create = [this, light, lightMedium]() {
+-        return Light::Create(light.name, light.parameters,
+-                             light.renderFromObject.startTransform,
+-                             GetCamera().GetCameraTransform(), lightMedium, &light.loc,
+-                             threadAllocators.Get());
++    auto create = [this, light, lightMedium]() mutable {
++        Light l = Light::Create(light.name, light.parameters,
++                                light.renderFromObject.startTransform,
++                                GetCamera().GetCameraTransform(), lightMedium, &light.loc,
++                                threadAllocators.Get());
++        light.parameters.FreeParameters();  // Punk Ray (P1 hardening): pbrt never did
++        return l;
+     };
+-    lightJobs.push_back(RunAsync(create));
++    lightJobs.push_back(PunkRayKeepJob(RunAsync(create)));
+ }
+ 
+ int BasicScene::AddAreaLight(SceneEntity light) {
+@@ -1618,7 +1655,9 @@ std::vector<Light> BasicScene::CreateLights(
+         pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
+                                  findMedium(sh.outsideMedium, &sh.loc));
+ 
+-        pstd::vector<Light> *shapeLights = new pstd::vector<Light>(alloc);
++        // Punk Ray (P1 hardening): in the scene's memory, as its lights (with
++        // new it was never freed).
++        pstd::vector<Light> *shapeLights = alloc.new_object<pstd::vector<Light>>(alloc);
+         const auto &areaLightEntity = areaLights[sh.lightIndex];
+         // Punk Ray: emission texture ("string punkrayltexture", an illuminant
+         // spectrum texture), e.g. a primvar or an image through the uvs.
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index 9863f90..75eeaa9 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -326,6 +326,9 @@ class BasicScene {
+   public:
+     // BasicScene Public Methods
+     BasicScene();
++    // Punk Ray (P1 hardening): deletes its async jobs (pbrt never did: about
++    // 0.2 KB each, per scene a world or view rebind made).
++    ~BasicScene();
+ 
+     void SetOptions(SceneEntity filter, SceneEntity film, CameraSceneEntity camera,
+                     SceneEntity sampler, SceneEntity integrator, SceneEntity accelerator);
+@@ -465,6 +468,15 @@ class BasicScene {
+     void startLoadingNormalMaps(const ParameterDictionary &parameters);
+ 
+     // BasicScene Private Members
++    // Punk Ray (P1 hardening): every async job started, deleted with the scene.
++    std::mutex punkrayJobsMutex;
++    std::vector<ParallelJob *> punkrayJobs;
++    template <typename J>
++    J *PunkRayKeepJob(J *job) {
++        std::lock_guard<std::mutex> lock(punkrayJobsMutex);
++        punkrayJobs.push_back(job);
++        return job;
++    }
+     AsyncJob<Sampler> *samplerJob = nullptr;
+     mutable ThreadLocal<Allocator> threadAllocators;
+     Camera camera;
+@@ -498,6 +510,9 @@ class BasicScene {
+     // Punk Ray (GPUPLAN H2): image float textures, kept on GPU runs to make
+     // CPU versions of those used for displacement (CreateTextures).
+     std::map<std::string, TextureSceneEntity> punkrayImageFloatTextures;
++    // Punk Ray (P1 hardening): image float textures made in async jobs (only
++    // the job had them), kept to free their parameters with the scene.
++    std::vector<TextureSceneEntity> punkrayAsyncFloatTextures;
+     std::map<std::string, AsyncJob<SpectrumTexture> *> spectrumTextureJobs;
+     int nMissingTextures = 0;
+ 
+diff --git a/src/pbrt/util/parallel.cpp b/src/pbrt/util/parallel.cpp
+index 5e9b43c..f70ef37 100644
+--- a/src/pbrt/util/parallel.cpp
++++ b/src/pbrt/util/parallel.cpp
+@@ -128,6 +128,17 @@ void ThreadPool::Drain() {
+     }
+ }
+ 
++void ThreadPool::WaitJobDone(ParallelJob *job) {
++    std::unique_lock<std::mutex> lock(mutex);
++    while (!job->Finished())
++        WorkOrWait(&lock, true);
++}
++
++void PunkRayWaitJobDone(ParallelJob *job) {
++    if (ParallelJob::threadPool)
++        ParallelJob::threadPool->WaitJobDone(job);
++}
++
+ void PunkRayDrainParallelWork() {
+     if (ParallelJob::threadPool)
+         ParallelJob::threadPool->Drain();
+diff --git a/src/pbrt/util/parallel.h b/src/pbrt/util/parallel.h
+index 4a337b5..e232d27 100644
+--- a/src/pbrt/util/parallel.h
++++ b/src/pbrt/util/parallel.h
+@@ -337,6 +337,7 @@ class ThreadPool {
+     // until no job has work or runs a step (after an error, before what the
+     // jobs use is freed).
+     void Drain();
++    void WaitJobDone(ParallelJob *job);
+     bool WorkOrReturn();
+ 
+     void Disable();
+@@ -363,6 +364,9 @@ class ThreadPool {
+ bool DoParallelWork();
+ // Punk Ray (PERFPLAN P1.8): ThreadPool::Drain on the pool, if there is one.
+ void PunkRayDrainParallelWork();
++// Punk Ray (P1 hardening): runs or waits for job until it is done and no
++// worker touches it any more; then it may be deleted.
++void PunkRayWaitJobDone(ParallelJob *job);
+ 
+ // AsyncJob Definition
+ template <typename T>
+@@ -417,7 +421,10 @@ class AsyncJob : public ParallelJob {
+             cv.wait(lock, [this]() { return result.has_value() || error; });
+     }
+ 
+-    void DoWork() { Run(); }
++    void DoWork() {
++        started = true;  // (run here, never queued: done once it returns)
++        Run();
++    }
+ 
+     std::string ToString() const {
+         return StringPrintf("[ AsyncJob started: %s ]", started);
+diff --git a/src/pbrt/util/parallel_test.cpp b/src/pbrt/util/parallel_test.cpp
+index 3e66123..cb42332 100644
+--- a/src/pbrt/util/parallel_test.cpp
++++ b/src/pbrt/util/parallel_test.cpp
+@@ -69,7 +69,9 @@ TEST(ThreadLocal, Consistency) {
+ 
+     std::vector<AsyncJob<int> *> jobs;
+     for (int i = 0; i < 100; ++i) {
+-        jobs.push_back(RunAsync([&]() {
++        // Punk Ray: i by value (by reference, a job run after the loop read
++        // it out of scope: ASan stack-use-after-scope).
++        jobs.push_back(RunAsync([&, i]() {
+             EXPECT_EQ(std::this_thread::get_id(), tids.Get());
+             busywork(i);
+             return i;
+diff --git a/src/pbrt/util/progressreporter.cpp b/src/pbrt/util/progressreporter.cpp
+index 08b195e..7966a74 100644
+--- a/src/pbrt/util/progressreporter.cpp
++++ b/src/pbrt/util/progressreporter.cpp
+@@ -74,6 +74,15 @@ ProgressReporter::ProgressReporter(int64_t totalWork, std::string title, bool qu
+ 
+ ProgressReporter::~ProgressReporter() {
+     Done();
++#ifdef PBRT_BUILD_GPU_RENDERER
++    // Punk Ray (P1 hardening): pbrt never destroyed the events (one per
++    // sample pass); after some thousands of renders in one process HIP failed
++    // with "invalid resource handle" (soak). Recorded ones are waited for.
++    for (size_t i = 0; i < gpuEventsLaunchedOffset && i < gpuEvents.size(); ++i)
++        (void)gpuEventSynchronize(gpuEvents[i]);
++    for (gpuEvent_t event : gpuEvents)
++        (void)gpuEventDestroy(event);
++#endif
+ }
+ 
+ void ProgressReporter::printBar() {
+@@ -168,10 +177,15 @@ void ProgressReporter::printBar() {
+ void ProgressReporter::Done() {
+     if (!quiet) {
+ #ifdef PBRT_BUILD_GPU_RENDERER
++        // Punk Ray (P1 hardening): pbrt waited on gpuEvents[gpuEventsFinishedOffset]
++        // while the update thread advanced that (plain int) index and queried
++        // the same event: a data race, and two threads on one HIP event. The
++        // events are recorded in order on one stream, so waiting for the last
++        // recorded one covers all of them; the index stays the update thread's.
+         if (gpuEvents.size()) {
+-            while (gpuEventsFinishedOffset < gpuEventsLaunchedOffset) {
+-                gpuError_t err =
+-                    gpuEventSynchronize(gpuEvents[gpuEventsFinishedOffset]);
++            size_t launched = gpuEventsLaunchedOffset;
++            if (launched > 0) {
++                gpuError_t err = gpuEventSynchronize(gpuEvents[launched - 1]);
+                 if (err != gpuSuccess)
+                     LOG_FATAL("CUDA error: %s", gpuGetErrorString(err));
+             }
+diff --git a/src/pbrt/util/progressreporter.h b/src/pbrt/util/progressreporter.h
+index 5907864..a9b2f6f 100644
+--- a/src/pbrt/util/progressreporter.h
++++ b/src/pbrt/util/progressreporter.h
+@@ -80,7 +80,7 @@ class ProgressReporter {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     std::vector<gpuEvent_t> gpuEvents;
+     std::atomic<size_t> gpuEventsLaunchedOffset;
+-    int gpuEventsFinishedOffset;
++    std::atomic<size_t> gpuEventsFinishedOffset;  // update thread only
+ #endif
+ };
+ // ProgressReporter Inline Method Definitions
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index a8eef65..785dadc 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -1067,6 +1067,13 @@ void WavefrontPathIntegrator::UpdateDisplayRGBFromFilm(Bounds2i pixelBounds) {
+ #endif  //  PBRT_BUILD_GPU_RENDERER
+ }
+ 
++WavefrontPathIntegrator::~WavefrontPathIntegrator() {
++    // HIPRT objects the aggregate made belong to the world caches (freed with
++    // the world), not to it.
++    delete aggregate;
++    delete exitCopyThread;
++}
++
+ void WavefrontPathIntegrator::StopDisplayThread() {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (Options->useGPU) {
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 2de4022..6e9756a 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -113,6 +113,9 @@ class WavefrontPathIntegrator {
+ 
+     WavefrontPathIntegrator(pstd::pmr::memory_resource *memoryResource,
+                             BasicScene &scene);
++    // Punk Ray (P1 hardening): deletes the aggregate (pbrt never deleted the
++    // integrator; the Scene API does, once per world: ~0.5 KB each).
++    ~WavefrontPathIntegrator();
+ 
+     template <typename F>
+     void ParallelFor(const char *description, int nItems, F &&func) {
+-- 
+2.43.0
+
