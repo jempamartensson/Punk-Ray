@@ -1,0 +1,842 @@
+# PERFPLAN.md: making Punk Ray faster
+
+Written 2026-12-03 from the theory thread, for working sessions to carry out. Same rules as
+CLAUDE.md:
+- builds at no more than -j8 inside `systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0`;
+- no sudo;
+- never install over a `.so` that a running Houdini has loaded;
+- never `pkill -f` with a pattern that matches your own command line.
+
+Phases marked **design first** need their design written here and Jens's OK before code, like
+GPUPLAN L4 and L16.
+
+**Principle (Jens, 2026-12-05; CLAUDE.md):** physical correctness first. Speed comes from
+software, never from approximating the result: every phase here keeps the converged image
+unchanged.
+
+Two different costs are being reduced:
+- **time to first pixel**, which governs interactive work and look-dev;
+- **time to a clean frame**, which governs finals and the farm.
+
+**The overall design lives in `~/dev/punk-manager/ARCHITECTURE.md`** (added 2026-12-03): render
+servers, the scene API, the runtime format, the bake worker. This file holds the renderer side
+of it: P1 (scene API and live edits), P10 (runtime format), P11 (light groups), P12 (deferred
+procedurals). The A-phases there depend on these.
+
+## 0. Already done (don't redo)
+
+- **GPUPLAN L4 A, warm spare process (patch 62).** The GPU keeps a spare process ready, and
+  pbrt's 250 ms progress-thread sleep is fixed for every render.
+- **GPUPLAN L4 B, persistent session with a camera-only fast path (patch 63).** When only
+  Film/Camera/Sampler change, the world is kept. Shaderball camera orbit: **GPU 1.42 → 0.18 s,
+  CPU 1.15 → 0.18 s per move**, of which 0.1 s is the debounce.
+- **Still a full restart:**
+  - every other edit (light, material, object transform, geometry), about 1.1 s on the
+    shaderball and far more on heavy scenes;
+  - displaced meshes, on every camera move (camera-dependent dicing).
+- **L4 B's texture cache is not built.** It needs a process that survives world changes, and
+  pbrt never frees a scene: it keeps global Triangle/BilinearPatch mesh lists and arena
+  allocations.
+- **Already in place:**
+  - OIDN (patch 56);
+  - the per-pixel variance AOV (patch 73, "feeds adaptive sampling later");
+  - render limits and checkpoints with bit-identical resume (patch 85, L16);
+  - live render stats with stage times and time to first pixel (L11.1).
+
+## 1. Decisions (proposed: Jens to confirm or change)
+
+| Question | Proposal |
+|---|---|
+| Where does pbrt run? | **Never inside the artist's process.** Inside Houdini, every pbrt `CHECK`/`LOG_FATAL` abort would take the session down (Karma's problem). pbrt bundles its own OpenEXR, zlib, stb and Ptex, which clash with Houdini's versions. Its thread pool would compete with Houdini's TBB, and its HIP context with Houdini's GPU use. Two hosts: **(a) Houdini/Blender** keep a pbrt child process (as today), driven through the scene API (P1.2); **(b) Punk-Manager's render servers** are their own processes, so they link HdPunkRay and Punk Ray together (ARCHITECTURE.md 3.4). Later, Solaris can also use render servers (ARCHITECTURE A6). |
+| How does a host hand the scene to pbrt? | **Through a scene API** (P1.0), modelled on RenderMan's Riley: create/edit/delete calls with handles, not pbrt text and PLY files. Live edits are API calls. The runtime format (P10) is a snapshot of what the API built. |
+| Order | P0 (measure) → P1 (scene API, live edits) → P11 (light groups) → P10 (runtime format) → P4 (adaptive sampling) → P2 (texture cache) → P5 (path guiding) → P3 (Embree CPU) → P12, P6, P7, P8. P9 (XPU) is a measurement plus a one-day experiment that can run any time after P0. P0's numbers may change this order: the slowest stage goes first. Punk-Manager's A-phases interleave as in ARCHITECTURE.md section 4. |
+| Correctness bar | Every speed-up is checked against a cold render of the same scene: bit-identical on the CPU where the algorithm is unchanged; otherwise within noise (mean within 0.1%, no outliers in a difference image). Section 4 of CLAUDE.md passes after every phase. |
+
+## P0. Profile first
+
+Goal: know where time goes, per scene and per device, before changing anything.
+
+1. **Scenes**, under `tests/perf/` (`.usda` files plus a README with their source; large
+   assets referenced from `~/dev/pbrt_hydra`, not committed):
+   - the glass shaderball (L4's reference);
+   - Typhoon (heavy production-like scene);
+   - a pyro shot with fire (NanoVDB, emission);
+   - a hair groom (curves);
+   - a texture-heavy scene (at least 20 textures, at least 4K, some UDIM);
+   - an interior lit through a gap (the hard light-transport case);
+   - a displaced mesh.
+2. **Time to first pixel, per stage:**
+   - export (delegate);
+   - parse;
+   - texture load and MIP build;
+   - shapes;
+   - BVH (pbrt) / HIPRT build;
+   - lights;
+   - first pass.
+
+   Through Hydra (`tests/restart/restart_timing.py` style) and standalone. Edit types: camera
+   move, light intensity, material parameter, object transform, geometry deform.
+3. **Throughput:**
+   - samples per second at a fixed resolution;
+   - `--stats` ray counts (camera/indirect/shadow), time per sample, BVH nodes visited per ray;
+   - peak RSS.
+
+   For CPU volpath, CPU wavefront and GPU.
+4. **Hot spots:** `perf record -g` on CPU volpath and CPU wavefront; `rocprofv3` kernel times on
+   the GPU.
+5. **Output:** `tests/perf/profile.py` writes a CSV and a short Markdown table into the progress
+   log below. Re-run it after every phase: that's how each phase proves its gain.
+6. **Includes the P9 measurement** (CPU volpath vs CPU wavefront vs GPU samples per second, same
+   scenes).
+
+## P1. Scene API and live edits (GPUPLAN L4 C) — design first
+
+**Goal.** Hosts build and edit pbrt's scene through an API instead of pbrt text and PLY files.
+Edits other than camera moves then update the scene in place instead of starting a new pbrt.
+Edits reach first pixel in about 0.1–0.3 s even on heavy scenes, and lighting edits in a
+render server in about 30–60 ms (ARCHITECTURE.md 3.6).
+
+**The fallback stays.** A full rebuild always remains available: any edit type not handled yet
+simply rebuilds, as a declined edit does today. Edit types are added one by one, each a
+complete, tested step.
+
+- **P1.0 Scene API.** **Designed in `SCENEAPI.md`** (2026-12-03; Jens: start here, before
+  the transport questions).
+  - Summary: an entity-level API (`punkray::Scene`, internal and free to change) with handles, pbrt's own parameters
+    (`Params` → `ParsedParameterVector`, so every `punkray*` feature is covered without
+    per-feature code), explicit transforms, zero-copy buffers, and `Commit()` (a full rebuild
+    at first, incremental per change kind later).
+  - The text parser keeps `BasicSceneBuilder`; both paths meet at the same `BasicScene`
+    entities, which makes bit-identity the parity test.
+  - `WriteText()` keeps `pbrt:exportPath`.
+  - Steps, tests, coverage checklist and open questions: SCENEAPI.md sections 7–10.
+- **P1.1 Freeable worlds.** This is the base for edits and for the texture cache.
+  - Each world gets its own memory resource. Extend L4 B's capture: the default pstd resource
+    and `CUDATrackedMemoryResource::BeginCapture` cover the whole world.
+  - Make the Triangle/BilinearPatch mesh lists per world, not global. Free GPU allocations and
+    HIPRT geometry.
+  - A world change frees the old one in place, and the process lives on.
+  - Unlocks L4 B's **texture cache across worlds** (keyed by file, parameters and mtime;
+    budget 25% of RAM; oldest first out).
+  - **Check:**
+    - RSS flat over 100 alternating world changes (CPU and GPU);
+    - an AddressSanitizer CPU build clean;
+    - a second world with the same textures skips the texture stage.
+  - **Status 2026-12-04, CPU part done** (pbrt patch 92, SCENEAPI.md step 5a): CPU worlds
+    freed (mesh lists cleared per world via the world-cache registry rather than made per
+    world); RSS flat over 50 rebuilds; ASan clean, including 74 scenes in one process. Left:
+    the GPU part and the texture cache across worlds (caches are cleared per world now).
+  - **GPU part done 2026-12-05** (pbrt patch 93, SCENEAPI.md step 5b): capture sets, process
+    memory, arena reset, HIPRT and texture objects freed; tracked and device memory flat over
+    50 rebuilds; 74 scenes in one GPU process identical. Left: the texture cache across worlds.
+  - **Texture cache done 2026-12-05** (pbrt patch 94, SCENEAPI.md step 5c): P1.1 complete.
+    Shader-ball light edit: pbrt's world 1.0 -> 0.16 s CPU, 1.1 -> 0.47 s GPU (edit 0.35 s CPU,
+    0.63-0.98 s GPU). Not with `--gpu-memory device` (the arena stays per world).
+- **P1.2 HdPunkRay on the API.** The delegate calls the API instead of writing text and PLY
+  files. Hydra's dirty bits map directly to `Edit` calls.
+  - **Houdini/Blender (child process):** the API calls are serialized over the existing
+    socket. Big buffers (points, normals, UVs, primvars) go through shared memory (`memfd` +
+    `mmap`, file descriptor passed over the socket), not files.
+  - **Render server (Punk-Manager):** the same calls, direct and in-process. Keep one code path
+    with two transports (direct or serialized), not two delegates.
+  - Debug mode `PUNKRAY_VERIFY_EDITS=1` renders a cold copy after every edit and compares.
+  - `pbrt:exportPath` keeps working: it writes the scene text from the API's state.
+- **P1.3 Lights.** This is the first edit type, because Punk-Manager's lighting work depends on
+  it.
+  - Change, add and remove lights.
+  - Rebuild the light list, the light sampler (BVH light sampler: cheap) and the light-linking
+    masks (patches 9, 31).
+  - CPU and wavefront/GPU light arrays.
+  - Area lights on meshes (patches 46, 47) also touch geometry: rebuild at first.
+  - **For interactive drags:** keep camera-ray first hits from the last pass (positions,
+    normals, material handles per pixel) and restart from them while only lights change. The
+    camera rays don't change, so their traversal is skipped. Render at reduced resolution while
+    a drag is in progress (a host setting) and refine on release.
+- **P1.4 Materials and textures.**
+  - Rebuild the edited materials (including MaterialX graphs) and swap material handles in
+    place. On the CPU the primitives hold them; on wavefront/GPU, the per-geometry records do.
+    Add one indirection (a material table) if swapping in place is unsafe.
+  - Texture edits reuse P1.1's cache.
+  - A displacement change is a geometry edit (P1.6).
+- **P1.5 Object transforms.**
+  - Today the delegate bakes transforms into meshes. Instead, put every non-instanced prim in
+    object space under a single-instance prototype, so a transform edit is a top-level update:
+    CPU top-level BVH rebuild over instances (small), HIPRT scene (top-level) rebuild.
+  - **Measure first** what everything-as-instance costs in traversal. If it's more than about
+    5%, keep baking for static objects and promote a prim to an instance on its first
+    transform edit.
+  - This layout (prototypes + instance tables) is also what the runtime format stores (P10).
+  - Motion-blurred transforms use the existing N-key code (patch 6).
+  - **Status 2026-12-05:** steps 9–10 (patches 100–101) keep render-space triangles with a BVH
+    or HIPRT geometry per shape, rebuilding the moved shape. CPU move 0.27 s per edit (commit
+    0.07 s); GPU 0.44–0.6 s (first edit 0.62 s), down from 1.64–3.0 s.
+  - **P1.5a Profile the GPU move (Jens, 2026-12-05).** Break the 0.44–0.6 s into: re-creating
+    the shape, HIPRT geometry build, the two HIPRT scene builds, light preprocessing, uploads,
+    synchronisation and waits, first pass. Same breakdown on the CPU's 0.27 s. Log it here
+    before P1.5b, so the gain is measured. **Done 2026-12-05** (Progress below).
+  - **P1.5b Promote to instance on the first transform edit (Jens, 2026-12-05).** When a
+    static top-level shape's transform changes for the first time, the commit:
+    1. re-creates it once in object space;
+    2. puts it under a single-instance prototype with the new transform as its frame (CPU:
+       a pbrt `TransformedPrimitive`/instance under the top level; GPU: a HIPRT instance frame
+       instead of an identity frame);
+    3. leaves its geometry and BVH untouched for later moves.
+
+    Later moves of that shape change only the frame: a top-level rebuild (CPU BVH over roots;
+    HIPRT scene build) plus the lights' bounds. Expected: milliseconds per move, below the
+    CPU's current 0.27 s on both devices.
+    - This happens at the same moment the GPU already switches from flat geometries to
+      per-shape geometries (step 10), so a session that never moves anything keeps full speed.
+    - Emissive shapes (area lights) need the light's transform updated with the frame; they
+      come in the same step or right after, with their own test.
+    - **Test bar:** promoted shapes are no longer bit-identical to a cold build (hits are
+      computed in object space). They're compared against cold builds within float tolerance
+      (L4 B's tolerance), and a cold build of a scene with the shape *authored* as an instance
+      must match bit-identically. The principle holds: the converged image doesn't change, only
+      rounding.
+    - Measure traversal cost with many promoted shapes. The 5% question (open question 3) now
+      only applies to moved shapes.
+- **P1.6 Geometry edits.**
+  - Deformation: same topology, refit or rebuild that prototype's BVH (CPU) or geometry
+    (HIPRT), then the top level.
+    **Done 2026-12-06 (patch 119, SCENEAPI "P1.6"):** meshes ("trianglemesh"/"plymesh" with
+    "P"/"N" buffers; not emitters, displaced, diced, graph or motion-blurred meshes). The
+    first deformation remakes the shape (arrays of its own); later ones copy the new
+    render-space points and normals into its mesh and refit its BVH, which is rebuilt when
+    its interior area exceeds 2x the first refit's (PUNKRAY_REFIT_GROWTH). HIPRT: the first
+    refit builds the geometry without spatial splits, later ones update it. 2M-triangle grid
+    commit: CPU 0.17 -> 0.05 s, GPU 0.32 -> 0.11 s; shaderballs gold ball CPU 0.016 ->
+    0.009 s, GPU 0.03 -> 0.021 s. Still open: deforming emitters and the cases above
+    (remade as before), and the Shape::Create of the new data (about half the CPU refit's
+    time) could write into the mesh directly.
+  - Topology change: rebuild that prototype.
+  - Displacement: re-dice past a threshold of camera change instead of on every move.
+    **Done 2026-12-06 (delegate only, SCENEAPI "P1.6 dicing"):** each displaced geom keeps
+    the camera it was diced for while the current one is close for its world bounds
+    (`pbrt:dicingCameraTolerance`, 0.25): nearest-point pixel footprint within 1/(1+t) to
+    (1+t)^2, and the new window, seen from the kept camera plus parallax, inside pbrt's 10%
+    dicing margin. Displaced shaderball orbit, commit 0.24-0.31 s -> 3-7 ms; time to the new
+    image CPU 0.45 -> 0.18 s, GPU 0.54 -> 0.28 s; 256-spp images with the kept dicing equal
+    fresh dicing's for 1.5 degree drifts.
+- **P1.7 Other prim types.** Volumes (NanoVDB swap), curves, points, Gaussian splats,
+  implicit/subdiv. Until each is done, it rebuilds.
+  **Done 2026-12-06 (patch 120, SCENEAPI "P1.7"):** a survey found curves, points, splats,
+  implicits and subdivision meshes already made again alone (P1.5). Media are now made again
+  in place (parameters; a move sets only the transform): pyro move commit 34 -> 2-3 ms CPU,
+  ~0.12 s -> 7 ms GPU. GPU curves were slow (one managed allocation per object, a HIPRT
+  geometry per curve): hair world 7.9 -> 0.2 s, edit commit 2.1 -> 0.05 s. A VDB file swap
+  (a sequence's frames) never reached pbrt (the volume wasn't synced): the delegate resolves
+  its fields again when writing; now a "media" commit. Open: a NanoVDB parameter edit reads
+  the file again (30-40 ms on pyro); instanced prims (prototypes) and motion-blurred shapes
+  still rebuild.
+- **P1.8 Render-server mode.**
+  - Package HdPunkRay + Punk Ray so a host process (Punk-Manager's `serve`, ARCHITECTURE A1)
+    can link both and drive them with a USD stage.
+  - Hide the bundled libraries pbrt carries (`-fvisibility=hidden`, version scripts), so a host
+    that links OpenEXR itself isn't affected.
+  - Turn pbrt's fatal errors into error returns where a server can recover. Where it can't, the
+    server process dies and the app respawns it; that's acceptable, and why servers are
+    separate.
+  - **Not** linked into Houdini: Houdini stays on the child process until ARCHITECTURE A6
+    makes it a client of a render server.
+  - **Done 2026-12-06** (pbrt patch 121, SCENEAPI.md "PERFPLAN P1.8"): `libpunkray.so` /
+    `libpunkray-hip.so` export only `punkray_inproc_*` and serve the scene API stream on a
+    socket the host holds; HdPunkRay uses it with `PUNKRAY_IN_PROCESS=1` (not in Houdini's
+    GUI). pbrt's ErrorExit during a Commit comes back as its error (bad parameters, missing
+    files, unknown types; also in parallel loops and async jobs) and the next Commit builds
+    the world again. Renders in-process are byte-identical to the executable's (CPU, GPU,
+    and through the delegate in hython). Open: CHECK failures and errors during a render
+    still end the process; the stream still goes through a socket in-process (buffers of 64
+    KiB and more as memfds; direct calls if it ever measures as a cost).
+
+**Checks for every step:**
+- an edit vs a cold render of the edited scene: CPU volpath bit-identical apart from L4 B's
+  known render-origin rounding (mean within 0.05%); wavefront CPU and GPU the same;
+- RSS flat over 100 edits;
+- ASan clean;
+- Houdini live: drag a light, tweak a material, move an object, scrub a deforming mesh; picks
+  still 7/7;
+- section 4 unchanged.
+
+## P2. Texture cache with tiled textures — design first
+
+Goal: stop loading every texture at full resolution with its whole MIP pyramid at load. Load
+only the tiles and levels that rays actually hit, inside a memory budget.
+
+- CPU: OIIO `TextureSystem` reading tiled, pre-mipped `.tx`/tiled EXR, with mip level chosen
+  from pbrt's ray differentials.
+- Auto-convert: the delegate converts untiled images to `.tx` in a cache folder the first time
+  it sees them (as Arnold and Karma do), keyed by path, mtime and colour-space settings.
+- Keep pbrt's own `MIPMap` path as the fallback and the reference.
+- **Check OIIO availability.** Houdini ships it (check the library name and version in
+  `$HFS/dsolib`); the standalone `punkray` needs its own build (Apache-2.0, add to NOTICE). Pick
+  one version both can use, or keep pbrt's path in the standalone.
+- GPU: later, as a tile pool / virtual-texture cache. Until then the GPU uses pbrt's in-memory
+  MIPMaps (with P1.1's cache, at least only once per process).
+- Colour: OCIO/colour-space handling must match today's (`image colorspace`, patch 36).
+- Check:
+  - texture-heavy scene: load stage time and peak RSS before and after;
+  - images within noise of the MIPMap path (filtering differs slightly: document it).
+
+## P3. Embree on the CPU — design first
+
+Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
+
+- Embree 4 as the CPU aggregate (BVH4/8, SIMD). Triangles, bilinear patches and curves are
+  native; pbrt's analytic shapes, displacement and splats go through user geometry.
+- Motion blur: Embree's multi-segment motion BVH replaces patch 5's per-time-step handling on
+  the CPU.
+- 4.5.0 SYCL is already downloaded (`src/embree-sycl`, GPUPLAN S1) and contains the CPU
+  library. Check the licence (Apache-2.0) and add it to NOTICE.
+- Keep pbrt's BVH as the fallback: `pbrt:accelerator` = `bvh` or `embree`.
+- Check:
+  - bit-identity is not expected (different intersection order and precision); within noise;
+  - hair groom and Typhoon traversal time and build time before and after;
+  - light linking and the per-ray filters (patches 9, 27, 57) still work. They become Embree
+    filter functions, as the HIPRT ones did (GPUPLAN L5 note).
+
+## P4. Adaptive sampling — design first
+
+Goal: stop sampling pixels that have converged.
+
+- Base: the per-pixel variance AOV (patch 73). After a few minimum passes, each pass samples
+  only the pixels whose estimated relative error is above `pbrt:adaptive:threshold`, plus their
+  neighbours (a dilated mask, so a lone noisy pixel doesn't stop its region early).
+- CPU tile integrator: per-pixel active flag. Wavefront CPU/GPU: the pass generates camera rays
+  only for active pixels (compacted queue).
+- **Must stay compatible with L16:**
+  - the checkpoint stores per-pixel sample counts (it already can);
+  - resume stays bit-identical;
+  - the noise-threshold limit noted as "not in this card" in L16 becomes possible.
+- With OIDN: the variance estimate is taken before denoising. The threshold is set for the
+  noisy image, so default it looser when `pbrt:denoise` is on.
+- Interaction with zsobol: per-pixel sample indices stay consecutive, so the sampler's
+  stratification holds.
+- Check:
+  - equal-time comparison against uniform sampling (error map vs a 4096 spp reference);
+  - the sample-count AOV shows the spend;
+  - no visible pattern at the mask edges.
+
+## P5. Path guiding (Open PGL) — design first
+
+Goal: converge difficult light (interiors lit through gaps, caustics, volumes lit from inside
+such as fire).
+
+- Intel Open PGL (Apache-2.0), CPU first. Surface guiding in volpath, then volume guiding (the
+  pyro case).
+- Training passes first, then guided rendering, mixing with BSDF sampling through MIS.
+- **Open PGL has no GPU path.** GPU guiding is a later, separate design (Cycles shows it can be
+  done but it's research-grade); the CPU proves the value first.
+- **Determinism:** guided renders depend on the training, which breaks L16's bit-identical
+  resume unless the guiding field is saved in the checkpoint. Open PGL can serialize fields;
+  include it, or document that guided resumes are statistically, not bit-wise, identical.
+- Check: equal-time error maps against unguided renders on the interior and pyro scenes, and no
+  bias (a converged guided render matches a converged unguided one within noise).
+
+## P6. Volumes
+
+Goal: faster fire, smoke and clouds.
+
+- Tighter majorants: majorant grid resolution matched to the density (pbrt's NanoVDB medium
+  has one; tune it and measure).
+- Ratio tracking for shadow rays.
+- Decomposition tracking for dense smoke.
+- **Emission as a light:** sample emissive voxels directly. Build a light distribution from the
+  emission grid (patch 35's fire emission) so fire lights its own smoke without waiting for
+  paths to hit it.
+- Check: pyro scene equal-time error vs today, and bias against a converged reference.
+
+## P7. Light-sampling audit
+
+Check that instanced emitters, moving emitters and textured area lights (patches 46, 47) go
+through the BVH light sampler with sensible bounds, not a uniform or power fallback. Measure on
+a scene with many instanced lights. Small; may find nothing.
+
+## P8. Memory
+
+- Quantized normals (oct-encoded) and UVs (half floats) where precision allows.
+- 16-bit index buffers for small meshes.
+- Motion samples share unchanged vertex data.
+- Displacement dicing on demand with a geometry cache (instead of pre-dicing into PLYs), tied
+  to P1.6's threshold re-dicing.
+- Check: peak RSS on Typhoon and the groom, and images within noise.
+
+## P9. XPU: CPU and GPU on one frame (measurement, then a cheap experiment)
+
+**Why.** XPU (RenderMan's term) gives two things:
+- the same image on any device;
+- both processors working on one frame.
+
+Punk Ray already has the first: one source for CPU and GPU, plus wavefront/volpath parity
+(GPUPLAN W, patch 49). The second depends on how fast the CPU is relative to the GPU:
+- With a big discrete GPU, the CPU adds about 10–25%.
+- On Strix Halo, 16 Zen 5 cores sit next to an iGPU in 128 GB of shared memory, with no
+  copies over PCIe: close to the ideal XPU machine.
+- Shared memory bandwidth (LPDDR5X) and one shared power budget mean the gain is less than the
+  sum. Possibly 1.3–1.7×: an estimate, not a promise.
+
+**Recommendation.** The consistency benefit of XPU is one Punk Ray already gets. The combined
+speed is worth testing on Strix Halo specifically. Render one representative scene three ways
+and compare samples per second:
+
+1. CPU volpath;
+2. CPU wavefront;
+3. GPU.
+
+(Part of P0.) **If CPU volpath is more than about a third of the GPU's speed, do the experiment
+below.** If it's much less, put the effort into P1, P4, P2 and P5, which help every device.
+
+**The experiment (about a day).** The delegate starts two children, `punkray-hip --gpu`
+(wavefront) and `punkray` (CPU volpath, the CPU's efficient integrator), and gives them
+**disjoint sample-index ranges** rather than different seeds. It uses the sample-range code
+`--debugstart` already has, as L16.2 does. The merged image is then exactly a single render of
+the combined range.
+
+- Hand out ranges in small chunks so the faster device takes more.
+- Merge the streamed films by adding weighted sums (RGBFilm stores sums, so merging is
+  addition).
+- Hold back two CPU cores for the GPU feeder thread and Houdini's UI.
+- **Measure:** samples per second combined vs GPU alone, with both running at full load (the
+  power and bandwidth limits only show under load). Also check the merged image against a
+  single-device render of the same range.
+
+**Costs if adopted.**
+- Two scene builds (pbrt BVH and HIPRT): about double the build time and memory, partly shared
+  on the APU.
+- Only wavefront/volpath: bdpt and sppm stay CPU only.
+- Adaptive sampling (P4) and the denoiser must use the merged statistics.
+- Harder debugging: a mismatch can come from either device or the merge.
+
+**Decision after the experiment:** adopt it as `pbrt:device` = `xpu`, or drop it and note the
+numbers here.
+
+**Experiment, 2026-12-06** (CLI, temporary `PUNKRAY_SAMPLE_RANGE=start,count` in both
+integrators; hook kept outside the tree). `punkray-hip --gpu` (wavefront) and `punkray`
+(volpath, 30 threads) run at once on complementary ranges of one zsobol sequence, split by their
+solo speeds; images merged by sample count. Wall times, whole process:
+
+| Scene | GPU alone | CPU alone | Both | vs best single |
+|---|---|---|---|---|
+| test_scene, 256 spp | 10.8 s | 13.8 s | 8.0 s | 1.35x |
+| volume_scene, 256 spp | 17.7 s | 15.5 s | 10.4 s | 1.49x |
+| open_pbr glass (128x128), 256 spp | 4.8 s | 3.0 s | 3.4 s | 0.88x |
+| open_pbr glass (128x128), 1024 spp | 16.1 s | 9.3 s | 8.3 s | 1.12x |
+
+- Contention: each device did its share about 30% slower than alone (shared power and
+  memory bandwidth), so the gain is the low end of the 1.3-1.7x estimate.
+- Startup: GPU 0.8-1.5 s (HIP init), CPU 0.1-0.8 s; short renders lose (glass 256 spp). A
+  persistent server (L4) removes most of it.
+- Where one device is much faster (glass, and subsurface by H5's numbers), the other adds little.
+- Merged means match single-device renders (test, volume within 1e-4; glass within its noise).
+  Merging normalized images by sample count is not bit-exact (filter weights vary per sample;
+  two halves of one device vs the whole: max 7e-4 relative); a real merge adds weighted sums.
+- Volpath on the CPU plus wavefront on the GPU is unbiased, not "exactly a single render" as
+  written above: that holds only with one integrator on both.
+
+**Decision (Jens, 2026-12-06):** not adopted for now; renders stay on one device until P9b.
+
+## P9b. Hand-off: CPU for first pixels, GPU for convergence — design first
+
+Added 2026-12-05 (Jens: "use what it's best for per case, not either/or"). The variant of XPU
+that suits interactive work. The CPU reacts to an edit with low latency; the GPU supplies
+throughput once its world has caught up. It complements P1.5b: promotion makes rigid moves
+cheap everywhere, but many edits still need GPU rebuilds (deformation, topology, emissive
+shapes, shapes added or removed, and anything on a discrete GPU, where uploads cross PCIe).
+
+- **Both worlds stay current.** The render server (or the child process) holds a CPU wavefront
+  world and a GPU world of the same scene, and every commit is applied to both. CPU commits are
+  cheap; on the APU the memory is shared and plentiful.
+- **On every edit:**
+  1. the CPU starts at once, rendering the first passes (at reduced resolution while a drag is
+     in progress: ARCHITECTURE 3.6);
+  2. the GPU commits in parallel;
+  3. when the GPU is ready, it takes over the remaining passes and the CPU stops.
+
+  When the GPU's commit is faster than the CPU's first pass (small edits after P1.5b), the
+  GPU simply starts first and the CPU does nothing.
+- **Nothing is thrown away.** Each device renders **disjoint sample-index ranges** (as in P9),
+  so the merged film equals a single render of the combined range. Merging adds the weighted
+  sums (RGBFilm stores sums). The AOV accounting identity (CLOSUREPLAN 2c) holds per device and
+  therefore after the merge, including LPE states.
+- **The same estimator on both:** wavefront CPU and GPU only (not volpath on the CPU), so the
+  merge is exact, not merely unbiased. Their parity is already tested (74/74 scenes).
+- **Interaction with adaptive sampling (P4) and the denoiser:** per-pixel statistics are merged
+  before any decision; the denoiser runs on the merged film.
+- **Display:** the sink shows the merged film; the first image after an edit is the CPU's.
+- **Power and bandwidth on the APU:** the CPU runs only briefly after each edit, so contention
+  is small. Measure the GPU's throughput while the CPU runs.
+
+**Checks:**
+- the merged image equals a single-device render of the same total sample range (wavefront CPU
+  vs GPU tolerance);
+- AOV and LPE sums equal the beauty after the merge;
+- time to first pixel after an edit equals the CPU's (or the GPU's, if faster);
+- time to N spp no worse than GPU alone.
+
+**Decision:** adopt as `pbrt:device = auto`, meaning CPU first and GPU for convergence. It's
+the default when both devices are present, if the checks pass.
+
+## P10. Runtime format — design first
+
+Goal: the scene the API built (P1) can be written out and mapped back in, so a render server
+opens a baked shot with no parsing, no composition and no BVH build on the CPU. This is
+Remedy's "conversion to runtime" for Punk Ray. The full design and its rules are in
+ARCHITECTURE.md 3.2: composed, instancing kept, in-memory layout, content-addressed chunks,
+static/animated split, USD stays the source of truth.
+
+- **`Snapshot(path)`** writes one chunk per prototype: the API's buffers as pbrt holds them, with
+  offsets instead of pointers. Contents:
+  - mesh/curve/point buffers and primvars;
+  - pbrt's flat BVH per prototype (`LinearBVHNode` arrays plus the ordered primitive indices);
+  - light-sampling data for emissive prototypes;
+  - compiled materials and texture references (tiled `.tx`, P2);
+  - constant-colour spectral coefficients.
+- **The manifest:** chunk hashes, instance tables (transforms, motion keys, visibility and matte
+  flags), frame range, per-frame chunks for deforming prototypes, the format version and the
+  renderer build hash.
+- **`Map(manifest)`** maps the chunks (`mmap`, read-only, shared), fixes up offsets into handle
+  tables, builds the CPU top-level BVH over instances, and builds HIPRT geometry from the mapped
+  buffers.
+  - HIPRT acceleration structures aren't stored: check whether HIPRT 3.x can serialize them. If
+    it can't, rebuild at map time, per chunk, in parallel.
+  - On the APU, check whether HIP can use the mapped pages directly (`hipHostRegister` on a
+    file-backed mapping) instead of copying into managed memory.
+- After `Map`, the scene is an ordinary API scene: P1's edits work on it. Edits to mapped
+  geometry are copy-on-write: the edited prototype gets its own memory, the file stays
+  untouched.
+- **Content-addressed names.** A chunk's name is the hash of its inputs. The bake worker
+  (ARCHITECTURE A4) computes the hashes; pbrt only reads and writes chunks.
+- **Check:**
+  - a mapped scene renders bit-identically to the same scene built through the API (CPU), and
+    within L4 B's tolerance on GPU;
+  - time to first pixel and peak RSS on Typhoon and the shaderball: built vs mapped;
+  - two render servers mapping the same shot share pages (`/proc/<pid>/smaps` Shared_Clean);
+  - a file from another renderer build is refused with a clear "rebake" message.
+
+### P10 design (2026-12-08): for Jens to agree before any code
+
+Read against the code as it stands after P1 (patches 86-124). Three findings change the plan
+above:
+
+1. **HIPRT can save geometry.** HIPRT 3.0 (`src/hiprt`, `HIPRT_VERSION_STR "03002"`) has
+   `hiprtSaveGeometry`/`hiprtLoadGeometry` (and `...Scene`). A geometry is one device blob
+   whose header holds two internal pointers, which save turns into offsets; load checks the
+   RTIP (ray-tracing IP generation) and refuses a mismatch from RTIP 3.1 on. So GPU BVHs can
+   be stored per RTIP instead of rebuilt at map time. Load goes through a file name and its own
+   `oroMalloc`; reading from a mapped chunk needs a small load-from-memory variant (about 30
+   lines, the same header fix-up).
+2. **The description is already serializable.** `.prapi` API streams (`punkrayremote.h`,
+   step 3) record every API call; over a socket, buffers of 64 KB or more go as sealed memfds
+   that the server maps and adopts without copying. A snapshot of what the API built is that
+   stream with its buffers written as separate files instead of inline.
+3. **pbrt's runtime objects are a pointer graph** (TaggedPointer shapes, materials, textures,
+   lights; allocator-owned arrays; `std::vector`s; caches), and almost every one of the 124
+   patches touched some of it. Storing it "with offsets instead of pointers" for every type means
+   fix-up code for each type, kept up to date by every later patch. But at load, only a few
+   build steps cost real time; the rest is made from the description in milliseconds.
+
+**Proposed: description plus cached build products** (instead of a full memory image).
+
+- **Manifest:** the `.prapi` stream of the baked scene (objects, parameters, transforms,
+  bindings, instance tables), with buffers as references to chunk files. Plus: format version,
+  renderer build hash, render origin (`punkrayWorldFromRender`), frame range, per-frame
+  references for deforming prototypes, and per-chunk bounds.
+- **Buffer chunks:** a mesh's P/N/uv/indices, curve and splat arrays, as given to
+  `UpdateBuffer`. Raw, 64-byte aligned, `mmap`ed read-only and adopted like a memfd (no copy).
+- **Product chunks:** the results of the expensive build steps, each keyed by a hash of exactly
+  its inputs (buffer hashes, the object's parameter bytes, render-from-object, dicing camera
+  for displaced meshes, renderer build hash):
+  - render-space mesh arrays after dicing and displacement (what `TriangleMesh` holds);
+  - the CPU BVH per shape (`LinearBVHNode` array plus the primitive order as indices into the
+    shape's primitives, which are made again in order: cheap, linear);
+  - the HIPRT geometry blob per shape and RTIP;
+  - light-sampling distributions (dome images, emissive meshes);
+  - layered-material albedo tables (step 23).
+  `Create*` asks the product cache before computing; a miss computes and (when baking) writes.
+  Materials, textures, lights and cameras are made from the description as today.
+- **Map** = replay the manifest through the scene API with the product cache attached. After
+  it, the scene is an ordinary API scene, so P1's edits work.
+- **Copy-on-write:** mapped arrays are read-only. P1.6's refit writes vertices and BVH nodes
+  in place, so a mapped shape is copied into the allocator before its first refit (and P1.3-1.5
+  paths checked for other in-place writes; a `PROT_READ` mapping turns any miss into a crash in
+  tests rather than a corrupted file).
+- **GPU memory:** buffers in the L2 arena are copied in from the mapping (memcpy speed).
+  `hipHostRegister` on a file-backed read-only mapping is tried in P10.3; if it works on the
+  APU, managed mode reads the pages directly.
+
+**Why this and not the full image:** the same load-time savings for the steps that cost time
+(after P10.0 confirms which they are), one cache hook per product instead of fix-ups for
+every type, and bit-identity with a fresh build is by construction (the products are the same
+arrays). The cost: map time includes replaying the description (step 13 measured pbrt's
+describe at 17-20 ms for 5000 prims, about 4 µs each) and making primitives from the cached arrays.
+
+**Steps:**
+- **P10.0 measure:** world-build split (Create*, dicing, BVH, HIPRT, lights, albedo tables,
+  textures) on 5000 cubes, shaderballs, a displaced mesh, pyro, a groom, and Typhoon's heaviest
+  fixture; CPU and GPU. Decides which products are worth caching. P0 was never run as a
+  suite, so this is also P0's build-stage part.
+- **P10.1 snapshot and map, description only:** `Snapshot(dir)` writes the manifest and buffer
+  chunks; `Map(manifest)` replays it with mapped buffers. Test: bit-identical to the live scene
+  (CPU), within L4 B's tolerance (GPU); a manifest from another build is refused with
+  "rebake".
+- **P10.2 CPU products:** render-space meshes, per-shape BVHs. Test: bit-identical; time to
+  first pixel and peak RSS built vs mapped.
+- **P10.3 GPU products:** HIPRT blobs per RTIP (load-from-memory), `hipHostRegister` trial.
+- **P10.4 lights and albedo tables.**
+- **P10.5 sharing and edits:** two servers mapping one shot share pages
+  (`/proc/<pid>/smaps` Shared_Clean); edits on mapped shapes (move, deform, refit) leave the
+  files untouched.
+
+**Open questions for Jens:**
+1. Description plus cached products (proposed), or the full memory image as first planned?
+2. Render origin fixed at bake time (proposed: render servers use it; precision drops only when
+   the camera is far from the baked origin, as in today's persistent session), or every shape
+   baked in object space as an instance (origin-free, ~1-5% traversal cost)?
+3. Patch HIPRT (we build it from source) with a load-from-memory call, or write each blob to a
+   temporary file and use `hiprtLoadGeometry` as is?
+4. Content hash: `HashBytes` is 64-bit and not built for on-disk addressing (a collision is a
+   silent wrong render). Use a 128-bit hash (XXH3-128, BSD-2, header-only) for chunk names?
+5. Who names chunks: the plan says the bake worker computes the hashes. Products depend on
+   pbrt's inputs (render-from-object, dicing camera, build hash) that only pbrt sees, so
+   proposed: pbrt names product chunks, the bake worker names manifests and description chunks.
+
+## P11. Light-group AOVs
+
+Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
+or exposure without re-rendering (ARCHITECTURE.md 3.6). Light colour is previewed the same way.
+
+- **Built on patch 74's light-path AOVs:** add the emitting light's group to each contribution.
+  - The group comes from a light's `pbrt:lightGroup` (string; default: the light's own name
+    when the host asks for one AOV per light).
+  - Next-event estimation knows the light; a BSDF-sampled hit on an emitter knows it too.
+  - The infinite light and emissive meshes count as lights.
+- Each group's AOVs sum to the beauty within float rounding (checked). This follows
+  CLOSUREPLAN 2c's accounting identity (one bucket per contribution after MIS and clamping,
+  clamp once then split, same film path, `residual` AOV), because Punk-Manager's viewer shows
+  the image *reconstructed* from these AOVs (ARCHITECTURE.md 3.9).
+- Light group × category combinations (e.g. "key light, diffuse") on request, from the
+  same per-contribution accounting.
+- **Spectral:** a group's RGB is the sensor's response to that group's transported spectrum, so
+  scaling a group's RGB is exact for intensity. A colour tint is an RGB approximation; the host
+  re-renders on release for the exact result. Document this in the README.
+- Works with OIDN: denoise per group, using the shared guides (albedo, normal).
+- Memory: about 12–16 bytes per pixel per group (RGB float plus weight). Warn above a budget.
+- **Check:** sum of groups equals the beauty (max abs difference against a float-rounding
+  bound), CPU volpath, wavefront CPU and GPU; scaling one group's RGB matches re-rendering with
+  that light's intensity scaled, within noise.
+
+## P12. Deferred procedurals (with Punk Post)
+
+Goal: Punk Post procedurals expand inside Punk Ray only where rays reach them, instead of being
+fully expanded by HdGp before the renderer sees them (ARCHITECTURE.md 3.7).
+
+- **A custom Hydra prim type** that HdPunkRay recognises: a procedural with bounds, its graph
+  asset and its input bindings. Other delegates ignore it and get the HdGp expansion instead,
+  as they do today.
+- **In pbrt:** a primitive with the procedural's bounds. On the first ray to hit them, it calls
+  Punk Post's USD-free core (linked into Punk Ray, C++17, no USD) to build the geometry for that
+  region (chunked as Punk Post already splits its output), then builds a BVH for it. Expanded
+  chunks can be freed under memory pressure and rebuilt later.
+- **Deterministic:** same seeds and ids as Punk Post's HdGp path, so deferred and expanded
+  renders match.
+- **Camera-driven LOD** from the render camera.
+- **GPU:** deferred expansion on the GPU is a later design. At first the CPU expands on demand
+  and GPU renders use the baked chunks (P10).
+- **Check:** the deferred foam/fur render equals the HdGp-expanded render (CPU, same seeds), with
+  lower peak memory and less build time when much of the procedural is off screen or hidden.
+
+## Estimates
+
+Measured in working days of focused sessions, at this project's pace so far (L4 A and B took
+about a day; L16 a day). Calendar time depends on how much else is running.
+
+| Phase | Estimate | Main risk |
+|---|---|---|
+| P0 profiling | 1–2 days | Getting heavy scenes into a repeatable test setup |
+| P1.0 scene API (SCENEAPI.md steps 1–2) | 4–6 days | Covering everything the 85 patches added; bit-identity with the text path |
+| P1.1 freeable worlds + texture cache | 3–5 days | pbrt was written to never free; use-after-frees (L4 B found two) |
+| P1.2 HdPunkRay on the API (SCENEAPI.md steps 3–4: serialized transport, delegate) | 5–8 days | Keeping the delegate's view and pbrt's scene in sync |
+| P1.3 lights | 2–3 days | Light linking masks, GPU light arrays |
+| P1.4 materials | 3–5 days | Material handles baked into primitives and GPU records |
+| P1.5 transforms | 3–5 days | Traversal cost of everything-as-instance; HIPRT top-level rebuilds |
+| P1.5a profile the GPU move | 0.5 day | Getting stage times out of HIP's asynchronous work |
+| P1.5b promote to instance on first transform edit | 2–3 days | Emissive shapes; frames on HIPRT instances; tolerance-based tests |
+| P1.6 geometry | 3–5 days | Deformation BVH refits on both backends |
+| P1.7 other prim types | 3–5 days | Many small cases |
+| P1.8 render-server mode | 2–3 days | Hiding pbrt's bundled libraries from the host |
+| P1 hardening (long sessions, Houdini live tests) | 3–5 days | Crashes that only show after hours |
+| P2 texture cache | 4–7 days | OIIO versions shared with Houdini; GPU side separate |
+| P3 Embree CPU | 4–6 days | Per-ray filters (linking, thin walls, splats) as Embree filters |
+| P4 adaptive sampling | 2–4 days | Staying bit-identical with L16 resume |
+| P5 path guiding (CPU) | 5–10 days | Volume guiding, determinism with resume |
+| P6 volumes | 3–6 days | Emission-grid light sampling |
+| P7 light audit | 0.5–1 day | |
+| P8 memory | 3–5 days | Precision regressions |
+| P9 XPU | 0.5 day measurement + 1 day experiment | Power and bandwidth limits on the APU |
+| P9b CPU-first hand-off | 4–6 days | Keeping two worlds in sync per commit; sample-range bookkeeping across the switch |
+| P10 runtime format | 1–2 weeks | Offset fix-ups for every pbrt type; HIPRT rebuild time on big scenes |
+| P11 light groups | 2–3 days | Every emitter type tagged correctly (infinite, mesh, instanced) |
+| P12 deferred procedurals | 1–2 weeks | Thread-safe on-demand expansion during traversal; memory limits |
+
+**P1 for lighting work** (P1.0–P1.3, P1.8, hardening) is about 3–4 weeks. That's what
+Punk-Manager's render server (ARCHITECTURE A1) needs; P1.4–P1.7 can follow while A1–A3 are
+built.
+
+## Open questions for Jens
+
+1. ~~Keep the child process, or link pbrt into the delegate?~~ Superseded 2026-12-03 by
+   ARCHITECTURE.md: Houdini/Blender keep a child process; Punk-Manager's render servers link
+   pbrt in their own process; both go through the scene API.
+2. Is the order right (P0 → P1 → P11 → P10 → P4 → P2 → P5 → P3 → ...), or should P0's numbers
+   decide it?
+3. P1.5: ~~is everything-as-instance OK if it costs up to about 5% in traversal?~~ Narrowed
+   2026-12-05: only shapes that have been moved become instances (P1.5b), so the cost applies
+   only to them.
+4. P5: are guided resumes that aren't bit-identical acceptable, or must the guiding field be
+   saved?
+5. P1.0: should the scene API be public and stable (so other tools could drive Punk Ray), or
+   internal and free to change? Internal is proposed until P10 has settled the data layout.
+
+## Progress
+
+(Working sessions: log each phase here with its measured before/after numbers and commit
+hashes.)
+
+- **2026-12-05, P1.3 lights (pbrt patches 96, 97; SCENEAPI.md steps 6a, 6b).** Lights-only world
+  changes keep the world on CPU volpath, CPU wavefront and the GPU (managed memory; the L2
+  arena rebuilds). Delegate light edits at 1 spp on shaderballs: key (rect, an area light) CPU
+  0.92 -> 0.18 s, GPU 1.65 -> 0.27 s; dome CPU 0.36 s, GPU 0.45 s (its map is read again).
+  Not done from the plan: light-linking edits aren't tested on a kept world yet, no first-hit
+  reuse for drags, and area lights on instanced or animated shapes still rebuild.
+
+- **2026-12-05, P1.4 materials, first half (pbrt patch 98; SCENEAPI.md step 7).** Material
+  parameter edits keep the world on CPU, wavefront and GPU: shaderballs gold base_color at 1 spp
+  CPU 0.92 -> 0.18 s, GPU 1.65 -> 0.27 s. Texture edits and type changes still rebuild.
+- **2026-12-05, P1.4 textures (pbrt patch 99; SCENEAPI.md step 8).** Texture edits keep the world
+  (not displacement textures): textured.usda uv tiling 0.18 s on CPU and GPU. P1.4 done but
+  material type changes (rebuild).
+- **2026-12-05, P1.5 shape edits, CPU (pbrt patch 100; SCENEAPI.md step 9).** Chosen over
+  per-prim Emit after measuring (delegate 2 ms of a 0.8 s move). A BVH per top-level shape
+  (bit-identical hits; +1% render time over the 80 scenes), changed shapes remade alone:
+  shaderballs gold ball move CPU 0.8 -> 0.27 s (commit 0.07 s). Also fixed: world caches
+  reached by remakes (a crash). Left: wavefront/GPU (HIPRT geometry per shape), emissive
+  shapes' transforms, deformation timings.
+- **2026-12-05, P1.5 wavefront/GPU and emitters (pbrt patches 101, 102; SCENEAPI.md steps
+  10, 11).** GPU worlds start flat and switch to a HIPRT geometry per shape at the first shape
+  edit (scenes from the start cost +4.5% render time over 74 GPU scenes); gold ball move GPU
+  1.64-3.0 -> 0.44-0.6 s. Emitters (diffuse area lights without an image) are made again in
+  place; shapes that can't nest need no prim id. Key rect light move CPU 0.18 s, GPU
+  0.36-0.54 s. Deformation (points edits) already in place: CPU 0.28-0.33 s, GPU 0.37 s.
+- **2026-12-05, P1.5a profile of the move.** Shaderballs, gold ball (4 meshes: the subdivided
+  ball, core, stand, bars) moved in hython at 1 spp, 640x400. pbrt stages from `--log-level
+  verbose` ("Punk Ray timing:" lines, added for this; the delegate started through a wrapper
+  via `PUNKRAY_EXECUTABLE`), host stages from `PUNKRAY_TIMING=1` and the script.
+
+  | Stage | CPU (0.26-0.27 s) | GPU (0.44-0.45 s) |
+  |---|---|---|
+  | Hydra sync and the delegate's send (first `Render()` call) | 0.080 | 0.081 |
+  | pbrt: describe, compare, lights | < 0.001 | 0.002 |
+  | pbrt: the 4 shapes made again (PLY read, mesh, BVH each) | 0.062 | 0.065-0.072 |
+  | pbrt: top-level BVH | 0.0001 | 0.0002-0.0004 |
+  | pbrt: HIPRT geometries of the 4 shapes / the 2 scenes | - | 0.019 / 0.005 |
+  | pbrt: lights for the new bounds | - | 0.001 |
+  | pbrt: view rebind | 0.007 | 0.007 (once 0.027) |
+  | pbrt: render, 1 spp | 0.040 | 0.154 |
+  | image hand-off and the script's polling (the rest) | ~0.07 | ~0.10 |
+
+  - Wait for the previous render's kernels: 0.000 (it has finished by the next edit).
+  - The host part (~0.08 s first call + ~0.05-0.10 s hand-off) is the same for a light-intensity
+    edit (CPU light edit 0.18 s: first call 0.085, pbrt commit 0.007, render 0.04).
+    **It is the harness, not Punk Ray** (USD Trace over idle `Render()` calls): UsdImagingGL's
+    `HdxAovInputTask` uploads every CPU render buffer to GL on every call,
+    `HgiGLOps::CopyTextureCpuToGpu` 38.5 ms per 640x400 buffer, color and depth, 0.077 s per
+    call even with nothing changed. Karma (BRAY_HdKarma) costs the same 0.077 s per idle
+    call, Storm 0.020. The delegate's `_Execute` takes 0-5 ms, Hydra sync of the edit ~8 ms
+    (first call 0.085 minus idle 0.077). The polling loop then rounds "render done" up to the
+    next 0.077 s call. Houdini's viewport doesn't present through this task. So in Houdini a
+    move costs about the delegate's timeline plus ~8 ms: CPU ~0.135 s, GPU ~0.29 s.
+  - What P1.5b can remove: the shapes made again (0.062-0.072) and the HIPRT geometries
+    (0.019), i.e. ~0.08 s CPU / ~0.09 s GPU of a move: in Houdini CPU ~0.135 -> ~0.055 s,
+    GPU ~0.29 -> ~0.2 s. The GPU's 1-spp render (0.154 s vs the CPU's 0.040) is the largest
+    single stage.
+  - Replays of a captured stream (`--replay`) default to `--bvh-quality quality`: HIPRT
+    geometries 0.115 s there; the delegate passes `fast`.
+- **2026-12-05, GPU first pass (Jens's order after P1.5a: host, then GPU first pass).** The
+  1-spp GPU pass (0.154 s vs the CPU's 0.040) ran ~87 loop iterations (subsurface walks and
+  medium steps stay at one depth; 1-12 rays for the last ~80) of ~11 kernels, and every
+  heavy kernel cost a fixed ~0.12 ms however few items it had. Cause: the kernels' scratch
+  (up to ~9 KB per thread, 42 kernels with dynamic stacks) is above ROCm's single-dispatch
+  limit, so the runtime allocated and freed it around every launch. pbrt patch 104 sets
+  `HSA_SCRATCH_SINGLE_LIMIT` = 4 GiB before the runtime starts (a constructor; the runtime
+  reads it when device code is registered, before main; a user's own setting or
+  `HSA_NO_SCRATCH_RECLAIM` wins). 1-spp edit pass 0.155 -> 0.054 s; 74 GPU scenes at 16 spp
+  65.6 -> 39.9 s (geomean 1.74x, subsurface scenes 2.8x); images bit-identical (73/74; the
+  splat-only scene isn't repeatable on the GPU even with one binary: open item). Cost: the
+  scratch stays allocated, peak GPU memory 0.37 -> 4.9 GB on feature_subsurface (Jens: on by
+  default; for discrete GPUs, cut the per-thread stack in HWPLAN). Tried and dropped: sizing
+  launches from the live ray count (bit-identical, no gain, before or after the fix).
+  Gold ball move in Houdini now about: CPU ~0.135 s, GPU ~0.19 s.
+- **2026-12-05, P1.5b promote on move (pbrt patch 105).** First move of a static shape: made
+  once in object space as a single-instance prototype; later moves change only the frame (CPU
+  `TransformedPrimitive`, GPU HIPRT instance frame for all-triangle prototypes, else a custom
+  leaf). Emitters not promoted (step 11's in-place remake). Commit "shapes" per move: CPU 0.065
+  -> 0.0001 s, GPU ~0.008 s (first move one make: 0.065 / 0.33 s). Traversal at 64 spp: one
+  shape promoted CPU +2%, GPU +3%; all 54 shaderballs shapes promoted CPU +2%, GPU +21%
+  (software instances +60%). Tests: bit-identical to a cold authored instance, within tolerance
+  of a plain cold build. Found and fixed: GPU worlds' transform cache in an edit's capture set
+  (moving many shapes crashed, also without promotion).
+- **2026-12-05, per-prim chunks (P1.2; pbrt patches 106-107, SCENEAPI.md step 13).** Measured:
+  at 5000 prims every edit cost ~55 ms of whole-scene work (~11 µs per prim). Jens chose per-prim
+  chunks first (each prim's text through SceneBuilder, sent only when changed) over typed Emit.
+  5000 cubes, one moved: render done 103-112 -> 65 ms (delegate text 15 -> ~5 ms, send 20 -> 2,
+  pbrt describe 20 -> 5). Found: in-place commits didn't restart the film without a view change.
+  Next: meshes as buffers (typed Emit), then the per-edit view rebind (~8 ms).
+- **2026-12-05, meshes as buffers (P1.2; pbrt patch 108, SCENEAPI.md step 14).** Measured: a
+  93k-triangle deform spent 25 of pbrt's 58 ms reading the PLY. Chunks now carry the mesh data
+  as buffers: pbrt rebuild 58 -> 34 ms (CPU), commit 89 -> 64 ms (GPU), 5000-cube first render
+  249 -> 209 ms. Renders byte-identical to the PLY path (Typhoon, ChunkBuffers).
+  Next: blur poses, primvars and curves as buffers; welding the mesh; the view rebind.
+- **2026-12-05, welded meshes (SCENEAPI.md step 15).** Face-varying corners share vertices when
+  their data is equal: pbrt memory on shaderballs 1055 -> 728 MiB, PLY-mode rebuild 62 -> 43 ms;
+  buffer-mode rebuild unchanged (BVH-bound). Undisplaced renders byte-identical.
+- **2026-12-05, blur poses, primvars, tubes as buffers (SCENEAPI.md step 16).** No per-geom
+  temp files left on the chunked path except splats. Renders pixel-identical to the file path.
+  Next: the per-edit view rebind (~8 ms).
+- **2026-12-05, view rebind (SCENEAPI.md step 17, patch 109).** 6.3 of its 9.3 ms was RGBFilm
+  constructing its pixels on one thread; now in parallel: rebind 3 ms, camera-move commit ~11 ->
+  5-6 ms.
+- **2026-12-05, splats as buffers (SCENEAPI.md step 18, patch 110).** Time-neutral (1M splats:
+  the BVH dominates, ~0.3 s); removes the 236 MB temp file. Buffer hashes cached: moving a 1M
+  cloud's describe 53 -> 0.1 ms. Open: pbrt's BVH build over splats.
+- **2026-12-05, SAH BVH build scales with threads (SCENEAPI.md step 19, patch 111).** Jens
+  chose parallel SAH over HLBVH (hair renders 8-13% slower with HLBVH). Per-node lock and
+  atomics removed: 1M splats 0.18 -> 0.075 s, shaderballs 0.42 -> 0.155 s. Open: serial
+  flattenBVH (0.05 s on shaderballs) and first split.
+- **2026-12-06, flattenBVH in parallel (SCENEAPI.md step 20, patch 112).** 1M splats 0.057 s,
+  shaderballs 0.115 s. Chunked top-node passes were slower (dropped). Left: serial top splits
+  (~25-40 ms).
+- **2026-12-06, layered albedo tables (SCENEAPI.md step 21, patch 113).** 0.64 s per process,
+  before any shape: now 0.21 s, on a thread of its own during the world build. Shaderballs world
+  0.96 -> 0.29 s with its dome light (first viewport render and every husk render).
+- **2026-12-06, primitives in parallel and build-time albedo tables (SCENEAPI.md steps 22-23,
+  patches 114-115).** Shaderballs without a dome light 0.30 -> 0.12 s, with one 0.27-0.30 s.
+  Next: the dome light's serial setup (~0.15 s).
+- **2026-12-06, dome light setup (SCENEAPI.md step 24, patch 116).** Parallel passes, and
+  non-area lights finish alongside the shapes: shaderballs with its dome 0.155-0.165 s.
+- **2026-12-06, P1 hardening (pbrt patch 122, SCENEAPI.md "P1 hardening").** Hour-long soaks
+  through Hydra (`tests/soak/soak.py`: CPU and GPU, child and in-process) found ~27 KB leaked
+  per edit and GPU crashes after thousands of renders; fixed (async jobs, GPU events,
+  per-render memory, parameter dictionaries, small resource objects). `PunkRayAPI.MemoryFlat`
+  keeps the heap floor flat (its windows widened to a fifth of the iterations: whole-MiB
+  per-thread blocks made a 10-iteration floor flaky). Live viewport scrub
+  `tests/viewport/vp_edits.py`. A GPU reset (amdgpu MES hang) with several HIP jobs at once
+  took the desktop session down once: run one GPU job at a time.
+- **2026-12-06, P11 light-group AOVs (pbrt patch 123).** Lights, emissive geometry
+  (`pbrt:lightGroup`, Karma's lpetag) -> group ids; film AOVs `punkray:lightgroup:<g>[:<cat>]`
+  and `punkray:lightgroupOther`, Karma-style LPEs `C.*<L.'g'>`, `C<RD>.*<L.'g'>`. Filed with
+  patch 74's per-contribution split, so groups (and a group's categories) sum to the beauty.
+  `tests/diagnostics/lightgroup_aovs.py`: groups - beauty 3-4e-4 of peak (half-float EXR),
+  categories - group 1e-7, key x2 render = beauty + key (mean 2e-5, 8x8 blocks 1.7e-3), a VDB
+  cloud sums too; cpu and cpu-wf. Light groups x categories: any requested pair (no fixed
+  set). Not done: OIDN on AOVs (no AOV is denoised yet), memory budget only warns above 4 GB
+  of AOV film memory.
