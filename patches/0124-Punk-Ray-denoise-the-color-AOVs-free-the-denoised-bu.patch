@@ -1,0 +1,336 @@
+From b0ade535216f3b3dc106f1d9004821af87afc32f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 20:27:56 +0100
+Subject: [PATCH] Punk Ray: denoise the color AOVs; free the denoised buffers
+
+With "bool punkraydenoise", RGBFilm::Denoise now also runs OpenImageDenoise's
+RT filter on every color AOV (light-path and light-group: AovLpe,
+AovLightGroup), one filter each on the same device with the beauty's albedo
+and normal guides, reading and writing the interleaved AOV buffer with a
+pixel stride. The other AOVs (P, N, albedo, uv, depth, ...) are copied as
+they are. PunkRayAovValues returns the denoised values once Denoise ran
+(PunkRayAovValuesRaw: the film's own).
+
+The denoised beauty buffer was allocated once per film and never freed (12
+bytes per pixel per denoised film); it and the AOVs' are now freed with the
+film's scene (RGBFilm::PunkRayReleaseStrings). Readers check denoisedValid
+instead of the pointer, and Scene::Render clears it, so a film rendered
+again shows its new pixels until it is denoised again.
+
+Test: PunkRayAPI.MemoryFlatDenoise (camera moves and world rebuilds with
+denoising and an AOV; 3.6 MB over 60 renders before).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/film.cpp            | 76 ++++++++++++++++++++++++++++++++----
+ src/pbrt/film.h              | 43 +++++++++++++++++---
+ src/pbrt/punkrayapi.cpp      |  3 ++
+ src/pbrt/punkrayapi_test.cpp | 71 +++++++++++++++++++++++++++++++++
+ 4 files changed, 180 insertions(+), 13 deletions(-)
+
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 650026f..1975851 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -701,6 +701,8 @@ PBRT_CPU_GPU void RGBFilm::AddSplat(Point2f p, SampledSpectrum L, const SampledW
+ // Punk Ray (GPUPLAN L3): OpenImageDenoise's RT filter on the HDR image with the
+ // albedo and normal guides. Device: PUNKRAY_OIDN_DEVICE = cpu, hip or default
+ // (OIDN's choice; a GPU when it supports one), falling back to the CPU.
++// PERFPLAN P11 follow-up: the color AOVs (light-path and light-group) too, one
++// filter each with the same guides; the other AOVs are copied as they are.
+ void RGBFilm::Denoise(Float splatScale) {
+     if (!denoise)
+         return;
+@@ -709,11 +711,19 @@ void RGBFilm::Denoise(Float splatScale) {
+     const Point2i res(pixelBounds.Diagonal());
+     const size_t n = size_t(res.x) * res.y, bytes = 3 * n * sizeof(float);
+     std::vector<float> color(3 * n), albedo(3 * n), normal(3 * n), out(3 * n);
++    // The color AOVs' offsets in a pixel's PunkRayAovComponents() floats.
++    std::vector<int> colorAovs;
++    for (int i = 0, o = 0; i < nAovs; o += aovOut[i++])
++        if (aovKind[i] == AovLpe || aovKind[i] == AovLightGroup)
++            colorAovs.push_back(o);
++    const int stride = aovOutStride;
++    const size_t aovBytes = colorAovs.empty() ? 0 : stride * n * sizeof(float);
++    std::vector<float> aovIn(colorAovs.empty() ? 0 : stride * n), aovOutBuf;
+     ParallelFor(0, res.y, [&](int64_t y0, int64_t y1) {
+         for (int y = y0; y < y1; ++y)
+             for (int x = 0; x < res.x; ++x) {
+                 Point2i p = pixelBounds.pMin + Vector2i(x, y);
+-                size_t i = 3 * (size_t(y) * res.x + x);
++                const size_t pi = size_t(y) * res.x + x, i = 3 * pi;
+                 RGB c = GetPixelRGB(p, splatScale), a = GetPixelAlbedo(p);
+                 Normal3f nn = GetPixelNormal(p);
+                 for (int k = 0; k < 3; ++k) {
+@@ -721,8 +731,17 @@ void RGBFilm::Denoise(Float splatScale) {
+                     albedo[i + k] = a[k];
+                     normal[i + k] = nn[k];
+                 }
++                if (!colorAovs.empty()) {
++                    float *v = &aovIn[stride * pi];
++                    PunkRayAovValuesRaw(p, v);
++                    for (int o : colorAovs)
++                        for (int k = 0; k < 3; ++k)
++                            v[o + k] = IsFinite(v[o + k]) ? std::max(v[o + k], 0.f) : 0.f;
++                }
+             }
+     });
++    if (!colorAovs.empty())
++        aovOutBuf = aovIn;  // the other AOVs stay as they are
+ 
+     auto start = std::chrono::steady_clock::now();
+     const char *env = PunkRayGetenv("OIDN_DEVICE");
+@@ -763,6 +782,38 @@ void RGBFilm::Denoise(Float splatScale) {
+         else
+             *error = msg ? msg : "filter error";
+         oidnReleaseFilter(filter);
++        // The color AOVs: each a float3 image in the interleaved AOV buffers.
++        if (ok && !colorAovs.empty()) {
++            OIDNBuffer in = oidnNewBuffer(device, aovBytes);
++            OIDNBuffer outAov = oidnNewBuffer(device, aovBytes);
++            oidnWriteBuffer(in, 0, aovBytes, aovIn.data());
++            oidnWriteBuffer(outAov, 0, aovBytes, aovIn.data());
++            const size_t pixelStride = stride * sizeof(float);
++            for (int o : colorAovs) {
++                OIDNFilter f = oidnNewFilter(device, "RT");
++                oidnSetFilterImage(f, "color", in, OIDN_FORMAT_FLOAT3, res.x, res.y,
++                                   o * sizeof(float), pixelStride, 0);
++                oidnSetFilterImage(f, "albedo", bufs[1], OIDN_FORMAT_FLOAT3, res.x,
++                                   res.y, 0, 0, 0);
++                oidnSetFilterImage(f, "normal", bufs[2], OIDN_FORMAT_FLOAT3, res.x,
++                                   res.y, 0, 0, 0);
++                oidnSetFilterImage(f, "output", outAov, OIDN_FORMAT_FLOAT3, res.x, res.y,
++                                   o * sizeof(float), pixelStride, 0);
++                oidnSetFilterBool(f, "hdr", true);
++                oidnCommitFilter(f);
++                oidnExecuteFilter(f);
++                oidnReleaseFilter(f);
++                if (oidnGetDeviceError(device, &msg) != OIDN_ERROR_NONE) {
++                    *error = msg ? msg : "AOV filter error";
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok)
++                oidnReadBuffer(outAov, 0, aovBytes, aovOutBuf.data());
++            oidnReleaseBuffer(in);
++            oidnReleaseBuffer(outAov);
++        }
+         for (OIDNBuffer b : bufs)
+             oidnReleaseBuffer(b);
+         oidnReleaseDevice(device);
+@@ -779,11 +830,20 @@ void RGBFilm::Denoise(Float splatScale) {
+         Warning("OpenImageDenoise: %s. The image stays noisy.", error);
+         return;
+     }
+-    float *d = denoisedRGB ? denoisedRGB : new float[3 * n];
+-    std::copy(out.begin(), out.end(), d);
+-    __atomic_store_n(&denoisedRGB, d, __ATOMIC_RELEASE);
+-    LOG_VERBOSE("Denoised %dx%d with OpenImageDenoise (%s device) in %.3f s", res.x,
+-                res.y, devName,
++    // Readers check denoisedValid (a display update may be running): hide the
++    // old values while the buffers are written.
++    __atomic_store_n(&denoisedValid, false, __ATOMIC_RELEASE);
++    if (!denoisedRGB)
++        denoisedRGB = new float[3 * n];
++    std::copy(out.begin(), out.end(), denoisedRGB);
++    if (!colorAovs.empty()) {
++        if (!denoisedAov)
++            denoisedAov = new float[stride * n];
++        std::copy(aovOutBuf.begin(), aovOutBuf.end(), denoisedAov);
++    }
++    __atomic_store_n(&denoisedValid, true, __ATOMIC_RELEASE);
++    LOG_VERBOSE("Denoised %dx%d and %d AOVs with OpenImageDenoise (%s device) in %.3f s",
++                res.x, res.y, int(colorAovs.size()), devName,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+                     .count());
+ #else
+@@ -798,13 +858,13 @@ void RGBFilm::WriteImage(ImageMetadata metadata, Float splatScale) {
+     // Punk Ray (L3): with PUNKRAY_DUMP_AOVS, keep the noisy image as
+     // <filename>.noisy.pfm for tests.
+     if (denoise && PunkRayGetenv("DUMP_AOVS")) {
+-        float *saved = __atomic_exchange_n(&denoisedRGB, nullptr, __ATOMIC_ACQ_REL);
++        const bool saved = __atomic_exchange_n(&denoisedValid, false, __ATOMIC_ACQ_REL);
+         Image noisy = GetImage(&metadata, splatScale);
+         if (keepColorSpace)
+             noisy.WritePFMKeepColorSpace(filename + ".noisy.pfm", metadata);
+         else
+             noisy.Write(filename + ".noisy.pfm", metadata);
+-        __atomic_store_n(&denoisedRGB, saved, __ATOMIC_RELEASE);
++        __atomic_store_n(&denoisedValid, saved, __ATOMIC_RELEASE);
+     }
+     Denoise(splatScale);
+     Image image = GetImage(&metadata, splatScale);
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 6839b04..8da4163 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -682,9 +682,23 @@ class RGBFilm : public FilmBase {
+                 return true;
+         return false;
+     }
+-    // Pixel p's values, PunkRayAovComponents() floats in channel order.
++    // Pixel p's values, PunkRayAovComponents() floats in channel order: the
++    // denoised ones once Denoise() ran (host only; PERFPLAN P11 follow-up).
+     PBRT_CPU_GPU
+     void PunkRayAovValues(Point2i p, float *out) const {
++#ifndef PBRT_IS_GPU_CODE
++        if (denoisedAov && __atomic_load_n(&denoisedValid, __ATOMIC_ACQUIRE)) {
++            const float *v = denoisedAov + size_t(aovOutStride) * DenoisedIndex(p);
++            for (int i = 0; i < aovOutStride; ++i)
++                out[i] = v[i];
++            return;
++        }
++#endif
++        PunkRayAovValuesRaw(p, out);
++    }
++    // The film's own (noisy) values.
++    PBRT_CPU_GPU
++    void PunkRayAovValuesRaw(Point2i p, float *out) const {
+         Float w = pixels[p].weightSum;
+         const float *a = &aovSum[AovPixel(p) * aovStride];
+         int o = 0;
+@@ -787,13 +801,24 @@ class RGBFilm : public FilmBase {
+     bool Denoises() const { return denoise; }
+     void Denoise(Float splatScale);
+     RGB GetDisplayRGB(Point2i p, Float splatScale = 1) const {
+-        if (const float *d = __atomic_load_n(&denoisedRGB, __ATOMIC_ACQUIRE)) {
+-            Vector2i q = p - pixelBounds.pMin;
+-            const float *v = d + 3 * (size_t(q.y) * (pixelBounds.pMax.x - pixelBounds.pMin.x) + q.x);
++        if (denoisedRGB && __atomic_load_n(&denoisedValid, __ATOMIC_ACQUIRE)) {
++            const float *v = denoisedRGB + 3 * DenoisedIndex(p);
+             return RGB(v[0], v[1], v[2]);
+         }
+         return GetPixelRGB(p, splatScale);
+     }
++    // A new render on this film: the display shows its own pixels until it is
++    // denoised again (the buffers stay: a display update may be reading them).
++    void PunkRayDropDenoised() { __atomic_store_n(&denoisedValid, false, __ATOMIC_RELEASE); }
++    // Scene teardown: the filename and the denoised buffers (they were never
++    // freed: 12 bytes per pixel per denoised film, plus the AOVs').
++    void PunkRayReleaseStrings() {
++        FilmBase::PunkRayReleaseStrings();
++        __atomic_store_n(&denoisedValid, false, __ATOMIC_RELEASE);
++        delete[] denoisedRGB;
++        delete[] denoisedAov;
++        denoisedRGB = denoisedAov = nullptr;
++    }
+     void EnableDenoiseAux(const Transform &camFromRender, Allocator alloc) {
+         writeDenoiseAux = true;
+         cameraFromRender = camFromRender;
+@@ -910,7 +935,15 @@ class RGBFilm : public FilmBase {
+     bool writeDepth = false, writeIds = false, writeAlpha = false;
+     bool writeDenoiseAux = false, denoise = false;
+     Array2D<AuxPixel> aux;
+-    float *denoisedRGB = nullptr;  // host memory, written by Denoise()
++    // Host memory written by Denoise(), read while denoisedValid: the beauty
++    // (3 floats per pixel) and every AOV (aovOutStride floats per pixel; the
++    // color ones denoised, the rest copied).
++    float *denoisedRGB = nullptr, *denoisedAov = nullptr;
++    bool denoisedValid = false;
++    size_t DenoisedIndex(Point2i p) const {
++        Vector2i q = p - pixelBounds.pMin;
++        return size_t(q.y) * (pixelBounds.pMax.x - pixelBounds.pMin.x) + q.x;
++    }
+     bool keepColorSpace = false;
+     Transform cameraFromRender;
+     // Punk Ray (GPUPLAN L15.1): first-hit AOVs (see AddSample)
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index f30319c..4aab2eb 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -2702,6 +2702,9 @@ Status Scene::Render(ImageSink *sink) {
+         pbrt::PunkRayMarkRenderStart();
+         pbrt::BasicScene &cameraScene = d.view ? *d.view : *d.world->scene;
+         pbrt::Film film = cameraScene.GetCamera().GetFilm();
++        // A film rendered again shows its new pixels, not the last denoised image.
++        if (pbrt::RGBFilm *rgb = film.CastOrNullptr<pbrt::RGBFilm>())
++            rgb->PunkRayDropDenoised();
+         if (sink) {
+             FilmLayout layout;
+             pbrt::Point2i res = film.FullResolution();
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 54a70c4..e1d7a0f 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -2426,6 +2426,77 @@ Shape "sphere" "float radius" 0.6
+     std::filesystem::remove_all(dir);
+ }
+ 
++// PERFPLAN P11 follow-up: a denoised film's buffers (the beauty's and the
++// AOVs') are freed with its scene; they never were (12 bytes per pixel plus
++// the AOVs' per denoised film). Camera moves (a new view, so a new film each
++// time) and world rebuilds with denoising and a light-path AOV on. OpenImage-
++// Denoise on the CPU device (a GPU test run may share the GPU).
++TEST(PunkRayAPI, MemoryFlatDenoise) {
++    const char *oidnWas = getenv("PUNKRAY_OIDN_DEVICE");
++    const std::string oidnSaved = oidnWas ? oidnWas : "";
++    setenv("PUNKRAY_OIDN_DEVICE", "cpu", 1);
++    const std::string dir =
++        (std::filesystem::temp_directory_path() / StringPrintf("punkray_memdn_%d", getpid()))
++            .string();
++    std::filesystem::create_directories(dir);
++    auto text = [&](bool moved, int depth) {
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" 64 "integer yresolution" 48 "string filename" "%s/m.pfm"
++  "bool punkraydenoise" true "string punkrayaovs" ["punkray:diffuse"]
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" %d
++Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  %s -0.5 5 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++LightSource "infinite" "rgb L" [0.5 0.5 0.5]
++Material "diffuse" "rgb reflectance" [0.5 0.4 0.3]
++Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++  "point3 P" [-3 -0.01 -3  3 -0.01 -3  3 -0.01 3  -3 -0.01 3]
++Shape "sphere" "float radius" 0.6
++)",
++                            dir.c_str(), depth, moved ? "0.1" : "0");
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(scene)) << st.message;
++    api::TextScene ts(*scene, "srgb");
++    ASSERT_TRUE(ts.Update(text(false, 5)).ok);
++    ASSERT_TRUE(scene->Commit().ok);
++    for (bool world : {false, true}) {
++        SCOPED_TRACE(world ? "world" : "camera");
++        size_t startMin = SIZE_MAX, endMin = SIZE_MAX;
++        const int warmUp = 10, n = 60, window = 12;
++        for (int i = 0; i < warmUp + n; ++i) {
++            if (world)
++                ASSERT_TRUE(ts.Replace(text(false, 5 + i % 2)).ok);
++            else
++                ASSERT_TRUE(ts.Update(text(i % 2, 5)).ok);
++            ASSERT_TRUE(scene->Commit().ok);
++            ASSERT_TRUE(scene->Render(nullptr).ok);
++            EXPECT_TRUE(scene->Wait().ok);
++            const size_t inUse = mallinfo2().uordblks;
++            if (i >= warmUp && i < warmUp + window)
++                startMin = std::min(startMin, inUse);
++            if (i >= warmUp + n - window)
++                endMin = std::min(endMin, inUse);
++        }
++        const long grown = long(endMin) - long(startMin);
++        printf("MemoryFlatDenoise %s: heap %+ld bytes over %d renders\n",
++               world ? "world" : "camera", grown, n);
++        // The leak was ~60 KB per render here (3.6 MB); thread heap blocks
++        // move the floor by up to ~100 KB from run to run.
++        EXPECT_LT(grown, 512 * 1024) << "heap grew " << grown << " bytes";
++    }
++    scene.reset();
++    std::filesystem::remove_all(dir);
++    if (oidnWas)
++        setenv("PUNKRAY_OIDN_DEVICE", oidnSaved.c_str(), 1);
++    else
++        unsetenv("PUNKRAY_OIDN_DEVICE");
++}
++
+ TEST(PunkRayAPI, RecoverableErrors) {
+     for (bool wavefront : {false, true}) {
+         if (wavefront && Options->useGPU)
+-- 
+2.43.0
+

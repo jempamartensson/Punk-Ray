@@ -152,8 +152,11 @@ Tag; emissive objects through the `pbrt:lightGroup` primvar) and ask for `C.*<L.
 `punkray:lightgroup:key`), a group's share of a light-path AOV with `C<RD>.*<L.'key'>`, and
 the rest with `punkray:lightgroupOther`. The groups sum to the beauty, so a group's AOV can be
 scaled in comp to change that light's intensity exactly; a colour tint in comp is an RGB
-approximation of re-rendering with a coloured light (the render is spectral). AOVs aren't
-denoised.
+approximation of re-rendering with a coloured light (the render is spectral). With denoising
+on, every color AOV (light-path and light-group) is denoised too, with the beauty's albedo and
+normal guides, so an edge only an AOV shows (an emitter's rim in a glow AOV) comes out softer;
+denoised groups sum to the denoised beauty only approximately. Data AOVs (P, N, albedo, uv,
+depth, ids) stay raw.
 Without a dome light the background is transparent, so the host's viewport background shows.
 The working color space is ACEScg: material and light colors are read as ACEScg and the image
 is ACEScg, so use an ACEScg OCIO config in Houdini (Houdini 22's default config is linear
