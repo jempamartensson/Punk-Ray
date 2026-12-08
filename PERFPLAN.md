@@ -660,6 +660,47 @@ What this says for P10:
 - Order stays P10.1 (description), P10.2 (diced meshes, CPU BVHs), P10.3 (HIPRT blobs),
   P10.4 (lights, albedo tables: small here, the dome 0.01-0.04 s).
 
+**P10.1 results (2026-12-08, pbrt patch 126: snapshots, description only).**
+`Scene::Snapshot(path)` writes the description as an API stream (stream version 3: a manifest
+record with the format version and build id, then the hello with the render origin fixed, every
+object in dependency order, settings, options, the active camera, a Commit and a Render);
+buffers of 4 KB and more are chunk files `chunks/<XXH3-128>.buf`, written once and shared.
+`MapSnapshot(path, scene)` builds it into a scene, mapping chunks read-only without copying;
+another build's manifest or a damaged chunk is refused with "rebake". `punkray --replay
+<capture> --snapshot <file>` writes one; `--replay <snapshot>` renders one. Build id: the pbrt
+commit plus a hash of uncommitted changes outside tests.
+
+Checks: `PunkRayAPI.Snapshot` (converter scenes A and B, volpath and wavefront; 33/33 CPU, 33/33
+GPU): mapped renders bit-identical to the live scene, chunks mapped from the files, a second
+snapshot writes no chunk, foreign build and short chunk refused. The eight P10.0 scenes: every
+snapshot renders pixel-identical to its capture (CPU, 1 spp).
+
+Sizes: shaderballs capture 82 MB -> manifest 64 KB (6.3 MB of chunks; the capture carried every
+edit), 8M-triangle mesh 144 MB -> 3 KB + 144 MB of chunks, splats 3.0 MB -> 8 KB, rock 116 KB ->
+8 KB. 5000 and 50000 cubes stay 4.6 and 46 MB: every cube's buffers are under 4 KB, inline
+(per-prim objects again: bulk instance tables would fix it).
+
+Times, capture vs snapshot (describe / build / world ready since process start, seconds,
+median of 3; `gpu_work/p10_0/split_capture2.md`, `gpu_work/p10_1/split_snap.md`):
+
+| scene | mode | capture | snapshot |
+|---|---|---|---|
+| shaderballs | cpu | 0.030 / 0.13 / 0.16 | 0.015 / 0.14 / 0.16 |
+| shaderballs | gpu | 0.038 / 1.47 / 1.51 | 0.022 / 1.47 / 1.49 |
+| rock | cpu | 0.001 / 2.96 / 2.96 | 0.001 / 2.97 / 2.97 |
+| rock | gpu | 0.008 / 3.02 / 3.03 | 0.008 / 3.03 / 3.04 |
+| hair | cpu | 0.011 / 0.21 / 0.22 | 0.010 / 0.20 / 0.21 |
+| cubes50k | cpu | 0.313 / 0.90 / 1.22 | 0.307 / 0.92 / 1.23 |
+| cubes50k | gpu | 0.349 / 1.29 / 1.64 | 0.355 / 1.29 / 1.64 |
+| bigmesh | cpu | 0.055 / 0.67 / 0.73 | 0.022 / 0.67 / 0.69 |
+| bigmesh | gpu | 0.059 / 2.87 / 2.93 | 0.029 / 2.88 / 2.90 |
+
+(cpu-wf matches cpu within 0.03 s; pyro, splats and 5000 cubes are under 0.4 s either way.) As
+expected for the description alone, a mapped scene builds as fast as the live one: the build
+steps (dicing, BVHs, HIPRT) are all still done. Describe halves where buffers are large (mapped
+chunks, fewer edits in the stream). Reading the stream costs nothing measurable. The gains come
+with P10.2 and P10.3.
+
 ## P11. Light-group AOVs
 
 Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
@@ -913,3 +954,7 @@ hashes.)
   50000 cubes 0.90 / 1.27 s (CPU BVHs 0.42; describe 0.31 on top), hair 0.20 / 0.51, pyro
   0.03 / 0.32, splats 0.01 / 0.37 (GPU: ~0.17 s fixed HIPRT setup). Per prim ~11 µs of
   describe, shapes and primitives. Scripts `tests/perf/`, data `gpu_work/p10_0`.
+- **2026-12-08, P10.1 snapshots (pbrt patch 126).** Description-only scene cache: snapshot and
+  map, chunk files named by XXH3-128, build-id check. Bit-identical maps (unit test, CPU and GPU;
+  the eight P10.0 scenes on CPU); world-ready time unchanged as expected (shaderballs CPU 0.16 s,
+  GPU 1.49 s; rock 2.97 s; 8M-triangle mesh 0.69 / 2.90 s). Table in P10 ("P10.1 results").

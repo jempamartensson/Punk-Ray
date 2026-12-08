@@ -72,6 +72,8 @@ def run(stream, mode):
             if rx.search(msg):
                 if name in ('commit total', 'render 1 spp'):
                     stages[name] = float(msg.split()[-2])  # its own lap
+                    if name == 'commit total' and 'world ready' not in stages:
+                        stages['world ready'] = t  # since the process started
                 else:
                     stages[name] = stages.get(name, 0) + t - last
                 last = t
@@ -85,11 +87,11 @@ for stream in sorted(f for f in os.listdir(a.dir) if f.endswith('.prapi')):
         continue
     for mode in a.modes.split(','):
         runs = [run(os.path.join(a.dir, stream), mode) for _ in range(a.runs)]
-        names = [n for _, n in MARKERS if any(n in r for r in runs)]
+        names = [n for _, n in MARKERS if any(n in r for r in runs)] + ['world ready']
         print(f'\n### {stream[:-6]} ({mode}, median of {a.runs})\n')
         print('| stage | s |\n|---|---|')
         for n in names:
             v = statistics.median(r.get(n, 0) for r in runs)
-            if v >= 0.0005 or n in ('commit total', 'render 1 spp'):
+            if v >= 0.0005 or n in ('commit total', 'render 1 spp', 'world ready'):
                 print(f'| {n} | {v:.3f} |')
         sys.stdout.flush()
