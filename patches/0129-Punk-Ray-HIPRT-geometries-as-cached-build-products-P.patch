@@ -1,0 +1,509 @@
+From 733f4f3599a72ccc83786a7427e21a1cb09cfb8a Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 8 Dec 2026 20:46:14 +0100
+Subject: [PATCH] Punk Ray: HIPRT geometries as cached build products (PERFPLAN
+ P10.3)
+
+Non-refit HIPRT geometry builds of at least 16384 primitives look up a
+.hiprt product keyed by build id, compiler flavor, HIPRT version, GPU
+arch, primitive type, build flags, count, refittable flag and the input
+vertices or AABBs; a hit loads the saved geometry (hiprtLoadGeometryFromMemory,
+from the Punk Ray HIPRT patch), a miss builds and, when writing, saves it.
+Refits always run on the live geometry.
+
+Non-refittable geometries are compacted by default (PUNKRAY_HIPRT_COMPACT=0
+turns it off): 39-43% less GPU memory and disk. The product directory is
+stored absolute, since HIPRT builds change the working directory. The
+triangle/custom partition is parallel and product reads skip the zero fill.
+
+GPU world ready, captures vs products: bigmesh 2.78 -> 1.08 s,
+shaderballs 1.40 -> 0.76 s, rock 3.11 -> 0.71 s; renders bit-identical.
+PunkRayAPI.Products checks HIPRT hits, misses and writes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/aggregates.cpp       |   6 +-
+ src/pbrt/gpu/hiprt.cpp            | 167 +++++++++++++++++++++++++++---
+ src/pbrt/punkrayapi_test.cpp      |  25 ++++-
+ src/pbrt/shapes.cpp               |   6 +-
+ src/pbrt/util/punkrayproducts.cpp |  28 +++--
+ src/pbrt/util/punkrayproducts.h   |  12 ++-
+ 6 files changed, 213 insertions(+), 31 deletions(-)
+
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index a904e75..cb3ed36 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -250,7 +250,7 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
+     CHECK_EQ(totalNodes.load(), root->subtreeNodes);
+     flattenBVH(root, 0);
+     if (!productName.empty()) {
+-        PunkRayCountProduct(true, 1);
++        PunkRayCountProduct(PunkRayProduct::Bvh, 1);
+         if (punkrayOrder) {
+             punkrayOrder = nullptr;
+             const int32_t counts[2] = {punkrayNodeCount, primCount};
+@@ -259,7 +259,7 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
+                     {{counts, sizeof(counts)},
+                      {nodes, size_t(punkrayNodeCount) * sizeof(LinearBVHNode)},
+                      {productOrder.data(), productOrder.size() * sizeof(int)}}))
+-                PunkRayCountProduct(true, 2);
++                PunkRayCountProduct(PunkRayProduct::Bvh, 2);
+         }
+     }
+ }
+@@ -300,7 +300,7 @@ bool BVHAggregate::PunkRayLoadBvhProduct(const std::string &name, size_t n) {
+     primCount = int(n);
+     treeBytes += counts[0] * sizeof(LinearBVHNode) + sizeof(*this) + n * sizeof(Primitive);
+     std::vector<Primitive>().swap(primitives);
+-    PunkRayCountProduct(true, 0);
++    PunkRayCountProduct(PunkRayProduct::Bvh, 0);
+     return true;
+ }
+ 
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 9cfd0ac..58b23ae 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -17,6 +17,8 @@
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/progressreporter.h>
++#include <pbrt/util/punkrayproducts.h>
++#include <pbrt/punkraysnapshot.h>
+ #include <pbrt/gpu/memory.h>
+ #include <pbrt/cpu/aggregates.h>
+ #include <pbrt/shapes.h>
+@@ -26,6 +28,7 @@
+ 
+ #include <cstdlib>
+ #include <filesystem>
++#include <memory>
+ #include <mutex>
+ #include <set>
+ #include <vector>
+@@ -227,11 +230,95 @@ static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput
+ static hiprtGeometry BuildWorldGeometry(hiprtContext context, hiprtGeometryBuildInput &input,
+                                         bool refittable = false) {
+     hiprtGeometry geom = BuildGeometry(context, input, nullptr, refittable);
++    // PERFPLAN P10.3: compacted (the build's spare node space dropped): about
++    // 40% less device memory and smaller products, the same traversal.
++    // Refittable geometries keep their space. PUNKRAY_HIPRT_COMPACT=0: off.
++    static const bool compact = [] {
++        const char *e = PunkRayGetenv("HIPRT_COMPACT");
++        return !(e && std::string(e) == "0");
++    }();
++    if (compact && !refittable) {
++        hiprtGeometry c = nullptr;
++        HIPRT_CHECK(hiprtCompactGeometry(context, 0, geom, c));
++        GPU_CHECK(gpuDeviceSynchronize());
++        geom = c;
++    }
+     std::lock_guard<std::mutex> lock(worldObjectsMutex);
+     worldGeometries.push_back(geom);
+     return geom;
+ }
+ 
++// Punk Ray (PERFPLAN P10.3): HIPRT geometries as cached build products
++// (util/punkrayproducts.h), in HIPRT's own saved form (one section). The key
++// is exactly what the build reads: the input's bytes (render-space triangle
++// soup or boxes), its type and count, the build flags, the HIPRT version and
++// the GPU's architecture. Empty: no product for this input.
++constexpr uint32_t kHiprtProductKind = 3;
++
++static const std::string &GpuArchName() {
++    static const std::string arch = [] {
++        int device;
++        GPU_CHECK(gpuGetDevice(&device));
++        hipDeviceProp_t props;
++        GPU_CHECK(hipGetDeviceProperties(&props, device));
++        return std::string(props.gcnArchName);
++    }();
++    return arch;
++}
++
++static std::string HiprtProductName(hiprtPrimitiveType type, const void *data, size_t bytes,
++                                    size_t count, bool refittable) {
++    if (!PunkRayProductsOn() || count < kPunkRayHiprtProductMin)
++        return {};
++    PunkRayProductKey key;
++    const char tag[] = "punkray-hiprt-1";
++    key.Add(tag, sizeof(tag));
++    const char *build = punkray::BuildId();
++    key.Add(build, strlen(build) + 1);
++    const char *flavor = PunkRayProductFlavor();
++    key.Add(flavor, strlen(flavor) + 1);
++    const char version[] = HIPRT_VERSION_STR;
++    key.Add(version, sizeof(version));
++    const uint64_t hash = uint64_t(HIPRT_HASH_VERSION);
++    key.Add(&hash, sizeof(hash));
++    const std::string &arch = GpuArchName();
++    key.Add(arch.c_str(), arch.size() + 1);
++    const int64_t params[3] = {int64_t(type), int64_t(BuildOptions(refittable).buildFlags),
++                               int64_t(count)};
++    key.Add(params, sizeof(params));
++    key.Add(data, bytes);
++    return key.Name(".hiprt");
++}
++
++// A world geometry from the product; null on a miss (missing, damaged,
++// refused by HIPRT).
++static hiprtGeometry LoadHiprtProduct(hiprtContext context, const std::string &name) {
++    PunkRayProductReader r(name, kHiprtProductKind);
++    if (!r.Ok() || r.Sections() != 1)
++        return nullptr;
++    // (Not a vector: zero-filling a GB first costs ~0.1 s.)
++    const size_t size = r.Bytes(0);
++    std::unique_ptr<uint8_t[]> blob(new uint8_t[size]);
++    if (!r.Read(0, blob.get()) || !r.Finish())
++        return nullptr;
++    hiprtGeometry geom = nullptr;
++    if (hiprtLoadGeometryFromMemory(context, geom, blob.get(), size) != hiprtSuccess || !geom)
++        return nullptr;
++    PunkRayCountProduct(PunkRayProduct::Hiprt, 0);
++    std::lock_guard<std::mutex> lock(worldObjectsMutex);
++    worldGeometries.push_back(geom);
++    return geom;
++}
++
++static void WriteHiprtProduct(hiprtContext context, hiprtGeometry geom, const std::string &name) {
++    size_t size = 0;
++    HIPRT_CHECK(hiprtGetGeometrySaveSize(context, geom, size));
++    std::vector<uint8_t> blob(size);
++    HIPRT_CHECK(hiprtSaveGeometryToMemory(context, geom, blob.data(), size));
++    if (PunkRayWriteProduct(name, kHiprtProductKind, {{blob.data(), size}}))
++        PunkRayCountProduct(PunkRayProduct::Hiprt, 2);
++}
++
+ // Orochi (inside HIPRT) caches its sort kernels in "./cache/" with no way to
+ // change it: every BVH build runs from the cache directory so pbrt never
+ // writes into the user's working directory. Main thread only (the cwd is
+@@ -371,19 +458,49 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+                 boxes[c] = BoxOf(prims[customPrim[c]]);
+         });
+         *refitOk = true;
+-    } else
+-        for (int i = 0; i < n; ++i) {
+-            Point3f v[3];
+-            if (hwTriangles && HardwareTriangle(prims[i], v)) {
+-                for (int k = 0; k < 3; ++k)
+-                    verts.push_back({float(v[k].x), float(v[k].y), float(v[k].z)});
+-                triPrim.push_back(i);
+-            } else {
+-                boxes.push_back(BoxOf(prims[i]));
+-                customPrim.push_back(i);
++    } else {
++        // In parallel (PERFPLAN P10.3: 0.32 s serial at 8M triangles): classify,
++        // number each class in order, then fill.
++        std::vector<int> slot(n);
++        ParallelFor(0, n, [&](int64_t b, int64_t e) {
++            for (int64_t i = b; i < e; ++i) {
++                Point3f v[3];
++                slot[i] = (hwTriangles && HardwareTriangle(prims[i], v)) ? 1 : 0;
+             }
+-        }
+-    if (!triPrim.empty()) {
++        });
++        int nTri = 0, nCustom = 0;
++        for (int i = 0; i < n; ++i)
++            slot[i] = slot[i] ? nTri++ : ~(nCustom++);
++        triPrim.resize(nTri);
++        customPrim.resize(nCustom);
++        verts.resize(3 * size_t(nTri));
++        boxes.resize(nCustom);
++        ParallelFor(0, n, [&](int64_t b, int64_t e) {
++            for (int64_t i = b; i < e; ++i) {
++                const int k = slot[i];
++                if (k >= 0) {
++                    Point3f v[3];
++                    HardwareTriangle(prims[i], v);
++                    for (int c = 0; c < 3; ++c)
++                        verts[3 * size_t(k) + c] = {float(v[c].x), float(v[c].y),
++                                                    float(v[c].z)};
++                    triPrim[k] = int(i);
++                } else {
++                    boxes[~k] = BoxOf(prims[i]);
++                    customPrim[~k] = int(i);
++                }
++            }
++        });
++    }
++    std::string productName;
++    if (!triPrim.empty() && !refit) {
++        productName = HiprtProductName(hiprtPrimitiveTypeTriangleMesh, verts.data(),
++                                       verts.size() * sizeof(hiprtFloat3), triPrim.size(),
++                                       refittable);
++        if (!productName.empty())
++            out.tri = LoadHiprtProduct(context, productName);
++    }
++    if (!triPrim.empty() && (refit || !out.tri)) {
+         std::vector<hiprtInt3> tris(triPrim.size());
+         for (size_t t = 0; t < tris.size(); ++t)
+             tris[t] = {int(3 * t), int(3 * t + 1), int(3 * t + 2)};
+@@ -407,13 +524,27 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         input.geomType = 0;
+         if (refit)
+             BuildGeometry(context, input, refit->tri);
+-        else
++        else {
+             out.tri = BuildWorldGeometry(context, input, refittable);
++            if (!productName.empty()) {
++                PunkRayCountProduct(PunkRayProduct::Hiprt, 1);
++                if (PunkRayProductsWrite())
++                    WriteHiprtProduct(context, out.tri, productName);
++            }
++        }
+         GPU_CHECK(gpuFree(dV));
+         GPU_CHECK(gpuFree(dT));
+     }
+ 
+-    if (!customPrim.empty()) {
++    std::string boxProductName;
++    if (!customPrim.empty() && !refit) {
++        boxProductName = HiprtProductName(hiprtPrimitiveTypeAABBList, boxes.data(),
++                                          boxes.size() * sizeof(Box), customPrim.size(),
++                                          refittable);
++        if (!boxProductName.empty())
++            out.custom = LoadHiprtProduct(context, boxProductName);
++    }
++    if (!customPrim.empty() && (refit || !out.custom)) {
+         void *dBoxes;
+         GPU_CHECK(gpuMalloc(&dBoxes, boxes.size() * sizeof(Box)));
+         GPU_CHECK(gpuMemcpy(dBoxes, boxes.data(), boxes.size() * sizeof(Box),
+@@ -428,8 +559,14 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         input.geomType = 0;
+         if (refit)
+             BuildGeometry(context, input, refit->custom);
+-        else
++        else {
+             out.custom = BuildWorldGeometry(context, input, refittable);
++            if (!boxProductName.empty()) {
++                PunkRayCountProduct(PunkRayProduct::Hiprt, 1);
++                if (PunkRayProductsWrite())
++                    WriteHiprtProduct(context, out.custom, boxProductName);
++            }
++        }
+         GPU_CHECK(gpuFree(dBoxes));
+     }
+     return out;
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 63e6401..77612f4 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -20,6 +20,7 @@
+ #include <pbrt/textures.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/mesh.h>
++#include <pbrt/util/punkrayenv.h>
+ #include <pbrt/util/punkrayproducts.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
+@@ -3853,6 +3854,9 @@ ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
+     run.counts.bvhHits = c.bvhHits - before.bvhHits;
+     run.counts.bvhMisses = c.bvhMisses - before.bvhMisses;
+     run.counts.bvhWrites = c.bvhWrites - before.bvhWrites;
++    run.counts.hiprtHits = c.hiprtHits - before.hiprtHits;
++    run.counts.hiprtMisses = c.hiprtMisses - before.hiprtMisses;
++    run.counts.hiprtWrites = c.hiprtWrites - before.hiprtWrites;
+     run.image = image;
+     // Deformed twice: the sheet's points move (the same count). The first
+     // change remakes the sheet (its BVH a product too), the second refits
+@@ -3898,6 +3902,16 @@ void RunProducts() {
+     EXPECT_EQ(1, bake.counts.meshWrites);
+     EXPECT_EQ(0, bake.counts.bvhHits);
+     EXPECT_GE(bake.counts.bvhWrites, 1);
++    // PERFPLAN P10.3: on the GPU the first commit's HIPRT geometry (the sheet
++    // and the diced grid in one) is a product too.
++    const bool hiprt = Options->useGPU && !(PunkRayGetenv("HIPRT") &&
++                                             std::string(PunkRayGetenv("HIPRT")) == "0");
++    EXPECT_EQ(0, live.counts.hiprtHits + live.counts.hiprtMisses);
++    if (hiprt) {
++        EXPECT_EQ(0, bake.counts.hiprtHits);
++        EXPECT_GE(bake.counts.hiprtWrites, 1);
++        EXPECT_EQ(bake.counts.hiprtMisses, bake.counts.hiprtWrites);
++    }
+     EXPECT_TRUE(SameImage(live.image, bake.image, &why)) << "bake: " << why;
+ 
+     ProductRun read = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/read.pfm");
+@@ -3907,6 +3921,11 @@ void RunProducts() {
+     EXPECT_GE(read.counts.bvhHits, 1);
+     EXPECT_EQ(0, read.counts.bvhMisses);
+     EXPECT_EQ(0, read.counts.bvhWrites);
++    if (hiprt) {
++        EXPECT_GE(read.counts.hiprtHits, 1);
++        EXPECT_EQ(0, read.counts.hiprtMisses);
++        EXPECT_EQ(0, read.counts.hiprtWrites);
++    }
+     EXPECT_TRUE(SameImage(live.image, read.image, &why)) << "read: " << why;
+     EXPECT_TRUE(SameImage(live.deformed, read.deformed, &why)) << "read, deformed: " << why;
+     EXPECT_FALSE(SameImage(live.image, live.deformed, &why));
+@@ -3938,10 +3957,13 @@ void RunProducts() {
+         ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0.25f, dir + "/moved.pfm");
+         EXPECT_EQ(1, r.counts.meshMisses);
+         EXPECT_GE(r.counts.bvhMisses, 1);
++        if (hiprt)  // the moved grid is in the first commit's geometry
++            EXPECT_GE(r.counts.hiprtMisses, 1);
+     }
+     // A damaged product is a miss; the image is still right.
+     for (const auto &e : std::filesystem::directory_iterator(cache))
+-        if (e.path().extension() == ".dmesh" || e.path().extension() == ".bvh") {
++        if (e.path().extension() == ".dmesh" || e.path().extension() == ".bvh" ||
++            e.path().extension() == ".hiprt") {
+             std::fstream f(e.path(), std::ios::in | std::ios::out | std::ios::binary);
+             f.seekp(std::filesystem::file_size(e.path()) / 2);
+             f.put('\x5a');
+@@ -3950,6 +3972,7 @@ void RunProducts() {
+         ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/damaged.pfm");
+         EXPECT_EQ(0, r.counts.meshHits);
+         EXPECT_EQ(0, r.counts.bvhHits);
++        EXPECT_EQ(0, r.counts.hiprtHits);
+         EXPECT_TRUE(SameImage(live.image, r.image, &why)) << "damaged: " << why;
+     }
+     Options->imageFile.clear();
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 59f5169..b1239fb 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -1711,7 +1711,7 @@ static void PunkRayStoreDicedMesh(const std::string &name, const TriQuadMesh &m,
+     }
+     sec.push_back(PunkRaySection(times));
+     if (PunkRayWriteProduct(name, kDicedMeshProductKind, sec))
+-        PunkRayCountProduct(false, 2);
++        PunkRayCountProduct(PunkRayProduct::Mesh, 2);
+ }
+ 
+ static bool PunkRayLoadDicedMesh(const std::string &name, size_t nPrimvars, TriQuadMesh *m,
+@@ -1861,13 +1861,13 @@ pstd::vector<Shape> Shape::Create(
+             if (PunkRayLoadDicedMesh(productName, primvarNames.size(), &plyMesh,
+                                      &displacedPoses, &displacedTimes)) {
+                 fromProduct = true;
+-                PunkRayCountProduct(false, 0);
++                PunkRayCountProduct(PunkRayProduct::Mesh, 0);
+                 displacedTrisDelta += plyMesh.triIndices.size() / 3 - origTris;
+                 // What the displacement would have read.
+                 for (const ParsedParameter *pp : parameters.GetParameterVector())
+                     pp->lookedUp = true;
+             } else
+-                PunkRayCountProduct(false, 1);
++                PunkRayCountProduct(PunkRayProduct::Mesh, 1);
+         }
+         if (displacedMesh && !fromProduct) {
+             FloatTexture displacement;
+diff --git a/src/pbrt/util/punkrayproducts.cpp b/src/pbrt/util/punkrayproducts.cpp
+index a427267..cab1183 100644
+--- a/src/pbrt/util/punkrayproducts.cpp
++++ b/src/pbrt/util/punkrayproducts.cpp
+@@ -1,4 +1,4 @@
+-// Punk Ray's cached build products, PERFPLAN P10.2 (punkrayproducts.h).
++// Punk Ray's cached build products, PERFPLAN P10.2-P10.3 (punkrayproducts.h).
+ // Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+ 
+@@ -17,6 +17,7 @@
+ #include <unistd.h>
+ 
+ #include <atomic>
++#include <filesystem>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -28,7 +29,7 @@ std::mutex productMutex;
+ std::string productDir;
+ bool productWrite = false;
+ std::atomic<bool> productOn{false};
+-std::atomic<int64_t> counts[6];
++std::atomic<int64_t> counts[9];
+ std::atomic<bool> warned{false};
+ 
+ constexpr char kMagic[8] = {'P', 'R', 'P', 'R', 'O', 'D', '0', '1'};
+@@ -80,8 +81,17 @@ const char *PunkRayProductFlavor() {
+ }
+ 
+ void PunkRaySetProductCache(const std::string &dir, bool write) {
++    // Absolute: HIPRT builds run in HIPRT's kernel cache directory (the
++    // working directory changes around them, gpu/hiprt.cpp).
++    std::string abs = dir;
++    if (!dir.empty()) {
++        std::error_code ec;
++        std::filesystem::path p = std::filesystem::absolute(dir, ec);
++        if (!ec)
++            abs = p.string();
++    }
+     std::lock_guard<std::mutex> lock(productMutex);
+-    productDir = dir;
++    productDir = abs;
+     productWrite = write && !dir.empty();
+     productOn = !dir.empty();
+ }
+@@ -103,20 +113,24 @@ PunkRayProductCounts PunkRayProductCountsNow() {
+     c.bvhHits = counts[3];
+     c.bvhMisses = counts[4];
+     c.bvhWrites = counts[5];
++    c.hiprtHits = counts[6];
++    c.hiprtMisses = counts[7];
++    c.hiprtWrites = counts[8];
+     return c;
+ }
+ 
+ void PunkRayLogProductCounts(const PunkRayProductCounts &before) {
+     PunkRayProductCounts c = PunkRayProductCountsNow();
+     LOG_VERBOSE("Punk Ray products: diced meshes %d hits, %d misses, %d written; BVHs %d "
+-                "hits, %d misses, %d written",
++                "hits, %d misses, %d written; HIPRT geometries %d hits, %d misses, %d written",
+                 int(c.meshHits - before.meshHits), int(c.meshMisses - before.meshMisses),
+                 int(c.meshWrites - before.meshWrites), int(c.bvhHits - before.bvhHits),
+-                int(c.bvhMisses - before.bvhMisses), int(c.bvhWrites - before.bvhWrites));
++                int(c.bvhMisses - before.bvhMisses), int(c.bvhWrites - before.bvhWrites), int(c.hiprtHits - before.hiprtHits),
++                int(c.hiprtMisses - before.hiprtMisses), int(c.hiprtWrites - before.hiprtWrites));
+ }
+ 
+-void PunkRayCountProduct(bool bvh, int what) {
+-    ++counts[(bvh ? 3 : 0) + what];
++void PunkRayCountProduct(PunkRayProduct product, int what) {
++    ++counts[3 * int(product) + what];
+ }
+ 
+ std::string PunkRayProductName(const void *keyBytes, size_t n, const char *ext) {
+diff --git a/src/pbrt/util/punkrayproducts.h b/src/pbrt/util/punkrayproducts.h
+index 72f0e29..11fec33 100644
+--- a/src/pbrt/util/punkrayproducts.h
++++ b/src/pbrt/util/punkrayproducts.h
+@@ -1,4 +1,5 @@
+-// Punk Ray's cached build products, PERFPLAN P10.2: diced meshes and BVHs.
++// Punk Ray's cached build products, PERFPLAN P10.2: diced meshes and BVHs;
++// P10.3: HIPRT geometries.
+ // Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+ //
+@@ -17,6 +18,10 @@
+ //   at least kPunkRayBvhProductMin primitives. The key is the primitives'
+ //   bounds in order and the build parameters (the build depends on nothing
+ //   else), so any BVH build can use one.
++// - HIPRT geometries (".hiprt", gpu/hiprt.cpp): a geometry in HIPRT's saved
++//   form, for build inputs of at least kPunkRayHiprtProductMin primitives.
++//   The key is the input itself (render-space triangles or boxes), the build
++//   flags, the HIPRT version and the GPU's architecture.
+ //
+ // Loaded products are copied into the build's memory (not mapped): in-place
+ // edits (PERFPLAN P1.6 refits) then need no copy-on-write.
+@@ -43,13 +48,16 @@ bool PunkRayProductsWrite();
+ struct PunkRayProductCounts {
+     int64_t meshHits = 0, meshMisses = 0, meshWrites = 0;
+     int64_t bvhHits = 0, bvhMisses = 0, bvhWrites = 0;
++    int64_t hiprtHits = 0, hiprtMisses = 0, hiprtWrites = 0;
+ };
++enum class PunkRayProduct { Mesh = 0, Bvh = 1, Hiprt = 2 };
+ PunkRayProductCounts PunkRayProductCountsNow();
+-void PunkRayCountProduct(bool bvh, int what);  // 0 hit, 1 miss, 2 write
++void PunkRayCountProduct(PunkRayProduct product, int what);  // 0 hit, 1 miss, 2 write
+ // The counts since `before`, as a verbose log line.
+ void PunkRayLogProductCounts(const PunkRayProductCounts &before);
+ 
+ constexpr size_t kPunkRayBvhProductMin = 65536;
++constexpr size_t kPunkRayHiprtProductMin = 16384;
+ 
+ // What every product key starts with besides the build id: the compiler, its
+ // version, the build type and the GPU backend (the same source compiled
+-- 
+2.43.0
+

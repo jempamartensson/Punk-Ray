@@ -83,6 +83,12 @@ if [ "${GPU:-0}" = 1 ]; then
     git clone https://github.com/GPUOpen-LibrariesAndSDKs/HIPRT.git "$WORK/hiprt"
     git -C "$WORK/hiprt" checkout $HIPRT_COMMIT
   fi
+  # Punk Ray's HIPRT patches (geometries saved to and loaded from memory, for
+  # the scene cache's HIPRT products), once per checkout.
+  if [ -z "$(git -C "$WORK/hiprt" log -1 --format=%h --grep='^Punk Ray: save and load geometries')" ]; then
+    git -C "$WORK/hiprt" -c user.name=punkray -c user.email=punkray@localhost \
+        am "$ROOT"/patches/hiprt/*.patch
+  fi
   # BITCODE/BAKE_KERNEL off: libhiprt compiles its BVH-build kernels at run time
   # from this tree (punkray-hip points HIPRT_PATH here).
   cmake -G Ninja -S "$WORK/hiprt" -B "$WORK/build/hiprt" -DCMAKE_BUILD_TYPE=Release \

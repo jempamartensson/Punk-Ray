@@ -119,6 +119,7 @@ Environment: `PUNKRAY_EXECUTABLE`, `PUNKRAY_TMPDIR`, `PUNKRAY_KEEP_TMP=1`,
 `PUNKRAY_DEVICE=cpu|gpu` (overrides `pbrt:device`), `PUNKRAY_OIDN_DEVICE=cpu|hip|default`
 (where the denoiser runs; default: OIDN's choice, a supported GPU first), `PUNKRAY_HIPRT_CACHE` (HIPRT's compiled
 kernels, default `~/.cache/punkray/hiprt`), `PUNKRAY_HIPRT=0` (GPU traversal without HIPRT),
+`PUNKRAY_HIPRT_COMPACT=0` (HIPRT geometries keep their build's spare space; default compacted),
 `PUNKRAY_DEBUG=1` (prints AOV bindings and mesh primvars), `PUNKRAY_REVERSED_DEPTH=0/1`
 (Houdini's Vulkan viewport expects reversed depth, the default in the Houdini build),
 `PUNKRAY_PERSISTENT=0` (start a new pbrt for every render instead of keeping it between

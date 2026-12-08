@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jens=20M=C3=A5rtensson?= <jempamartensson@gmail.com>
+Date: Tue, 8 Dec 2026 19:22:59 +0100
+Subject: [PATCH] Punk Ray: save and load geometries through host memory;
+ compacted size in the header (PERFPLAN P10.3)
+
+hiprtGetGeometrySaveSize, hiprtSaveGeometryToMemory and hiprtLoadGeometryFromMemory
+(hiprtSaveGeometry's format). compactGeometries now sets the compacted geometry's
+m_size: it kept the old size, so saving a compacted geometry read past its buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hiprt/hiprt.h.in       | 29 +++++++++++++++++++++
+ hiprt/impl/Context.cpp | 58 ++++++++++++++++++++++++++++++++++++++++++
+ hiprt/impl/Context.h   |  3 +++
+ hiprt/impl/hiprt.cpp   | 45 ++++++++++++++++++++++++++++++++
+ 4 files changed, 135 insertions(+)
+
+diff --git a/hiprt/hiprt.h.in b/hiprt/hiprt.h.in
+index b83ae53..c7926a1 100644
+--- a/hiprt/hiprt.h.in
++++ b/hiprt/hiprt.h.in
+@@ -485,6 +485,35 @@ HIPRT_API hiprtError hiprtSaveGeometry( hiprtContext context, hiprtGeometry geom
+  */
+ HIPRT_API hiprtError hiprtLoadGeometry( hiprtContext context, hiprtGeometry& geometryOut, const char* filename );
+ 
++/** \brief Punk Ray: the size of hiprtGeometry's saved form (as hiprtSaveGeometry writes it).
++ *
++ * \param context The HIPRT API context.
++ * \param geometry The geometry.
++ * \param sizeOut Its saved size in bytes.
++ * \return A HIPRT error in case of a failure, hiprtSuccess otherwise.
++ */
++HIPRT_API hiprtError hiprtGetGeometrySaveSize( hiprtContext context, hiprtGeometry geometry, size_t& sizeOut );
++
++/** \brief Punk Ray: saves hiprtGeometry to host memory, in hiprtSaveGeometry's format.
++ *
++ * \param context The HIPRT API context.
++ * \param geometry The geometry to be saved.
++ * \param data Host memory of hiprtGetGeometrySaveSize's size.
++ * \param size That size.
++ * \return A HIPRT error in case of a failure, hiprtSuccess otherwise.
++ */
++HIPRT_API hiprtError hiprtSaveGeometryToMemory( hiprtContext context, hiprtGeometry geometry, void* data, size_t size );
++
++/** \brief Punk Ray: loads hiprtGeometry from host memory holding hiprtSaveGeometry's format.
++ *
++ * \param context The HIPRT API context.
++ * \param geometryOut The geometry loaded.
++ * \param data The saved geometry (not changed).
++ * \param size Its size; a size, header or RTIP that doesn't fit is an error.
++ * \return A HIPRT error in case of a failure, hiprtSuccess otherwise.
++ */
++HIPRT_API hiprtError hiprtLoadGeometryFromMemory( hiprtContext context, hiprtGeometry& geometryOut, const void* data, size_t size );
++
+ /** \brief Saves hiprtScene to a binary file.
+  *
+  * \param context The HIPRT API context.
+diff --git a/hiprt/impl/Context.cpp b/hiprt/impl/Context.cpp
+index 35ff7d8..5f88111 100644
+--- a/hiprt/impl/Context.cpp
++++ b/hiprt/impl/Context.cpp
+@@ -339,6 +339,7 @@ std::vector<hiprtGeometry> Context::compactGeometries( const std::vector<hiprtGe
+ 
+ 		header.m_boxNodes  = boxNodes;
+ 		header.m_primNodes = primNodes;
++		header.m_size      = sizes[i]; // Punk Ray: the compacted size (saving reads m_size bytes)
+ 		checkOro(
+ 			oroMemcpyHtoDAsync( reinterpret_cast<oroDeviceptr>( geometriesOut[i] ), &header, sizeof( GeomHeader ), stream ) );
+ 
+@@ -867,6 +868,63 @@ hiprtGeometry Context::loadGeometry( const std::string& filename )
+ 	return geometry;
+ }
+ 
++// Punk Ray: saveGeometry/loadGeometry through host memory.
++size_t Context::geometrySaveSize( const hiprtGeometry inGeometry )
++{
++	checkOro( oroCtxSetCurrent( m_ctxt ) );
++	GeomHeader header{};
++	checkOro( oroMemcpyDtoH( &header, reinterpret_cast<const oroDeviceptr>( inGeometry ), sizeof( GeomHeader ) ) );
++	return header.m_size;
++}
++
++void Context::saveGeometryToMemory( const hiprtGeometry inGeometry, void* data, size_t size )
++{
++	checkOro( oroCtxSetCurrent( m_ctxt ) );
++	GeomHeader header{};
++	checkOro( oroMemcpyDtoH( &header, reinterpret_cast<const oroDeviceptr>( inGeometry ), sizeof( GeomHeader ) ) );
++	if ( header.m_size != size ) throw std::runtime_error( "saveGeometryToMemory: size is not the geometry's." );
++	checkOro( oroMemcpyDtoH( data, reinterpret_cast<const oroDeviceptr>( inGeometry ), size ) );
++	const uintptr_t offset = reinterpret_cast<uintptr_t>( inGeometry );
++	header.m_boxNodes      = reinterpret_cast<void*>( reinterpret_cast<uintptr_t>( header.m_boxNodes ) - offset );
++	header.m_primNodes     = reinterpret_cast<void*>( reinterpret_cast<uintptr_t>( header.m_primNodes ) - offset );
++	std::memcpy( data, &header, sizeof( GeomHeader ) );
++}
++
++hiprtGeometry Context::loadGeometryFromMemory( const void* data, size_t size )
++{
++	if ( size < sizeof( GeomHeader ) ) throw std::runtime_error( "loadGeometryFromMemory: too small." );
++	GeomHeader header{};
++	std::memcpy( &header, data, sizeof( GeomHeader ) );
++	const uintptr_t boxAt  = reinterpret_cast<uintptr_t>( header.m_boxNodes );
++	const uintptr_t primAt = reinterpret_cast<uintptr_t>( header.m_primNodes );
++	if ( header.m_size != size || boxAt > size || primAt > size )
++		throw std::runtime_error( "loadGeometryFromMemory: not a saved geometry of this size." );
++	if ( header.m_rtip != getRtip() && ( getRtip() >= 31 || header.m_rtip >= 31 ) )
++	{
++		std::string msg = Utility::format(
++			"RTIP of the loaded geometry (%u) is not compatible with the RTIP of the current context (%u).",
++			header.m_rtip,
++			getRtip() );
++		throw std::runtime_error( msg );
++	}
++
++	hiprtGeometry geometry;
++	checkOro( oroCtxSetCurrent( m_ctxt ) );
++	checkOro( oroMalloc( reinterpret_cast<oroDeviceptr*>( &geometry ), size ) );
++	hiprtAssert( reinterpret_cast<uintptr_t>( geometry ) % DefaultAlignment == 0 );
++
++	const uintptr_t offset = reinterpret_cast<uintptr_t>( geometry );
++	header.m_boxNodes      = reinterpret_cast<void*>( boxAt + offset );
++	header.m_primNodes     = reinterpret_cast<void*>( primAt + offset );
++	checkOro( oroMemcpyHtoD( reinterpret_cast<oroDeviceptr>( geometry ), const_cast<void*>( data ), size ) );
++	checkOro( oroMemcpyHtoD( reinterpret_cast<oroDeviceptr>( geometry ), &header, sizeof( GeomHeader ) ) );
++
++	std::lock_guard<std::mutex> lockMutex( m_poolMutex );
++	m_poolHeads[{ reinterpret_cast<oroDeviceptr>( geometry ), header.m_size }] = 1u;
++
++	return geometry;
++}
++
+ void Context::saveScene( [[maybe_unused]] const hiprtScene inScene, [[maybe_unused]] const std::string& filename )
+ {
+ 	throw std::runtime_error( "Not implemented" );
+diff --git a/hiprt/impl/Context.h b/hiprt/impl/Context.h
+index 5298fe4..fe9ca8a 100644
+--- a/hiprt/impl/Context.h
++++ b/hiprt/impl/Context.h
+@@ -96,6 +96,9 @@ class Context
+ 
+ 	void                        saveGeometry( const hiprtGeometry inGeometry, const std::string& filename );
+ 	[[nodiscard]] hiprtGeometry loadGeometry( const std::string& filename );
++	[[nodiscard]] size_t        geometrySaveSize( const hiprtGeometry inGeometry );
++	void                        saveGeometryToMemory( const hiprtGeometry inGeometry, void* data, size_t size );
++	[[nodiscard]] hiprtGeometry loadGeometryFromMemory( const void* data, size_t size );
+ 
+ 	void                     saveScene( const hiprtScene inScene, const std::string& filename );
+ 	[[nodiscard]] hiprtScene loadScene( const std::string& filename );
+diff --git a/hiprt/impl/hiprt.cpp b/hiprt/impl/hiprt.cpp
+index fb035cc..45d6185 100644
+--- a/hiprt/impl/hiprt.cpp
++++ b/hiprt/impl/hiprt.cpp
+@@ -581,6 +581,51 @@ hiprtError hiprtLoadGeometry( hiprtContext context, hiprtGeometry& geometryOut,
+ 	return hiprtSuccess;
+ }
+ 
++hiprtError hiprtGetGeometrySaveSize( hiprtContext context, hiprtGeometry geometry, size_t& sizeOut )
++{
++	if ( !context || !geometry ) return hiprtErrorInvalidParameter;
++	try
++	{
++		sizeOut = reinterpret_cast<Context*>( context )->geometrySaveSize( geometry );
++	}
++	catch ( std::exception& e )
++	{
++		reinterpret_cast<Context*>( context )->logError( e.what() );
++		return hiprtErrorInternal;
++	}
++	return hiprtSuccess;
++}
++
++hiprtError hiprtSaveGeometryToMemory( hiprtContext context, hiprtGeometry geometry, void* data, size_t size )
++{
++	if ( !context || !geometry || !data ) return hiprtErrorInvalidParameter;
++	try
++	{
++		reinterpret_cast<Context*>( context )->saveGeometryToMemory( geometry, data, size );
++	}
++	catch ( std::exception& e )
++	{
++		reinterpret_cast<Context*>( context )->logError( e.what() );
++		return hiprtErrorInternal;
++	}
++	return hiprtSuccess;
++}
++
++hiprtError hiprtLoadGeometryFromMemory( hiprtContext context, hiprtGeometry& geometryOut, const void* data, size_t size )
++{
++	if ( !context || !data ) return hiprtErrorInvalidParameter;
++	try
++	{
++		geometryOut = reinterpret_cast<Context*>( context )->loadGeometryFromMemory( data, size );
++	}
++	catch ( std::exception& e )
++	{
++		reinterpret_cast<Context*>( context )->logError( e.what() );
++		return hiprtErrorInternal;
++	}
++	return hiprtSuccess;
++}
++
+ hiprtError hiprtSaveScene( hiprtContext context, hiprtScene scene, const char* filename )
+ {
+ 	if ( !context || !scene || !filename ) return hiprtErrorInvalidParameter;
+-- 
+2.43.0
+

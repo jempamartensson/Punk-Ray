@@ -828,6 +828,49 @@ binaries: BVHs 1.9 GB, diced meshes 335 MB, description chunks 144 MB. Data
 image touched = hit, changed fbm / image bytes / position = miss, damaged = miss), CPU and GPU
 34/34, ASan.
 
+**P10.3 results (2026-12-08, pbrt patch 129).** HIPRT geometries are cached as `.hiprt`
+products next to the `.dmesh`/`.bvh` files, with these changes found while building it:
+
+- **HIPRT patch** (`patches/hiprt/0001-*.patch`, applied by `scripts/build.sh`): HIPRT 3.2
+  can only save geometries to files, so the patch adds `hiprtGetGeometrySaveSize`,
+  `hiprtSaveGeometryToMemory` and `hiprtLoadGeometryFromMemory`. A load checks the size, the
+  node offsets and the RTIP, uploads the buffer, then the relocated header. It also fixes an
+  upstream bug: `hiprtCompactGeometry` left the old `m_size` in the header, so saving a
+  compacted geometry read past its buffer.
+- **Keys** hash the build id, `PunkRayProductFlavor`, the HIPRT version and hash version, the
+  GPU architecture (`gcnArchName`), the geometry type, build flags and primitive count, then
+  the refittable flag, then the input vertices or AABBs. Refittable geometries are cached too
+  (uncompacted); a P1.6 refit always runs on the live geometry. Geometries under 16384
+  primitives are built, not cached.
+- **Compaction is on by default** for geometries that aren't refittable
+  (`PUNKRAY_HIPRT_COMPACT=0` turns it off): blobs shrink 39-43% (bigmesh 1792 -> 1092 MB,
+  shaderballs 652 -> 383 MB, rock 116 -> 66 MB), and so does GPU memory for live renders.
+  Live renders are unchanged.
+- **The product directory is stored absolute**: HIPRT builds run inside its kernel cache
+  directory (`InHiprtCacheDir` changes the working directory), so a relative chunk directory
+  wrote nowhere.
+- **The triangle/custom partition before the build is parallel** (0.32 s serial at 8M
+  triangles), and product reads skip the zero fill.
+- **`hipHostRegister` not tried**: products are read into memory, not mapped (P10.2), so there
+  is no file mapping to register. The blob goes to the GPU with one `hipMemcpy`.
+
+GPU, median of 3 at 1 spp, captures (no products) vs snapshots with products, same binary;
+all renders bit-identical to the captures:
+
+| scene | HIPRT stage | world ready |
+|---|---|---|
+| bigmesh (8M triangles) | 1.96 -> 0.56 s | 2.78 -> 1.08 s |
+| shaderballs | 0.90 -> 0.32 s | 1.40 -> 0.76 s |
+| rock (5.75M triangles diced, animated) | 0.28 -> 0.20 s | 3.11 -> 0.71 s |
+| 50000 cubes | 0.40 -> 0.20 s | 1.65 -> 1.47 s |
+
+What's left in the HIPRT stage: creating the HIPRT context (~0.16 s, every world) and reading
+the blobs (bigmesh 1.1 GB). The 50000 cubes spend their time outside HIPRT (per-instance
+setup). Disk: 4 scenes, 1.6 GB of `.hiprt`. Data `gpu_work/p10_3`. Tests:
+`PunkRayAPI.Products` checks HIPRT hits, misses and writes (bake writes, read hits only,
+moved shape misses, damaged `.hiprt` = miss), CPU and GPU 35/35; section 4 80/80 + 80/80
+(`gpu_work/run_p129`).
+
 ## P11. Light-group AOVs
 
 Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
@@ -1095,3 +1138,8 @@ hashes.)
   in world space from the dicing camera's position (render origin no longer matters, diced-mesh
   products hit across origins). Husk renders without a dicing camera unchanged (displacement
   scene 99.994% bit-identical to before, the rest < 0.05).
+- **2026-12-08, P10.3 HIPRT geometries as products (pbrt patch 129).** HIPRT patch for
+  save/load through host memory (and a compaction size fix); `.hiprt` products keyed by inputs,
+  HIPRT version and GPU arch; compaction on by default (blobs 39-43% smaller). GPU world ready:
+  bigmesh 2.78 -> 1.08 s, shaderballs 1.40 -> 0.76 s, rock 3.11 -> 0.71 s; all bit-identical.
+  Table in P10 ("P10.3 results").

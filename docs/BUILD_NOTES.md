@@ -290,6 +290,8 @@ systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0 ninja -C build/pb
 ```
 
 - HIPRT 3.2 is built in its own checkout first (`src/hiprt`, CMake/Ninja into `build/hiprt`,
+  with `patches/hiprt/*.patch` applied: geometries saved to and loaded from memory for the
+  scene cache's HIPRT products, and compacted geometries keep their real size;
   `BITCODE`/`BAKE_KERNEL` off). pbrt compiles HIPRT's device library for `GPU_TARGETS` and
   device-links it; at run time libhiprt compiles its BVH-build kernels from that checkout
   (`HIPRT_PATH`, set by pbrt) and caches them (`PUNKRAY_HIPRT_CACHE`, `~/.cache/punkray/hiprt`;
