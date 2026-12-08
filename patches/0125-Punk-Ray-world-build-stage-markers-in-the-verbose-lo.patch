@@ -1,0 +1,99 @@
+From 2b7c24fad9c99d9ba36779bf970704efe209dd4c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 8 Dec 2026 08:20:15 +0100
+Subject: [PATCH] Punk Ray: world-build stage markers in the verbose log
+ (PERFPLAN P10.0)
+
+Log lines only, no behaviour change: --log-level verbose now marks the end
+of each world-build stage (media, textures, lights, materials, shapes made,
+primitives made, per-shape BVHs, aggregate, the other lights) on the CPU and
+wavefront paths, so tests/perf/build_split.py can split a build by stage.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/render.cpp           | 6 ++++++
+ src/pbrt/scene.cpp                | 3 +++
+ src/pbrt/wavefront/integrator.cpp | 2 ++
+ 3 files changed, 11 insertions(+)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 39673be..74812c2 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -195,20 +195,26 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+     PunkRayDisplayStage("Building scene");
+     PunkRayCPUWorld *world = new PunkRayCPUWorld;
+     world->media = scene.CreateMedia();
++    LOG_VERBOSE("Punk Ray build: media made");
+     world->textures = scene.CreateTextures();
++    LOG_VERBOSE("Punk Ray build: textures made");
+     std::map<int, pstd::vector<Light> *> shapeIndexToAreaLights;
+     // Punk Ray (SCENEAPI step 24): the other lights (an image infinite
+     // light's map) finish while the shapes are built.
+     world->lights = scene.CreateLights(world->textures, &shapeIndexToAreaLights,
+                                        /*nonAreaLater=*/true);
+     world->areaLights = shapeIndexToAreaLights;
++    LOG_VERBOSE("Punk Ray build: lights made");
+     std::map<std::string, pbrt::Material> namedMaterials;
+     std::vector<pbrt::Material> materials;
+     scene.CreateMaterials(world->textures, &namedMaterials, &materials);
+     world->namedMaterials = namedMaterials;
++    LOG_VERBOSE("Punk Ray build: materials made");
+     world->accel = scene.CreateAggregate(world->textures, shapeIndexToAreaLights,
+                                          world->media, namedMaterials, materials);
++    LOG_VERBOSE("Punk Ray build: aggregate made");
+     scene.PunkRayFinishNonAreaLights(&world->lights);
++    LOG_VERBOSE("Punk Ray build: other lights finished");
+     if (scene.punkrayKeepShapes) {
+         world->materials = materials;
+         world->shapeRoots = std::move(scene.punkrayShapeRoots);
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 68b94da..4079e9d 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -2134,6 +2134,7 @@ Primitive BasicScene::CreateAggregate(
+                 sh.parameters, textures.ShapeFloatTextures(), &sh.loc,
+                 PunkRayShapeAllocator());
+         });
++        LOG_VERBOSE("Punk Ray build: shapes made");
+         std::vector<std::vector<Primitive>> perShape(shapes.size());
+         // Punk Ray (SCENEAPI step 22): in parallel (GPUVisibleNew allocates
+         // from per-thread arenas).
+@@ -2149,6 +2150,7 @@ Primitive BasicScene::CreateAggregate(
+                                    PunkRayShapeAllocator(),
+                                    &perShape[i]);
+         });
++        LOG_VERBOSE("Punk Ray build: primitives made");
+         punkrayShapeRoots.assign(shapes.size(), nullptr);
+         ParallelFor(0, shapes.size(), [&](int64_t i) {
+             if (perShape[i].size() == 1)
+@@ -2157,6 +2159,7 @@ Primitive BasicScene::CreateAggregate(
+                 punkrayShapeRoots[i] =
+                     BVHAggregate::Create(std::move(perShape[i]), accelerator.parameters);
+         });
++        LOG_VERBOSE("Punk Ray build: per-shape BVHs built");
+     }
+ 
+     shapes.clear();
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index dcd6fbc..bd05398 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -193,12 +193,14 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     } else
+         aggregate = new CPUAggregate(scene, textures, shapeIndexToAreaLights, media,
+                                      namedMaterials, materials);
++    LOG_VERBOSE("Punk Ray build: aggregate made");
+     if (nonAreaLater) {
+         std::vector<Light> rest;
+         scene.PunkRayFinishNonAreaLights(&rest);
+         for (Light l : rest)
+             addLight(l);
+     }
++    LOG_VERBOSE("Punk Ray build: other lights finished");
+ 
+     // Preprocess the light sources
+     for (Light light : allLights)
+-- 
+2.43.0
+

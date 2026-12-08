@@ -600,6 +600,66 @@ describe at 17-20 ms for 5000 prims, about 4 µs each) and making primitives fro
    pbrt's inputs (render-from-object, dicing camera, build hash) that only pbrt sees, so
    proposed: pbrt names product chunks, the bake worker names manifests and description chunks.
 
+**Decided (Jens, 2026-12-08): the proposals on all five.** Description plus cached build
+products; render origin fixed at bake time; HIPRT patched with a load-from-memory call;
+chunk names are 128-bit XXH3 hashes; pbrt names product chunks, the bake worker names
+manifests and description chunks. P10.0 (measure) starts.
+
+**P10.0 results (2026-12-08, pbrt patch 125: build-stage log markers only).** World builds
+replayed from the delegate's own API streams (`tests/perf/capture_scenes.sh`, then
+`tests/perf/build_split.py`: `punkray --replay --log-level verbose`, 1 spp, median of 3,
+one process at a time). Scenes: the shaderballs, rock (displaced), hair, pyro and splats
+examples, 5000 and 50000 cubes (one prim each), and one 8M-triangle mesh (`bigmesh`). Seconds;
+describe comes before the build, "build" is the commit's full-build lap; "rest" is film,
+camera, media, textures, lights, materials and, on the GPU, the light sampler and memory setup.
+HIPRT includes about 0.17 s of fixed setup (context, kernels) that a cache can't remove and a
+render server pays once.
+
+| scene | mode | describe | build | dicing | CPU BVHs | HIPRT | shapes + primitives | rest |
+|---|---|---|---|---|---|---|---|---|
+| shaderballs | cpu | 0.03 | 0.14 | - | 0.09 | - | 0.03 | 0.02 |
+| shaderballs | cpu-wf | 0.03 | 0.14 | - | 0.09 | - | 0.03 | 0.02 |
+| shaderballs | gpu | 0.04 | 1.48 | - | 0.11 | 1.00 | 0.10 | 0.26 |
+| rock | cpu | - | 2.93 | 2.39 | 0.47 | - | 0.02 | 0.06 |
+| rock | cpu-wf | - | 2.93 | 2.40 | 0.46 | - | 0.02 | 0.05 |
+| rock | gpu | 0.01 | 2.99 | 2.09 | 0.41 | 0.29 | 0.02 | 0.18 |
+| hair | cpu | 0.01 | 0.20 | - | 0.10 | - | 0.10 | 0.01 |
+| hair | cpu-wf | 0.01 | 0.23 | - | 0.10 | - | 0.10 | 0.02 |
+| hair | gpu | 0.02 | 0.51 | - | 0.03 | 0.19 | 0.02 | 0.27 |
+| pyro | cpu | - | 0.03 | - | - | - | - | 0.03 |
+| pyro | cpu-wf | - | 0.03 | - | - | - | - | 0.03 |
+| pyro | gpu | 0.01 | 0.32 | - | - | 0.17 | - | 0.15 |
+| splats | cpu | - | 0.01 | - | 0.01 | - | - | - |
+| splats | cpu-wf | - | 0.01 | - | 0.01 | - | - | - |
+| splats | gpu | 0.01 | 0.37 | - | 0.01 | 0.20 | - | 0.16 |
+| cubes | cpu | 0.03 | 0.08 | - | 0.04 | - | 0.02 | 0.02 |
+| cubes | cpu-wf | 0.02 | 0.08 | - | 0.04 | - | 0.02 | 0.02 |
+| cubes | gpu | 0.03 | 0.34 | - | 0.05 | 0.21 | 0.01 | 0.08 |
+| cubes50k | cpu | 0.31 | 0.90 | - | 0.42 | - | 0.25 | 0.23 |
+| cubes50k | cpu-wf | 0.31 | 0.93 | - | 0.43 | - | 0.27 | 0.23 |
+| cubes50k | gpu | 0.35 | 1.27 | - | 0.44 | 0.40 | 0.15 | 0.28 |
+| bigmesh | cpu | 0.05 | 0.68 | - | 0.38 | - | 0.30 | 0.01 |
+| bigmesh | cpu-wf | 0.05 | 0.67 | - | 0.35 | - | 0.30 | 0.02 |
+| bigmesh | gpu | 0.06 | 2.89 | - | 0.38 | 2.13 | 0.31 | 0.07 |
+
+What this says for P10:
+- **GPU: HIPRT builds are the largest cost**: 2.1 s of 2.9 on the 8M-triangle mesh, 1.0 s of
+  1.5 on the shaderballs. Cached HIPRT blobs (P10.3) pay off most.
+- **Displacement dicing is the largest CPU cost**: 2.1-2.4 s of 2.9 on the rock (5.75M
+  triangles after dicing). Cached diced meshes (P10.2) pay off most on the CPU, and on the GPU
+  too, which dices on the CPU.
+- **CPU BVHs: about 0.4 s** at 5-8M triangles or 50000 prims; worth caching but second.
+- **The description's own cost grows with the prim count**: at 50000 prims describe 0.31 s
+  plus shapes and primitives 0.25 s, about 11 µs per prim, which replaying the manifest still
+  pays. Fine against the "< 1-2 s" target up to roughly 100000 prims; a million-prim shot
+  needs bulk instance tables in the manifest (prototypes plus transform arrays, as the plan
+  says) rather than one object per prim.
+- Not measured here: textures (no texture-heavy scene yet; P2's tiled `.tx` is what caches
+  them) and Typhoon's fixtures (husk can't render their render product; the rock covers
+  displacement).
+- Order stays P10.1 (description), P10.2 (diced meshes, CPU BVHs), P10.3 (HIPRT blobs),
+  P10.4 (lights, albedo tables: small here, the dome 0.01-0.04 s).
+
 ## P11. Light-group AOVs
 
 Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
@@ -840,3 +900,16 @@ hashes.)
   cloud sums too; cpu and cpu-wf. Light groups x categories: any requested pair (no fixed
   set). Not done: OIDN on AOVs (no AOV is denoised yet), memory budget only warns above 4 GB
   of AOV film memory.
+- **2026-12-08, P11 follow-up: AOV denoising (pbrt patch 124).** With denoising on, OIDN
+  filters every color AOV (light-path, light-group) with the beauty's albedo and normal guides;
+  data AOVs stay raw. Fixes the denoised-buffer leak (~25 MB per denoised 1080p render).
+  `tests/diagnostics/denoise_aovs.py` on cpu, cpu-wf, gpu (16 vs 512 spp): denoised/noisy RMSE
+  0.19-0.37 per AOV, glow 0.77 (beauty guides soften AOV-only edges); groups sum to the
+  denoised beauty within 1.6%. Section 4 80/80 + 80/80; Typhoon 34/8/0, 326/328, 2/2/1 as
+  before. Punk Ray `6874396`.
+- **2026-12-08, P10.0 build timings (pbrt patch 125, log markers only).** Table and conclusions
+  in P10 ("P10.0 results"). World build, CPU / GPU: 8M-triangle mesh 0.68 / 2.89 s (HIPRT
+  2.13), rock 2.93 / 2.99 s (dicing 2.39 / 2.09), shaderballs 0.14 / 1.48 s (HIPRT 1.00),
+  50000 cubes 0.90 / 1.27 s (CPU BVHs 0.42; describe 0.31 on top), hair 0.20 / 0.51, pyro
+  0.03 / 0.32, splats 0.01 / 0.37 (GPU: ~0.17 s fixed HIPRT setup). Per prim ~11 µs of
+  describe, shapes and primitives. Scripts `tests/perf/`, data `gpu_work/p10_0`.
