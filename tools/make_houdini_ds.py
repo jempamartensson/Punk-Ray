@@ -85,6 +85,13 @@ SETTINGS = [
      "renders): a mesh keeps its dicing while its nearest point's pixel size changes by less "
      'than this fraction and the view stays within the diced margin. 0 = dice again at every '
      'camera change.'),
+    ('pbrt:dicingCamera', 'Dicing Camera', 'string', '', None, 'Geometry',
+     'Camera prim whose view dices displaced meshes (as Karma\'s Dicing Camera, which is also '
+     'read when this is empty). Empty: the render camera. Tumbling the viewport then never '
+     'dices again.'),
+    ('pbrt:freezeDicing', 'Freeze Dicing', 'bool', False, None, 'Geometry',
+     'Displaced meshes keep the dicing they have while the camera moves (interactive renders). '
+     'Geometry diced while off screen stays coarse until this is turned off.'),
     ('pbrt:volumeDensity', 'Volume Density Scale', 'float', 1.0, (0, 10), 'Volumes',
      'Density scale for volumes without a pyro shader.'),
     ('pbrt:volumeAlbedo', 'Volume Albedo', 'float', 0.9, (0, 1), 'Volumes',

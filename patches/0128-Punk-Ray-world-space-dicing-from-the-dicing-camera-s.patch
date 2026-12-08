@@ -1,0 +1,263 @@
+From 78636f7f3740dd5a0bc5d93b43dcb598f68e875f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 8 Dec 2026 13:44:01 +0100
+Subject: [PATCH] Punk Ray: world-space dicing from the dicing camera's
+ position
+
+With "float punkraydiceposition" [3] a displaced plymesh dices in world
+space: punkraydicexform is world from object for every shape,
+punkraydiceview is camera from world and edge distances are measured from
+that position. The render-space origin (fixed at the first camera in
+persistent and scene API sessions) no longer changes the dicing, and
+displacement graphs take world space from the dicexform. Without the
+position the render-space mode stays.
+
+Diced-mesh product keys drop render-from-object in world mode and hold
+world-from-render only when a texture they reach maps through render
+space. Test PunkRayAPI.WorldDicing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/punkrayapi.cpp      |  51 ++++++++++++++---
+ src/pbrt/punkrayapi_test.cpp | 103 +++++++++++++++++++++++++++++++++++
+ src/pbrt/shapes.cpp          |  22 +++++++-
+ 3 files changed, 166 insertions(+), 10 deletions(-)
+
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 18a2e84..92af54c 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1193,18 +1193,47 @@ std::string Scene::Impl::ProductKey(const ShapeObj &sh,
+     // parameters (buffers and files by content), the textures they name and
+     // those textures name in turn, the transform dicing measures with, the
+     // render origin (texture transforms), the color space and the build.
++    // World-space dicing (the dicing camera's position and world from object
++    // in the parameters): the transform dicing measures with is a parameter,
++    // and the render origin only matters to textures that map through render
++    // space (below).
++    bool hasPos = false, hasXform = false;
++    for (const Params::Entry &e : sh.params.entries) {
++        hasPos |= e.name == "punkraydiceposition" && e.floats.size() == 3;
++        hasXform |= e.name == "punkraydicexform" && e.floats.size() == 16;
++    }
++    const bool worldDice = hasPos && hasXform;
+     KeyWriter k;
+-    k.Str("punkray-dmesh-1");
++    k.Str("punkray-dmesh-2");
+     k.Str(BuildId());
+     k.Str(pbrt::PunkRayProductFlavor());
+     k.Str(opts.colorSpace);
+     k.Bytes(&pbrt::Options->displacementEdgeScale, sizeof(pbrt::Float));
+-    const pbrt::SquareMatrix<4> &m = renderFromObject.GetMatrix();
+-    k.Bytes(&m, sizeof(m));
+-    pbrt::SquareMatrix<4> o;
+-    if (worldFromRender)
+-        o = worldFromRender->GetMatrix();
+-    k.Bytes(&o, sizeof(o));
++    k.U64(worldDice);
++    if (!worldDice) {
++        const pbrt::SquareMatrix<4> &m = renderFromObject.GetMatrix();
++        k.Bytes(&m, sizeof(m));
++    }
++    bool needOrigin = !worldDice;
++    // Textures whose lookups don't go through their render-space transform:
++    // uv mappings, constants and combinations of other textures.
++    auto originFree = [](const TextureObj &t) {
++        static const std::set<std::string> combine = {"constant", "scale", "mix",
++                                                      "punkrayprimvar", "ptex"};
++        static const std::set<std::string> mapped = {"imagemap", "checkerboard", "dots",
++                                                     "bilerp"};
++        if (combine.count(t.type))
++            return true;
++        if (!mapped.count(t.type))
++            return false;
++        for (const Params::Entry &e : t.params.entries) {
++            if (e.name == "mapping" && !e.strings.empty() && e.strings[0] != "uv")
++                return false;
++            if (e.name == "dimension" && !e.ints.empty() && e.ints[0] == 3)
++                return false;
++        }
++        return true;
++    };
+     std::map<uint64_t, int64_t> textureOrd;
+     std::vector<uint64_t> queue;
+     auto params = [&](const Params &p) {
+@@ -1259,6 +1288,14 @@ std::string Scene::Impl::ProductKey(const ShapeObj &sh,
+         k.Str(it->second.type);
+         params(it->second.params);
+         k.Xform(it->second.xform);
++        needOrigin |= !originFree(it->second);
++    }
++    k.U64(needOrigin);
++    if (needOrigin) {
++        pbrt::SquareMatrix<4> o;
++        if (worldFromRender)
++            o = worldFromRender->GetMatrix();
++        k.Bytes(&o, sizeof(o));
+     }
+     pbrt::PunkRayProductKey key;
+     key.Add(k.s.data(), k.s.size());
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index e914bbe..63e6401 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -3965,3 +3965,106 @@ TEST(PunkRayAPI, Products) {
+     }
+     Options->wavefront = false;
+ }
++
++// World-space dicing ("punkraydiceposition"): a displaced mesh dices the same
++// whatever the render-space origin (a persistent session keeps it at the
++// first camera position), so its product is byte-identical and shares one
++// key. Without the position (render-space dicing) the origin changes the
++// dicing. A closer dicing camera dices finer.
++namespace {
++
++std::string DicedMeshBytes(const std::string &dir) {
++    for (const auto &e : std::filesystem::directory_iterator(dir))
++        if (e.path().extension() == ".dmesh") {
++            std::ifstream in(e.path(), std::ios::binary);
++            return e.path().filename().string() + "|" +
++                   std::string((std::istreambuf_iterator<char>(in)), {});
++        }
++    return {};
++}
++
++std::string DiceAt(const std::string &dir, Point3f origin, bool world, Point3f eye) {
++    api::Status st;
++    std::unique_ptr<BasicScene> recorded = api::RecordString(productScene);
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    opts.renderOrigin = api::Point3f{origin.x, origin.y, origin.z};
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    EXPECT_TRUE(bool(scene)) << st.message;
++    st = api::ConvertRecord(*recorded->punkrayRecord, *scene, nullptr, nullptr);
++    EXPECT_TRUE(st.ok) << st.message;
++    const int n = 8;
++    std::vector<Point3f> P;
++    std::vector<Point2f> uv;
++    std::vector<int> idx;
++    for (int j = 0; j <= n; ++j)
++        for (int i = 0; i <= n; ++i) {
++            P.push_back(Point3f(Float(i) / n, 0, Float(j) / n));
++            uv.push_back(Point2f(Float(i) / n, Float(j) / n));
++        }
++    for (int j = 0; j < n; ++j)
++        for (int i = 0; i < n; ++i) {
++            int a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
++            idx.insert(idx.end(), {a, b, d, a, d, c});
++        }
++    api::TextureHandle img = scene->CreateFloatTexture(
++        "imagemap",
++        api::Params().String("filename",
++                             std::filesystem::path(dir).parent_path().string() + "/disp.pfm"));
++    const Transform worldFromObject = Translate(Vector3f(2, 0, 1));
++    api::ShapeBinding b;
++    b.material = scene->CreateMaterial("diffuse", {});
++    b.xform = api::FromPbrt(worldFromObject.GetMatrix());
++    api::Params p;
++    p.Buffer("P", scene->CopyBuffer(api::ElemType::Point3, P.size(), P.data()))
++        .Buffer("uv", scene->CopyBuffer(api::ElemType::Point2, uv.size(), uv.data()))
++        .Buffer("indices", scene->CopyBuffer(api::ElemType::Int, idx.size(), idx.data()))
++        .Texture("displacement", img)
++        .Float("punkraydicepixel", 0.002f)
++        .Float("punkraydicerate", 2.f)
++        .Int("punkrayprimid", 7);
++    if (world) {
++        std::vector<Float> pos = {eye.x, eye.y, eye.z};
++        SquareMatrix<4> m = Transpose(worldFromObject.GetMatrix());
++        std::vector<Float> xf(&m[0][0], &m[0][0] + 16);
++        p.Float("punkraydiceposition", api::Span<const Float>(pos.data(), 3))
++            .Float("punkraydicexform", api::Span<const Float>(xf.data(), 16));
++    }
++    EXPECT_TRUE(bool(scene->CreateShape("plymesh", p, b))) << scene->LastError();
++    std::filesystem::remove_all(dir);
++    scene->SetProductCache(dir, true);
++    Options->imageFile = dir + ".pfm";
++    EXPECT_TRUE((st = scene->Commit()).ok) << st.message;
++    scene.reset();
++    punkrayWorldFromRender.reset();
++    return DicedMeshBytes(dir);
++}
++
++}  // namespace
++
++TEST(PunkRayAPI, WorldDicing) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_worlddice_%d", getpid()))
++                                .string();
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir);
++    WritePfm(dir + "/disp.pfm", 0.05f, 0.1f);
++    const Point3f eye(0.5f, 1.6f, 2.2f), o1(0.5f, 1.6f, 2.2f), o2(-7, 3, 11);
++    const std::string w1 = DiceAt(dir + "/w1", o1, true, eye);
++    const std::string w2 = DiceAt(dir + "/w2", o2, true, eye);
++    ASSERT_FALSE(w1.empty());
++    EXPECT_TRUE(w1 == w2) << "world-space dicing changed with the render origin: "
++                          << w1.substr(0, w1.find('|')) << " " << w1.size() << " vs "
++                          << w2.substr(0, w2.find('|')) << " " << w2.size();
++    const std::string r1 = DiceAt(dir + "/r1", o1, false, eye);
++    const std::string r2 = DiceAt(dir + "/r2", o2, false, eye);
++    ASSERT_FALSE(r1.empty());
++    EXPECT_FALSE(r1.substr(r1.find('|')) == r2.substr(r2.find('|')))
++        << "render-space dicing didn't depend on the origin (the control)";
++    // The origin at the eye: both modes measure from the same point.
++    EXPECT_EQ(w1.size(), r1.size());
++    const std::string near = DiceAt(dir + "/near", o1, true, Point3f(2.5f, 0.5f, 1.5f));
++    EXPECT_GT(near.size(), w1.size());
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 2f5ce27..59f5169 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -1940,6 +1940,17 @@ pstd::vector<Shape> Shape::Create(
+             const std::vector<Float> diceWindow = parameters.GetFloatArray("punkraydicewindow");
+             const Float offscreen = parameters.GetOneFloat("punkraydiceoffscreen", 0.25f);
+             const bool frustum = diceView.size() == 16 && diceWindow.size() == 4;
++            // Punk Ray (world-space dicing): "float punkraydiceposition" [3],
++            // the dicing camera's world position. Then edges are measured in
++            // world space from that position, "punkraydicexform" is world
++            // from object for every shape (not only inside ObjectBegin) and
++            // "punkraydiceview" is camera from world: the dicing doesn't
++            // depend on the render-space origin (which a persistent session
++            // keeps at the first camera position) nor on the render camera.
++            const std::vector<Float> dicePos = parameters.GetFloatArray("punkraydiceposition");
++            const bool worldDice = dicePos.size() == 3 && diceXform.size() == 16;
++            const Point3f diceEye =
++                worldDice ? Point3f(dicePos[0], dicePos[1], dicePos[2]) : Point3f(0, 0, 0);
+             const FloatImageTexture *vectorTex = nullptr;
+             bool vectorMode = false;
+             Vector3f vScale(1, 1, 1), vBias(0, 0, 0);
+@@ -1970,11 +1981,16 @@ pstd::vector<Shape> Shape::Create(
+                 wy0 = diceWindow[2] - my; wy1 = diceWindow[3] + my;
+             }
+             Transform diceFromObject = *renderFromObject;
+-            if (diceXform.size() == 16)
++            if (worldDice)
++                diceFromObject =
++                    Transform(Transpose(SquareMatrix<4>(pstd::MakeConstSpan(diceXform))));
++            else if (diceXform.size() == 16)
+                 diceFromObject = diceFromObject *
+                                  Transform(Transpose(SquareMatrix<4>(pstd::MakeConstSpan(diceXform))));
+             std::vector<Float> cam = parameters.GetFloatArray("punkraygraphcamera");
+-            if (graph && graph->UsesWorld()) {
++            if (graph && graph->UsesWorld() && worldDice)
++                graph->worldFromObject = diceFromObject;
++            else if (graph && graph->UsesWorld()) {
+                 Transform worldFromRender;
+                 if (cam.size() == 3)
+                     worldFromRender = Translate(Vector3f(cam[0], cam[1], cam[2]));
+@@ -1996,7 +2012,7 @@ pstd::vector<Shape> Shape::Create(
+                         if (screen) {
+                             const Point3f mid = (v0 + v1) / 2;
+                             Float z = diceOrtho ? 1.f
+-                                                : std::max<Float>(Length(Vector3f(mid)), 1e-4f);
++                                                : std::max<Float>(Distance(mid, diceEye), 1e-4f);
+                             d /= dicePixel * z;
+                             if (frustum) {
+                                 const Point3f q = cameraFromRender(mid);
+-- 
+2.43.0
+

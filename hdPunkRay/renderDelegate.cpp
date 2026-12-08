@@ -272,6 +272,10 @@ void HdPunkRayRenderDelegate::_Init()
         VtValue(20000000));
     add("Dicing Camera Tolerance (0 = dice again at every camera change)",
         HdPunkRaySettingsTokens->dicingCameraTolerance, VtValue(0.25f));
+    add("Dicing Camera (camera prim path; empty = the render camera)",
+        HdPunkRaySettingsTokens->dicingCamera, VtValue(std::string()));
+    add("Freeze Dicing (displaced meshes keep their dicing while the camera moves)",
+        HdPunkRaySettingsTokens->freezeDicing, VtValue(false));
     add("Material Preview (UsdPreviewSurface instead of MaterialX / Karma graphs)",
         HdPunkRaySettingsTokens->materialPreview, VtValue(false));
     // GPUPLAN H4: gpu runs punkray-hip --gpu (wavefront integrator; falls back to
@@ -382,6 +386,7 @@ T HdPunkRayRenderDelegate::GetSetting(TfToken const &key, T const &def) const
     if constexpr (std::is_same_v<T, std::string>) {
         if (v.IsHolding<TfToken>()) return v.UncheckedGet<TfToken>().GetString();
         if (v.IsHolding<SdfAssetPath>()) return v.UncheckedGet<SdfAssetPath>().GetAssetPath();
+        if (v.IsHolding<SdfPath>()) return v.UncheckedGet<SdfPath>().GetString();
     }
     return def;
 }
@@ -1572,15 +1577,73 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     ctx.dice.window[1] = sx1;
     ctx.dice.window[2] = sy0;
     ctx.dice.window[3] = sy1;
+    // A dicing camera (pbrt:dicingCamera, else Karma's
+    // karma:global:dicingcamera): its view dices displaced meshes, whatever
+    // the render camera does. Its screen window is expanded to the render's
+    // aspect ratio, a pixel is that window's width over the render's.
     {
-        // Camera from render space (pbrt's CameraWorld: world moved so the
-        // camera is at the origin), for coarser dicing outside the view.
-        GfMatrix4d renderToWorld(1.0);
-        renderToWorld.SetTranslate(ctx.dice.pos);
-        char w[160];
-        snprintf(w, sizeof(w), " \"float punkraydicewindow\" [%.9g %.9g %.9g %.9g]", sx0, sx1,
-                 sy0, sy1);
-        ctx.dice.text = " \"float punkraydiceview\" " + HdPunkRay_Matrix(renderToWorld * view) + w;
+        static const TfToken karmaDiceTok("karma:global:dicingcamera");
+        std::string dicePath = GetSetting<std::string>(HdPunkRaySettingsTokens->dicingCamera, "");
+        if (dicePath.empty())
+            dicePath = GetSetting<std::string>(karmaDiceTok, "");
+        if (!dicePath.empty() && SdfPath::IsValidPathString(dicePath)) {
+            auto *cam = static_cast<HdCamera *>(
+                index->GetSprim(HdPrimTypeTokens->camera, SdfPath(dicePath)));
+            if (!cam) {
+                PUNKRAY_WARN("Punk Ray: dicing camera %s not found; dicing with the render "
+                             "camera.",
+                             dicePath.c_str());
+            } else {
+                const GfMatrix4d dview = cam->GetTransform().GetInverse();
+                const GfMatrix4d dproj = cam->ComputeProjectionMatrix();
+                const bool dortho = std::fabs(dproj[3][3] - 1.0) < 1e-6;
+                double w0, w1, h0, h1;
+                if (dortho) {
+                    w0 = (-1 - dproj[3][0]) / dproj[0][0];
+                    w1 = (1 - dproj[3][0]) / dproj[0][0];
+                    h0 = (-1 - dproj[3][1]) / dproj[1][1];
+                    h1 = (1 - dproj[3][1]) / dproj[1][1];
+                } else {
+                    w0 = (-1 + dproj[2][0]) / dproj[0][0];
+                    w1 = (1 + dproj[2][0]) / dproj[0][0];
+                    h0 = (-1 + dproj[2][1]) / dproj[1][1];
+                    h1 = (1 + dproj[2][1]) / dproj[1][1];
+                }
+                const double aspect = double(width) / double(height);
+                const double cw = w1 - w0, ch = h1 - h0;
+                if (cw > 0 && ch > 0) {
+                    if (cw / ch < aspect) {
+                        const double grow = (ch * aspect - cw) / 2;
+                        w0 -= grow;
+                        w1 += grow;
+                    } else {
+                        const double grow = (cw / aspect - ch) / 2;
+                        h0 -= grow;
+                        h1 += grow;
+                    }
+                    ctx.dice.pixel = float((w1 - w0) / width);
+                    ctx.dice.ortho = dortho;
+                    ctx.dice.pos = cam->GetTransform().ExtractTranslation();
+                    ctx.dice.view = dview;
+                    ctx.dice.window[0] = w0;
+                    ctx.dice.window[1] = w1;
+                    ctx.dice.window[2] = h0;
+                    ctx.dice.window[3] = h1;
+                }
+            }
+        }
+    }
+    {
+        // World-space dicing (pbrt): camera from world, its window and its
+        // world position, so the render-space origin (kept at the first
+        // camera position in a persistent session) doesn't matter.
+        char w[256];
+        snprintf(w, sizeof(w),
+                 " \"float punkraydicewindow\" [%.9g %.9g %.9g %.9g]"
+                 " \"float punkraydiceposition\" [%.17g %.17g %.17g]",
+                 ctx.dice.window[0], ctx.dice.window[1], ctx.dice.window[2], ctx.dice.window[3],
+                 ctx.dice.pos[0], ctx.dice.pos[1], ctx.dice.pos[2]);
+        ctx.dice.text = " \"float punkraydiceview\" " + HdPunkRay_Matrix(ctx.dice.view) + w;
     }
     punkray::TimingNote("header and lights written");
     // The world's chunks (chunked): lights, materials' textures, geoms.

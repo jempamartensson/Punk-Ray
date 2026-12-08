@@ -643,6 +643,8 @@ HdPunkRayDiceCamera const &HdPunkRayGeom::_DiceCamera(HdPunkRayWriteContext cons
 {
     const float tol =
         _delegate->GetSetting<float>(HdPunkRaySettingsTokens->dicingCameraTolerance, 0.25f);
+    if (_diceValid && _delegate->GetSetting<bool>(HdPunkRaySettingsTokens->freezeDicing, false))
+        return _dice;
     if (_diceValid && tol > 0 && DiceClose(_dice, ctx.dice, _diceBounds, tol))
         return _dice;
     return ctx.dice;
@@ -880,9 +882,9 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
         }
     } else if (displaced) {
         if (!mat.displacementGraph.empty()) {
-            extra << " \"string punkraygraph\" " << HdPunkRay_Quote(mat.displacementGraph)
-                  << " \"float punkraygraphcamera\" [" << dice.pos[0] << " " << dice.pos[1]
-                  << " " << dice.pos[2] << "]";
+            // (World space comes from the dicing parameters: world-space
+            // dicing, below; no "punkraygraphcamera".)
+            extra << " \"string punkraygraph\" " << HdPunkRay_Quote(mat.displacementGraph);
             if (!mat.displacementGraphImages.empty()) {
                 extra << " \"string punkraygraphimages\" [";
                 for (const std::string &f : mat.displacementGraphImages)
@@ -948,8 +950,9 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
     _writeCtx = nullptr;
     if (shapes.empty())
         return;
-    // Inside ObjectBegin the shape's own transform is the identity: dice it
-    // as placed by `worldFromObject` (the nearest instance to the camera).
+    // World-space dicing: every displaced shape says where it is in the world
+    // (inside ObjectBegin, where its own transform is the identity: the
+    // nearest instance to the dicing camera).
     auto diceShapes = [&](const GfMatrix4d &worldFromObject) {
         if (!displaced || !_CanDisplace() || shapes.empty() || shapes.back() != '\n')
             return shapes;
@@ -981,7 +984,7 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
             os << "AttributeBegin\n  " << xform << "\n  " << matLine;
             if (emissive)
                 os << "  " << areaLight;
-            os << "  " << shapes << "AttributeEnd\n";
+            os << "  " << diceShapes(xf.front()) << "AttributeEnd\n";
         } else {
             // N-key transform motion only exists for object instances.
             std::string name = "punkray_obj_" + ctx.namePrefix + std::to_string(ctx.objectCounter++);

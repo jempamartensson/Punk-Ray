@@ -622,6 +622,56 @@
     }
 
     parm {
+        name    "xn__pbrtdicingCamera_control_3fb"
+        label   "Dicing Camera"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtdicingCamera_21a"
+        label   "Dicing Camera"
+        type    string
+        size    1
+        default { "" }
+        help    "Camera prim whose view dices displaced meshes (as Karma's Dicing Camera, which is also read when this is empty). Empty: the render camera. Tumbling the viewport then never dices again."
+        parmtag { "spare_category" "Geometry" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "string" }
+        disablewhen "{ xn__pbrtdicingCamera_control_3fb == block } { xn__pbrtdicingCamera_control_3fb == none }"
+    }
+
+    parm {
+        name    "xn__pbrtfreezeDicing_control_3fb"
+        label   "Freeze Dicing"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtfreezeDicing_21a"
+        label   "Freeze Dicing"
+        type    toggle
+        size    1
+        default { 0 }
+        help    "Displaced meshes keep the dicing they have while the camera moves (interactive renders). Geometry diced while off screen stays coarse until this is turned off."
+        parmtag { "spare_category" "Geometry" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__pbrtfreezeDicing_control_3fb == block } { xn__pbrtfreezeDicing_control_3fb == none }"
+    }
+
+    parm {
         name    "xn__pbrtvolumeDensity_control_qhb"
         label   "Volume Density Scale"
         type    string

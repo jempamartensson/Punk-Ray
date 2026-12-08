@@ -218,6 +218,10 @@ complete, tested step.
     dicing margin. Displaced shaderball orbit, commit 0.24-0.31 s -> 3-7 ms; time to the new
     image CPU 0.45 -> 0.18 s, GPU 0.54 -> 0.28 s; 256-spp images with the kept dicing equal
     fresh dicing's for 1.5 degree drifts.
+    **2026-12-08 (patch 128):** a dicing camera (`pbrt:dicingCamera` / Karma's
+    `karma:global:dicingcamera`, viewport and husk) and `pbrt:freezeDicing` keep the dicing
+    through any camera move; dicing is in world space, so re-dicing in a persistent session no
+    longer measures from the first camera's render origin.
 - **P1.7 Other prim types.** Volumes (NanoVDB swap), curves, points, Gaussian splats,
   implicit/subdiv. Until each is done, it rebuilds.
   **Done 2026-12-06 (patch 120, SCENEAPI "P1.7"):** a survey found curves, points, splats,
@@ -1085,3 +1089,9 @@ hashes.)
   bakes, read on snapshot replay; keys by content (+ compiler flavor). World ready, CPU / GPU:
   rock 2.95 -> 0.47 / 2.97 -> 0.79 s, bigmesh 0.68 -> 0.47 / 2.89 -> 2.65 s (HIPRT left),
   shaderballs 0.16 -> 0.13 s; all bit-identical. Deviations and table in P10 ("P10.2 results").
+- **2026-12-08, dicing camera, frozen dicing, world-space dicing (pbrt patch 128).**
+  `pbrt:dicingCamera` (else `karma:global:dicingcamera`) dices from a chosen camera in the
+  viewport and in husk; `pbrt:freezeDicing` keeps the current dicing while tumbling. pbrt dices
+  in world space from the dicing camera's position (render origin no longer matters, diced-mesh
+  products hit across origins). Husk renders without a dicing camera unchanged (displacement
+  scene 99.994% bit-identical to before, the rest < 0.05).

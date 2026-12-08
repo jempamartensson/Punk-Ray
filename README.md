@@ -84,7 +84,11 @@ Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:integrator`, `pbrt:
 `pbrt:displacement` (true displacement, default on), `pbrt:dicingRate` (displaced triangle edge
 length in pixels, default 2), `pbrt:dicingMaxTriangles` (per displaced mesh, default 20M),
 `pbrt:dicingCameraTolerance` (how far the camera moves before displaced meshes are diced again,
-default 0.25; 0 = at every camera change),
+default 0.25; 0 = at every camera change), `pbrt:dicingCamera` (a camera prim whose view dices
+displaced meshes in the viewport and in husk, so tumbling never dices again; empty: the render
+camera; Karma's `karma:global:dicingcamera` is read when it is empty), `pbrt:freezeDicing`
+(displaced meshes keep their current dicing while the camera moves, e.g. to tumble while placing
+lights; default off),
 `pbrt:materialPreview` (render materials' UsdPreviewSurface instead of their MaterialX or Karma
 Material Builder graph, to compare; default off), `pbrt:exportPath`,
 `pbrt:device` (`cpu` or `gpu`: `punkray-hip` next to `pbrt`, wavefront integrator, so

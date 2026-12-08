@@ -78,6 +78,8 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((dicingRate, "pbrt:dicingRate"))           \
     ((dicingMaxTriangles, "pbrt:dicingMaxTriangles")) \
     ((dicingCameraTolerance, "pbrt:dicingCameraTolerance")) \
+    ((dicingCamera, "pbrt:dicingCamera"))       \
+    ((freezeDicing, "pbrt:freezeDicing"))       \
     ((pbrtExecutable, "pbrt:executable"))       \
     ((workingSpace, "pbrt:workingSpace"))
 
@@ -488,6 +490,7 @@ protected:
     // PERFPLAN P1.6: a displaced mesh stays diced for the camera it was diced
     // for (_dice) while the current one is close enough for its world bounds
     // (pbrt:dicingCameraTolerance), so camera moves don't dice it again.
+    // pbrt:freezeDicing keeps it whatever the camera does (once diced).
     mutable HdPunkRayDiceCamera _dice;
     mutable bool _diceValid = false;
     mutable GfRange3d _diceBounds;
