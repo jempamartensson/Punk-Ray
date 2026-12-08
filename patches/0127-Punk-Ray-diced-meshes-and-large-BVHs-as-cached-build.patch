@@ -1,0 +1,1380 @@
+From fb8fc48beb2eb5a1295084048b1c3d68e8e21f6e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 8 Dec 2026 13:10:03 +0100
+Subject: [PATCH 127/127] Punk Ray: diced meshes and large BVHs as cached build
+ products (PERFPLAN P10.2)
+
+util/punkrayproducts.h/.cpp: product files (sections + XXH3-64 checksum) in
+a snapshot's chunk directory, named by the XXH3-128 of their inputs.
+
+- Diced meshes: a displaced plymesh after dicing and displacement (object
+  space). The scene API keys it (Scene::Impl::ProductKey: shape parameters
+  with buffers and files by content, the textures they reach, render from
+  object, render origin, color space) and passes "string
+  punkrayproductkey"; Shape::Create reads or writes it.
+- BVHs of 64k+ primitives: nodes and primitive order, keyed by the
+  primitives' bounds in order and the build parameters (every BVH build).
+- Keys also hold the build id and PunkRayProductFlavor (compiler, version,
+  build type, GPU backend): gcc and ROCm clang dice to different floats.
+- Read straight into the build's memory (refits need no copy-on-write).
+- Scene::SetProductCache(dir, write); punkray --snapshot bakes, --replay of
+  a snapshot reads.
+
+Test PunkRayAPI.Products (bit-identical bake/read, refit after load, misses
+for changed inputs, damaged files).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                    |   7 +
+ src/pbrt/cmd/pbrt.cpp             |   9 +-
+ src/pbrt/cpu/aggregates.cpp       |  88 +++++++++
+ src/pbrt/cpu/aggregates.h         |   4 +
+ src/pbrt/punkrayapi.cpp           | 185 ++++++++++++++++++-
+ src/pbrt/punkrayapi.h             |   6 +
+ src/pbrt/punkrayapi_test.cpp      | 237 ++++++++++++++++++++++++
+ src/pbrt/punkrayremote.cpp        |   7 +
+ src/pbrt/shapes.cpp               | 103 ++++++++++-
+ src/pbrt/util/punkrayproducts.cpp | 289 ++++++++++++++++++++++++++++++
+ src/pbrt/util/punkrayproducts.h   | 118 ++++++++++++
+ 11 files changed, 1048 insertions(+), 5 deletions(-)
+ create mode 100644 src/pbrt/util/punkrayproducts.cpp
+ create mode 100644 src/pbrt/util/punkrayproducts.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index da3cc5d..ef4217d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -747,6 +747,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/mesh.cpp
+   src/pbrt/util/punkraymikk.cpp
+   src/pbrt/util/punkraypoints.cpp
++  src/pbrt/util/punkrayproducts.cpp
+   src/pbrt/util/mipmap.cpp
+   src/pbrt/util/noise.cpp
+   src/pbrt/util/parallel.cpp
+@@ -798,6 +799,7 @@ SET (PBRT_UTIL_SOURCE_HEADERS
+   src/pbrt/util/math.h
+   src/pbrt/util/memory.h
+   src/pbrt/util/punkraygraph.h
++  src/pbrt/util/punkrayproducts.h
+   src/pbrt/util/mesh.h
+   src/pbrt/util/mipmap.h
+   src/pbrt/util/noise.h
+@@ -1020,6 +1022,11 @@ add_custom_target (punkray_build_id
+           -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/punkray_build_id.cmake
+   BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/punkray_build_id.h)
+ add_dependencies (pbrt_lib punkray_build_id)
++# PERFPLAN P10.2: build products (diced meshes, BVHs) depend on how the code
++# was compiled as well as on the source (the build id): two compilers dice the
++# same mesh to different floats.
++set_property (SOURCE src/pbrt/util/punkrayproducts.cpp APPEND PROPERTY COMPILE_DEFINITIONS
++  "PUNKRAY_PRODUCT_FLAVOR=\"${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_BUILD_TYPE} native=${PBRT_BUILD_NATIVE_EXECUTABLE}\"")
+ 
+ target_compile_definitions (pbrt_lib PRIVATE ${PBRT_DEFINITIONS})
+ 
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 2507693..160596a 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -177,8 +177,10 @@ Scene API (Punk Ray):
+                                 then needs "%%s" (each stream's name).
+   --snapshot <file>             With --replay: after the first Commit, write the scene
+                                 as a scene-cache snapshot (.prapi; large buffers as
+-                                chunk files in "chunks" next to it). --replay renders a
+-                                snapshot like any stream (PERFPLAN P10).
++                                chunk files in "chunks" next to it), and bake the
++                                build's diced meshes and large BVHs there. --replay
++                                renders a snapshot like any stream, reading those
++                                (PERFPLAN P10).
+   --api                         With --serve: take scene API records on stdin (a
+                                 socket; punkray::RemoteScene) instead of commands.
+ )",
+@@ -272,6 +274,9 @@ static void PunkRayApiTrace(const std::vector<std::string> &filenames, bool prin
+     if (!replay)
+         return;
+     punkray::Scene::CommitReport report;
++    if (!punkraySnapshotPath.empty())  // PERFPLAN P10.2: bake the build products
++        static_cast<punkray::Scene *>(scene.get())
++            ->SetProductCache(punkray::DefaultChunkDir(punkraySnapshotPath), true);
+     if (s = scene->Commit(&report); !s)
+         ErrorExit("scene API: %s", s.message);
+     if (!punkraySnapshotPath.empty()) {
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index a6f1e5d..a904e75 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <pbrt/interaction.h>
+ #include <pbrt/paramdict.h>
++#include <pbrt/punkraysnapshot.h>
+ #include <pbrt/shapes.h>
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/log.h>
+@@ -19,10 +20,12 @@
+ #include <pbrt/util/memory.h>
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
++#include <pbrt/util/punkrayproducts.h>
+ #include <pbrt/util/stats.h>
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstring>
+ #include <functional>
+ #include <tuple>
+ 
+@@ -182,6 +185,30 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
+         return Allocator(ptr);
+     });
+ 
++    // Punk Ray (PERFPLAN P10.2): a cached BVH for these bounds and build
++    // parameters (util/punkrayproducts.h): its nodes and primitive order.
++    std::string productName;
++    if (PunkRayProductsOn() && primitives.size() >= kPunkRayBvhProductMin) {
++        PunkRayProductKey key;
++        const char tag[] = "punkray-bvh-1";
++        key.Add(tag, sizeof(tag));
++        const char *build = punkray::BuildId();
++        key.Add(build, strlen(build) + 1);
++        const char *flavor = PunkRayProductFlavor();
++        key.Add(flavor, strlen(flavor) + 1);
++        const int params[3] = {this->maxPrimsInNode, int(splitMethod), int(sizeof(Float))};
++        key.Add(params, sizeof(params));
++        key.Add(bvhPrimitives.data(), bvhPrimitives.size() * sizeof(BVHPrimitive));
++        productName = key.Name(".bvh");
++        if (PunkRayLoadBvhProduct(productName, bvhPrimitives.size()))
++            return;
++    }
++    std::vector<int> productOrder;
++    if (!productName.empty() && PunkRayProductsWrite()) {
++        productOrder.resize(primitives.size());
++        punkrayOrder = &productOrder;
++    }
++
+     std::vector<Primitive> orderedPrims(primitives.size());
+     BVHBuildNode *root;
+     // Build BVH according to selected _splitMethod_
+@@ -222,6 +249,59 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
+     }
+     CHECK_EQ(totalNodes.load(), root->subtreeNodes);
+     flattenBVH(root, 0);
++    if (!productName.empty()) {
++        PunkRayCountProduct(true, 1);
++        if (punkrayOrder) {
++            punkrayOrder = nullptr;
++            const int32_t counts[2] = {punkrayNodeCount, primCount};
++            if (PunkRayWriteProduct(
++                    productName, kBvhProductKind,
++                    {{counts, sizeof(counts)},
++                     {nodes, size_t(punkrayNodeCount) * sizeof(LinearBVHNode)},
++                     {productOrder.data(), productOrder.size() * sizeof(int)}}))
++                PunkRayCountProduct(true, 2);
++        }
++    }
++}
++
++// Punk Ray (PERFPLAN P10.2): adopts a cached BVH (nodes and the order of
++// primitives) for the primitives this aggregate holds; false if there is
++// none or it doesn't fit.
++bool BVHAggregate::PunkRayLoadBvhProduct(const std::string &name, size_t n) {
++    PunkRayProductReader r(name, kBvhProductKind);
++    int32_t counts[2];
++    if (!r.Ok() || r.Sections() != 3 || r.Bytes(0) != sizeof(counts) || !r.Read(0, counts) ||
++        counts[0] <= 0 || size_t(counts[1]) != n ||
++        r.Bytes(1) != size_t(counts[0]) * sizeof(LinearBVHNode) || r.Bytes(2) != n * sizeof(int))
++        return false;
++    // As the constructor's build: nodes and primitives in this thread's
++    // shape allocator (a miss after this leaves them unused there).
++    Allocator alloc = PunkRayShapeAllocator();
++    LinearBVHNode *loaded = alloc.allocate_object<LinearBVHNode>(counts[0]);
++    std::vector<int> order;
++    if (!r.Read(1, loaded) || !r.ReadVector(2, &order) || !r.Finish())
++        return false;
++    std::atomic<bool> inRange{true};
++    ParallelFor(0, int64_t(n), [&](int64_t b, int64_t e) {
++        for (int64_t i = b; i < e; ++i)
++            if (order[i] < 0 || size_t(order[i]) >= n)
++                inRange = false;
++    });
++    if (!inRange)
++        return false;
++    nodes = loaded;
++    punkrayNodeCount = counts[0];
++    Primitive *p = alloc.allocate_object<Primitive>(n);
++    ParallelFor(0, int64_t(n), [&](int64_t b, int64_t e) {
++        for (int64_t i = b; i < e; ++i)
++            p[i] = primitives[order[i]];
++    });
++    prims = p;
++    primCount = int(n);
++    treeBytes += counts[0] * sizeof(LinearBVHNode) + sizeof(*this) + n * sizeof(Primitive);
++    std::vector<Primitive>().swap(primitives);
++    PunkRayCountProduct(true, 0);
++    return true;
+ }
+ 
+ // Punk Ray (SCENEAPI step 19): the allocator is passed down and nodes are
+@@ -248,6 +328,8 @@ BVHBuildNode *BVHAggregate::buildRecursive(ThreadLocal<Allocator> &threadAllocat
+         for (size_t i = 0; i < bvhPrimitives.size(); ++i) {
+             int index = bvhPrimitives[i].primitiveIndex;
+             orderedPrims[firstPrimOffset + i] = primitives[index];
++            if (punkrayOrder)
++                (*punkrayOrder)[firstPrimOffset + i] = index;
+         }
+         node->InitLeaf(firstPrimOffset, bvhPrimitives.size(), bounds);
+         return node;
+@@ -266,6 +348,8 @@ BVHBuildNode *BVHAggregate::buildRecursive(ThreadLocal<Allocator> &threadAllocat
+             for (size_t i = 0; i < bvhPrimitives.size(); ++i) {
+                 int index = bvhPrimitives[i].primitiveIndex;
+                 orderedPrims[firstPrimOffset + i] = primitives[index];
++                if (punkrayOrder)
++                    (*punkrayOrder)[firstPrimOffset + i] = index;
+             }
+             node->InitLeaf(firstPrimOffset, bvhPrimitives.size(), bounds);
+             return node;
+@@ -381,6 +465,8 @@ BVHBuildNode *BVHAggregate::buildRecursive(ThreadLocal<Allocator> &threadAllocat
+                         for (size_t i = 0; i < bvhPrimitives.size(); ++i) {
+                             int index = bvhPrimitives[i].primitiveIndex;
+                             orderedPrims[firstPrimOffset + i] = primitives[index];
++                            if (punkrayOrder)
++                                (*punkrayOrder)[firstPrimOffset + i] = index;
+                         }
+                         node->InitLeaf(firstPrimOffset, bvhPrimitives.size(), bounds);
+                         return node;
+@@ -505,6 +591,8 @@ BVHBuildNode *BVHAggregate::emitLBVH(BVHBuildNode *&buildNodes,
+         for (int i = 0; i < nPrimitives; ++i) {
+             int primitiveIndex = mortonPrims[i].primitiveIndex;
+             orderedPrims[firstPrimOffset + i] = primitives[primitiveIndex];
++            if (punkrayOrder)
++                (*punkrayOrder)[firstPrimOffset + i] = int(primitiveIndex);
+             bounds = Union(bounds, bvhPrimitives[primitiveIndex].bounds);
+         }
+         node->InitLeaf(firstPrimOffset, nPrimitives, bounds);
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index b102b9b..276b050 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -93,6 +93,10 @@ class BVHAggregate {
+     LinearBVHNode *nodes = nullptr;
+ 
+   private:
++    // Punk Ray (PERFPLAN P10.2): cached BVHs (util/punkrayproducts.h).
++    static constexpr uint32_t kBvhProductKind = 2;
++    bool PunkRayLoadBvhProduct(const std::string &name, size_t n);
++    std::vector<int> *punkrayOrder = nullptr;  // while writing one: leaf order
+     int punkrayNodeCount = 0;
+     double punkrayBuiltArea = 0;  // PunkRayRefit's reference, at its first call
+     double PunkRayInteriorArea() const;
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index e4c3a0a..18a2e84 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -5,6 +5,8 @@
+ #include <pbrt/punkrayapi.h>
+ 
+ #include <filesystem>
++#include <fstream>
++#include <mutex>
+ #include <tuple>
+ #include <unordered_map>
+ 
+@@ -28,6 +30,7 @@
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/log.h>
+ #include <pbrt/util/memory.h>
++#include <pbrt/util/punkrayproducts.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+@@ -131,6 +134,9 @@ struct BufferObj {
+     // Its bytes' hash for describe, computed once per data (SCENEAPI step 18).
+     mutable uint64_t hash = 0;
+     mutable bool hashed = false;
++    // PERFPLAN P10.2: XXH3-128 of its bytes for product keys (once per data).
++    mutable uint8_t contentHash[16];
++    mutable bool contentHashed = false;
+ };
+ struct TextureObj {
+     bool spectrum;
+@@ -510,6 +516,13 @@ struct Scene::Impl {
+                   std::vector<pbrt::ShapeSceneEntity> *statics,
+                   std::vector<pbrt::AnimatedShapeSceneEntity> *animated,
+                   bool remake = false) const;
++    // PERFPLAN P10.2: cached build products. The key of a displaced
++    // plymesh's diced mesh made with this render-from-object (empty: none).
++    std::string productDir;
++    bool productWrite = false;
++    std::string ProductKey(const ShapeObj &sh, const pbrt::Transform &renderFromObject) const;
++    ParameterDictionary ShapeDict(const ShapeObj &sh,
++                                  const pbrt::Transform &renderFromObject) const;
+     // count matrices: keyTimes.size() (or 1) keys per instance.
+     void AddInstances(World &w, const std::string &protoName, const Matrix4 *m,
+                       size_t count, const std::vector<Float> &keyTimes,
+@@ -924,7 +937,7 @@ void Scene::Impl::AddShape(World &w, const ShapeObj &sh,
+         AnimatedTransform renderFromShape(RenderFromObject(k.t[0]), k.time[0],
+                                           RenderFromObject(k.t[1]), k.time[1]);
+         animated->push_back(pbrt::AnimatedShapeSceneEntity(
+-            sh.type, Dict(sh.params), apiLoc, renderFromShape,
++            sh.type, ShapeDict(sh, pbrt::Transform()), apiLoc, renderFromShape,
+             w.transforms->Lookup(Transform()), b.reverseOrientation, materialIndex,
+             materialName, lightIndex, MediumName(b.inside.id), MediumName(b.outside.id)));
+     } else {
+@@ -932,7 +945,8 @@ void Scene::Impl::AddShape(World &w, const ShapeObj &sh,
+         const Transform *objectFromRender =
+             w.transforms->Lookup(Inverse(*renderFromObject));
+         statics->push_back(pbrt::ShapeSceneEntity(
+-            sh.type, Dict(sh.params), apiLoc, renderFromObject, objectFromRender,
++            sh.type, ShapeDict(sh, *renderFromObject), apiLoc, renderFromObject,
++            objectFromRender,
+             b.reverseOrientation, materialIndex, materialName, lightIndex,
+             MediumName(b.inside.id), MediumName(b.outside.id)));
+     }
+@@ -1124,8 +1138,149 @@ static uint64_t BufferHash(const BufferObj &b) {
+     return b.hash;
+ }
+ 
++// PERFPLAN P10.2: a file's content hash, kept per process by path, size and
++// modification time.
++bool FileContentHash(const std::string &path, uint8_t out[16]) {
++    if (path.empty() || path.size() > 4096)
++        return false;
++    std::error_code ec;
++    if (!std::filesystem::is_regular_file(path, ec) || ec)
++        return false;
++    const int64_t mtime =
++        int64_t(std::filesystem::last_write_time(path, ec).time_since_epoch().count());
++    const uint64_t size = uint64_t(std::filesystem::file_size(path, ec));
++    if (ec)
++        return false;
++    struct Entry {
++        int64_t mtime;
++        uint64_t size;
++        uint8_t hash[16];
++    };
++    static std::mutex mutex;
++    static std::map<std::string, Entry> known;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        if (auto it = known.find(path);
++            it != known.end() && it->second.mtime == mtime && it->second.size == size) {
++            std::memcpy(out, it->second.hash, 16);
++            return true;
++        }
++    }
++    std::ifstream in(path, std::ios::binary);
++    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++    if (!in.good() && !in.eof())
++        return false;
++    Entry e{mtime, size, {}};
++    ChunkHash(bytes.data(), bytes.size(), e.hash);
++    std::memcpy(out, e.hash, 16);
++    std::lock_guard<std::mutex> lock(mutex);
++    known[path] = e;
++    return true;
++}
++
+ }  // namespace
+ 
++std::string Scene::Impl::ProductKey(const ShapeObj &sh,
++                                    const pbrt::Transform &renderFromObject) const {
++    if (productDir.empty() || sh.type != "plymesh")
++        return {};
++    bool displaced = false;
++    for (const Params::Entry &e : sh.params.entries)
++        displaced |= e.name == "displacement" || e.name == "punkraygraph";
++    if (!displaced)
++        return {};
++    // Everything Shape::Create reads up to the diced mesh: the shape's
++    // parameters (buffers and files by content), the textures they name and
++    // those textures name in turn, the transform dicing measures with, the
++    // render origin (texture transforms), the color space and the build.
++    KeyWriter k;
++    k.Str("punkray-dmesh-1");
++    k.Str(BuildId());
++    k.Str(pbrt::PunkRayProductFlavor());
++    k.Str(opts.colorSpace);
++    k.Bytes(&pbrt::Options->displacementEdgeScale, sizeof(pbrt::Float));
++    const pbrt::SquareMatrix<4> &m = renderFromObject.GetMatrix();
++    k.Bytes(&m, sizeof(m));
++    pbrt::SquareMatrix<4> o;
++    if (worldFromRender)
++        o = worldFromRender->GetMatrix();
++    k.Bytes(&o, sizeof(o));
++    std::map<uint64_t, int64_t> textureOrd;
++    std::vector<uint64_t> queue;
++    auto params = [&](const Params &p) {
++        k.U64(p.entries.size());
++        for (const Params::Entry &e : p.entries) {
++            k.Str(e.type);
++            k.Str(e.name);
++            k.Vec(e.floats);
++            k.Vec(e.ints);
++            k.U64(e.strings.size());
++            for (const std::string &str : e.strings) {
++                k.Str(str);
++                uint8_t h[16];
++                const bool file = FileContentHash(str, h);
++                k.U64(file);
++                if (file)
++                    k.Bytes(h, 16);
++            }
++            k.Vec(e.bools);
++            if (e.texture) {
++                auto [it, added] = textureOrd.emplace(e.texture, int64_t(textureOrd.size()));
++                if (added)
++                    queue.push_back(e.texture);
++                k.I64(it->second);
++            } else
++                k.I64(-1);
++            k.U64(e.textureString);
++            if (e.buffer) {
++                const BufferObj &b = buffers.at(e.buffer);
++                k.U64(uint64_t(b.type));
++                k.U64(b.count);
++                if (!b.contentHashed) {
++                    ChunkHash(b.data.get(), ByteSize(b), b.contentHash);
++                    b.contentHashed = true;
++                }
++                k.Bytes(b.contentHash, 16);
++            } else
++                k.U64(~uint64_t(0));
++            k.U64(e.materials.size());
++        }
++    };
++    k.Str(sh.type);
++    params(sh.params);
++    for (size_t i = 0; i < queue.size(); ++i) {
++        auto it = textures.find(queue[i]);
++        if (it == textures.end()) {
++            k.U64(0);
++            continue;
++        }
++        k.U64(1);
++        k.U64(it->second.spectrum);
++        k.Str(it->second.type);
++        params(it->second.params);
++        k.Xform(it->second.xform);
++    }
++    pbrt::PunkRayProductKey key;
++    key.Add(k.s.data(), k.s.size());
++    return key.Name("");
++}
++
++ParameterDictionary Scene::Impl::ShapeDict(const ShapeObj &sh,
++                                           const pbrt::Transform &renderFromObject) const {
++    const std::string key = ProductKey(sh, renderFromObject);
++    if (key.empty())
++        return Dict(sh.params);
++    ParsedParameterVector v;
++    for (const Params::Entry &e : sh.params.entries)
++        v.push_back(MakeParam(e));
++    ParsedParameter *p = new ParsedParameter(apiLoc);
++    p->type = "string";
++    p->name = "punkrayproductkey";
++    p->AddString(key);
++    v.push_back(p);
++    return ParameterDictionary(std::move(v), colorSpace);
++}
++
+ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+     WorldDesc desc;
+     std::map<int64_t, std::string> *area = &desc.area;
+@@ -2503,6 +2658,7 @@ Status Scene::UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
+     buf.data = std::move(data);
+     buf.count = count;
+     buf.hashed = false;
++    buf.contentHashed = false;
+     // The same size: only the objects using the buffer are described again
+     // (SCENEAPI step 14); a new size may move what follows, so everything.
+     if (resized)
+@@ -2600,6 +2756,15 @@ void Scene::Impl::Recover(pstd::pmr::memory_resource *resource, int gpuMark) {
+ 
+ // PERFPLAN P1.8: pbrt's fatal errors (ErrorExit: a bad parameter, a missing
+ // file) during a commit come back as its error; the process lives on.
++void Scene::SetProductCache(const std::string &dir, bool write) {
++    impl->productDir = dir;
++    impl->productWrite = write && !dir.empty();
++    if (impl->productWrite) {
++        std::error_code ec;
++        std::filesystem::create_directories(dir, ec);  // a failure warns at the write
++    }
++}
++
+ Status Scene::Commit(CommitReport *report) {
+     // The default resource outside the API's: a view's capture (the default
+     // while a view lives) may be gone when the error comes.
+@@ -2610,6 +2775,22 @@ Status Scene::Commit(CommitReport *report) {
+     if (pbrt::Options->useGPU)
+         gpuMark = pbrt::CUDATrackedMemoryResource::singleton.CaptureMark();
+ #endif
++    // PERFPLAN P10.2: this scene's product cache for the builds of this
++    // commit only.
++    struct ProductScope {
++        bool on;
++        pbrt::PunkRayProductCounts before;
++        ProductScope(const std::string &dir, bool write) : on(!dir.empty()) {
++            pbrt::PunkRaySetProductCache(dir, write);
++            before = pbrt::PunkRayProductCountsNow();
++        }
++        ~ProductScope() {
++            pbrt::PunkRaySetProductCache("", false);
++            if (!on)
++                return;
++            pbrt::PunkRayLogProductCounts(before);
++        }
++    } productScope(impl->productDir, impl->productWrite);
+     try {
+         pbrt::PunkRayRecoverScope recover;
+         return commit(report);
+diff --git a/src/pbrt/punkrayapi.h b/src/pbrt/punkrayapi.h
+index 7fc2567..671c313 100644
+--- a/src/pbrt/punkrayapi.h
++++ b/src/pbrt/punkrayapi.h
+@@ -170,6 +170,12 @@ class Scene : public SceneInterface {
+     Status Snapshot(const std::string &path, const SnapshotOptions &o = SnapshotOptions(),
+                     SnapshotReport *report = nullptr) const;
+ 
++    // PERFPLAN P10.2: cached build products (util/punkrayproducts.h: diced
++    // meshes, BVHs of 64k+ primitives) in dir, a snapshot's chunk directory
++    // (empty: off). write: builds that miss write theirs (a bake); otherwise
++    // they are only read. Used by the commits that follow.
++    void SetProductCache(const std::string &dir, bool write);
++
+     Status Render(ImageSink *sink) override;
+     void Stop() override;
+     Status Wait() override;
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 09c0331..e914bbe 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -20,6 +20,7 @@
+ #include <pbrt/textures.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/mesh.h>
++#include <pbrt/util/punkrayproducts.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
+ #include <pbrt/gpu/memory.h>
+@@ -3728,3 +3729,239 @@ TEST(PunkRayAPI, Snapshot) {
+     }
+     Options->wavefront = false;
+ }
++
++// PERFPLAN P10.2: cached diced meshes and BVHs. A displaced grid (fbm scaled
++// by an image) dices to 64k+ triangles, so its per-shape BVH is a product
++// too. Baked (read-write) and read renders equal the live one to the bit;
++// changed inputs miss; touching the image (same bytes) still hits; a damaged
++// product is a miss.
++namespace {
++
++const char *productScene = R"(
++LookAt 0.5 1.6 2.2  0.5 0 0.5  0 1 0
++Camera "perspective" "float fov" 40
++Sampler "independent" "integer pixelsamples" 4
++Integrator "volpath" "integer maxdepth" 3
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "unused.pfm"
++WorldBegin
++LightSource "infinite" "rgb L" [0.4 0.4 0.45]
++AttributeBegin
++  Translate 0.5 2 0.5
++  LightSource "point" "rgb I" [4 4 3.5]
++AttributeEnd
++)";
++
++void WritePfm(const std::string &path, float v0, float v1) {
++    std::ofstream f(path, std::ios::binary);
++    f << "Pf\n4 4\n-1\n";
++    for (int i = 0; i < 16; ++i) {
++        float v = (i % 3) ? v0 : v1;
++        f.write(reinterpret_cast<const char *>(&v), 4);
++    }
++}
++
++struct ProductRun {
++    PunkRayProductCounts counts;
++    std::string image, deformed;
++};
++
++// The scene with its displaced grid; octaves and dx change the fbm and move
++// the grid.
++ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
++                          const std::string &cache, bool write, int octaves, Float dx,
++                          const std::string &image) {
++    ProductRun run;
++    api::Status st;
++    std::unique_ptr<BasicScene> recorded = api::RecordString(productScene);
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    EXPECT_TRUE(bool(scene)) << st.message;
++    if (!scene)
++        return run;
++    st = api::ConvertRecord(*recorded->punkrayRecord, *scene, nullptr, nullptr);
++    EXPECT_TRUE(st.ok) << st.message;
++    const int n = 8;  // 8x8 quads, uvs over [0,1]^2
++    std::vector<Point3f> P;
++    std::vector<Point2f> uv;
++    std::vector<int> idx;
++    for (int j = 0; j <= n; ++j)
++        for (int i = 0; i <= n; ++i) {
++            P.push_back(Point3f(Float(i) / n, 0, Float(j) / n));
++            uv.push_back(Point2f(Float(i) / n, Float(j) / n));
++        }
++    for (int j = 0; j < n; ++j)
++        for (int i = 0; i < n; ++i) {
++            int a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
++            idx.insert(idx.end(), {a, b, d, a, d, c});
++        }
++    api::TextureHandle noise = scene->CreateFloatTexture(
++        "fbm", api::Params().Int("octaves", octaves).Float("roughness", 0.6f));
++    api::TextureHandle img = scene->CreateFloatTexture(
++        "imagemap", api::Params().String("filename", dir + "/disp.pfm"));
++    api::TextureHandle disp = scene->CreateFloatTexture(
++        "scale", api::Params().Texture("tex", noise).Texture("scale", img));
++    api::ShapeBinding b;
++    b.material = scene->CreateMaterial("diffuse", {});
++    b.xform = api::FromPbrt(Translate(Vector3f(dx, 0, 0)).GetMatrix());
++    api::ShapeHandle grid = scene->CreateShape(
++        "plymesh",
++        api::Params()
++            .Buffer("P", scene->CopyBuffer(api::ElemType::Point3, P.size(), P.data()))
++            .Buffer("uv", scene->CopyBuffer(api::ElemType::Point2, uv.size(), uv.data()))
++            .Buffer("indices", scene->CopyBuffer(api::ElemType::Int, idx.size(), idx.data()))
++            .Texture("displacement", disp)
++            .Float("edgelength", 0.005f)
++            .Int("punkrayprimid", 7),
++        b);
++    EXPECT_TRUE(bool(grid)) << scene->LastError();
++    // A flat 256x256-quad sheet (131k triangles, no displacement): its BVH
++    // is a product, which the deformed commit below refits in place.
++    const int m = 256;
++    std::vector<Point3f> sheet;
++    std::vector<int> sheetIdx;
++    for (int j = 0; j <= m; ++j)
++        for (int i = 0; i <= m; ++i)
++            sheet.push_back(Point3f(-0.6f + 0.5f * i / m, 0.05f, 0.5f * j / m));
++    for (int j = 0; j < m; ++j)
++        for (int i = 0; i < m; ++i) {
++            int a = j * (m + 1) + i, b = a + 1, c = a + m + 1, d = c + 1;
++            sheetIdx.insert(sheetIdx.end(), {a, b, d, a, d, c});
++        }
++    api::BufferHandle sheetP =
++        scene->CopyBuffer(api::ElemType::Point3, sheet.size(), sheet.data());
++    api::ShapeBinding sb;
++    sb.material = b.material;
++    EXPECT_TRUE(bool(scene->CreateShape(
++        "plymesh",
++        api::Params()
++            .Buffer("P", sheetP)
++            .Buffer("indices",
++                    scene->CopyBuffer(api::ElemType::Int, sheetIdx.size(), sheetIdx.data()))
++            .Int("punkrayprimid", 8),
++        sb)))
++        << scene->LastError();
++    if (!cache.empty())
++        scene->SetProductCache(cache, write);
++    PunkRayProductCounts before = PunkRayProductCountsNow();
++    Options->imageFile = image;
++    EXPECT_TRUE((st = scene->Commit()).ok) << st.message;
++    EXPECT_TRUE(scene->Render(nullptr).ok);
++    EXPECT_TRUE(scene->Wait().ok);
++    PunkRayProductCounts c = PunkRayProductCountsNow();
++    run.counts.meshHits = c.meshHits - before.meshHits;
++    run.counts.meshMisses = c.meshMisses - before.meshMisses;
++    run.counts.meshWrites = c.meshWrites - before.meshWrites;
++    run.counts.bvhHits = c.bvhHits - before.bvhHits;
++    run.counts.bvhMisses = c.bvhMisses - before.bvhMisses;
++    run.counts.bvhWrites = c.bvhWrites - before.bvhWrites;
++    run.image = image;
++    // Deformed twice: the sheet's points move (the same count). The first
++    // change remakes the sheet (its BVH a product too), the second refits
++    // that BVH in place (PERFPLAN P1.6).
++    run.deformed = image.substr(0, image.size() - 4) + "_deformed.pfm";
++    for (int step = 0; step < 2; ++step) {
++        for (size_t i = 0; i < sheet.size(); ++i)
++            sheet[i].y += 0.03f * std::sin(9 * sheet[i].x + 5 * sheet[i].z + step);
++        std::shared_ptr<Point3f[]> moved(new Point3f[sheet.size()]);
++        std::copy(sheet.begin(), sheet.end(), moved.get());
++        EXPECT_TRUE(scene
++                        ->UpdateBuffer(sheetP, std::shared_ptr<const void>(moved, moved.get()),
++                                       sheet.size())
++                        .ok);
++        Options->imageFile = run.deformed;
++        EXPECT_TRUE((st = scene->Commit()).ok) << st.message;
++        EXPECT_TRUE(scene->Render(nullptr).ok);
++        EXPECT_TRUE(scene->Wait().ok);
++    }
++    scene.reset();
++    punkrayWorldFromRender.reset();
++    return run;
++}
++
++void RunProducts() {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_products_%d", getpid()))
++                                .string();
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir);
++    const std::string cache = dir + "/chunks";
++    WritePfm(dir + "/disp.pfm", 0.08f, 0.12f);
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    std::string why;
++
++    ProductRun live = RenderProducts(opts, dir, "", false, 6, 0, dir + "/live.pfm");
++    EXPECT_EQ(0, live.counts.meshHits + live.counts.meshMisses);
++
++    ProductRun bake = RenderProducts(opts, dir, cache, true, 6, 0, dir + "/bake.pfm");
++    EXPECT_EQ(0, bake.counts.meshHits);
++    EXPECT_EQ(1, bake.counts.meshMisses);
++    EXPECT_EQ(1, bake.counts.meshWrites);
++    EXPECT_EQ(0, bake.counts.bvhHits);
++    EXPECT_GE(bake.counts.bvhWrites, 1);
++    EXPECT_TRUE(SameImage(live.image, bake.image, &why)) << "bake: " << why;
++
++    ProductRun read = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/read.pfm");
++    EXPECT_EQ(1, read.counts.meshHits);
++    EXPECT_EQ(0, read.counts.meshMisses);
++    EXPECT_EQ(0, read.counts.meshWrites);
++    EXPECT_GE(read.counts.bvhHits, 1);
++    EXPECT_EQ(0, read.counts.bvhMisses);
++    EXPECT_EQ(0, read.counts.bvhWrites);
++    EXPECT_TRUE(SameImage(live.image, read.image, &why)) << "read: " << why;
++    EXPECT_TRUE(SameImage(live.deformed, read.deformed, &why)) << "read, deformed: " << why;
++    EXPECT_FALSE(SameImage(live.image, live.deformed, &why));
++
++    // The image touched, same bytes: still a hit (keys hold its content).
++    {
++        std::filesystem::last_write_time(
++            dir + "/disp.pfm",
++            std::filesystem::last_write_time(dir + "/disp.pfm") + std::chrono::seconds(5));
++        ProductRun t = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/touch.pfm");
++        EXPECT_EQ(1, t.counts.meshHits);
++        EXPECT_TRUE(SameImage(live.image, t.image, &why)) << "touched: " << why;
++    }
++    // Changed inputs miss: the fbm, the image's bytes, the grid's position.
++    {
++        ProductRun r = RenderProducts(opts, dir, cache, false, 3, 0, dir + "/oct.pfm");
++        EXPECT_EQ(1, r.counts.meshMisses);
++        EXPECT_EQ(0, r.counts.meshHits);
++        EXPECT_GE(r.counts.bvhMisses, 1);
++        EXPECT_FALSE(SameImage(live.image, r.image, &why));
++    }
++    {
++        WritePfm(dir + "/disp.pfm", 0.10f, 0.12f);
++        ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/img.pfm");
++        EXPECT_EQ(1, r.counts.meshMisses);
++        WritePfm(dir + "/disp.pfm", 0.08f, 0.12f);
++    }
++    {
++        ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0.25f, dir + "/moved.pfm");
++        EXPECT_EQ(1, r.counts.meshMisses);
++        EXPECT_GE(r.counts.bvhMisses, 1);
++    }
++    // A damaged product is a miss; the image is still right.
++    for (const auto &e : std::filesystem::directory_iterator(cache))
++        if (e.path().extension() == ".dmesh" || e.path().extension() == ".bvh") {
++            std::fstream f(e.path(), std::ios::in | std::ios::out | std::ios::binary);
++            f.seekp(std::filesystem::file_size(e.path()) / 2);
++            f.put('\x5a');
++        }
++    {
++        ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/damaged.pfm");
++        EXPECT_EQ(0, r.counts.meshHits);
++        EXPECT_EQ(0, r.counts.bvhHits);
++        EXPECT_TRUE(SameImage(live.image, r.image, &why)) << "damaged: " << why;
++    }
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++}  // namespace
++
++TEST(PunkRayAPI, Products) {
++    for (bool wavefront : {false, true}) {
++        Options->wavefront = wavefront;
++        RunProducts();
++    }
++    Options->wavefront = false;
++}
+diff --git a/src/pbrt/punkrayremote.cpp b/src/pbrt/punkrayremote.cpp
+index ddb2627..38f0229 100644
+--- a/src/pbrt/punkrayremote.cpp
++++ b/src/pbrt/punkrayremote.cpp
+@@ -150,6 +150,11 @@ Status ServeApi(int fd, const ServeOptions &so) {
+     std::unique_ptr<Scene> real;
+     if (so.apply && !so.target)
+         real = Scene::Create(opts, &created);
++    // PERFPLAN P10.2: a bake (--snapshot) writes the build products it
++    // misses into the chunk directory; a snapshot's replay reads them
++    // (OpManifest below).
++    if (real && !so.snapshotPath.empty())
++        real->SetProductCache(DefaultChunkDir(so.snapshotPath), true);
+     SceneInterface *into = so.target ? so.target : real.get();
+     std::unique_ptr<SceneInterface> trace;
+     if (so.trace && (into || !so.apply)) {
+@@ -535,6 +540,8 @@ Status ServeApi(int fd, const ServeOptions &so) {
+                 return finish(Status::Error(StringPrintf(
+                     "scene cache: baked by Punk Ray build %s, this is build %s: rebake it.",
+                     build, BuildId())));
++            if (real && so.snapshotPath.empty() && !so.chunkDir.empty())
++                real->SetProductCache(so.chunkDir, false);
+             break;
+         }
+         case OpHello:
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 89dd51f..2f5ce27 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -21,6 +21,7 @@
+ #include <pbrt/util/file.h>
+ #include <pbrt/util/float.h>
+ #include <pbrt/util/punkraygraph.h>
++#include <pbrt/util/punkrayproducts.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/loopsubdiv.h>
+ #include <pbrt/util/lowdiscrepancy.h>
+@@ -1682,6 +1683,86 @@ class PunkRayMotionPoses {
+     size_t nBuffer = 0, stride = 0;
+ };
+ 
++// Punk Ray (PERFPLAN P10.2): a displaced plymesh as dicing and displacement
++// left it (object space), cached under the scene API's "punkrayproductkey"
++// (util/punkrayproducts.h).
++constexpr uint32_t kDicedMeshProductKind = 1;
++
++template <typename T>
++static PunkRayProductSection PunkRaySection(const std::vector<T> &v) {
++    return {v.data(), v.size() * sizeof(T)};
++}
++
++static void PunkRayStoreDicedMesh(const std::string &name, const TriQuadMesh &m,
++                                  const std::vector<TriQuadMesh::Pose> &poses,
++                                  const std::vector<Float> &times) {
++    const int64_t head[4] = {int64_t(sizeof(Float)), int64_t(m.attr.size()),
++                             int64_t(poses.size()), int64_t(times.size())};
++    std::vector<PunkRayProductSection> sec = {
++        {head, sizeof(head)},           PunkRaySection(m.triIndices),
++        PunkRaySection(m.p),            PunkRaySection(m.n),
++        PunkRaySection(m.uv),           PunkRaySection(m.faceIndices),
++        PunkRaySection(m.attrWidth)};
++    for (const std::vector<Float> &a : m.attr)
++        sec.push_back(PunkRaySection(a));
++    for (const TriQuadMesh::Pose &pose : poses) {
++        sec.push_back(PunkRaySection(pose.p));
++        sec.push_back(PunkRaySection(pose.n));
++    }
++    sec.push_back(PunkRaySection(times));
++    if (PunkRayWriteProduct(name, kDicedMeshProductKind, sec))
++        PunkRayCountProduct(false, 2);
++}
++
++static bool PunkRayLoadDicedMesh(const std::string &name, size_t nPrimvars, TriQuadMesh *m,
++                                 std::vector<TriQuadMesh::Pose> *poses,
++                                 std::vector<Float> *times) {
++    PunkRayProductReader r(name, kDicedMeshProductKind);
++    int64_t head[4];
++    if (!r.Ok() || r.Sections() < 8 || r.Bytes(0) != sizeof(head) || !r.Read(0, head))
++        return false;
++    if (head[0] != int64_t(sizeof(Float)) || head[1] != int64_t(nPrimvars) || head[2] < 0 ||
++        head[3] < 0 || r.Sections() != size_t(7 + head[1] + 2 * head[2] + 1))
++        return false;
++    TriQuadMesh t;
++    std::vector<TriQuadMesh::Pose> ps(head[2]);
++    std::vector<Float> ts;
++    bool ok = r.ReadVector(1, &t.triIndices) && r.ReadVector(2, &t.p) &&
++              r.ReadVector(3, &t.n) && r.ReadVector(4, &t.uv) &&
++              r.ReadVector(5, &t.faceIndices) && r.ReadVector(6, &t.attrWidth);
++    size_t at = 7;
++    t.attr.resize(head[1]);
++    for (std::vector<Float> &a : t.attr)
++        ok = ok && r.ReadVector(at++, &a);
++    for (TriQuadMesh::Pose &pose : ps) {
++        ok = ok && r.ReadVector(at++, &pose.p);
++        ok = ok && r.ReadVector(at++, &pose.n);
++    }
++    ok = ok && r.ReadVector(at, &ts) && r.Finish() && size_t(head[3]) == ts.size();
++    // The same checks a mesh from buffers gets.
++    ok = ok && t.triIndices.size() % 3 == 0 && t.attrWidth.size() == t.attr.size() &&
++         (t.n.empty() || t.n.size() == t.p.size()) &&
++         (t.uv.empty() || t.uv.size() == t.p.size());
++    if (ok) {
++        std::atomic<bool> inRange{true};
++        const size_t nv = t.p.size();
++        ParallelFor(0, int64_t(t.triIndices.size()), [&](int64_t b, int64_t e) {
++            for (int64_t i = b; i < e; ++i)
++                if (t.triIndices[i] < 0 || size_t(t.triIndices[i]) >= nv)
++                    inRange = false;
++        });
++        ok = inRange;
++    }
++    for (const TriQuadMesh::Pose &pose : ps)
++        ok = ok && pose.p.size() == t.p.size();
++    if (!ok)
++        return false;
++    *m = std::move(t);
++    *poses = std::move(ps);
++    *times = std::move(ts);
++    return true;
++}
++
+ pstd::vector<Shape> Shape::Create(
+     const std::string &name, const Transform *renderFromObject,
+     const Transform *objectFromRender, bool reverseOrientation,
+@@ -1770,7 +1851,25 @@ pstd::vector<Shape> Shape::Create(
+         const bool displacedMesh = !displacementTexName.empty() || !graphProgram.empty();
+         std::vector<TriQuadMesh::Pose> displacedPoses;
+         std::vector<Float> displacedTimes;
+-        if (displacedMesh) {
++        // Punk Ray (PERFPLAN P10.2): the diced mesh from the product cache.
++        std::string productName = parameters.GetOneString("punkrayproductkey", "");
++        if (!productName.empty())
++            productName += ".dmesh";
++        bool fromProduct = false;
++        if (displacedMesh && !productName.empty() && PunkRayProductsOn()) {
++            const size_t origTris = plyMesh.triIndices.size() / 3;
++            if (PunkRayLoadDicedMesh(productName, primvarNames.size(), &plyMesh,
++                                     &displacedPoses, &displacedTimes)) {
++                fromProduct = true;
++                PunkRayCountProduct(false, 0);
++                displacedTrisDelta += plyMesh.triIndices.size() / 3 - origTris;
++                // What the displacement would have read.
++                for (const ParsedParameter *pp : parameters.GetParameterVector())
++                    pp->lookedUp = true;
++            } else
++                PunkRayCountProduct(false, 1);
++        }
++        if (displacedMesh && !fromProduct) {
+             FloatTexture displacement;
+             if (!displacementTexName.empty()) {
+                 auto iter = floatTextures.find(displacementTexName);
+@@ -1980,6 +2079,8 @@ pstd::vector<Shape> Shape::Create(
+                 displacedPoses = std::move(dispPoses);
+                 displacedTimes = std::move(dispTimes);
+             }
++            if (!productName.empty() && PunkRayProductsWrite())
++                PunkRayStoreDicedMesh(productName, plyMesh, displacedPoses, displacedTimes);
+         }
+ 
+         if (!plyMesh.triIndices.empty()) {
+diff --git a/src/pbrt/util/punkrayproducts.cpp b/src/pbrt/util/punkrayproducts.cpp
+new file mode 100644
+index 0000000..a427267
+--- /dev/null
++++ b/src/pbrt/util/punkrayproducts.cpp
+@@ -0,0 +1,289 @@
++// Punk Ray's cached build products, PERFPLAN P10.2 (punkrayproducts.h).
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++
++#include <pbrt/util/punkrayproducts.h>
++
++#include <pbrt/util/error.h>
++#include <pbrt/util/log.h>
++#include <pbrt/util/print.h>
++
++#define XXH_INLINE_ALL
++#include <xxhash/xxhash.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstring>
++#include <mutex>
++
++namespace pbrt {
++
++namespace {
++
++std::mutex productMutex;
++std::string productDir;
++bool productWrite = false;
++std::atomic<bool> productOn{false};
++std::atomic<int64_t> counts[6];
++std::atomic<bool> warned{false};
++
++constexpr char kMagic[8] = {'P', 'R', 'P', 'R', 'O', 'D', '0', '1'};
++
++struct Header {
++    char magic[8];
++    uint32_t kind;
++    uint32_t nSections;
++};
++
++std::string Dir() {
++    std::lock_guard<std::mutex> lock(productMutex);
++    return productDir;
++}
++
++bool WriteAll(int fd, const void *data, size_t bytes) {
++    const uint8_t *p = static_cast<const uint8_t *>(data);
++    size_t done = 0;
++    while (done < bytes) {
++        ssize_t k = write(fd, p + done, bytes - done);
++        if (k < 0 && errno == EINTR)
++            continue;
++        if (k <= 0)
++            return false;
++        done += size_t(k);
++    }
++    return true;
++}
++
++}  // namespace
++
++#ifndef PUNKRAY_PRODUCT_FLAVOR
++#define PUNKRAY_PRODUCT_FLAVOR "unknown"
++#endif
++
++const char *PunkRayProductFlavor() {
++    return PUNKRAY_PRODUCT_FLAVOR
++#if defined(PBRT_GPU_HIP)
++        " hip"
++#elif defined(PBRT_GPU_CUDA)
++        " cuda"
++#elif defined(PBRT_BUILD_GPU_RENDERER)
++        " gpu"
++#endif
++#ifdef PBRT_FLOAT_AS_DOUBLE
++        " double"
++#endif
++        ;
++}
++
++void PunkRaySetProductCache(const std::string &dir, bool write) {
++    std::lock_guard<std::mutex> lock(productMutex);
++    productDir = dir;
++    productWrite = write && !dir.empty();
++    productOn = !dir.empty();
++}
++
++bool PunkRayProductsOn() {
++    return productOn.load();
++}
++
++bool PunkRayProductsWrite() {
++    std::lock_guard<std::mutex> lock(productMutex);
++    return productWrite;
++}
++
++PunkRayProductCounts PunkRayProductCountsNow() {
++    PunkRayProductCounts c;
++    c.meshHits = counts[0];
++    c.meshMisses = counts[1];
++    c.meshWrites = counts[2];
++    c.bvhHits = counts[3];
++    c.bvhMisses = counts[4];
++    c.bvhWrites = counts[5];
++    return c;
++}
++
++void PunkRayLogProductCounts(const PunkRayProductCounts &before) {
++    PunkRayProductCounts c = PunkRayProductCountsNow();
++    LOG_VERBOSE("Punk Ray products: diced meshes %d hits, %d misses, %d written; BVHs %d "
++                "hits, %d misses, %d written",
++                int(c.meshHits - before.meshHits), int(c.meshMisses - before.meshMisses),
++                int(c.meshWrites - before.meshWrites), int(c.bvhHits - before.bvhHits),
++                int(c.bvhMisses - before.bvhMisses), int(c.bvhWrites - before.bvhWrites));
++}
++
++void PunkRayCountProduct(bool bvh, int what) {
++    ++counts[(bvh ? 3 : 0) + what];
++}
++
++std::string PunkRayProductName(const void *keyBytes, size_t n, const char *ext) {
++    PunkRayProductKey k;
++    k.Add(keyBytes, n);
++    return k.Name(ext);
++}
++
++PunkRayProductKey::PunkRayProductKey() {
++    XXH3_state_t *s = XXH3_createState();
++    XXH3_128bits_reset(s);
++    state = s;
++}
++
++PunkRayProductKey::~PunkRayProductKey() {
++    XXH3_freeState(static_cast<XXH3_state_t *>(state));
++}
++
++void PunkRayProductKey::Add(const void *data, size_t n) {
++    XXH3_128bits_update(static_cast<XXH3_state_t *>(state), data, n);
++}
++
++std::string PunkRayProductKey::Name(const char *ext) {
++    XXH128_canonical_t c;
++    XXH128_canonicalFromHash(&c, XXH3_128bits_digest(static_cast<XXH3_state_t *>(state)));
++    static const char *hex = "0123456789abcdef";
++    std::string s;
++    for (unsigned char b : c.digest) {
++        s += hex[b >> 4];
++        s += hex[b & 15];
++    }
++    return s + ext;
++}
++
++bool PunkRayWriteProduct(const std::string &name, uint32_t kind,
++                         const std::vector<PunkRayProductSection> &sections) {
++    const std::string dir = Dir();
++    if (dir.empty())
++        return false;
++    const std::string path = dir + "/" + name;
++    struct stat st;
++    if (stat(path.c_str(), &st) == 0)
++        return true;  // another build wrote it (the same bytes)
++    static std::atomic<uint64_t> serial{0};
++    const std::string tmp = StringPrintf("%s.tmp%d.%d", path, int(getpid()),
++                                         int(serial.fetch_add(1)));
++    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
++    bool ok = fd >= 0;
++    if (ok) {
++        Header h;
++        std::memcpy(h.magic, kMagic, 8);
++        h.kind = kind;
++        h.nSections = uint32_t(sections.size());
++        XXH3_state_t *sum = XXH3_createState();
++        XXH3_64bits_reset(sum);
++        ok = WriteAll(fd, &h, sizeof(h));
++        for (const PunkRayProductSection &s : sections) {
++            const uint64_t n = s.bytes;
++            ok = ok && WriteAll(fd, &n, 8);
++            if (ok && n)
++                ok = WriteAll(fd, s.data, n);
++            XXH3_64bits_update(sum, &n, 8);
++            if (n)
++                XXH3_64bits_update(sum, s.data, n);
++        }
++        const uint64_t digest = XXH3_64bits_digest(sum);
++        XXH3_freeState(sum);
++        ok = ok && WriteAll(fd, &digest, 8);
++        ok = (close(fd) == 0) && ok;
++        ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
++        if (!ok)
++            unlink(tmp.c_str());
++    }
++    if (!ok && !warned.exchange(true))
++        Warning("scene cache: can't write %s: %s (products not written).", path,
++                strerror(errno));
++    return ok;
++}
++
++namespace {
++
++bool PreadAll(int fd, void *dest, size_t bytes, size_t offset) {
++    uint8_t *p = static_cast<uint8_t *>(dest);
++    size_t done = 0;
++    while (done < bytes) {
++        ssize_t k = pread(fd, p + done, bytes - done, off_t(offset + done));
++        if (k < 0 && errno == EINTR)
++            continue;
++        if (k <= 0)
++            return false;
++        done += size_t(k);
++    }
++    return true;
++}
++
++}  // namespace
++
++PunkRayProductReader::PunkRayProductReader(const std::string &name, uint32_t kind) {
++    const std::string dir = Dir();
++    if (dir.empty())
++        return;
++    path = dir + "/" + name;
++    fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return;
++    struct stat st;
++    if (fstat(fd, &st) != 0 || size_t(st.st_size) < sizeof(Header) + 8)
++        return;
++    const size_t total = size_t(st.st_size);
++    Header h;
++    if (!PreadAll(fd, &h, sizeof(h), 0) || std::memcmp(h.magic, kMagic, 8) != 0 ||
++        h.kind != kind)
++        return;
++    size_t at = sizeof(Header);
++    for (uint32_t i = 0; i < h.nSections; ++i) {
++        uint64_t n;
++        if (at + 8 > total - 8 || !PreadAll(fd, &n, 8, at))
++            return;
++        at += 8;
++        if (n > total - 8 - at)
++            return;
++        sizes.push_back(size_t(n));
++        offsets.push_back(at);
++        at += n;
++    }
++    if (at + 8 != total)
++        return;
++    digestAt = at;
++    XXH3_state_t *s = XXH3_createState();
++    XXH3_64bits_reset(s);
++    sum = s;
++    ok = true;
++}
++
++PunkRayProductReader::~PunkRayProductReader() {
++    if (fd >= 0)
++        close(fd);
++    if (sum)
++        XXH3_freeState(static_cast<XXH3_state_t *>(sum));
++}
++
++bool PunkRayProductReader::Read(size_t i, void *dest) {
++    if (!ok || i != next)
++        return ok = false;
++    ++next;
++    const uint64_t n = sizes[i];
++    XXH3_64bits_update(static_cast<XXH3_state_t *>(sum), &n, 8);
++    if (!n)
++        return true;
++    if (!PreadAll(fd, dest, n, offsets[i]))
++        return ok = false;
++    XXH3_64bits_update(static_cast<XXH3_state_t *>(sum), dest, n);
++    return true;
++}
++
++bool PunkRayProductReader::Finish() {
++    if (!ok || next != sizes.size())
++        return ok = false;
++    uint64_t digest;
++    if (!PreadAll(fd, &digest, 8, digestAt))
++        return ok = false;
++    if (XXH3_64bits_digest(static_cast<XXH3_state_t *>(sum)) != digest) {
++        if (!warned.exchange(true))
++            Warning("scene cache: %s is damaged (checksum); building instead.", path);
++        return ok = false;
++    }
++    return true;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkrayproducts.h b/src/pbrt/util/punkrayproducts.h
+new file mode 100644
+index 0000000..72f0e29
+--- /dev/null
++++ b/src/pbrt/util/punkrayproducts.h
+@@ -0,0 +1,118 @@
++// Punk Ray's cached build products, PERFPLAN P10.2: diced meshes and BVHs.
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++//
++// A product is a file in the product directory (a snapshot's chunk
++// directory) named by the XXH3-128 of exactly the inputs that made it, so a
++// product found is a product that is valid. A build that finds none makes
++// the thing as before and, when writing is on, writes it (temporary name,
++// then rename). Files hold their sections and an XXH3-64 checksum: a damaged
++// or truncated file is a miss.
++//
++// - Diced meshes (".dmesh"): a displaced plymesh right after dicing and
++//   displacement, in object space. The key comes from the scene API
++//   (Scene::Impl::ProductKey) as the shape parameter "string
++//   punkrayproductkey"; text scenes have none.
++// - BVHs (".bvh"): a BVHAggregate's nodes and primitive order, for lists of
++//   at least kPunkRayBvhProductMin primitives. The key is the primitives'
++//   bounds in order and the build parameters (the build depends on nothing
++//   else), so any BVH build can use one.
++//
++// Loaded products are copied into the build's memory (not mapped): in-place
++// edits (PERFPLAN P1.6 refits) then need no copy-on-write.
++
++#ifndef PBRT_UTIL_PUNKRAYPRODUCTS_H
++#define PBRT_UTIL_PUNKRAYPRODUCTS_H
++
++#include <pbrt/pbrt.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++// The product directory for builds from now on (empty: off); write: make
++// products that are missing. Set by punkray::Scene around each commit.
++void PunkRaySetProductCache(const std::string &dir, bool write);
++bool PunkRayProductsOn();
++bool PunkRayProductsWrite();
++
++// Counters since the process started (tests, the commit report).
++struct PunkRayProductCounts {
++    int64_t meshHits = 0, meshMisses = 0, meshWrites = 0;
++    int64_t bvhHits = 0, bvhMisses = 0, bvhWrites = 0;
++};
++PunkRayProductCounts PunkRayProductCountsNow();
++void PunkRayCountProduct(bool bvh, int what);  // 0 hit, 1 miss, 2 write
++// The counts since `before`, as a verbose log line.
++void PunkRayLogProductCounts(const PunkRayProductCounts &before);
++
++constexpr size_t kPunkRayBvhProductMin = 65536;
++
++// What every product key starts with besides the build id: the compiler, its
++// version, the build type and the GPU backend (the same source compiled
++// differently dices to different floats).
++const char *PunkRayProductFlavor();
++
++// One product file: sections of bytes.
++struct PunkRayProductSection {
++    const void *data;
++    size_t bytes;
++};
++// name: the file name in the product directory (hex key + extension).
++// Returns false (and warns once per process) on I/O errors.
++bool PunkRayWriteProduct(const std::string &name, uint32_t kind,
++                         const std::vector<PunkRayProductSection> &sections);
++// Reads a product's sections straight into the caller's memory, in order:
++// open it, check Sections()/Bytes(i), Read(i, dest) each, then Finish(),
++// which verifies the checksum. Any false: a miss (missing, another kind,
++// damaged), and what was read must not be used.
++class PunkRayProductReader {
++  public:
++    PunkRayProductReader(const std::string &name, uint32_t kind);
++    ~PunkRayProductReader();
++    PunkRayProductReader(const PunkRayProductReader &) = delete;
++    PunkRayProductReader &operator=(const PunkRayProductReader &) = delete;
++    bool Ok() const { return ok; }
++    size_t Sections() const { return sizes.size(); }
++    size_t Bytes(size_t i) const { return sizes[i]; }
++    bool Read(size_t i, void *dest);
++    template <typename T>
++    bool ReadVector(size_t i, std::vector<T> *v) {
++        if (sizes[i] % sizeof(T))
++            return ok = false;
++        v->resize(sizes[i] / sizeof(T));
++        return Read(i, v->data());
++    }
++    bool Finish();
++
++  private:
++    int fd = -1;
++    bool ok = false;
++    size_t next = 0;
++    std::vector<size_t> sizes, offsets;
++    size_t digestAt = 0;
++    void *sum = nullptr;
++    std::string path;
++};
++
++// The hex file name for a 128-bit key hash of these bytes plus ext.
++std::string PunkRayProductName(const void *keyBytes, size_t n, const char *ext);
++
++// Streaming form of the key hash (BVH keys hash large arrays).
++class PunkRayProductKey {
++  public:
++    PunkRayProductKey();
++    ~PunkRayProductKey();
++    void Add(const void *data, size_t n);
++    std::string Name(const char *ext);
++
++  private:
++    void *state;
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYPRODUCTS_H
+-- 
+2.43.0
+

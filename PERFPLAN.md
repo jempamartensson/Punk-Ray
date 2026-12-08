@@ -701,6 +701,129 @@ steps (dicing, BVHs, HIPRT) are all still done. Describe halves where buffers ar
 chunks, fewer edits in the stream). Reading the stream costs nothing measurable. The gains come
 with P10.2 and P10.3.
 
+### P10.2 design (2026-12-08): diced meshes and CPU BVHs as cached products
+
+For Jens to agree before code. P10.0 says what to cache first: dicing (rock 2.4 s of 2.97 on
+the CPU, 2.1 s on the GPU, which dices on the CPU too) and CPU BVHs (0.38-0.46 s at 5-8M
+triangles).
+
+**Products.** Two kinds, written to the chunk directory next to the description's chunks, each
+named by the XXH3-128 of exactly its inputs (not of its bytes):
+
+- **Diced mesh** (`<key>.dmesh`): a displaced mesh as `Shape::Create` holds it right after
+  dicing and displacement, in object space: triangle indices, P, N, uv, face indices, primvars
+  (names, widths, values), and the displaced deformation poses with their times. Object space,
+  so a moved shape keeps its product. Only displaced meshes: everything else is converted in
+  about 20 ns per triangle (bigmesh: 0.15 s for 8M).
+- **BVH** (`<key>.bvh`): a `BVHAggregate`'s `LinearBVHNode` array and its primitive order as
+  32-bit indices into the primitive list `Shape::Create` makes (one per triangle, in triangle
+  order; deterministic). Loading reorders the list and adopts the nodes. For the four places
+  that build one: per-shape BVHs (P1.5), animated shapes, instance prototypes, and remakes.
+  Only for lists of at least 64k primitives (proposed): the 50000 cubes spend 0.42 s in 50000
+  tiny BVHs, about 8 µs each, less than opening a file each; bulk instance tables are their
+  fix.
+
+**Keys** (what makes a product valid), hashed with XXH3-128:
+
+- the renderer build id and the product kind;
+- the shape's type and parameter bytes, as describe already writes them (so the dicing camera,
+  `punkraydiceview`, `punkraydicepixel`, rate and budget, is in it), with each buffer named by
+  its content hash instead of its handle;
+- for a diced mesh, the displacement texture's description, followed through the textures it
+  names, and each image file's content hash (cached per process by path, size and mtime: a
+  4K EXR hashes in about 10-20 ms);
+- for a BVH, also the render-from-object transform's bits (render-space shapes), the build
+  parameters (max primitives per node, split method) and the keys of the shapes inside.
+
+Buffer content hashes are computed once per buffer (kept with it, as describe's 64-bit hash is
+now); a buffer mapped from a chunk takes its file name as its hash, no rehashing.
+
+**Plumbing.** The scene API computes each shape's product key while describing it and passes it
+to pbrt as a parameter (`"string punkrayproductkey"`), as every other Punk Ray setting reaches
+`Create*`; text scenes have none and build as today. A product cache (directory, read or
+read-write) is a scene setting:
+
+- **bake:** read-write. A build that misses computes as today and writes the product
+  (temporary name, rename, as chunks). Then `Snapshot`.
+- **map:** read. A hit adopts the mapped arrays: `TriangleMesh` already holds const pointers,
+  and the BVH takes the mapped node array. A miss builds as today (a changed shape, another
+  dicing camera).
+- **GPU worlds** copy hits into GPU memory (managed or the L2 arena): mapped file pages aren't
+  device memory. That copy is memcpy speed; the dicing and the BVH build are still saved.
+  (P10.3 tries `hipHostRegister` on the mappings.)
+
+**Edits on mapped products** (copy-on-write): P1.6's refit writes vertices and BVH nodes in
+place. A mesh or BVH adopted from a product is marked; the first in-place write copies it into
+the world's memory. Mappings are `PROT_READ`, so a missed case crashes in the tests instead of
+changing a cache file.
+
+**Checks:**
+- mapped with products renders bit-identically to the live build (CPU volpath, wavefront,
+  GPU), on the rock, bigmesh, shaderballs and the unit-test scenes; a deformed and a moved
+  mapped shape too (refit after copy);
+- a changed input misses: another dicing camera, an edited displacement image (same name), a
+  moved render-space shape (BVH only);
+- world ready, built vs mapped (`build_split.py`). Expected from P10.0: rock 2.97 -> about
+  0.2 s on the CPU, 3.04 -> about 0.6 s on the GPU (HIPRT stays until P10.3); bigmesh 0.69 ->
+  about 0.35 s CPU; 50000 cubes unchanged.
+
+**Decided (Jens, 2026-12-08):** all four proposals: write-through, image content hashes, 64k-primitive
+BVH threshold, copy-on-write.
+
+**Open questions for Jens (answered above):**
+1. Products written during the bake's build (write-through, proposed), or extracted from the
+   built world at `Snapshot` time (keeps builds free of I/O, but needs a map from objects to
+   built meshes and BVHs that the world doesn't keep)?
+2. Image files in keys by content hash (proposed; exact) or by path, size and mtime (no hashing,
+   but a file rewritten in the same second with the same size isn't noticed)?
+3. The 64k-primitive threshold for BVH products?
+4. Copy-on-write before an in-place edit (proposed), or a mapped shape that is edited is simply
+   built again (simpler, slower first edit)?
+
+**P10.2 results (2026-12-08, pbrt patch 127).** Built as designed, with these changes found
+while building it:
+
+- **Diced-mesh keys include the render-from-object transform** (and the render origin): dicing
+  measures edges in render space, so the design's "a moved shape keeps its product" was wrong;
+  a moved displaced shape misses (the test checks it).
+- **BVH keys are the primitives' bounds, in order, plus the build parameters**, not the shapes'
+  descriptions: a BVH build depends on nothing else, so the key is exact by construction, needs
+  no plumbing and serves every BVH build (per-shape, animated, prototypes, remakes, text
+  scenes). Costs one XXH3 pass over the bounds (~15 ms at 5.75M primitives).
+- **Products are read into the build's memory, not mapped**, straight into their final
+  allocations (no second copy). In-place edits then need no copy-on-write: a P1.6 refit of a
+  loaded BVH works as on a built one (tested). Mapping stays possible later if reads show up.
+- **Keys also hold the compiler, its version, the build type and the GPU backend**
+  (`PunkRayProductFlavor`): the HIP binary (ROCm clang) dices the rock to different floats than
+  the CPU binary (gcc), so a CPU-baked rock rendered differently on the GPU (2842 pixels,
+  repeatable). Each binary now bakes and reads its own products in the same directory. Not
+  covered: two `-march=native` builds of one commit on different CPUs share keys.
+- Files: sections + XXH3-64 checksum; a damaged or truncated file is a miss (tested). Image
+  files in keys by content (XXH3-128), cached per process by path, size and mtime (ns).
+- Where: `punkray --snapshot` bakes (read-write, the snapshot's chunk directory);
+  `--replay` of a snapshot reads; `Scene::SetProductCache(dir, write)` in process. The
+  delegate and the remote API don't set it yet.
+
+World ready, median of 3 at 1 spp, captures (no products) vs snapshots with products, same
+binaries; all renders bit-identical to the captures (CPU volpath, CPU wavefront, GPU):
+
+| scene | CPU | CPU wavefront | GPU |
+|---|---|---|---|
+| rock (5.75M triangles diced, animated) | 2.95 -> 0.47 s | 2.90 -> 0.47 s | 2.97 -> 0.79 s |
+| bigmesh (8M triangles) | 0.68 -> 0.47 s | 0.72 -> 0.49 s | 2.89 -> 2.65 s (HIPRT 2.12) |
+| shaderballs | 0.16 -> 0.13 s | 0.16 -> 0.13 s | 1.48 -> 1.43 s (HIPRT 1.00) |
+| 50000 cubes (no BVH over 64k) | 1.26 -> 1.22 s | 1.24 -> 1.23 s | 1.62 -> 1.60 s |
+
+Short of the design's estimates (rock 0.2 / 0.6 s, bigmesh 0.35 s). What's left on the rock
+(CPU): Shape::Create from the product ~0.15 s (reading ~200 MB, render-space conversion), the
+animated-shape primitive loop 0.12 s (serial; the static path was made parallel in SCENEAPI
+step 22, this one wasn't), the BVH read ~0.15 s (pbrt builds animated and prototype BVHs with one
+primitive per leaf: ~390 MB of nodes). The GPU is HIPRT now (P10.3). Disk: 4 scenes, both
+binaries: BVHs 1.9 GB, diced meshes 335 MB, description chunks 144 MB. Data
+`gpu_work/p10_2`. Tests: `PunkRayAPI.Products` (bake/read bit-identical, refit after load,
+image touched = hit, changed fbm / image bytes / position = miss, damaged = miss), CPU and GPU
+34/34, ASan.
+
 ## P11. Light-group AOVs
 
 Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
@@ -958,3 +1081,7 @@ hashes.)
   map, chunk files named by XXH3-128, build-id check. Bit-identical maps (unit test, CPU and GPU;
   the eight P10.0 scenes on CPU); world-ready time unchanged as expected (shaderballs CPU 0.16 s,
   GPU 1.49 s; rock 2.97 s; 8M-triangle mesh 0.69 / 2.90 s). Table in P10 ("P10.1 results").
+- **2026-12-08, P10.2 diced meshes and CPU BVHs as products (pbrt patch 127).** Write-through
+  bakes, read on snapshot replay; keys by content (+ compiler flavor). World ready, CPU / GPU:
+  rock 2.95 -> 0.47 / 2.97 -> 0.79 s, bigmesh 0.68 -> 0.47 / 2.89 -> 2.65 s (HIPRT left),
+  shaderballs 0.16 -> 0.13 s; all bit-identical. Deviations and table in P10 ("P10.2 results").
