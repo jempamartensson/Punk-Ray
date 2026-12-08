@@ -1,0 +1,887 @@
+From 875149342a25856258af9bf982b881bc6f2c167b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 6 Dec 2026 19:57:48 +0100
+Subject: [PATCH] Punk Ray: light-group AOVs (PERFPLAN P11)
+
+Lights read "string punkraylightgroup" (with the link parameters) into
+LightBase::punkrayGroup, a process-wide id (PunkRayLightGroupId; "" is 0).
+RGBFilm AOVs "punkray:lightgroup:<group>" and "punkray:lightgroupOther"
+(lights without a group, media, splats), each optionally ":<light-path
+AOV>" for the group's share of it (AovLightGroup, PunkRayGroupAovs: at
+most 32). Each contribution is split once (PunkRayLpeSplit, shared with
+the light-path buckets) and filed by its light's group: volpath through
+lpeAdd and SampleLd's lightGroup output, wavefront through
+PunkRayLpeState::Add and neeGroup for the shadow rays' light, with sums
+per pixel sample allocated only when asked (rebind declines when their
+count changes). The groups sum to the beauty.
+
+Also: the display client's CreateImage message is sized to the channel
+names (a fixed 1024-byte stack buffer overflowed with many AOVs).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/base/light.h              |   5 ++
+ src/pbrt/cpu/integrators.cpp       |  61 +++++++++++----
+ src/pbrt/cpu/integrators.h         |   6 +-
+ src/pbrt/film.cpp                  |  73 ++++++++++++++++--
+ src/pbrt/film.h                    | 118 ++++++++++++++++++++++-------
+ src/pbrt/lights.cpp                |  19 +++++
+ src/pbrt/lights.h                  |   9 +++
+ src/pbrt/util/display.cpp          |  10 ++-
+ src/pbrt/wavefront/aggregate.cpp   |   7 +-
+ src/pbrt/wavefront/aggregate.h     |   3 +
+ src/pbrt/wavefront/camera.cpp      |   6 +-
+ src/pbrt/wavefront/film.cpp        |   9 ++-
+ src/pbrt/wavefront/integrator.cpp  |  24 +++++-
+ src/pbrt/wavefront/integrator.h    |   9 +++
+ src/pbrt/wavefront/media.cpp       |   5 +-
+ src/pbrt/wavefront/surfscatter.cpp |   1 +
+ 16 files changed, 303 insertions(+), 62 deletions(-)
+
+diff --git a/src/pbrt/base/light.h b/src/pbrt/base/light.h
+index 90f27de..ad205ff 100644
+--- a/src/pbrt/base/light.h
++++ b/src/pbrt/base/light.h
+@@ -41,6 +41,11 @@ struct LightLiSample;
+ struct LightLeSample;
+ 
+ // Light Definition
++// Punk Ray (PERFPLAN P11): a light group name's id for this process, the
++// same for the lights and the film's light-group AOVs (1, 2, ... in order of
++// first use; "" is 0, no group). At most 255 names.
++int PunkRayLightGroupId(const std::string &name);
++
+ class Light : public TaggedPointer<  // Light Source Types
+                   PointLight, DistantLight, ProjectionLight, GoniometricLight, SpotLight,
+                   DiffuseAreaLight, UniformInfiniteLight, ImageInfiniteLight,
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index a28c699..1adda05 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -379,6 +379,8 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+     SampledSpectrum lpeBuckets[PunkRayLpeBuckets];
+     for (SampledSpectrum &b : lpeBuckets)
+         b = SampledSpectrum(0.f);
++    // PERFPLAN P11: light-group AOV sums.
++    SampledSpectrum groupSums[PunkRayGroupAovs::kMax];
+     if (cameraRay) {
+         // Double check that the ray's direction is normalized.
+         DCHECK_GT(Length(cameraRay->ray.d), .999f);
+@@ -398,8 +400,14 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+             t0 = std::chrono::steady_clock::now();
+         // Punk Ray (GPUPLAN L15.3): light-path buckets (volpath fills them).
+         const RGBFilm *lpeFilm = camera.GetFilm().CastOrNullptr<RGBFilm>();
+-        if (lpeFilm && lpeFilm->PunkRayWantsLpe())
++        const int nGroups = lpeFilm ? lpeFilm->PunkRayGroups().n : 0;
++        for (int i = 0; i < nGroups; ++i)
++            groupSums[i] = SampledSpectrum(0.f);
++        if (lpeFilm && lpeFilm->PunkRayWantsLpe()) {
+             visibleSurface.punkrayLpe = lpeBuckets;
++            if (nGroups > 0)
++                visibleSurface.punkrayGroups = groupSums;
++        }
+         L = cameraRay->weight * Li(cameraRay->ray, lambda, sampler, scratchBuffer,
+                                    initializeVisibleSurface ? &visibleSurface : nullptr);
+         if (initializeVisibleSurface)
+@@ -410,6 +418,11 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+             visibleSurface.punkrayLpe = lpeBuckets;
+             for (SampledSpectrum &b : lpeBuckets)
+                 b *= cameraRay->weight;
++            if (nGroups > 0) {
++                visibleSurface.punkrayGroups = groupSums;
++                for (int i = 0; i < nGroups; ++i)
++                    groupSums[i] *= cameraRay->weight;
++            }
+         }
+         // Punk Ray (GPUPLAN L15.2): punkray:nan counts the samples dropped here.
+         if (L.HasNaNs() || IsInf(L.y(lambda)))
+@@ -1199,13 +1212,23 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     // contribution is depth - lpeSkip: a subsurface walk's exit isn't a vertex
+     // of its own (its light is the entry's direct light, as in Cycles).
+     SampledSpectrum *lpe = visibleSurf ? visibleSurf->punkrayLpe : nullptr;
++    // PERFPLAN P11: and the light-group AOVs (group: the contribution's
++    // light's PunkRayLightGroup, 0 for emission that isn't a light).
++    SampledSpectrum *lpeGroups = visibleSurf ? visibleSurf->punkrayGroups : nullptr;
++    const RGBFilm *lpeFilm = camera.GetFilm().CastOrNullptr<RGBFilm>();
++    const PunkRayGroupAovs *lpeGa =
++        lpeGroups && lpeFilm ? &lpeFilm->PunkRayGroups() : nullptr;
++    if (!lpeGa)
++        lpeGroups = nullptr;
+     int lpeKind = PunkRayLpeKindCamera, lpeSkip = 0;
+     bool lpeWalk = false;
+     SampledSpectrum lpeShare(0.f);
+-    auto lpeAdd = [&](const SampledSpectrum &c, bool background = false) {
++    auto lpeAdd = [&](const SampledSpectrum &c, int group, bool background = false) {
+         if (lpe)
+-            PunkRayLpeAdd(lpe, lpeKind, lpeShare, depth - lpeSkip, background, c);
++            PunkRayLpeAdd(lpe, lpeGroups, lpeGa, group, lpeKind, lpeShare, depth - lpeSkip,
++                          background, c);
+     };
++    int ldGroup = 0;  // SampleLd's light's group
+     // Punk Ray: scattering steps in the current subsurface walk (reset at surfaces).
+     int sssSteps = 0;
+     Float etaScale = 1;
+@@ -1258,7 +1281,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                 betap * (mp.LeIsCoefficient ? mp.Le : mp.sigma_a * mp.Le) /
+                                 PunkRayMisAverage(r_e, lambda);
+                             L += c;
+-                            lpeAdd(c);
++                            lpeAdd(c, 0);
+                         }
+                     }
+ 
+@@ -1303,9 +1326,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                                    mp.phase);
+                             if (!mp.sss) {
+                                 SampledSpectrum c =
+-                                    SampleLd(intr, nullptr, lambda, sampler, beta, r_u);
++                                    SampleLd(intr, nullptr, lambda, sampler, beta, r_u,
++                                             nullptr, nullptr, &ldGroup);
+                                 L += c;
+-                                lpeAdd(c);
++                                lpeAdd(c, ldGroup);
+                             }
+ 
+                             // Sample new direction at real-scattering event
+@@ -1376,7 +1400,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         c = beta * Le / PunkRayMisAverage((r_u + r_l * p_l), lambda);
+                     }
+                     L += c;
+-                    lpeAdd(c, true);
++                    lpeAdd(c, PunkRayLightGroup(light), true);
+                 }
+             }
+ 
+@@ -1397,7 +1421,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                            .Sample(lambda) /
+                 PunkRayMisAverage(r_u, lambda);
+             L += c;
+-            lpeAdd(c);
++            lpeAdd(c, 0);
+             break;
+         }
+         // Punk Ray (GPUPLAN L13): a nested dielectric. A false interface (the
+@@ -1447,7 +1471,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 c = beta * Le / PunkRayMisAverage((r_u + r_l), lambda);
+             }
+             L += c;
+-            lpeAdd(c);
++            lpeAdd(c, PunkRayLightGroup(Light(isect.areaLight)));
+         }
+ 
+         // Get BSDF and skip over medium boundaries
+@@ -1521,14 +1545,15 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             SampledSpectrum share(0.f);
+             bool trans = false;
+             SampledSpectrum c = SampleLd(isect, &bsdf, lambda, sampler, beta, r_u,
+-                                         first ? &share : nullptr, first ? &trans : nullptr);
++                                         first ? &share : nullptr, first ? &trans : nullptr,
++                                         &ldGroup);
+             L += c;
+             if (first)
+-                PunkRayLpeAdd(lpe,
++                PunkRayLpeAdd(lpe, lpeGroups, lpeGa, ldGroup,
+                               trans ? PunkRayLpeKindTransmission : PunkRayLpeKindReflection,
+                               share, 1, false, c);
+             else
+-                lpeAdd(c);
++                lpeAdd(c, ldGroup);
+             DCHECK(IsInf(L.y(lambda)) == false);
+         }
+         const LightSampleContext prevIntrContextIn = prevIntrContext;
+@@ -1657,9 +1682,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 ++totalBSDFs;
+ 
+             // Account for attenuated direct illumination subsurface scattering
+-            SampledSpectrum c = SampleLd(pi, &Sw, lambda, sampler, beta, r_u);
++            SampledSpectrum c = SampleLd(pi, &Sw, lambda, sampler, beta, r_u, nullptr,
++                                         nullptr, &ldGroup);
+             L += c;
+-            lpeAdd(c);
++            lpeAdd(c, ldGroup);
+ 
+             // Sample ray for indirect subsurface scattering
+             Float u = sampler.Get1D();
+@@ -1696,7 +1722,10 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+                                             SampledSpectrum beta,
+                                             SampledSpectrum r_p,
+                                             SampledSpectrum *lpeShare,
+-                                            bool *lpeTransmission) const {
++                                            bool *lpeTransmission,
++                                            int *lightGroup) const {
++    if (lightGroup)
++        *lightGroup = 0;
+     // Estimate light-sampled direct illumination at _intr_
+     // Initialize _LightSampleContext_ for volumetric light sampling
+     LightSampleContext ctx;
+@@ -1720,6 +1749,8 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+         return SampledSpectrum(0.f);
+     Light light = sampledLight->light;
+     DCHECK(light && sampledLight->p != 0);
++    if (lightGroup)  // PERFPLAN P11
++        *lightGroup = PunkRayLightGroup(light);
+     // Punk Ray: light linking (medium scattering points are lit by every light).
+     if (bsdf && !PunkRayLit(light, intr.AsSurface().punkrayLinkMask))
+         return SampledSpectrum(0.f);
+diff --git a/src/pbrt/cpu/integrators.h b/src/pbrt/cpu/integrators.h
+index c82f658..79a92c8 100644
+--- a/src/pbrt/cpu/integrators.h
++++ b/src/pbrt/cpu/integrators.h
+@@ -284,12 +284,14 @@ class VolPathIntegrator : public RayIntegrator {
+     // VolPathIntegrator Private Methods
+     // Punk Ray (GPUPLAN L15.3): lpeShare/lpeTransmission, when given (with a
+     // BSDF), get the light direction's diffuse share of f and whether it
+-    // crosses the surface.
++    // crosses the surface. PERFPLAN P11: lightGroup gets the sampled light's
++    // group.
+     SampledSpectrum SampleLd(const Interaction &intr, const BSDF *bsdf,
+                              SampledWavelengths &lambda, Sampler sampler,
+                              SampledSpectrum beta, SampledSpectrum inv_w_u,
+                              SampledSpectrum *lpeShare = nullptr,
+-                             bool *lpeTransmission = nullptr) const;
++                             bool *lpeTransmission = nullptr,
++                             int *lightGroup = nullptr) const;
+ 
+     // VolPathIntegrator Private Members
+     int maxDepth;
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 3485d41..650026f 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -10,6 +10,7 @@
+ // Copyright (c) 2020, Weta Digital, Ltd.
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#include <pbrt/base/light.h>
+ #include <pbrt/util/punkrayenv.h>
+ #include <pbrt/film.h>
+ 
+@@ -920,15 +921,54 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names,
+         {"punkray:time", AovTime, 1, 1}, {"punkray:occlusion", AovOcclusion, 1, 1},
+         {"punkray:bakeNt", AovBakeNt, 7, 3}, {"punkray:bakeVd", AovBakeVd, 7, 3},
+         {"punkray:bakeVdt", AovBakeVdt, 7, 3}, {"punkray:bakeDs", AovBakeDs, 7, 1}};
++    // PERFPLAN P11: light groups, "punkray:lightgroup:<group>" or
++    // "punkray:lightgroupOther" (lights without a group, emission that isn't
++    // a light), either followed by ":<light-path AOV>" (e.g. ":diffuse") for
++    // that group's share of it.
++    auto lightGroup = [&](const std::string &name, int *group, unsigned *mask) {
++        static const std::string prefix = "punkray:lightgroup:", other = "punkray:lightgroupOther";
++        std::string rest;
++        if (name.compare(0, other.size(), other) == 0) {
++            *group = 0;
++            rest = name.substr(other.size());
++            if (!rest.empty() && rest[0] != ':')
++                return false;
++        } else if (name.compare(0, prefix.size(), prefix) == 0) {
++            std::string g = name.substr(prefix.size());
++            size_t colon = g.find(':');
++            if (colon != std::string::npos) {
++                rest = g.substr(colon);
++                g = g.substr(0, colon);
++            }
++            if (g.empty())
++                return false;
++            *group = PunkRayLightGroupId(g);
++            if (*group == 0)
++                return false;
++        } else
++            return false;
++        *mask = (1u << PunkRayLpeBuckets) - 1;
++        if (rest.empty())
++            return true;
++        const std::string category = "punkray:" + rest.substr(1);
++        for (const auto &e : lpe)
++            if (category == e.name) {
++                *mask = e.mask;
++                return true;
++            }
++        return false;
++    };
+     for (const std::string &name : names) {
+-        int k = -1, l = -1;
++        int k = -1, l = -1, group = 0;
++        unsigned groupMask = 0;
+         for (int i = 0; i < int(sizeof(known) / sizeof(known[0])); ++i)
+             if (name == known[i].name)
+                 k = i;
+         for (int i = 0; i < int(sizeof(lpe) / sizeof(lpe[0])); ++i)
+             if (name == lpe[i].name)
+                 l = i;
+-        if (k < 0 && l < 0) {
++        const bool isGroup = k < 0 && l < 0 && lightGroup(name, &group, &groupMask);
++        if (k < 0 && l < 0 && !isGroup) {
+             Warning("film: AOV \"%s\" isn't supported", name);
+             continue;
+         }
+@@ -941,14 +981,27 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names,
+             Warning("film: more than %d AOVs; \"%s\" left out", kMaxAovs, name);
+             continue;
+         }
+-        const int kind = l >= 0 ? AovLpe : known[k].kind;
+-        const int n = l >= 0 ? 3 : known[k].n, out = l >= 0 ? 3 : known[k].out;
++        if (isGroup && groupAovs.n == PunkRayGroupAovs::kMax) {
++            Warning("film: more than %d light-group AOVs; \"%s\" left out",
++                    PunkRayGroupAovs::kMax, name);
++            continue;
++        }
++        const int kind = isGroup ? AovLightGroup : l >= 0 ? AovLpe : known[k].kind;
++        const int n = l >= 0 || isGroup ? 3 : known[k].n,
++                  out = l >= 0 || isGroup ? 3 : known[k].out;
+         aovKind[nAovs] = kind;
+         wantsOcclusion |= kind == AovOcclusion;
+         wantsBakeFrames |= kind == AovBakeNt || kind == AovBakeVd || kind == AovBakeVdt ||
+                            kind == AovBakeDs;
+-        aovMask[nAovs] = l >= 0 ? lpe[l].mask : 0u;
+-        lpeMask |= aovMask[nAovs];
++        if (isGroup) {
++            aovMask[nAovs] = groupAovs.n;
++            groupAovs.group[groupAovs.n] = group;
++            groupAovs.mask[groupAovs.n] = groupMask;
++            ++groupAovs.n;
++        } else {
++            aovMask[nAovs] = l >= 0 ? lpe[l].mask : 0u;
++            lpeMask |= aovMask[nAovs];
++        }
+         aovOffset[nAovs] = aovStride;
+         snprintf(aovName[nAovs], sizeof(aovName[nAovs]), "%s", name.c_str());
+         aovOut[nAovs] = out;
+@@ -961,6 +1014,12 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names,
+     worldFromRender = wfr;
+     luminance = colorSpace->LuminanceVector();  // output RGB -> Y
+     size_t n = size_t(pixelBounds.Area()) * aovStride;
++    // PERFPLAN P11: each light-group AOV costs 12 bytes per pixel here (and a
++    // spectrum per pixel sample in flight on the wavefront integrators).
++    if (groupAovs.n > 0 && n * sizeof(float) > (size_t(4) << 30))
++        Warning("film: the AOVs take %.1f GB (%d light-group AOVs); fewer light groups "
++                "or a smaller image would need less",
++                double(n * sizeof(float)) / (1 << 30), groupAovs.n);
+     aovSum = alloc.allocate_object<float>(n);
+     std::fill(aovSum, aovSum + n, 0.f);
+     filmPixelMemory += n * sizeof(float);
+@@ -1029,7 +1088,7 @@ struct PunkRayCheckpointReader {
+ // The film layout as a string: equal strings mean the raw arrays line up.
+ static std::string PunkRayFilmLayout(Bounds2i b, size_t pixelSize, bool depth, bool ids,
+                                      bool alpha, bool aux, int nAovs, int aovStride,
+-                                     const char (*aovName)[40]) {
++                                     const char (*aovName)[96]) {
+     std::string s = StringPrintf("bounds %d %d %d %d pixel %d depth %d ids %d alpha %d "
+                                  "aux %d aovs %d stride %d",
+                                  b.pMin.x, b.pMin.y, b.pMax.x, b.pMax.y, int(pixelSize),
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 65bd8db..6839b04 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -224,6 +224,9 @@ class VisibleSurface {
+     // buckets (PunkRayLpeBuckets spectra, summing to L), when the film asks
+     // for light-path AOVs; the integrator's own storage.
+     SampledSpectrum *punkrayLpe = nullptr;
++    // PERFPLAN P11: the sample's light-group AOV sums
++    // (RGBFilm::PunkRayGroups().n spectra), when the film asks for them.
++    SampledSpectrum *punkrayGroups = nullptr;
+     bool set = false;
+ };
+ 
+@@ -262,29 +265,73 @@ PBRT_CPU_GPU inline SampledSpectrum PunkRayLpeDiffuseShare(const SampledSpectrum
+     return r;
+ }
+ 
+-// Adds contribution c to buckets b. kind: the path's PunkRayLpeKind;
+-// background: a camera ray that escaped; vertex: scattering vertices so
+-// far (1: direct light at the first vertex).
+-PBRT_CPU_GPU inline void PunkRayLpeAdd(SampledSpectrum *b, int kind,
+-                                       const SampledSpectrum &diffuseShare, int vertex,
+-                                       bool background, const SampledSpectrum &c) {
++// Splits contribution c over the buckets: at most two parts, (b[i], v[i]),
++// summing to c. kind: the path's PunkRayLpeKind; background: a camera ray
++// that escaped; vertex: scattering vertices so far (1: direct light at the
++// first vertex). Returns the number of parts.
++PBRT_CPU_GPU inline int PunkRayLpeSplit(int kind, const SampledSpectrum &diffuseShare,
++                                        int vertex, bool background,
++                                        const SampledSpectrum &c, int b[2],
++                                        SampledSpectrum v[2]) {
+     if (kind == PunkRayLpeKindCamera || vertex == 0) {
+-        b[background ? PunkRayLpeBackground : PunkRayLpeEmission] += c;
+-        return;
++        b[0] = background ? PunkRayLpeBackground : PunkRayLpeEmission;
++        v[0] = c;
++        return 1;
+     }
+     const int o = vertex > 1 ? 1 : 0;
+     if (kind == PunkRayLpeKindVolume) {
+-        b[PunkRayLpeVolume + o] += c;
+-        return;
++        b[0] = PunkRayLpeVolume + o;
++        v[0] = c;
++        return 1;
+     }
+-    SampledSpectrum d = c * diffuseShare;
++    v[0] = c * diffuseShare;
++    v[1] = c - v[0];
+     if (kind == PunkRayLpeKindReflection) {
+-        b[PunkRayLpeDiffuse + o] += d;
+-        b[PunkRayLpeSpecular + o] += c - d;
++        b[0] = PunkRayLpeDiffuse + o;
++        b[1] = PunkRayLpeSpecular + o;
+     } else {
+-        b[PunkRayLpeDiffuseTransmission + o] += d;
+-        b[PunkRayLpeTransmission + o] += c - d;
++        b[0] = PunkRayLpeDiffuseTransmission + o;
++        b[1] = PunkRayLpeTransmission + o;
+     }
++    return 2;
++}
++
++// Punk Ray (PERFPLAN P11): the film's light-group AOVs as the integrators
++// need them: AOV i sums the contributions of light group group[i]
++// (PunkRayLightGroupId; 0: lights without a group and emission that isn't a
++// light, such as media and splats) in the buckets of mask[i] (all for a
++// whole group). Light groups x buckets come from the same split as the
++// buckets, so every set of AOVs that partitions them sums to the beauty.
++struct PunkRayGroupAovs {
++    static constexpr int kMax = 32;
++    int n = 0;
++    int group[kMax] = {};
++    unsigned mask[kMax] = {};
++};
++
++// Adds contribution c from light group `group` to buckets b (or nullptr) and
++// to the light-group AOV sums g (ga->n spectra, or nullptr).
++PBRT_CPU_GPU inline void PunkRayLpeAdd(SampledSpectrum *b, SampledSpectrum *g,
++                                       const PunkRayGroupAovs *ga, int group, int kind,
++                                       const SampledSpectrum &diffuseShare, int vertex,
++                                       bool background, const SampledSpectrum &c) {
++    int bi[2];
++    SampledSpectrum v[2];
++    const int n = PunkRayLpeSplit(kind, diffuseShare, vertex, background, c, bi, v);
++    if (b)
++        for (int k = 0; k < n; ++k)
++            b[bi[k]] += v[k];
++    if (g)
++        for (int j = 0; j < ga->n; ++j)
++            if (ga->group[j] == group)
++                for (int k = 0; k < n; ++k)
++                    if (ga->mask[j] & (1u << bi[k]))
++                        g[j] += v[k];
++}
++PBRT_CPU_GPU inline void PunkRayLpeAdd(SampledSpectrum *b, int kind,
++                                       const SampledSpectrum &diffuseShare, int vertex,
++                                       bool background, const SampledSpectrum &c) {
++    PunkRayLpeAdd(b, nullptr, nullptr, 0, kind, diffuseShare, vertex, background, c);
+ }
+ 
+ // Punk Ray (GPUPLAN L15.3): a wavefront pixel sample's light-path state.
+@@ -296,6 +343,7 @@ struct PunkRayLpeState {
+     SampledSpectrum bucket[PunkRayLpeBuckets];
+     SampledSpectrum accounted, share, neeShare;
+     int kind, neeKind, neeVertex, skip, walk;
++    int neeGroup;  // PERFPLAN P11: the pending shadow ray's light group
+ 
+     PBRT_CPU_GPU
+     void Reset() {
+@@ -303,20 +351,23 @@ struct PunkRayLpeState {
+             b = SampledSpectrum(0.f);
+         accounted = share = neeShare = SampledSpectrum(0.f);
+         kind = neeKind = PunkRayLpeKindCamera;
+-        neeVertex = skip = walk = 0;
++        neeVertex = skip = walk = neeGroup = 0;
+     }
++    // g: this pixel sample's light-group AOV sums (ga->n), or nullptr.
+     PBRT_CPU_GPU
+-    void Add(int vertex, bool background, const SampledSpectrum &c) {
+-        PunkRayLpeAdd(bucket, kind, share, vertex, background, c);
++    void Add(int vertex, bool background, const SampledSpectrum &c, int group = 0,
++             SampledSpectrum *g = nullptr, const PunkRayGroupAovs *ga = nullptr) {
++        PunkRayLpeAdd(bucket, g, ga, group, kind, share, vertex, background, c);
+         accounted += c;
+     }
+     // Files L - accounted (the shadow rays' light) by the nee classification.
+     PBRT_CPU_GPU
+-    void AddShadowRays(const SampledSpectrum &L) {
++    void AddShadowRays(const SampledSpectrum &L, SampledSpectrum *g = nullptr,
++                       const PunkRayGroupAovs *ga = nullptr) {
+         SampledSpectrum d = L - accounted;
+         if (!d)
+             return;
+-        PunkRayLpeAdd(bucket, neeKind, neeShare, neeVertex, false, d);
++        PunkRayLpeAdd(bucket, g, ga, neeGroup, neeKind, neeShare, neeVertex, false, d);
+         accounted = L;
+     }
+ };
+@@ -564,11 +615,16 @@ class RGBFilm : public FilmBase {
+                     d[0] += vs.punkrayTime;
+                     break;
+                 case AovLpe:  // weighted sensor RGB, clamped like the beauty
+-                    if (vs.punkrayLpe && !badSample) {
++                case AovLightGroup:
++                    if (aovKind[i] == AovLpe ? vs.punkrayLpe && !badSample
++                                             : vs.punkrayGroups && !badSample) {
+                         SampledSpectrum sum(0.f);
+-                        for (int k = 0; k < PunkRayLpeBuckets; ++k)
+-                            if (aovMask[i] & (1u << k))
+-                                sum += vs.punkrayLpe[k];
++                        if (aovKind[i] == AovLightGroup)
++                            sum = vs.punkrayGroups[aovMask[i]];
++                        else
++                            for (int k = 0; k < PunkRayLpeBuckets; ++k)
++                                if (aovMask[i] & (1u << k))
++                                    sum += vs.punkrayLpe[k];
+                         RGB c = sensor->ToSensorRGB(sum, lambda) * clampScale;
+                         if (!IsNaN(c.r) && !IsNaN(c.g) && !IsNaN(c.b))
+                             for (int j = 0; j < 3; ++j)
+@@ -593,7 +649,11 @@ class RGBFilm : public FilmBase {
+     // GPUPLAN L15.3: light-path AOVs asked for (integrators fill
+     // VisibleSurface::punkrayLpe).
+     PBRT_CPU_GPU
+-    bool PunkRayWantsLpe() const { return lpeMask != 0; }
++    bool PunkRayWantsLpe() const { return lpeMask != 0 || groupAovs.n > 0; }
++    // PERFPLAN P11: the light-group AOVs (integrators fill
++    // VisibleSurface::punkrayGroups, groupAovs.n spectra, when n > 0).
++    PBRT_CPU_GPU
++    const PunkRayGroupAovs &PunkRayGroups() const { return groupAovs; }
+     // GPUPLAN L10.2: punkray:occlusion asked for (integrators fill
+     // VisibleSurface::punkrayOcclusion at the first hit).
+     PBRT_CPU_GPU
+@@ -688,7 +748,7 @@ class RGBFilm : public FilmBase {
+             case AovSampleCount: case AovTime:
+                 out[o++] = d[0];
+                 break;
+-            case AovLpe: {
++            case AovLpe: case AovLightGroup: {
+                 RGB c = w == 0 ? RGB(0, 0, 0)
+                                : outputRGBFromSensorRGB * RGB(d[0] / w, d[1] / w, d[2] / w);
+                 for (int j = 0; j < 3; ++j)
+@@ -856,17 +916,19 @@ class RGBFilm : public FilmBase {
+     // Punk Ray (GPUPLAN L15.1): first-hit AOVs (see AddSample)
+     enum { AovP, AovN, AovNg, AovAlbedo, AovUV, AovPathDepth, AovNaN, AovVariance,
+            AovSampleCount, AovTime, AovLpe, AovOcclusion, AovBakeNt, AovBakeVd, AovBakeVdt,
+-           AovBakeDs };
++           AovBakeDs, AovLightGroup };
+     bool wantsOcclusion = false, wantsBakeFrames = false;
+     const PunkRayBakeFrame *bakeFrames = nullptr;
+     PunkRayOcclusionParams ocParams;
+     static constexpr int kMaxAovs = 32;
+     // AovLpe: the PunkRayLpeBucket bits each sums; lpeMask: all of them.
++    // AovLightGroup: its index in groupAovs.
+     unsigned aovMask[kMaxAovs] = {};
+     unsigned lpeMask = 0;
++    PunkRayGroupAovs groupAovs;  // PERFPLAN P11
+     int nAovs = 0, aovStride = 0, aovOutStride = 0;  // stored / output floats per pixel
+     int aovKind[kMaxAovs] = {}, aovOffset[kMaxAovs] = {}, aovOut[kMaxAovs] = {};
+-    char aovName[kMaxAovs][40] = {};
++    char aovName[kMaxAovs][96] = {};
+     RGB luminance;  // output RGB -> Y
+     float *aovSum = nullptr;  // aovStride floats per pixel
+     PunkRayLimits *punkrayLimits = nullptr;  // GPUPLAN L16
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index dea7567..f39bcd2 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include <algorithm>
+ #include <mutex>
++#include <map>
+ 
+ namespace pbrt {
+ 
+@@ -1813,6 +1814,24 @@ PBRT_CPU_GPU void Light::PDF_Le(const Interaction &intr, Vector3f w, Float *pdfP
+ 
+ // Punk Ray: read the light-linking parameters into whichever light this is
+ // (const dispatch: pbrt's non-const one doesn't take nine light types).
++int PunkRayLightGroupId(const std::string &name) {
++    if (name.empty())
++        return 0;
++    static std::mutex mutex;
++    static std::map<std::string, int> ids;
++    std::lock_guard<std::mutex> lock(mutex);
++    auto it = ids.find(name);
++    if (it != ids.end())
++        return it->second;
++    if (ids.size() >= 255) {
++        Warning("light group \"%s\": more than 255 light groups; left out", name);
++        return 0;
++    }
++    int id = int(ids.size()) + 1;
++    ids[name] = id;
++    return id;
++}
++
+ static void PunkRayReadLinks(const Light &light, const ParameterDictionary &parameters) {
+     // A named lambda: pbrt's dispatch over more than 8 types forwards it as an
+     // lvalue.
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index ddba595..c4ffd40 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -188,9 +188,13 @@ class LightBase {
+     // collection punkrayLightLink, and only surfaces in punkrayShadowLink block
+     // it (-1 = all). Read from "integer punkraylightlink" / "punkrayshadowlink".
+     int punkrayLightLink = -1, punkrayShadowLink = -1;
++    // Punk Ray (PERFPLAN P11): the light's light group for the light-group
++    // AOVs, "string punkraylightgroup" interned (PunkRayLightGroupId); 0: none.
++    int punkrayGroup = 0;
+     void PunkRayReadLinks(const ParameterDictionary &parameters) {
+         punkrayLightLink = parameters.GetOneInt("punkraylightlink", -1);
+         punkrayShadowLink = parameters.GetOneInt("punkrayshadowlink", -1);
++        punkrayGroup = PunkRayLightGroupId(parameters.GetOneString("punkraylightgroup", ""));
+     }
+ 
+   protected:
+@@ -1082,6 +1086,11 @@ PBRT_CPU_GPU inline int PunkRayShadowLinkBit(const Light &light) {
+     auto get = [](auto ptr) { return ptr->punkrayShadowLink; };
+     return light.Dispatch(get);
+ }
++// Punk Ray (PERFPLAN P11): the light's group (0: none).
++PBRT_CPU_GPU inline int PunkRayLightGroup(const Light &light) {
++    auto get = [](auto ptr) { return ptr->punkrayGroup; };
++    return light ? light.Dispatch(get) : 0;
++}
+ PBRT_CPU_GPU inline bool PunkRayInLink(int link, uint64_t mask) {
+     return link < 0 || ((mask >> link) & 1);
+ }
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index 1e43034..93faab3 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -20,6 +20,7 @@
+ #include <set>
+ #include <mutex>
+ #include <thread>
++#include <vector>
+ 
+ #ifdef PBRT_IS_WINDOWS
+ #ifndef NOMINMAX
+@@ -392,8 +393,13 @@ bool DisplayItem::Display(IPCChannel &ipcChannel) {
+ }
+ 
+ bool DisplayItem::SendOpenImage(IPCChannel &ipcChannel) {
+-    // Initial "open the image" message
+-    uint8_t buffer[1024];
++    // Initial "open the image" message. Punk Ray (PERFPLAN P11): sized to the
++    // channel names (a fixed 1024 bytes overflowed with many AOVs).
++    size_t size = 64 + title.size();
++    for (const std::string &name : channelNames)
++        size += name.size() + 1;
++    std::vector<uint8_t> storage(size);
++    uint8_t *buffer = storage.data();
+     uint8_t *ptr = buffer;
+ 
+     Serialize(&ptr, int(0));  // reserve space for message length
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 6882c3d..936e914 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -123,6 +123,8 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+     SOA<PixelSampleState> *splatPixels = punkrayPixelState;
+     const bool splatVisibleSurface = punkrayVisibleSurface;
+     PunkRayLpeState *splatLpe = punkrayLpe;
++    SampledSpectrum *splatGroups = punkrayGroupSums;
++    const PunkRayGroupAovs *splatGa = punkrayGroupAovs;
+     PunkRayNestStack *nestStacks = punkrayNest;
+     PunkRayForQueued(
+         "Trace closest hits", maxRays,
+@@ -147,7 +149,10 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                 splatPixels->L[r.pixelIndex] = L;
+                 if (splatLpe) {
+                     PunkRayLpeState &s = splatLpe[r.pixelIndex];
+-                    s.Add(r.depth - s.skip, false, c);
++                    s.Add(r.depth - s.skip, false, c, 0,
++                          splatGroups ? splatGroups + size_t(r.pixelIndex) * splatGa->n
++                                      : nullptr,
++                          splatGa);
+                 }
+                 if (r.depth == 0 && splatVisibleSurface)
+                     splatPixels->visibleSurface[r.pixelIndex] = VisibleSurface(
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index f0a9be5..69a5d00 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -69,6 +69,9 @@ class CPUAggregate : public WavefrontAggregate {
+     // pixel state, and whether the film records the first hit.
+     SOA<PixelSampleState> *punkrayPixelState = nullptr;
+     PunkRayLpeState *punkrayLpe = nullptr;  // GPUPLAN L15.3
++    // PERFPLAN P11: light-group AOV sums per pixel sample, and their AOVs.
++    SampledSpectrum *punkrayGroupSums = nullptr;
++    const PunkRayGroupAovs *punkrayGroupAovs = nullptr;
+     PunkRayNestStack *punkrayNest = nullptr;  // GPUPLAN L13
+     bool punkrayVisibleSurface = false;
+ 
+diff --git a/src/pbrt/wavefront/camera.cpp b/src/pbrt/wavefront/camera.cpp
+index 476664c..a1bc069 100644
+--- a/src/pbrt/wavefront/camera.cpp
++++ b/src/pbrt/wavefront/camera.cpp
+@@ -65,8 +65,12 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+ 
+             // Initialize remainder of _PixelSampleState_ for ray
+             pixelSampleState.L[pixelIndex] = SampledSpectrum(0.f);
+-            if (punkrayLpe)  // Punk Ray (GPUPLAN L15.3)
++            if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                 punkrayLpe[pixelIndex].Reset();
++                if (SampledSpectrum *g = PunkRayGroupSums(pixelIndex))  // PERFPLAN P11
++                    for (int j = 0; j < punkrayGroupAovs.n; ++j)
++                        g[j] = SampledSpectrum(0.f);
++            }
+             if (punkrayNest)  // Punk Ray (GPUPLAN L13)
+                 punkrayNest[pixelIndex].Reset();
+             if (punkrayOcclusion)  // Punk Ray (GPUPLAN L10.2)
+diff --git a/src/pbrt/wavefront/film.cpp b/src/pbrt/wavefront/film.cpp
+index 4a85192..dbe953b 100644
+--- a/src/pbrt/wavefront/film.cpp
++++ b/src/pbrt/wavefront/film.cpp
+@@ -33,13 +33,20 @@ void WavefrontPathIntegrator::UpdateFilm() {
+                     pixelSampleState.visibleSurface[pixelIndex];
+                 // Punk Ray (GPUPLAN L15.3): light-path buckets, weighted like L.
+                 SampledSpectrum lpe[PunkRayLpeBuckets];
++                SampledSpectrum groups[PunkRayGroupAovs::kMax];  // PERFPLAN P11
+                 if (punkrayLpe) {
+                     const SampledSpectrum wt = pixelSampleState.cameraRayWeight[pixelIndex];
+                     PunkRayLpeState &s = punkrayLpe[pixelIndex];
+-                    s.AddShadowRays(pixelSampleState.L[pixelIndex]);
++                    SampledSpectrum *g = PunkRayGroupSums(pixelIndex);
++                    s.AddShadowRays(pixelSampleState.L[pixelIndex], g, &punkrayGroupAovs);
+                     for (int k = 0; k < PunkRayLpeBuckets; ++k)
+                         lpe[k] = s.bucket[k] * wt;
+                     visibleSurface.punkrayLpe = lpe;
++                    if (g) {
++                        for (int j = 0; j < punkrayGroupAovs.n; ++j)
++                            groups[j] = g[j] * wt;
++                        visibleSurface.punkrayGroups = groups;
++                    }
+                 }
+                 // Punk Ray (GPUPLAN L10.2)
+                 if (punkrayOcclusion && punkrayOcclusion[pixelIndex].set == 2)
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 785dadc..dcd6fbc 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -303,6 +303,14 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         punkrayLpe = alloc.allocate_object<PunkRayLpeState>(maxQueueSize);
+         for (int i = 0; i < maxQueueSize; ++i)
+             punkrayLpe[i].Reset();
++        // PERFPLAN P11: light-group AOV sums (reset with the state).
++        punkrayGroupAovs = rf->PunkRayGroups();
++        if (punkrayGroupAovs.n > 0) {
++            const size_t n = size_t(maxQueueSize) * punkrayGroupAovs.n;
++            punkrayGroupSums = alloc.allocate_object<SampledSpectrum>(n);
++            for (size_t i = 0; i < n; ++i)
++                punkrayGroupSums[i] = SampledSpectrum(0.f);
++        }
+     }
+     // Punk Ray (GPUPLAN L10.2): occlusion AOV.
+     if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsOcclusion())
+@@ -323,6 +331,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         ca->punkrayPixelState = &pixelSampleState;
+         ca->punkrayVisibleSurface = initializeVisibleSurface;
+         ca->punkrayLpe = punkrayLpe;
++        ca->punkrayGroupSums = punkrayGroupSums;
++        ca->punkrayGroupAovs = &punkrayGroupAovs;
+         ca->punkrayNest = punkrayNest;
+     }
+ 
+@@ -387,7 +397,8 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     const bool newOc = newRgbFilm && newRgbFilm->PunkRayWantsOcclusion();
+     if (newFilm.PixelBounds() != punkrayPixelBounds ||
+         newFilm.UsesVisibleSurface() != initializeVisibleSurface ||
+-        newLpe != (punkrayLpe != nullptr) || newOc != (punkrayOcclusion != nullptr))
++        newLpe != (punkrayLpe != nullptr) || newOc != (punkrayOcclusion != nullptr) ||
++        (newLpe && newRgbFilm->PunkRayGroups().n != punkrayGroupAovs.n))
+         return false;
+     if (newOc)
+         punkrayOcParams = newRgbFilm->PunkRayOcclusionSettings();
+@@ -395,6 +406,8 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     if (Options->useGPU)
+         GPUWait();  // the previous render's kernels are done with the old ones
+ #endif
++    if (newLpe)
++        punkrayGroupAovs = newRgbFilm->PunkRayGroups();  // (same count, see above)
+     camera = newCamera;
+     film = newFilm;
+     filter = film.GetFilter();
+@@ -771,7 +784,8 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
+                     L += c;
+                     if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                         PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+-                        s.Add(w.depth - s.skip, true, c);
++                        s.Add(w.depth - s.skip, true, c, PunkRayLightGroup(light),
++                              PunkRayGroupSums(w.pixelIndex), &punkrayGroupAovs);
+                     }
+                 }
+             }
+@@ -829,7 +843,8 @@ void WavefrontPathIntegrator::HandleEmissiveIntersection() {
+                      w.pixelIndex);
+             if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                 PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+-                s.Add(w.depth - s.skip, false, L);
++                s.Add(w.depth - s.skip, false, L, PunkRayLightGroup(w.areaLight),
++                      PunkRayGroupSums(w.pixelIndex), &punkrayGroupAovs);
+             }
+ 
+             // Update _L_ in _PixelSampleState_ for area light's radiance
+@@ -844,7 +859,8 @@ void WavefrontPathIntegrator::PunkRayLpeShadowRays() {
+         return;
+     ParallelFor(
+         "Light-path AOVs: shadow rays", maxQueueSize, PBRT_CPU_GPU_LAMBDA(int i) {
+-            punkrayLpe[i].AddShadowRays(pixelSampleState.L[i]);
++            punkrayLpe[i].AddShadowRays(pixelSampleState.L[i], PunkRayGroupSums(i),
++                                        &punkrayGroupAovs);
+         });
+ }
+ 
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 6e9756a..5f3a9be 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -241,6 +241,15 @@ class WavefrontPathIntegrator {
+     // film has light-path AOVs (else nullptr).
+     PunkRayLpeState *punkrayLpe = nullptr;
+     void PunkRayLpeShadowRays();
++    // PERFPLAN P11: the film's light-group AOVs and their sums per pixel
++    // sample (punkrayGroupAovs.n spectra each; nullptr without any).
++    PunkRayGroupAovs punkrayGroupAovs;
++    SampledSpectrum *punkrayGroupSums = nullptr;
++    PBRT_CPU_GPU
++    SampledSpectrum *PunkRayGroupSums(int pixelIndex) const {
++        return punkrayGroupSums ? punkrayGroupSums + size_t(pixelIndex) * punkrayGroupAovs.n
++                                : nullptr;
++    }
+     // Punk Ray (GPUPLAN L13): the nested dielectrics each path is inside,
+     // when the scene has nested shapes (else nullptr).
+     PunkRayNestStack *punkrayNest = nullptr;
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 7999df5..9e3bd32 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -162,7 +162,8 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                 pixelSampleState.L[w.pixelIndex] = Lp + L;
+                 if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                     PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+-                    s.Add(w.depth - s.skip, false, L);
++                    s.Add(w.depth - s.skip, false, L, 0, PunkRayGroupSums(w.pixelIndex),
++                          &punkrayGroupAovs);
+                 }
+                 PBRT_DBG("Added emitted radiance %f %f %f %f at pixel index %d\n", L[0],
+                          L[1], L[2], L[3], w.pixelIndex);
+@@ -350,6 +351,8 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+             // boundary blocks every light), as volpath.
+             if (sampledLight && !w.sss) {
+                 Light light = sampledLight->light;
++                if (punkrayLpe)  // PERFPLAN P11: the shadow ray's light group
++                    punkrayLpe[w.pixelIndex].neeGroup = PunkRayLightGroup(light);
+                 // And now sample a point on the light.
+                 pstd::optional<LightLiSample> ls =
+                     light.SampleLi(ctx, raySamples.direct.u, w.lambda, true);
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index d1f115f..187752e 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -405,6 +405,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 // Punk Ray (GPUPLAN L15.3): how the shadow ray's light is filed;
+                 // at the first vertex by the light's own direction.
+                 if (lpeS) {
++                    lpeS->neeGroup = PunkRayLightGroup(light);  // PERFPLAN P11
+                     lpeS->neeVertex = w.depth + 1 - lpeS->skip;
+                     if (lpeS->neeVertex == 1) {
+                         lpeS->neeKind = Dot(wo, ns) * Dot(wi, ns) < 0
+-- 
+2.43.0
+

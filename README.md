@@ -145,6 +145,15 @@ depth of field from the camera's fStop and focusDistance (thin lens), camera exp
 over the camera shutter (meshes and point instances) and deformation blur for meshes whose
 points are time-sampled, with N keys for curved motion, and camera motion (two keys);
 color, depth, primId and instanceId AOVs (viewport selection, including point instances).
+Render vars (husk, Render Var LOPs): first-hit P, N, Ng, albedo, uv, depth; light-path
+AOVs (`C<RD>.*L`, `C<RS>.*L`, ... or `punkray:diffuse`, `punkray:specularDirect`, ...); and
+light groups: give lights a group (`pbrt:lightGroup` on the light's pbrt tab, or Karma's LPE
+Tag; emissive objects through the `pbrt:lightGroup` primvar) and ask for `C.*<L.'key'>` (or
+`punkray:lightgroup:key`), a group's share of a light-path AOV with `C<RD>.*<L.'key'>`, and
+the rest with `punkray:lightgroupOther`. The groups sum to the beauty, so a group's AOV can be
+scaled in comp to change that light's intensity exactly; a colour tint in comp is an RGB
+approximation of re-rendering with a coloured light (the render is spectral). AOVs aren't
+denoised.
 Without a dome light the background is transparent, so the host's viewport background shows.
 The working color space is ACEScg: material and light colors are read as ACEScg and the image
 is ACEScg, so use an ACEScg OCIO config in Houdini (Houdini 22's default config is linear

@@ -127,6 +127,36 @@ static const char *_LpeAov(const std::string &e)
     return nullptr;
 }
 
+// The beauty as a light path expression: "C.*L", "C.*[LO]", "CO*[LO]"...
+static bool _BeautyLpe(const std::string &e)
+{
+    return e == "C.*L" || e == "C.*[LO]" || e == "C.*[OL]" || e == "C.*" || e == "CO*L" ||
+           e == "C<.*>*L";
+}
+
+// PERFPLAN P11: light-group AOVs. pbrt's names ("punkray:lightgroup:<group>",
+// "punkray:lightgroupOther", either with ":<light-path AOV>", e.g. ":diffuse")
+// as they are, or an LPE whose light event is a light group, as Karma writes
+// them: C.*<L.'key'> (the group's whole light), C<RD>.*<L.'key'> (its share
+// of a light-path AOV above). Groups come from a light's pbrt:lightGroup or
+// karma:light:lpetag. Empty when the expression isn't one of these.
+static std::string _LightGroupAov(const std::string &e)
+{
+    if (TfStringStartsWith(e, "punkray:lightgroup:") ||
+        TfStringStartsWith(e, "punkray:lightgroupOther"))
+        return e;
+    static const std::regex re(R"((.*)<L\.['"]([^'"]+)['"]>)");
+    std::smatch m;
+    if (!std::regex_match(e, m, re))
+        return std::string();
+    const std::string rest = m[1].str() + "L", group = m[2].str();
+    if (_BeautyLpe(rest))
+        return "punkray:lightgroup:" + group;
+    if (const char *a = _LpeAov(rest))
+        return "punkray:lightgroup:" + group + ":" + std::string(a + strlen("punkray:"));
+    return std::string();
+}
+
 static std::string _AovSetting(HdRenderPassAovBinding const &b, const char *key)
 {
     auto it = b.aovSettings.find(TfToken(key));
@@ -139,8 +169,8 @@ static std::string _AovSetting(HdRenderPassAovBinding const &b, const char *key)
     return std::string();
 }
 
-// The pbrt film AOV and its component count, or nullptr.
-static const char *_PbrtAov(_AovKind k, HdRenderPassAovBinding const &b, int *n)
+// The pbrt film AOV and its component count, or "".
+static std::string _PbrtAov(_AovKind k, HdRenderPassAovBinding const &b, int *n)
 {
     *n = 3;
     switch (k) {
@@ -150,7 +180,10 @@ static const char *_PbrtAov(_AovKind k, HdRenderPassAovBinding const &b, int *n)
     case _AovKind::Albedo: return "albedo";
     case _AovKind::UV: *n = 2; return "uv";
     case _AovKind::Occlusion: *n = 1; return "punkray:occlusion";
-    case _AovKind::BakeMap: return _BakeMapAov(_AovSetting(b, "sourceName"), n);
+    case _AovKind::BakeMap: {
+        const char *a = _BakeMapAov(_AovSetting(b, "sourceName"), n);
+        return a ? a : "";
+    }
     case _AovKind::Diag: {
         *n = 1;
         const std::string source = _AovSetting(b, "sourceName");
@@ -169,12 +202,12 @@ static const char *_PbrtAov(_AovKind k, HdRenderPassAovBinding const &b, int *n)
                 return a;
         if (const char *a = _LpeAov(source))
             return a;
-        break;
+        return _LightGroupAov(source);
     }
     default: break;
     }
     *n = 0;
-    return nullptr;
+    return "";
 }
 
 static _AovKind _ClassifyAov(HdRenderPassAovBinding const &b)
@@ -198,10 +231,9 @@ static _AovKind _ClassifyAov(HdRenderPassAovBinding const &b)
         for (char c : source)
             if (!isspace((unsigned char)c))
                 e += c;
-        if (e == "C.*L" || e == "C.*[LO]" || e == "C.*[OL]" || e == "C.*" || e == "CO*L" ||
-            e == "C<.*>*L")
+        if (_BeautyLpe(e))
             return _AovKind::Color;
-        return _LpeAov(e) ? _AovKind::Lpe : _AovKind::Other;
+        return _LpeAov(e) || !_LightGroupAov(e).empty() ? _AovKind::Lpe : _AovKind::Other;
     }
     if (source == "C" || source == "Ci" || source == "color" || source == "beauty" ||
         source == HdAovTokens->color.GetString())
@@ -231,6 +263,8 @@ static _AovKind _ClassifyAov(HdRenderPassAovBinding const &b)
     for (const char *a : _lpeAovs)
         if (source == a)
             return _AovKind::Lpe;
+    if (!_LightGroupAov(source).empty())
+        return _AovKind::Lpe;
     if (source == HdAovTokens->primId.GetString())
         return _AovKind::PrimId;
     if (source == HdAovTokens->instanceId.GetString())
@@ -330,7 +364,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
             continue;
         const _AovKind kind = _ClassifyAov(b);
         int nComp = 0;
-        if (const char *name = _PbrtAov(kind, b, &nComp)) {
+        if (const std::string name = _PbrtAov(kind, b, &nComp); !name.empty()) {
             aovOuts.push_back({pb, kind, 0.f, name, nComp, _BakeVarName(b)});
             if (std::find(aovNames.begin(), aovNames.end(), name) == aovNames.end())
                 aovNames.push_back(name);

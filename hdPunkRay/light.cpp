@@ -255,6 +255,23 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
         if (sb >= 0)
             lk << " \"integer punkrayshadowlink\" " << sb;
     }
+    // PERFPLAN P11: the light group for light-group AOVs: pbrt:lightGroup, or
+    // Karma's LPE tag (karma:light:lpetag, which Karma's C.*<L.'tag'> selects).
+    {
+        auto str = [&](const char *name) {
+            VtValue v = sd->GetLightParamValue(id, TfToken(name));
+            if (v.IsHolding<std::string>())
+                return v.UncheckedGet<std::string>();
+            if (v.IsHolding<TfToken>())
+                return v.UncheckedGet<TfToken>().GetString();
+            return std::string();
+        };
+        std::string group = str("pbrt:lightGroup");
+        if (group.empty())
+            group = str("karma:light:lpetag");
+        if (!group.empty())
+            lk << " \"string punkraylightgroup\" " << HdPunkRay_Quote(group);
+    }
     const std::string links = lk.str();
     const std::string shaping = sh.str() + links;
 

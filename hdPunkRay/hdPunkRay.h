@@ -560,6 +560,7 @@ protected:
     float _displayOpacity = 1.f;
     float _irReflectance = -1.f;  // primvar pbrt:irReflectance, < 0: none
     std::string _reflectanceSpectrum;  // primvar pbrt:reflectanceSpectrum (L9.2)
+    std::string _lightGroup;  // primvar pbrt:lightGroup: an emitter's group (PERFPLAN P11)
     // Per-object dicing primvars (pbrt:dicingRate, karma:object:dicingquality,
     // pbrt:dicingMaxTriangles), < 0: none (the render settings).
     float _dicingRate = -1.f, _dicingQuality = -1.f;

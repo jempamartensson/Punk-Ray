@@ -112,6 +112,31 @@
     }
 
     parm {
+        name    "xn__primvarspbrtlightGroup_control_zpbe"
+        label   "Light Group"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtlightGroup_ycbe"
+        label   "Light Group"
+        type    string
+        size    1
+        default { "" }
+        help    "The light group of these objects' emission (emissive materials), for light-group AOVs (see the light's pbrt tab)."
+        parmtag { "spare_category" "AOVs" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "string" }
+        disablewhen "{ xn__primvarspbrtlightGroup_control_zpbe == block } { xn__primvarspbrtlightGroup_control_zpbe == none }"
+    }
+
+    parm {
         name    "xn__primvarspbrtcurveTessellate_control_4xbe"
         label   "Curves as Tubes"
         type    string

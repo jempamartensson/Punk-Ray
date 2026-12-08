@@ -25,6 +25,8 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens, (displayColor)(displayOpacity)
                          ((pbrtIrReflectanceSop, "pbrt_irReflectance"))
                          ((pbrtReflSpectrum, "pbrt:reflectanceSpectrum"))
                          ((pbrtReflSpectrumSop, "pbrt_reflectanceSpectrum"))
+                         ((pbrtLightGroup, "pbrt:lightGroup"))
+                         ((pbrtLightGroupSop, "pbrt_lightGroup"))
                          ((pbrtDicingRate, "pbrt:dicingRate"))
                          ((pbrtDicingRateSop, "pbrt_dicingRate"))
                          ((pbrtDicingMaxTriangles, "pbrt:dicingMaxTriangles"))
@@ -417,6 +419,19 @@ void HdPunkRayGeom::_SyncDisplayColor(HdSceneDelegate *sd)
         else if (v.IsHolding<VtArray<SdfAssetPath>>() && !v.UncheckedGet<VtArray<SdfAssetPath>>().empty())
             reflSpec = v.UncheckedGet<VtArray<SdfAssetPath>>()[0].GetResolvedPath();
     }
+    // PERFPLAN P11: an emissive object's light group (constant string).
+    std::string lightGroup;
+    HdPunkRayPrimvar lg =
+        HdPunkRay_FindPrimvar(sd, id, {_tokens->pbrtLightGroup, _tokens->pbrtLightGroupSop});
+    if (lg.valid) {
+        const VtValue &v = lg.value;
+        if (v.IsHolding<std::string>())
+            lightGroup = v.UncheckedGet<std::string>();
+        else if (v.IsHolding<TfToken>())
+            lightGroup = v.UncheckedGet<TfToken>().GetString();
+        else if (v.IsHolding<VtStringArray>() && !v.UncheckedGet<VtStringArray>().empty())
+            lightGroup = v.UncheckedGet<VtStringArray>()[0];
+    }
     // Per-object dicing for displacement: pbrt:dicingRate (pixels) overrides
     // the render setting; Karma's dicing quality divides it (2 = twice as fine).
     auto scalar = [&](std::vector<TfToken> const &names) {
@@ -455,6 +470,7 @@ void HdPunkRayGeom::_SyncDisplayColor(HdSceneDelegate *sd)
     _dielectricPriority = priority >= 0 ? (int)std::min(priority + 0.5f, 255.f) : -1;
     _irReflectance = irRefl;
     _reflectanceSpectrum = reflSpec;
+    _lightGroup = lightGroup;
     _dicingRate = diceRate;
     _dicingQuality = diceQuality;
     _dicingMaxTriangles = diceMaxTris > 0 ? (int)std::min(diceMaxTris, 2e9f) : -1;
@@ -951,6 +967,8 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
                     HdPunkRay_Rgb(tex ? GfVec3f(1.f) : mat.emission);
         if (tex)
             areaLight += " \"string punkrayltexture\" " + HdPunkRay_Quote(mat.emissionTexture);
+        if (!_lightGroup.empty())  // PERFPLAN P11
+            areaLight += " \"string punkraylightgroup\" " + HdPunkRay_Quote(_lightGroup);
         areaLight += "\n  ";
     }
     if (!_instanced) {

@@ -92,4 +92,29 @@
         hidewhen "{ xn__pbrtspectrum_kva != "band" }"
     }
 
+    parm {
+        name    "xn__pbrtlightGroup_control_ucb"
+        label   "Light Group"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtlightGroup_tya"
+        label   "Light Group"
+        type    string
+        size    1
+        default { "" }
+        help    "The light group for light-group AOVs: a render var \"C.*<L.'<group>'>\" (or raw punkray:lightgroup:<group>) holds this group's light, and lights without a group fill punkray:lightgroupOther; together they sum to the beauty. Karma's LPE Tag (karma:light:lpetag) is read when this is empty."
+        parmtag { "spare_category" "AOVs" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "string" }
+        disablewhen "{ xn__pbrtlightGroup_control_ucb == block } { xn__pbrtlightGroup_control_ucb == none }"
+    }
+
 }

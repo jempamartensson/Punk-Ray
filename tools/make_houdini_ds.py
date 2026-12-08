@@ -115,6 +115,11 @@ LIGHT_SETTINGS = [
      'Peak wavelength of a band light.', ('pbrt:spectrum', 'band')),
     ('pbrt:bandwidth', 'Bandwidth (nm)', 'float', 40.0, (1, 400), 'Spectrum',
      'Full width at half maximum of a band light.', ('pbrt:spectrum', 'band')),
+    ('pbrt:lightGroup', 'Light Group', 'string', '', None, 'AOVs',
+     'The light group for light-group AOVs: a render var "C.*<L.\'<group>\'>" (or raw '
+     'punkray:lightgroup:<group>) holds this group\'s light, and lights without a group fill '
+     'punkray:lightgroupOther; together they sum to the beauty. Karma\'s LPE Tag '
+     '(karma:light:lpetag) is read when this is empty.'),
 ]
 CAMERA_SETTINGS = [
     ('pbrt:sensor', 'Sensor', 'menu', 'cie1931', ['cie1931', 'bands', 'film', 'table'] + ['canon_eos_100d', 'canon_eos_1dx_mkii', 'canon_eos_200d', 'canon_eos_200d_mkii', 'canon_eos_5d', 'canon_eos_5d_mkii', 'canon_eos_5d_mkiii', 'canon_eos_5d_mkiv', 'canon_eos_5ds', 'canon_eos_m', 'hasselblad_l1d_20c', 'nikon_d810', 'nikon_d850', 'sony_ilce_6400', 'sony_ilce_7m3', 'sony_ilce_7rm3', 'sony_ilce_9'], 'Sensor',
@@ -168,6 +173,9 @@ GEOMETRY_SETTINGS = [
      'Nested glass and liquids: where closed dielectric objects overlap, the one with the '
      'highest priority (0 = highest) owns the overlap. Karma\'s Dielectric Priority (Karma tab) '
      'is read first.'),
+    ('primvars:pbrt:lightGroup', 'Light Group', 'string', '', None, 'AOVs',
+     'The light group of these objects\' emission (emissive materials), for light-group AOVs '
+     '(see the light\'s pbrt tab).'),
     ('primvars:pbrt:curveTessellate', 'Curves as Tubes', 'bool', False, None, 'Curves',
      'Render these curves as real tube meshes (round, or flat strips for curves with normals): '
      'true thickness and self-shadowing up close. Curves whose material has displacement '
