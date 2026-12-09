@@ -1,0 +1,294 @@
+From f05a47ad9c70c481f36908c1690d9d05d4896965 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 9 Dec 2026 18:54:52 +0100
+Subject: [PATCH] Punk Ray: edits on a mapped snapshot leave its files
+ untouched (PERFPLAN P10.5)
+
+PunkRayAPI.SnapshotEdits bakes the product scene (snapshot plus diced
+mesh, BVHs, dome and, on the GPU, HIPRT products), maps it into a new
+scene through MakeTraceScene to learn the mapped handles, and gives it
+the same edits as a live scene: the sheet moved, deformed (remade) and
+deformed again (refit in place). Each image equals the live one to the
+bit, each edit shows, and every baked file keeps its bytes.
+
+The product scene's setup moves into BuildProductScene/DeformSheet,
+shared with PunkRayAPI.Products. No renderer change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/punkrayapi_test.cpp | 219 +++++++++++++++++++++++++++++++----
+ 1 file changed, 198 insertions(+), 21 deletions(-)
+
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index dbaa07f..5c7076a 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -43,6 +43,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <mutex>
++#include <regex>
+ #include <sstream>
+ #include <thread>
+ 
+@@ -3777,18 +3778,21 @@ struct ProductRun {
+     std::string image, deformed;
+ };
+ 
+-// The scene with its displaced grid; octaves and dx change the fbm and move
+-// the grid.
+-ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
+-                          const std::string &cache, bool write, int octaves, Float dx,
+-                          const std::string &image) {
+-    ProductRun run;
++// The product scene's parts the tests edit: the flat sheet's points, their
++// buffer and the sheet itself.
++struct ProductSheet {
++    std::vector<Point3f> points;
++    api::BufferHandle P;
++    api::ShapeHandle shape;
++    api::MaterialHandle material;
++};
++
++// The scene with its displaced grid, a flat sheet and an image dome; octaves
++// and dx change the fbm and move the grid.
++void BuildProductScene(api::Scene *scene, const std::string &dir, int octaves, Float dx,
++                       ProductSheet *sheetOut) {
+     api::Status st;
+     std::unique_ptr<BasicScene> recorded = api::RecordString(productScene);
+-    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
+-    EXPECT_TRUE(bool(scene)) << st.message;
+-    if (!scene)
+-        return run;
+     st = api::ConvertRecord(*recorded->punkrayRecord, *scene, nullptr, nullptr);
+     EXPECT_TRUE(st.ok) << st.message;
+     const int n = 8;  // 8x8 quads, uvs over [0,1]^2
+@@ -3842,18 +3846,44 @@ ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
+         scene->CopyBuffer(api::ElemType::Point3, sheet.size(), sheet.data());
+     api::ShapeBinding sb;
+     sb.material = b.material;
+-    EXPECT_TRUE(bool(scene->CreateShape(
++    api::ShapeHandle sheetShape = scene->CreateShape(
+         "plymesh",
+         api::Params()
+             .Buffer("P", sheetP)
+             .Buffer("indices",
+                     scene->CopyBuffer(api::ElemType::Int, sheetIdx.size(), sheetIdx.data()))
+             .Int("punkrayprimid", 8),
+-        sb)))
+-        << scene->LastError();
++        sb);
++    EXPECT_TRUE(bool(sheetShape)) << scene->LastError();
+     EXPECT_TRUE(bool(scene->CreateLight(
+         "infinite", api::Params().String("filename", dir + "/dome.pfm").Float("scale", 0.5f))))
+         << scene->LastError();
++    *sheetOut = {std::move(sheet), sheetP, sheetShape, sb.material};
++}
++
++// Deforms the sheet (the same point count) for edit `step`.
++void DeformSheet(api::Scene *scene, ProductSheet *sheet, int step) {
++    for (Point3f &p : sheet->points)
++        p.y += 0.03f * std::sin(9 * p.x + 5 * p.z + step);
++    std::shared_ptr<Point3f[]> moved(new Point3f[sheet->points.size()]);
++    std::copy(sheet->points.begin(), sheet->points.end(), moved.get());
++    EXPECT_TRUE(scene
++                    ->UpdateBuffer(sheet->P, std::shared_ptr<const void>(moved, moved.get()),
++                                   sheet->points.size())
++                    .ok);
++}
++
++ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
++                          const std::string &cache, bool write, int octaves, Float dx,
++                          const std::string &image) {
++    ProductRun run;
++    api::Status st;
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    EXPECT_TRUE(bool(scene)) << st.message;
++    if (!scene)
++        return run;
++    ProductSheet sheet;
++    BuildProductScene(scene.get(), dir, octaves, dx, &sheet);
+     if (!cache.empty())
+         scene->SetProductCache(cache, write);
+     PunkRayProductCounts before = PunkRayProductCountsNow();
+@@ -3880,14 +3910,7 @@ ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
+     // that BVH in place (PERFPLAN P1.6).
+     run.deformed = image.substr(0, image.size() - 4) + "_deformed.pfm";
+     for (int step = 0; step < 2; ++step) {
+-        for (size_t i = 0; i < sheet.size(); ++i)
+-            sheet[i].y += 0.03f * std::sin(9 * sheet[i].x + 5 * sheet[i].z + step);
+-        std::shared_ptr<Point3f[]> moved(new Point3f[sheet.size()]);
+-        std::copy(sheet.begin(), sheet.end(), moved.get());
+-        EXPECT_TRUE(scene
+-                        ->UpdateBuffer(sheetP, std::shared_ptr<const void>(moved, moved.get()),
+-                                       sheet.size())
+-                        .ok);
++        DeformSheet(scene.get(), &sheet, step);
+         Options->imageFile = run.deformed;
+         EXPECT_TRUE((st = scene->Commit()).ok) << st.message;
+         EXPECT_TRUE(scene->Render(nullptr).ok);
+@@ -4021,6 +4044,160 @@ void RunProducts() {
+ 
+ }  // namespace
+ 
++// PERFPLAN P10.5: edits on a mapped snapshot. The product scene is baked (a
++// snapshot plus its products), then mapped into a new scene, which gets the
++// same edits as a live one: the sheet moved, deformed (remade) and deformed
++// again (refit in place, P1.6). Every image equals the live scene's to the
++// bit, and every file the bake wrote keeps its bytes (chunks are mapped
++// read-only, products are read into memory; new products for the edited
++// states may be added).
++std::map<std::string, std::string> FileBytes(const std::string &dir) {
++    std::map<std::string, std::string> files;
++    for (const auto &e : std::filesystem::recursive_directory_iterator(dir))
++        if (e.is_regular_file()) {
++            std::ifstream in(e.path(), std::ios::binary);
++            files[e.path().string()] = std::string((std::istreambuf_iterator<char>(in)), {});
++        }
++    return files;
++}
++
++void RunSnapshotEdits() {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_snapedits_%d", getpid()))
++                                .string();
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir + "/bake");
++    const std::string snap = dir + "/bake/shot.prapi", chunks = dir + "/bake/chunks";
++    WritePfm(dir + "/disp.pfm", 0.08f, 0.12f);
++    WriteDomePfm(dir + "/dome.pfm", 1);
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    // The edits, after the first render: 1 moves the sheet, 2 and 3 deform it.
++    auto edit = [](api::Scene *scene, ProductSheet *sheet, int step) {
++        if (step == 1) {
++            api::ShapeBinding b;
++            b.material = sheet->material;
++            b.xform = api::FromPbrt(Translate(Vector3f(0.1f, 0.02f, 0)).GetMatrix());
++            EXPECT_TRUE(scene->SetBinding(sheet->shape, b).ok) << scene->LastError();
++        } else
++            DeformSheet(scene, sheet, step);
++    };
++    auto render = [&](api::Scene *scene, const std::string &image) {
++        Options->imageFile = image;
++        EXPECT_TRUE((st = scene->Commit()).ok) << st.message;
++        EXPECT_TRUE(scene->Render(nullptr).ok);
++        EXPECT_TRUE(scene->Wait().ok);
++    };
++    const int kSteps = 4;
++
++    // Live, and the bake (its products written while it builds).
++    {
++        std::unique_ptr<api::Scene> live = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(live)) << st.message;
++        ProductSheet sheet;
++        BuildProductScene(live.get(), dir, 6, 0, &sheet);
++        for (int step = 0; step < kSteps; ++step) {
++            if (step)
++                edit(live.get(), &sheet, step);
++            render(live.get(), StringPrintf("%s/live%d.pfm", dir, step));
++        }
++        live.reset();
++        punkrayWorldFromRender.reset();
++        std::unique_ptr<api::Scene> bake = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(bake)) << st.message;
++        BuildProductScene(bake.get(), dir, 6, 0, &sheet);
++        bake->SetProductCache(chunks, true);
++        render(bake.get(), dir + "/bake.pfm");
++        ASSERT_TRUE((st = bake->Snapshot(snap)).ok) << st.message;
++        bake.reset();
++        punkrayWorldFromRender.reset();
++    }
++    const std::map<std::string, std::string> baked = FileBytes(dir + "/bake");
++    size_t products = 0;
++    for (const auto &f : baked)
++        products += f.first.size() > 5 && f.first.find(".buf") == std::string::npos &&
++                    f.first.find(".prapi") == std::string::npos;
++    EXPECT_GE(products, 3u);  // a diced mesh, BVHs, the dome (and HIPRT on the GPU)
++
++    // Mapped through a trace, which names the handles it made: the sheet is
++    // the shape with punkrayprimid 8, its points the buffer "P".
++    std::unique_ptr<api::Scene> mapped = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(mapped)) << st.message;
++    std::ostringstream trace;
++    std::unique_ptr<api::SceneInterface> tracer = api::MakeTraceScene(trace, mapped.get());
++    ASSERT_TRUE((st = api::MapSnapshot(snap, tracer.get())).ok) << st.message;
++    tracer.reset();
++    ProductSheet sheet;
++    {
++        std::istringstream lines(trace.str());
++        std::string line;
++        const std::regex shape(
++            R"(^shp#(\d+) = CreateShape\(.*"buffer P" buf#(\d+).*material mtl#(\d+))");
++        std::smatch m;
++        while (std::getline(lines, line))
++            if (line.find("punkrayprimid") != std::string::npos &&
++                std::regex_search(line, m, shape) &&
++                std::regex_search(line, std::regex(R"(punkrayprimid"? \[? ?8\b)"))) {
++                sheet.shape.id = std::stoull(m[1]);
++                sheet.P.id = std::stoull(m[2]);
++                sheet.material.id = std::stoull(m[3]);
++            }
++    }
++    ASSERT_TRUE(bool(sheet.shape) && bool(sheet.P)) << trace.str();
++    // The sheet's points as the live scene had them before the edits.
++    {
++        std::unique_ptr<api::Scene> s = api::Scene::Create(opts, &st);
++        ProductSheet fresh;
++        BuildProductScene(s.get(), dir, 6, 0, &fresh);
++        sheet.points = fresh.points;
++        s.reset();
++        punkrayWorldFromRender.reset();
++    }
++    EXPECT_TRUE(MapsFileUnder(chunks));
++    mapped->SetProductCache(chunks, true);
++    PunkRayProductCounts before = PunkRayProductCountsNow();
++    std::string why;
++    for (int step = 0; step < kSteps; ++step) {
++        if (step)
++            edit(mapped.get(), &sheet, step);
++        const std::string image = StringPrintf("%s/mapped%d.pfm", dir, step);
++        render(mapped.get(), image);
++        EXPECT_TRUE(SameImage(StringPrintf("%s/live%d.pfm", dir, step), image, &why))
++            << "step " << step << ": " << why;
++        if (step)  // each edit shows
++            EXPECT_FALSE(SameImage(StringPrintf("%s/mapped%d.pfm", dir, step - 1), image, &why))
++                << "step " << step;
++        if (step == 0) {
++            PunkRayProductCounts c = PunkRayProductCountsNow();
++            EXPECT_EQ(1, c.meshHits - before.meshHits);
++            EXPECT_GE(c.bvhHits - before.bvhHits, 1);
++            EXPECT_GE(c.domeHits - before.domeHits, 1);
++            EXPECT_EQ(0, c.meshMisses - before.meshMisses);
++        }
++    }
++    mapped.reset();
++    punkrayWorldFromRender.reset();
++
++    // Every baked file is still there with its bytes.
++    const std::map<std::string, std::string> after = FileBytes(dir + "/bake");
++    for (const auto &f : baked) {
++        auto it = after.find(f.first);
++        ASSERT_NE(after.end(), it) << f.first << " removed";
++        EXPECT_TRUE(it->second == f.second) << f.first << " changed";
++    }
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, SnapshotEdits) {
++    for (bool wavefront : {false, true}) {
++        Options->wavefront = wavefront;
++        RunSnapshotEdits();
++    }
++    Options->wavefront = false;
++}
++
+ TEST(PunkRayAPI, Products) {
+     for (bool wavefront : {false, true}) {
+         Options->wavefront = wavefront;
+-- 
+2.43.0
+

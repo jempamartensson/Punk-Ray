@@ -308,6 +308,11 @@ Goal: stop sampling pixels that have converged.
   neighbours (a dilated mask, so a lone noisy pixel doesn't stop its region early).
 - CPU tile integrator: per-pixel active flag. Wavefront CPU/GPU: the pass generates camera rays
   only for active pixels (compacted queue).
+- **Extending a finished render (RenderMan 28 has this for XPU):** batch mode already does it:
+  patch 85 resumes from a checkpoint on the fixed sample sequence, so raising the spp target
+  continues a finished render bit-identically. Missing: the same from a live session (Houdini
+  viewport, Punk-Manager render server), so "256 more samples on this frame" works without a
+  batch render. Small; goes with P1.8.
 - **Must stay compatible with L16:**
   - the checkpoint stores per-pixel sample counts (it already can);
   - resume stays bit-identical;
@@ -350,11 +355,51 @@ Goal: faster fire, smoke and clouds.
   paths to hit it.
 - Check: pyro scene equal-time error vs today, and bias against a converged reference.
 
+### P6a. Half-precision grids and loading only the grids used (from RenderMan 28, Jens 2026-12-09)
+
+RenderMan 28 keeps OpenVDB float grids at half precision in memory when the file flags them
+`is_saved_as_half_float`, and loads faster when not all grids are used. Both fit the principle:
+the first is lossless with respect to the file, the second changes nothing in the image.
+
+- **Half grids, lossless (default on):** a VDB grid written at half precision holds no more
+  than 16 bits per voxel; widening it to float in memory adds nothing. In the OpenVDB → NanoVDB
+  conversion, keep such grids as NanoVDB `Fp16` on both CPU and GPU. Sampling decodes to float
+  as today.
+- **Half or variable-bit for float grids (opt-in):** grids saved as full float may go to
+  `Fp16`, or to `FpN` with an absolute tolerance. This is an approximation: off by default, and
+  its error is measured and reported the way the LEAN criterion is (CLOSUREPLAN 2d.3).
+- **Load only the grids used:** pyro caches carry `vel`, `flame`, `divergence`, `pressure` and
+  others the renderer never reads. Read only the grids the medium binds (density, temperature,
+  emission, any shader-bound field), from the file's grid table, without loading the rest.
+  Helps time to first pixel in Houdini and in Punk-Manager.
+- **Majorant grid:** built from the stored values, so it is unchanged by the half path.
+- **Checks:**
+  - lossless path: bit-identical renders against the float path on the pyro tests, CPU and GPU;
+  - memory (resident and GPU) and time to first pixel on a large pyro cache, before and after;
+  - opt-in path: per-pixel relative error and energy error at 16–256 spp, reported, not hidden.
+- **Later (with Punk Post or shaded volumes):** RenderMan 28 also precomputes density from a
+  pattern network at the VDB's native resolution (or the shading rate, whichever is coarser) and
+  skips the shader where it can. Only relevant once Punk Ray has shaded density; noted here.
+
 ## P7. Light-sampling audit
 
 Check that instanced emitters, moving emitters and textured area lights (patches 46, 47) go
 through the BVH light sampler with sensible bounds, not a uniform or power fallback. Measure on
 a scene with many instanced lights. Small; may find nothing.
+
+Added 2026-12-09 (from RenderMan 28):
+
+- **Particles as emitters:** RenderMan 28 renders points as mesh lights in XPU. For FX:
+  sparks and embers lighting the smoke around them. Add a cheap emissive point/sphere primitive
+  fed from USD points (per-point radius and emission, temperature → blackbody as in patch 84),
+  sampled through the BVH light sampler like any area light. Check: a spark cloud inside smoke,
+  equal-time noise against today's emissive spheres, and the same converged image.
+- **UsdLux conformance check:** RenderMan 28 added "Directional Cone Attenuation" for cone
+  lights and "Spherical Area Normalization" for distant lights to match UsdLux more closely,
+  and warns that Houdini scenes may change on upgrade. Check HdPunkRay's spot (shaping cone,
+  softness, focus) and distant (angle, normalize) lights against the current UsdLux spec and
+  Karma in Solaris, and document any difference. Fix only where Punk Ray disagrees with the
+  spec, not to match a renderer.
 
 ## P8. Memory
 
@@ -909,6 +954,35 @@ Tests: `PunkRayAPI.Products` checks dome hits, misses and writes (bake, read, to
 changed bytes = miss, damaged `.dome` = miss), CPU and GPU 35/35; section 4 80/80 + 80/80
 (`gpu_work/run_p130`).
 
+**P10.5 results (2026-12-09, pbrt patch 131: a test and a measurement, no renderer change).**
+
+- **Edits leave the files untouched** (`PunkRayAPI.SnapshotEdits`, CPU volpath and wavefront,
+  GPU): the product scene is baked (snapshot plus diced mesh, BVHs, dome, HIPRT on the GPU),
+  mapped into a new scene through `MakeTraceScene` (which names the handles the map made), and
+  given the same edits as a live scene: the sheet moved (P1.5b: moved as an instance),
+  deformed (remade) and deformed again (P1.6 refit in place). Each image equals the live
+  scene's to the bit, each edit changes the image, and every file the bake wrote keeps its
+  bytes (new products for the edited states may be added). Chunks are mapped `PROT_READ`, so
+  an in-place write would crash rather than pass; products are read into memory, so refits
+  write to copies by construction.
+- **Two servers share the chunk pages** (`tests/perf/share_pages.py`: two CPU `punkray
+  --replay` of one snapshot, `/proc/<pid>/smaps` while both render; after `sync`, as freshly
+  written pages count as dirty):
+
+| scene | RSS per process | chunk pages resident | shared | private |
+|---|---|---|---|---|
+| bigmesh | 1410 MB | 137 MB | 137 MB | 1260 MB |
+| shaderballs | 781 MB | 79 MB | 79 MB | 688 MB |
+| rock | 1192 MB | 0 | 0 | 1178 MB |
+
+  All mapped chunk pages are shared, but they are ~10% of a process: the rest is private by
+  design. pbrt copies meshes into render space, and products (BVHs, diced meshes, the dome)
+  are read into memory (the P10.2 decision, so refits and edits need no copy-on-write). The
+  rock maps nothing while rendering: its one large input is the diced-mesh product. Sharing
+  more needs mapped products (BVH nodes, diced meshes) with copy-on-write before refits; a
+  decision for Jens. GPU: not measured (one HIP job at a time; device memory isn't shared
+  between processes anyway).
+
 ## P11. Light-group AOVs
 
 Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
@@ -979,7 +1053,9 @@ about a day; L16 a day). Calendar time depends on how much else is running.
 | P4 adaptive sampling | 2–4 days | Staying bit-identical with L16 resume |
 | P5 path guiding (CPU) | 5–10 days | Volume guiding, determinism with resume |
 | P6 volumes | 3–6 days | Emission-grid light sampling |
+| P6a half grids, grid skipping | 1.5–3 days | Grid types other than float (vec3 velocity is skipped, but colour grids are not) |
 | P7 light audit | 0.5–1 day | |
+| P7 particle emitters, UsdLux check | 3–4 days | Millions of tiny emitters in the light BVH; Houdini scenes that change after a spec fix |
 | P8 memory | 3–5 days | Precision regressions |
 | P9 XPU | 0.5 day measurement + 1 day experiment | Power and bandwidth limits on the APU |
 | P9b CPU-first hand-off | 4–6 days | Keeping two worlds in sync per commit; sample-range bookkeeping across the switch |
@@ -1186,3 +1262,8 @@ hashes.)
   hashes streamed in blocks. Shaderballs world ready CPU 0.182 -> 0.091 s, wavefront 0.201 ->
   0.096 s, GPU 1.442 -> 0.743 s (all products); bit-identical. Albedo tables: nothing to cache
   (generated at compile time). Table in P10 ("P10.4 results").
+- **2026-12-09, P10.5 edits and sharing (pbrt patch 131, test only).** Edits on a mapped
+  snapshot (move, remake, refit) render bit-identical to live and leave every baked file's
+  bytes alone (`PunkRayAPI.SnapshotEdits`). Two servers share all mapped chunk pages, ~10% of
+  RSS (bigmesh 137 of 1410 MB); the rest is private by the P10.2 read-not-map decision.
+  Table in P10 ("P10.5 results").
