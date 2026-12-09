@@ -871,6 +871,44 @@ setup). Disk: 4 scenes, 1.6 GB of `.hiprt`. Data `gpu_work/p10_3`. Tests:
 moved shape misses, damaged `.hiprt` = miss), CPU and GPU 35/35; section 4 80/80 + 80/80
 (`gpu_work/run_p129`).
 
+**P10.4 results (2026-12-09, pbrt patch 130).** Albedo tables need nothing: they are generated
+at compile time (`punkrayalbedo_tables.cpp`), nothing is computed at run time. Lights: only the
+image dome does real work. On the shaderballs (2048² EXR, 48 MB) the dome job took ~0.13 s on
+the CPU: the EXR decode 0.06-0.09 s, the NaN/infinity scans up to 0.03 s, channel select
+0.01 s, the two sampling distributions ~0.025 s. It runs beside the shape build, so with
+P10.2's products it became the critical path.
+
+- **`.dome` products**: the image as the light keeps it (RGB, working space, Half or Float;
+  8-bit images aren't cached), keyed by the file's content, the `colorspace` parameter and the
+  working space. A hit skips the decode, the scans, the conversion and the select. Not used
+  with `illuminance` (that reads the file's own channels). Portal domes use it too.
+- **The distributions are not cached**: they are already parallel (SCENEAPI step 24), ~0.02 s
+  for both; caching them means serializing nested `PiecewiseConstant1D`s for ~0.01 s on the
+  critical path.
+- **`FileContentHash` reads in 1 MB blocks** (streaming XXH3-128, the same digest, so diced-mesh
+  keys are unchanged): it read the whole file per character into one buffer, ~0.06 s for the
+  48 MB dome beside the parallel shape build.
+- **The loaded image is made with the light's allocator**: pstd::vector's move-assign
+  between allocators copies element by element, which on the GPU put the dome in host memory
+  (illegal access in the material kernels; caught by the GPU suite).
+- The delegate and the remote API still don't set a product directory (as in P10.2): this
+  pays off for snapshots and in-process `Scene::SetProductCache` only.
+
+Shaderballs, median of 3 at 1 spp, captures vs snapshots with all products, same binaries;
+renders bit-identical to the captures in all three modes:
+
+| | CPU | CPU wavefront | GPU |
+|---|---|---|---|
+| world ready | 0.182 -> 0.091 s | 0.201 -> 0.096 s | 1.442 -> 0.743 s |
+| dome wait after the shapes | 0.016 -> 0.005 s | 0.031 -> 0.002 s | hidden by HIPRT |
+
+(P10.2 products alone: CPU 0.130 s, the dome then the critical path; GPU 0.759 s with P10.3.)
+One `.dome` per binary flavor, 50 MB each (Float RGB, 2048²). Data `gpu_work/p10_4`.
+
+Tests: `PunkRayAPI.Products` checks dome hits, misses and writes (bake, read, touched = hit,
+changed bytes = miss, damaged `.dome` = miss), CPU and GPU 35/35; section 4 80/80 + 80/80
+(`gpu_work/run_p130`).
+
 ## P11. Light-group AOVs
 
 Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
@@ -1143,3 +1181,8 @@ hashes.)
   HIPRT version and GPU arch; compaction on by default (blobs 39-43% smaller). GPU world ready:
   bigmesh 2.78 -> 1.08 s, shaderballs 1.40 -> 0.76 s, rock 3.11 -> 0.71 s; all bit-identical.
   Table in P10 ("P10.3 results").
+- **2026-12-09, P10.4 dome images as products (pbrt patch 130).** `.dome` products (the
+  prepared RGB image, working space) skip the EXR decode, scans and conversions; file content
+  hashes streamed in blocks. Shaderballs world ready CPU 0.182 -> 0.091 s, wavefront 0.201 ->
+  0.096 s, GPU 1.442 -> 0.743 s (all products); bit-identical. Albedo tables: nothing to cache
+  (generated at compile time). Table in P10 ("P10.4 results").

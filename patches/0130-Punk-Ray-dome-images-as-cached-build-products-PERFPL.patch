@@ -1,0 +1,524 @@
+From c439f5930e1b05d29d7aad22ce3144200f65b6be Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 9 Dec 2026 08:12:02 +0100
+Subject: [PATCH] Punk Ray: dome images as cached build products (PERFPLAN
+ P10.4)
+
+An image infinite light's image as the light keeps it (RGB in the working
+space, Half or Float) is a .dome product keyed by build id, compiler
+flavor, the file's content, the "colorspace" parameter and the working
+space; a hit skips the file's decode, its NaN/infinity scans, the
+working-space conversion and the channel select. Not used with
+"illuminance". The image is made with the light's allocator so loads
+move into it (a move between allocators copies, into host memory on the
+GPU).
+
+FileContentHash moves to punkraysnapshot and hashes the file in 1 MB
+blocks as it reads it (same digest): the whole-file read cost ~0.06 s on
+a 48 MB dome beside the parallel shape build.
+
+Shaderballs world ready with all products: CPU 0.182 -> 0.091 s,
+wavefront 0.201 -> 0.096 s, GPU 1.442 -> 0.743 s; renders bit-identical.
+PunkRayAPI.Products checks dome hits, misses and writes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/lights.cpp               | 94 +++++++++++++++++++++++++++++--
+ src/pbrt/punkrayapi.cpp           | 40 -------------
+ src/pbrt/punkrayapi_test.cpp      | 42 +++++++++++++-
+ src/pbrt/punkraysnapshot.cpp      | 64 +++++++++++++++++++++
+ src/pbrt/punkraysnapshot.h        |  5 ++
+ src/pbrt/util/punkrayproducts.cpp | 14 +++--
+ src/pbrt/util/punkrayproducts.h   |  9 ++-
+ 7 files changed, 217 insertions(+), 51 deletions(-)
+
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index f39bcd2..c5f5522 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -17,6 +17,7 @@
+ #include <pbrt/gpu/memory.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/paramdict.h>
++#include <pbrt/punkraysnapshot.h>
+ #include <pbrt/samplers.h>
+ #include <pbrt/shapes.h>
+ #include <pbrt/util/color.h>
+@@ -29,6 +30,7 @@
+ #include <pbrt/util/memory.h>
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
++#include <pbrt/util/punkrayproducts.h>
+ #include <pbrt/util/sampling.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/stats.h>
+@@ -1843,6 +1845,67 @@ static void PunkRayReadLinks(const Light &light, const ParameterDictionary &para
+     light.DispatchCPU(read);
+ }
+ 
++// Punk Ray (PERFPLAN P10.4): an image infinite light's image as the light
++// keeps it (RGB, in the working space; Half or Float) as a cached product,
++// util/punkrayproducts.h. Empty: no product (off, or the file can't be read).
++static constexpr uint32_t kDomeProductKind = 4;
++
++static std::string PunkRayDomeProductName(const std::string &filename,
++                                          const ParameterDictionary &parameters,
++                                          const RGBColorSpace *working) {
++    if (!PunkRayProductsOn() || !working)
++        return {};
++    uint8_t content[16];
++    if (!punkray::FileContentHash(filename, content))
++        return {};
++    PunkRayProductKey key;
++    const char tag[] = "punkray-dome-1";
++    key.Add(tag, sizeof(tag));
++    const char *build = punkray::BuildId();
++    key.Add(build, strlen(build) + 1);
++    const char *flavor = PunkRayProductFlavor();
++    key.Add(flavor, strlen(flavor) + 1);
++    key.Add(content, sizeof(content));
++    const std::string cs = parameters.GetOneString("colorspace", "");
++    key.Add(cs.c_str(), cs.size() + 1);
++    const Point2f prims[4] = {working->r, working->g, working->b, working->w};
++    key.Add(prims, sizeof(prims));
++    key.Add(&working->XYZFromRGB, sizeof(working->XYZFromRGB));
++    return key.Name(".dome");
++}
++
++struct PunkRayDomeHeader {
++    int32_t format, xRes, yRes, pad = 0;
++};
++
++static bool PunkRayLoadDome(const std::string &name, Image *image, Allocator alloc) {
++    PunkRayProductReader r(name, kDomeProductKind);
++    PunkRayDomeHeader h;
++    if (!r.Ok() || r.Sections() != 2 || r.Bytes(0) != sizeof(h) || !r.Read(0, &h))
++        return false;
++    const PixelFormat format = PixelFormat(h.format);
++    if ((format != PixelFormat::Half && format != PixelFormat::Float) || h.xRes <= 0 ||
++        h.yRes <= 0 || h.xRes > 65536 || h.yRes > 65536)
++        return false;
++    const std::string rgb[3] = {"R", "G", "B"};
++    Image im(format, Point2i(h.xRes, h.yRes), rgb, nullptr, alloc);
++    if (r.Bytes(1) != im.BytesUsed() ||
++        !r.Read(1, const_cast<void *>(im.RawPointer(Point2i(0, 0)))) || !r.Finish())
++        return false;
++    *image = std::move(im);
++    return true;
++}
++
++static void PunkRayWriteDome(const std::string &name, const Image &image) {
++    if (image.Format() != PixelFormat::Half && image.Format() != PixelFormat::Float)
++        return;
++    PunkRayDomeHeader h{int32_t(image.Format()), image.Resolution().x, image.Resolution().y};
++    if (PunkRayWriteProduct(name, kDomeProductKind,
++                            {{&h, sizeof(h)},
++                             {image.RawPointer(Point2i(0, 0)), image.BytesUsed()}}))
++        PunkRayCountProduct(PunkRayProduct::Dome, 2);
++}
++
+ Light Light::Create(const std::string &name, const ParameterDictionary &parameters,
+                     const Transform &renderFromLight,
+                     const CameraTransform &cameraTransform, Medium outsideMedium,
+@@ -1906,8 +1969,25 @@ Light Light::Create(const std::string &name, const ParameterDictionary &paramete
+             light = alloc.new_object<UniformInfiniteLight>(renderFromLight, L[0], scale);
+         } else {
+             // Either an image was provided or it's "L" with a portal.
+-            ImageAndMetadata imageAndMetadata;
+-            if (filename.empty()) {
++            // (Punk Ray: the image made with the light's allocator, so loads
++            // move into it; pstd::vector's move between allocators copies,
++            // into host memory on the GPU.)
++            ImageAndMetadata imageAndMetadata{Image(alloc), {}};
++            // Punk Ray (PERFPLAN P10.4): the prepared image from the product
++            // cache (not with "illuminance": that reads the file's own
++            // channels).
++            const RGBColorSpace *working = parameters.ColorSpace();
++            std::string domeProduct;
++            bool domeLoaded = false;
++            if (!filename.empty() && E_v <= 0)
++                domeProduct = PunkRayDomeProductName(filename, parameters, working);
++            if (!domeProduct.empty()) {
++                domeLoaded = PunkRayLoadDome(domeProduct, &imageAndMetadata.image, alloc);
++                PunkRayCountProduct(PunkRayProduct::Dome, domeLoaded ? 0 : 1);
++            }
++            if (domeLoaded) {
++                // (RGB, in the working space already.)
++            } else if (filename.empty()) {
+                 // Create a uniform image with the L spectrum converted to
+                 // RGB so it can be stored in an Image. This usually should
+                 // be ok, but it is the best we can do under the circumstances.
+@@ -1945,7 +2025,8 @@ Light Light::Create(const std::string &name, const ParameterDictionary &paramete
+                               filename);
+             }
+ 
+-            const RGBColorSpace *colorSpace = imageAndMetadata.metadata.GetColorSpace();
++            const RGBColorSpace *colorSpace =
++                domeLoaded ? working : imageAndMetadata.metadata.GetColorSpace();
+ 
+             ImageChannelDesc channelDesc =
+                 imageAndMetadata.image.GetChannelDesc({"R", "G", "B"});
+@@ -1990,7 +2071,12 @@ Light Light::Create(const std::string &name, const ParameterDictionary &paramete
+                 scale *= E_v / k_e;
+             }
+ 
+-            Image image = imageAndMetadata.image.SelectChannels(channelDesc, alloc);
++            Image image = domeLoaded
++                              ? std::move(imageAndMetadata.image)
++                              : imageAndMetadata.image.SelectChannels(channelDesc, alloc);
++            if (!domeProduct.empty() && !domeLoaded && PunkRayProductsWrite() &&
++                (colorSpace == working || *colorSpace == *working))
++                PunkRayWriteDome(domeProduct, image);
+ 
+             if (!portal.empty()) {
+                 for (Point3f &p : portal)
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 92af54c..5f3fd24 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1138,46 +1138,6 @@ static uint64_t BufferHash(const BufferObj &b) {
+     return b.hash;
+ }
+ 
+-// PERFPLAN P10.2: a file's content hash, kept per process by path, size and
+-// modification time.
+-bool FileContentHash(const std::string &path, uint8_t out[16]) {
+-    if (path.empty() || path.size() > 4096)
+-        return false;
+-    std::error_code ec;
+-    if (!std::filesystem::is_regular_file(path, ec) || ec)
+-        return false;
+-    const int64_t mtime =
+-        int64_t(std::filesystem::last_write_time(path, ec).time_since_epoch().count());
+-    const uint64_t size = uint64_t(std::filesystem::file_size(path, ec));
+-    if (ec)
+-        return false;
+-    struct Entry {
+-        int64_t mtime;
+-        uint64_t size;
+-        uint8_t hash[16];
+-    };
+-    static std::mutex mutex;
+-    static std::map<std::string, Entry> known;
+-    {
+-        std::lock_guard<std::mutex> lock(mutex);
+-        if (auto it = known.find(path);
+-            it != known.end() && it->second.mtime == mtime && it->second.size == size) {
+-            std::memcpy(out, it->second.hash, 16);
+-            return true;
+-        }
+-    }
+-    std::ifstream in(path, std::ios::binary);
+-    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+-    if (!in.good() && !in.eof())
+-        return false;
+-    Entry e{mtime, size, {}};
+-    ChunkHash(bytes.data(), bytes.size(), e.hash);
+-    std::memcpy(out, e.hash, 16);
+-    std::lock_guard<std::mutex> lock(mutex);
+-    known[path] = e;
+-    return true;
+-}
+-
+ }  // namespace
+ 
+ std::string Scene::Impl::ProductKey(const ShapeObj &sh,
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 77612f4..dbaa07f 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -3761,6 +3761,17 @@ void WritePfm(const std::string &path, float v0, float v1) {
+     }
+ }
+ 
++// An 8x8 RGB equal-area dome (PERFPLAN P10.4); v scales it.
++void WriteDomePfm(const std::string &path, float v) {
++    std::ofstream f(path, std::ios::binary);
++    f << "PF\n8 8\n-1\n";
++    for (int i = 0; i < 64; ++i)
++        for (int c = 0; c < 3; ++c) {
++            float x = v * (0.2f + 0.1f * c + 0.6f * float(i % 8 == 3 && i / 8 < 4));
++            f.write(reinterpret_cast<const char *>(&x), 4);
++        }
++}
++
+ struct ProductRun {
+     PunkRayProductCounts counts;
+     std::string image, deformed;
+@@ -3840,6 +3851,9 @@ ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
+             .Int("punkrayprimid", 8),
+         sb)))
+         << scene->LastError();
++    EXPECT_TRUE(bool(scene->CreateLight(
++        "infinite", api::Params().String("filename", dir + "/dome.pfm").Float("scale", 0.5f))))
++        << scene->LastError();
+     if (!cache.empty())
+         scene->SetProductCache(cache, write);
+     PunkRayProductCounts before = PunkRayProductCountsNow();
+@@ -3857,6 +3871,9 @@ ProductRun RenderProducts(const api::SceneOptions &opts, const std::string &dir,
+     run.counts.hiprtHits = c.hiprtHits - before.hiprtHits;
+     run.counts.hiprtMisses = c.hiprtMisses - before.hiprtMisses;
+     run.counts.hiprtWrites = c.hiprtWrites - before.hiprtWrites;
++    run.counts.domeHits = c.domeHits - before.domeHits;
++    run.counts.domeMisses = c.domeMisses - before.domeMisses;
++    run.counts.domeWrites = c.domeWrites - before.domeWrites;
+     run.image = image;
+     // Deformed twice: the sheet's points move (the same count). The first
+     // change remakes the sheet (its BVH a product too), the second refits
+@@ -3889,12 +3906,14 @@ void RunProducts() {
+     std::filesystem::create_directories(dir);
+     const std::string cache = dir + "/chunks";
+     WritePfm(dir + "/disp.pfm", 0.08f, 0.12f);
++    WriteDomePfm(dir + "/dome.pfm", 1);
+     api::SceneOptions opts;
+     opts.device = Options->useGPU ? "gpu" : "cpu";
+     std::string why;
+ 
+     ProductRun live = RenderProducts(opts, dir, "", false, 6, 0, dir + "/live.pfm");
+     EXPECT_EQ(0, live.counts.meshHits + live.counts.meshMisses);
++    EXPECT_EQ(0, live.counts.domeHits + live.counts.domeMisses);
+ 
+     ProductRun bake = RenderProducts(opts, dir, cache, true, 6, 0, dir + "/bake.pfm");
+     EXPECT_EQ(0, bake.counts.meshHits);
+@@ -3902,6 +3921,10 @@ void RunProducts() {
+     EXPECT_EQ(1, bake.counts.meshWrites);
+     EXPECT_EQ(0, bake.counts.bvhHits);
+     EXPECT_GE(bake.counts.bvhWrites, 1);
++    // PERFPLAN P10.4: the dome's prepared image.
++    EXPECT_EQ(0, bake.counts.domeHits);
++    EXPECT_GE(bake.counts.domeMisses, 1);
++    EXPECT_EQ(1, bake.counts.domeWrites);
+     // PERFPLAN P10.3: on the GPU the first commit's HIPRT geometry (the sheet
+     // and the diced grid in one) is a product too.
+     const bool hiprt = Options->useGPU && !(PunkRayGetenv("HIPRT") &&
+@@ -3921,6 +3944,9 @@ void RunProducts() {
+     EXPECT_GE(read.counts.bvhHits, 1);
+     EXPECT_EQ(0, read.counts.bvhMisses);
+     EXPECT_EQ(0, read.counts.bvhWrites);
++    EXPECT_GE(read.counts.domeHits, 1);
++    EXPECT_EQ(0, read.counts.domeMisses);
++    EXPECT_EQ(0, read.counts.domeWrites);
+     if (hiprt) {
+         EXPECT_GE(read.counts.hiprtHits, 1);
+         EXPECT_EQ(0, read.counts.hiprtMisses);
+@@ -3935,8 +3961,13 @@ void RunProducts() {
+         std::filesystem::last_write_time(
+             dir + "/disp.pfm",
+             std::filesystem::last_write_time(dir + "/disp.pfm") + std::chrono::seconds(5));
++        std::filesystem::last_write_time(
++            dir + "/dome.pfm",
++            std::filesystem::last_write_time(dir + "/dome.pfm") + std::chrono::seconds(5));
+         ProductRun t = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/touch.pfm");
+         EXPECT_EQ(1, t.counts.meshHits);
++        EXPECT_GE(t.counts.domeHits, 1);
++        EXPECT_EQ(0, t.counts.domeMisses);
+         EXPECT_TRUE(SameImage(live.image, t.image, &why)) << "touched: " << why;
+     }
+     // Changed inputs miss: the fbm, the image's bytes, the grid's position.
+@@ -3953,6 +3984,14 @@ void RunProducts() {
+         EXPECT_EQ(1, r.counts.meshMisses);
+         WritePfm(dir + "/disp.pfm", 0.08f, 0.12f);
+     }
++    {
++        WriteDomePfm(dir + "/dome.pfm", 2);
++        ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0, dir + "/dome2.pfm");
++        EXPECT_EQ(0, r.counts.domeHits);
++        EXPECT_GE(r.counts.domeMisses, 1);
++        EXPECT_FALSE(SameImage(live.image, r.image, &why));
++        WriteDomePfm(dir + "/dome.pfm", 1);
++    }
+     {
+         ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0.25f, dir + "/moved.pfm");
+         EXPECT_EQ(1, r.counts.meshMisses);
+@@ -3963,7 +4002,7 @@ void RunProducts() {
+     // A damaged product is a miss; the image is still right.
+     for (const auto &e : std::filesystem::directory_iterator(cache))
+         if (e.path().extension() == ".dmesh" || e.path().extension() == ".bvh" ||
+-            e.path().extension() == ".hiprt") {
++            e.path().extension() == ".hiprt" || e.path().extension() == ".dome") {
+             std::fstream f(e.path(), std::ios::in | std::ios::out | std::ios::binary);
+             f.seekp(std::filesystem::file_size(e.path()) / 2);
+             f.put('\x5a');
+@@ -3973,6 +4012,7 @@ void RunProducts() {
+         EXPECT_EQ(0, r.counts.meshHits);
+         EXPECT_EQ(0, r.counts.bvhHits);
+         EXPECT_EQ(0, r.counts.hiprtHits);
++        EXPECT_EQ(0, r.counts.domeHits);
+         EXPECT_TRUE(SameImage(live.image, r.image, &why)) << "damaged: " << why;
+     }
+     Options->imageFile.clear();
+diff --git a/src/pbrt/punkraysnapshot.cpp b/src/pbrt/punkraysnapshot.cpp
+index 34622f5..811041f 100644
+--- a/src/pbrt/punkraysnapshot.cpp
++++ b/src/pbrt/punkraysnapshot.cpp
+@@ -18,6 +18,9 @@
+ 
+ #include <atomic>
+ #include <cstring>
++#include <filesystem>
++#include <map>
++#include <mutex>
+ 
+ namespace punkray {
+ 
+@@ -34,6 +37,67 @@ void ChunkHash(const void *data, size_t bytes, uint8_t out[16]) {
+     std::memcpy(out, c.digest, 16);
+ }
+ 
++bool FileContentHash(const std::string &path, uint8_t out[16]) {
++    if (path.empty() || path.size() > 4096)
++        return false;
++    std::error_code ec;
++    if (!std::filesystem::is_regular_file(path, ec) || ec)
++        return false;
++    const int64_t mtime =
++        int64_t(std::filesystem::last_write_time(path, ec).time_since_epoch().count());
++    const uint64_t size = uint64_t(std::filesystem::file_size(path, ec));
++    if (ec)
++        return false;
++    struct Entry {
++        int64_t mtime;
++        uint64_t size;
++        uint8_t hash[16];
++    };
++    static std::mutex mutex;
++    static std::map<std::string, Entry> known;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        if (auto it = known.find(path);
++            it != known.end() && it->second.mtime == mtime && it->second.size == size) {
++            std::memcpy(out, it->second.hash, 16);
++            return true;
++        }
++    }
++    // (P10.4: hashed in blocks as it is read, the same digest as ChunkHash
++    // of the whole file. Reading it whole cost ~0.06 s on a 48 MB dome image
++    // beside a parallel shape build: a per-character stream read, then the
++    // page faults of one large buffer.)
++    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return false;
++    constexpr size_t kBlock = size_t(1) << 20;
++    std::unique_ptr<uint8_t[]> block(new uint8_t[kBlock]);
++    XXH3_state_t *state = XXH3_createState();
++    XXH3_128bits_reset(state);
++    uint64_t got = 0;
++    for (;;) {
++        const ssize_t n = read(fd, block.get(), kBlock);
++        if (n < 0 && errno == EINTR)
++            continue;
++        if (n <= 0)
++            break;
++        XXH3_128bits_update(state, block.get(), size_t(n));
++        got += uint64_t(n);
++    }
++    close(fd);
++    XXH128_canonical_t c;
++    XXH128_canonicalFromHash(&c, XXH3_128bits_digest(state));
++    XXH3_freeState(state);
++    if (got != size)
++        return false;
++    Entry e{mtime, size, {}};
++    std::memcpy(e.hash, c.digest, 16);
++    std::memcpy(out, e.hash, 16);
++    std::lock_guard<std::mutex> lock(mutex);
++    known[path] = e;
++    return true;
++}
++
+ Status WriteChunk(const std::string &dir, const void *data, size_t bytes, uint8_t hash[16],
+                   bool *written) {
+     ChunkHash(data, bytes, hash);
+diff --git a/src/pbrt/punkraysnapshot.h b/src/pbrt/punkraysnapshot.h
+index 2cb17c9..ad23965 100644
+--- a/src/pbrt/punkraysnapshot.h
++++ b/src/pbrt/punkraysnapshot.h
+@@ -27,6 +27,11 @@ const char *BuildId();
+ // XXH3-128 of the bytes, big-endian (as XXH128_canonicalFromHash).
+ void ChunkHash(const void *data, size_t bytes, uint8_t out[16]);
+ 
++// PERFPLAN P10.2: a regular file's content hash (ChunkHash of its bytes),
++// kept per process by path, size and modification time. False: not a
++// regular file, or unreadable.
++bool FileContentHash(const std::string &path, uint8_t out[16]);
++
+ // Writes the bytes as dir/<hash>.buf unless that file exists (written to a
+ // temporary name, then renamed). *hash: the chunk's hash; *written: whether
+ // the file was new.
+diff --git a/src/pbrt/util/punkrayproducts.cpp b/src/pbrt/util/punkrayproducts.cpp
+index cab1183..b87fa79 100644
+--- a/src/pbrt/util/punkrayproducts.cpp
++++ b/src/pbrt/util/punkrayproducts.cpp
+@@ -29,7 +29,7 @@ std::mutex productMutex;
+ std::string productDir;
+ bool productWrite = false;
+ std::atomic<bool> productOn{false};
+-std::atomic<int64_t> counts[9];
++std::atomic<int64_t> counts[12];
+ std::atomic<bool> warned{false};
+ 
+ constexpr char kMagic[8] = {'P', 'R', 'P', 'R', 'O', 'D', '0', '1'};
+@@ -116,17 +116,23 @@ PunkRayProductCounts PunkRayProductCountsNow() {
+     c.hiprtHits = counts[6];
+     c.hiprtMisses = counts[7];
+     c.hiprtWrites = counts[8];
++    c.domeHits = counts[9];
++    c.domeMisses = counts[10];
++    c.domeWrites = counts[11];
+     return c;
+ }
+ 
+ void PunkRayLogProductCounts(const PunkRayProductCounts &before) {
+     PunkRayProductCounts c = PunkRayProductCountsNow();
+     LOG_VERBOSE("Punk Ray products: diced meshes %d hits, %d misses, %d written; BVHs %d "
+-                "hits, %d misses, %d written; HIPRT geometries %d hits, %d misses, %d written",
++                "hits, %d misses, %d written; HIPRT geometries %d hits, %d misses, %d "
++                "written; domes %d hits, %d misses, %d written",
+                 int(c.meshHits - before.meshHits), int(c.meshMisses - before.meshMisses),
+                 int(c.meshWrites - before.meshWrites), int(c.bvhHits - before.bvhHits),
+-                int(c.bvhMisses - before.bvhMisses), int(c.bvhWrites - before.bvhWrites), int(c.hiprtHits - before.hiprtHits),
+-                int(c.hiprtMisses - before.hiprtMisses), int(c.hiprtWrites - before.hiprtWrites));
++                int(c.bvhMisses - before.bvhMisses), int(c.bvhWrites - before.bvhWrites),
++                int(c.hiprtHits - before.hiprtHits), int(c.hiprtMisses - before.hiprtMisses),
++                int(c.hiprtWrites - before.hiprtWrites), int(c.domeHits - before.domeHits),
++                int(c.domeMisses - before.domeMisses), int(c.domeWrites - before.domeWrites));
+ }
+ 
+ void PunkRayCountProduct(PunkRayProduct product, int what) {
+diff --git a/src/pbrt/util/punkrayproducts.h b/src/pbrt/util/punkrayproducts.h
+index 11fec33..6784824 100644
+--- a/src/pbrt/util/punkrayproducts.h
++++ b/src/pbrt/util/punkrayproducts.h
+@@ -1,5 +1,5 @@
+ // Punk Ray's cached build products, PERFPLAN P10.2: diced meshes and BVHs;
+-// P10.3: HIPRT geometries.
++// P10.3: HIPRT geometries; P10.4: dome images.
+ // Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+ //
+@@ -22,6 +22,10 @@
+ //   form, for build inputs of at least kPunkRayHiprtProductMin primitives.
+ //   The key is the input itself (render-space triangles or boxes), the build
+ //   flags, the HIPRT version and the GPU's architecture.
++// - Dome images (".dome", lights.cpp): an image infinite light's image as
++//   the light keeps it (RGB, in the working space), skipping the file's
++//   decode, its NaN/infinity checks and the conversions. The key is the
++//   file's content, the "colorspace" parameter and the working space.
+ //
+ // Loaded products are copied into the build's memory (not mapped): in-place
+ // edits (PERFPLAN P1.6 refits) then need no copy-on-write.
+@@ -49,8 +53,9 @@ struct PunkRayProductCounts {
+     int64_t meshHits = 0, meshMisses = 0, meshWrites = 0;
+     int64_t bvhHits = 0, bvhMisses = 0, bvhWrites = 0;
+     int64_t hiprtHits = 0, hiprtMisses = 0, hiprtWrites = 0;
++    int64_t domeHits = 0, domeMisses = 0, domeWrites = 0;
+ };
+-enum class PunkRayProduct { Mesh = 0, Bvh = 1, Hiprt = 2 };
++enum class PunkRayProduct { Mesh = 0, Bvh = 1, Hiprt = 2, Dome = 3 };
+ PunkRayProductCounts PunkRayProductCountsNow();
+ void PunkRayCountProduct(PunkRayProduct product, int what);  // 0 hit, 1 miss, 2 write
+ // The counts since `before`, as a verbose log line.
+-- 
+2.43.0
+
