@@ -326,6 +326,41 @@ Goal: stop sampling pixels that have converged.
   - the sample-count AOV shows the spend;
   - no visible pattern at the mask edges.
 
+**P4.0 estimate (2026-12-09, no renderer change: `tests/perf/adaptive_estimate.py`).** Before
+designing, what would stopping converged pixels save? Each scene rendered once on the CPU at
+256 spp with `punkray:variance` + `punkray:time` and an L16 checkpoint (the AOV sums are its
+last floats). Per pixel: samples needed for the error to reach a threshold t (minimum 16, 3x3
+dilation), capped at N; weighted by that pixel's measured time per sample. Higher N reuses the
+256-spp variance. Share of uniform sampling's **time** (sqrt metric: sqrt(var/n) / sqrt(Y),
+Cycles-like; the relative metric sqrt(var/n) / Y saves less everywhere):
+
+| scene | N=256 t=0.01 | t=0.02 | N=1024 t=0.01 | t=0.02 | N=4096 t=0.01 | t=0.02 |
+|---|---|---|---|---|---|---|
+| cycles_scene | 90% | 58% | 58% | 18% | 18% | 4.5% |
+| test_scene | 95% | 87% | 87% | 61% | 61% | 27% |
+| shaping_scene | 89% | 76% | 76% | 63% | 63% | 54% |
+| shaderballs | 100% | 100% | 100% | 85% | 85% | 55% |
+| skin | 100% | 98% | 97% | 90% | 90% | 85% |
+| volumes (cloud) | 83% | 82% | 81% | 76% | 76% | 49% |
+| hair | 99% | 94% | 94% | 88% | 88% | 78% |
+| transmission | 99% | 98% | 98% | 92% | 92% | 57% |
+
+- **At production sample counts (256-1024) on the showcase scenes, adaptive sampling saves
+  0-15% of the time.** The pixels that converge early are the cheap ones (sky, background,
+  flat diffuse): 80% of samples can still be 97% of the time. The expensive pixels (glass,
+  hair, skin, coat highlights) are the noisy ones and want more than 1024 samples, not fewer.
+- It pays on simple scenes and at high targets (4096 spp: 2-20x), i.e. as a **noise target**
+  ("stop when t is reached") more than as a speed-up of a fixed spp. With OIDN the useful
+  thresholds are looser (t 0.05: shaderballs 77%, skin 88%, hair 85% at 256).
+- CPU tile integrator only (wavefront has no time AOV); GPU cost per pixel is flatter, so its
+  savings would be closer to the sample share (samples column of the script).
+- Design notes kept for whenever P4 goes ahead: check convergence at fixed sample indices
+  (waves and L16 time clips end on them) so resumes stay bit-identical; a stopped pixel never
+  restarts, so on resume "active" = n == current index, no extra checkpoint state beyond
+  always-on variance sums; wavefront: compacted active-pixel list rebuilt at each check, and
+  when few pixels remain, several sample indices per pass with the film update per pixel in
+  index order (race-free, same bits).
+
 ## P5. Path guiding (Open PGL) — design first
 
 Goal: converge difficult light (interiors lit through gaps, caustics, volumes lit from inside
@@ -1301,3 +1336,6 @@ hashes.)
   `PUNKRAY_PRODUCT_CACHE_GB`, default 20 GB, least recently used go first). Husk second
   renders: rock CPU 2.18 -> 1.51 s, GPU first pixel 0.7 -> 0.4 s; identical images. Typhoon
   clean, cold and warm. Table in P10 ("P10.6 results").
+- **2026-12-09, P4.0 adaptive sampling estimate (no renderer change).** On the showcase scenes
+  at 256-1024 spp, stopping converged pixels saves 0-15% of the time: the cheap pixels converge,
+  the expensive ones don't. Pays as a noise target and at 4096 spp. Table in P4 ("P4.0 estimate").
