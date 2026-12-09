@@ -983,6 +983,35 @@ changed bytes = miss, damaged `.dome` = miss), CPU and GPU 35/35; section 4 80/8
   decision for Jens. GPU: not measured (one HIP job at a time; device memory isn't shared
   between processes anyway).
 
+**P10.6 results (2026-12-09, pbrt patch 132: the delegate's product cache; Jens chose this
+over mapped products, which wait for a real multi-server setup).**
+
+- **The delegate turns products on**: `punkray --serve --api --product-cache <dir>
+  [--product-cache-max-gb <n>]` (also `--replay`). The delegate passes
+  `PUNKRAY_PRODUCT_CACHE` (default `$XDG_CACHE_HOME` or `~/.cache`, then `punkray/products`;
+  `0` off) and `PUNKRAY_PRODUCT_CACHE_GB` (default 20). One directory for every session,
+  husk and both builds (CPU and HIP products have different keys). Snapshot bakes and replays
+  keep their own chunk directories (`--product-cache` with `--snapshot` is refused).
+- **Size cap, least recently used first**: a hit touches its file (`futimens`); the directory
+  is trimmed when the cache is set and after each commit that wrote products, down to 90% of
+  the cap. Only product files go (`.dmesh .bvh .hiprt .dome`), plus writers' temporary files
+  over an hour old; other processes may share the directory (a file removed while read is read
+  to the end; one removed before is a miss). Test `PunkRayAPI.ProductCacheTrim`.
+- **The delegate and pbrt must match**: a delegate passing the new flag to an older
+  `punkray-hip` fails the render ("argument unknown"). They ship and install together;
+  `build.sh` doesn't rebuild `build/pbrt-hip` (found here: it was stale).
+
+Through husk (Houdini start included), first render then second, images identical:
+
+| scene | CPU | GPU (first pixel) |
+|---|---|---|
+| rock | 2.18 -> 1.51 s wall | 0.7 -> 0.4 s |
+| shaderballs | | 1.0 -> 0.8 s |
+
+Suites (CPU, GPU) 37/37; section 4 (`run_p131`) 80/80 both legs. Typhoon unchanged with an
+empty and a warm cache (34/8/0, 326/328, 2/2/1; 0 failed renders); the suite leaves 167 MB
+of products (4 BVHs, 1 diced mesh, 1 dome) and takes 278 s either way (Houdini start dominates).
+
 ## P11. Light-group AOVs
 
 Goal: one AOV per light or light group, so the Punk-Manager comp can change a light's intensity
@@ -1267,3 +1296,8 @@ hashes.)
   bytes alone (`PunkRayAPI.SnapshotEdits`). Two servers share all mapped chunk pages, ~10% of
   RSS (bigmesh 137 of 1410 MB); the rest is private by the P10.2 read-not-map decision.
   Table in P10 ("P10.5 results").
+- **2026-12-09, P10.6 delegate product cache (pbrt patch 132).** The delegate passes
+  `--product-cache ~/.cache/punkray/products` (`PUNKRAY_PRODUCT_CACHE`, cap
+  `PUNKRAY_PRODUCT_CACHE_GB`, default 20 GB, least recently used go first). Husk second
+  renders: rock CPU 2.18 -> 1.51 s, GPU first pixel 0.7 -> 0.4 s; identical images. Typhoon
+  clean, cold and warm. Table in P10 ("P10.6 results").

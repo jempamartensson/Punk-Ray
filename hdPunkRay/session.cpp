@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "session.h"
+#include "env.h"
 #include <algorithm>
 #include <limits>
 #include <sstream>
@@ -300,6 +301,42 @@ PbrtSession::Proc PbrtSession::_SpawnServe(const std::vector<std::string> &args,
     p.log = logFile;
     p.api = api;
     return p;
+}
+
+// PERFPLAN P10.6: the build-product cache the scene API server reads and
+// writes (diced meshes, large BVHs, HIPRT geometries, dome images): repeated
+// renders and restarts skip those builds. PUNKRAY_PRODUCT_CACHE: its
+// directory ("0": off; default $XDG_CACHE_HOME or ~/.cache, then
+// punkray/products), shared by every session and husk; PUNKRAY_PRODUCT_CACHE_GB
+// its cap (default 20; least recently used products go first).
+static void AddProductCacheArgs(std::vector<std::string> *args)
+{
+    std::string dir = HdPunkRay_Getenv("PRODUCT_CACHE");
+    if (dir == "0")
+        return;
+    if (dir.empty()) {
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && *xdg)
+            dir = std::string(xdg) + "/punkray/products";
+        else if (home && *home)
+            dir = std::string(home) + "/.cache/punkray/products";
+        else
+            return;
+    }
+    args->push_back("--product-cache");
+    args->push_back(dir);
+    const std::string gb = HdPunkRay_Getenv("PRODUCT_CACHE_GB");
+    if (!gb.empty()) {
+        char *end = nullptr;
+        const long n = strtol(gb.c_str(), &end, 10);
+        if (end && !*end && n >= 0) {
+            args->push_back("--product-cache-max-gb");
+            args->push_back(std::to_string(n));
+        } else
+            fprintf(stderr, "Punk Ray: PUNKRAY_PRODUCT_CACHE_GB=%s is not a number of GB\n",
+                    gb.c_str());
+    }
 }
 
 // PERFPLAN P1.8: whether the scene API server runs in this process
@@ -1053,6 +1090,7 @@ bool PbrtSession::StartApi(const std::string &pbrtExe, const std::string &sceneT
     }
     for (const std::string &a : extraArgs)
         args.push_back(a);
+    AddProductCacheArgs(&args);
     std::string key = "api\n";
     for (const std::string &a : args)
         key += a + '\n';

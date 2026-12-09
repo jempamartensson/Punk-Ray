@@ -1,0 +1,412 @@
+From 3821514cbdce87a7599fe52548c481513d58ad5c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 9 Dec 2026 20:39:43 +0100
+Subject: [PATCH] Punk Ray: product cache for the scene API server, with a size
+ cap (PERFPLAN P10.6)
+
+--product-cache <dir> makes --serve --api and --replay read and write
+build products (diced meshes, BVHs, HIPRT geometries, dome images) in a
+shared directory; --product-cache-max-gb (default 20, 0: no cap) caps it.
+A hit touches the product's mtime; after a commit that wrote products,
+and when the cache is set, the oldest products go until the directory is
+under 90% of the cap. Stale .tmp files (over an hour old) go too; other
+files are left alone. Not with --snapshot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cmd/pbrt.cpp             | 28 +++++++++++++
+ src/pbrt/punkrayapi.cpp           | 28 +++++++++++--
+ src/pbrt/punkrayapi.h             | 11 ++++--
+ src/pbrt/punkrayapi_test.cpp      | 48 +++++++++++++++++++++++
+ src/pbrt/punkrayremote.cpp        |  2 +
+ src/pbrt/punkrayremote.h          |  5 +++
+ src/pbrt/util/punkrayproducts.cpp | 65 +++++++++++++++++++++++++++++++
+ src/pbrt/util/punkrayproducts.h   | 14 +++++++
+ 8 files changed, 193 insertions(+), 8 deletions(-)
+
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 160596a..9b23157 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -183,6 +183,13 @@ Scene API (Punk Ray):
+                                 (PERFPLAN P10).
+   --api                         With --serve: take scene API records on stdin (a
+                                 socket; punkray::RemoteScene) instead of commands.
++  --product-cache <dir>         With --serve --api or --replay: build products
++                                (diced meshes, large BVHs, HIPRT geometries, dome
++                                images) are read from and written to <dir>, a
++                                directory of their own (PERFPLAN P10.6). Not with
++                                --snapshot, and a snapshot's replay uses its chunks.
++  --product-cache-max-gb <n>    Keep --product-cache under n GB: least recently used
++                                products go first (default 20; 0: no cap).
+ )",
+             NSpectrumSamples);
+     exit(msg.empty() ? 0 : 1);
+@@ -191,6 +198,11 @@ Scene API (Punk Ray):
+ // Punk Ray (SCENEAPI.md step 3): an API stream file, printed (--to-api-trace)
+ // and/or rendered (--replay).
+ static std::string punkraySnapshotPath;  // --snapshot (PERFPLAN P10.1)
++static std::string punkrayProductCache;  // --product-cache (PERFPLAN P10.6)
++static int punkrayProductCacheMaxGb = 20;
++static uint64_t PunkRayProductCacheMaxBytes() {
++    return punkrayProductCacheMaxGb > 0 ? uint64_t(punkrayProductCacheMaxGb) << 30 : 0;
++}
+ static void PunkRayReplayStream(const std::string &path, bool print, bool replay) {
+     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+     if (fd < 0)
+@@ -203,6 +215,8 @@ static void PunkRayReplayStream(const std::string &path, bool print, bool replay
+     so.apply = replay;
+     so.chunkDir = punkray::DefaultChunkDir(path);  // a snapshot's chunks
+     so.snapshotPath = punkraySnapshotPath;
++    so.productCache = punkrayProductCache;
++    so.productCacheMaxBytes = PunkRayProductCacheMaxBytes();
+     punkray::Status s = punkray::ServeApi(fd, so);
+     close(fd);
+     std::cout.flush();
+@@ -274,6 +288,9 @@ static void PunkRayApiTrace(const std::vector<std::string> &filenames, bool prin
+     if (!replay)
+         return;
+     punkray::Scene::CommitReport report;
++    if (punkraySnapshotPath.empty() && !punkrayProductCache.empty())  // P10.6
++        static_cast<punkray::Scene *>(scene.get())
++            ->SetProductCache(punkrayProductCache, true, PunkRayProductCacheMaxBytes());
+     if (!punkraySnapshotPath.empty())  // PERFPLAN P10.2: bake the build products
+         static_cast<punkray::Scene *>(scene.get())
+             ->SetProductCache(punkray::DefaultChunkDir(punkraySnapshotPath), true);
+@@ -685,6 +702,9 @@ int main(int argc, char *argv[]) {
+             ParseArg(&iter, args.end(), "replay", &replay, onError) ||
+             ParseArg(&iter, args.end(), "api-stream", &apiStream, onError) ||
+             ParseArg(&iter, args.end(), "snapshot", &punkraySnapshotPath, onError) ||
++            ParseArg(&iter, args.end(), "product-cache", &punkrayProductCache, onError) ||
++            ParseArg(&iter, args.end(), "product-cache-max-gb", &punkrayProductCacheMaxGb,
++                     onError) ||
+             ParseArg(&iter, args.end(), "api", &serveApi, onError) ||
+             ParseArg(&iter, args.end(), "wavefront", &options.wavefront, onError) ||
+             ParseArg(&iter, args.end(), "write-partial-images",
+@@ -780,6 +800,10 @@ int main(int argc, char *argv[]) {
+         ErrorExit("--api-stream goes with --to-api-trace.");
+     if (!punkraySnapshotPath.empty() && !replay)
+         ErrorExit("--snapshot goes with --replay.");
++    if (!punkraySnapshotPath.empty() && !punkrayProductCache.empty())
++        ErrorExit("--product-cache: a --snapshot bake writes its products with its chunks.");
++    if (!punkrayProductCache.empty() && !replay && !(serve && serveApi))
++        ErrorExit("--product-cache goes with --replay or --serve --api.");
+     if (serve) {
+         if (format || toPly || options.upgrade || !filenames.empty())
+             ErrorExit("--serve takes its scene from stdin and renders it.");
+@@ -810,6 +834,8 @@ int main(int argc, char *argv[]) {
+             so.displayServer = serveDisplay;
+             so.device = Options->useGPU ? "gpu" : "cpu";
+             so.quiet = Options->quiet;
++            so.productCache = punkrayProductCache;
++            so.productCacheMaxBytes = PunkRayProductCacheMaxBytes();
+             punkray::Status s = punkray::ServeApi(punkrayInprocFd, so);
+             if (!s)
+                 fprintf(stderr, "libpunkray: %s\n", s.message.c_str());
+@@ -837,6 +863,8 @@ int main(int argc, char *argv[]) {
+             so.displayServer = serveDisplay;
+             so.device = Options->useGPU ? "gpu" : "cpu";
+             so.quiet = Options->quiet;
++            so.productCache = punkrayProductCache;
++            so.productCacheMaxBytes = PunkRayProductCacheMaxBytes();
+             punkray::Status s = punkray::ServeApi(inproc ? punkrayInprocFd : 0, so);
+             if (!s)
+                 fprintf(stderr, "punkray --serve --api: %s\n", s.message.c_str());
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 5f3fd24..afd047a 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -53,6 +53,13 @@ static void PunkRayLap(const char *what, std::chrono::steady_clock::time_point *
+                 std::chrono::duration<double>(now - *t).count());
+     *t = now;
+ }
++// PERFPLAN P10.6: a product cache of its own kept under its cap.
++static void PunkRayTrimProducts(const std::string &dir, uint64_t maxBytes) {
++    const PunkRayTrimReport r = PunkRayTrimProductCache(dir, maxBytes);
++    if (r.removed)
++        LOG_VERBOSE("Punk Ray products: trimmed %s: %d files (%.1f MB) removed, %.1f MB left",
++                    dir, r.removed, r.removedBytes / 1048576.0, r.bytes / 1048576.0);
++}
+ }  // namespace pbrt
+ 
+ namespace punkray {
+@@ -520,6 +527,7 @@ struct Scene::Impl {
+     // plymesh's diced mesh made with this render-from-object (empty: none).
+     std::string productDir;
+     bool productWrite = false;
++    uint64_t productMaxBytes = 0;
+     std::string ProductKey(const ShapeObj &sh, const pbrt::Transform &renderFromObject) const;
+     ParameterDictionary ShapeDict(const ShapeObj &sh,
+                                   const pbrt::Transform &renderFromObject) const;
+@@ -2753,13 +2761,16 @@ void Scene::Impl::Recover(pstd::pmr::memory_resource *resource, int gpuMark) {
+ 
+ // PERFPLAN P1.8: pbrt's fatal errors (ErrorExit: a bad parameter, a missing
+ // file) during a commit come back as its error; the process lives on.
+-void Scene::SetProductCache(const std::string &dir, bool write) {
++void Scene::SetProductCache(const std::string &dir, bool write, uint64_t maxBytes) {
+     impl->productDir = dir;
+     impl->productWrite = write && !dir.empty();
++    impl->productMaxBytes = impl->productWrite ? maxBytes : 0;
+     if (impl->productWrite) {
+         std::error_code ec;
+         std::filesystem::create_directories(dir, ec);  // a failure warns at the write
+     }
++    if (impl->productMaxBytes)
++        pbrt::PunkRayTrimProducts(dir, impl->productMaxBytes);
+ }
+ 
+ Status Scene::Commit(CommitReport *report) {
+@@ -2776,8 +2787,11 @@ Status Scene::Commit(CommitReport *report) {
+     // commit only.
+     struct ProductScope {
+         bool on;
++        std::string dir;
++        uint64_t maxBytes;
+         pbrt::PunkRayProductCounts before;
+-        ProductScope(const std::string &dir, bool write) : on(!dir.empty()) {
++        ProductScope(const std::string &dir, bool write, uint64_t maxBytes)
++            : on(!dir.empty()), dir(dir), maxBytes(maxBytes) {
+             pbrt::PunkRaySetProductCache(dir, write);
+             before = pbrt::PunkRayProductCountsNow();
+         }
+@@ -2786,8 +2800,14 @@ Status Scene::Commit(CommitReport *report) {
+             if (!on)
+                 return;
+             pbrt::PunkRayLogProductCounts(before);
+-        }
+-    } productScope(impl->productDir, impl->productWrite);
++            const pbrt::PunkRayProductCounts c = pbrt::PunkRayProductCountsNow();
++            if (maxBytes && (c.meshWrites != before.meshWrites ||
++                             c.bvhWrites != before.bvhWrites ||
++                             c.hiprtWrites != before.hiprtWrites ||
++                             c.domeWrites != before.domeWrites))
++                pbrt::PunkRayTrimProducts(dir, maxBytes);
++        }
++    } productScope(impl->productDir, impl->productWrite, impl->productMaxBytes);
+     try {
+         pbrt::PunkRayRecoverScope recover;
+         return commit(report);
+diff --git a/src/pbrt/punkrayapi.h b/src/pbrt/punkrayapi.h
+index 671c313..dc5158a 100644
+--- a/src/pbrt/punkrayapi.h
++++ b/src/pbrt/punkrayapi.h
+@@ -171,10 +171,13 @@ class Scene : public SceneInterface {
+                     SnapshotReport *report = nullptr) const;
+ 
+     // PERFPLAN P10.2: cached build products (util/punkrayproducts.h: diced
+-    // meshes, BVHs of 64k+ primitives) in dir, a snapshot's chunk directory
+-    // (empty: off). write: builds that miss write theirs (a bake); otherwise
+-    // they are only read. Used by the commits that follow.
+-    void SetProductCache(const std::string &dir, bool write);
++    // meshes, BVHs of 64k+ primitives, HIPRT geometries, dome images) in dir,
++    // a snapshot's chunk directory or a cache of their own (empty: off).
++    // write: builds that miss write theirs (a bake); otherwise they are only
++    // read. Used by the commits that follow. maxBytes (P10.6, a cache of its
++    // own; 0: no cap): the directory is trimmed to it now and after each
++    // commit that wrote products, least recently used first.
++    void SetProductCache(const std::string &dir, bool write, uint64_t maxBytes = 0);
+ 
+     Status Render(ImageSink *sink) override;
+     void Stop() override;
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 5c7076a..778ef3f 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -4198,6 +4198,54 @@ TEST(PunkRayAPI, SnapshotEdits) {
+     Options->wavefront = false;
+ }
+ 
++// PERFPLAN P10.6: a product cache of its own is trimmed least recently used
++// first (a hit counts as a use); other files stay, writers' temporary files
++// go after an hour.
++TEST(PunkRayAPI, ProductCacheTrim) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_trim_%d", getpid()))
++                                .string();
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir);
++    PunkRaySetProductCache(dir, true);
++    const std::vector<char> mb(1 << 20, 'x');
++    const auto now = std::filesystem::file_time_type::clock::now();
++    const char *names[4] = {"a.bvh", "b.dmesh", "c.hiprt", "d.dome"};
++    for (int i = 0; i < 4; ++i) {
++        ASSERT_TRUE(PunkRayWriteProduct(names[i], 1, {{mb.data(), mb.size()}}));
++        // a oldest, d newest
++        std::filesystem::last_write_time(dir + "/" + names[i],
++                                         now - std::chrono::minutes(40 - 10 * i));
++    }
++    // A hit on the oldest makes it the newest.
++    {
++        PunkRayProductReader r("a.bvh", 1);
++        std::vector<char> back;
++        ASSERT_TRUE(r.Ok() && r.ReadVector(0, &back) && r.Finish());
++    }
++    PunkRaySetProductCache("", false);
++    std::ofstream(dir + "/notes.txt") << "kept";
++    std::ofstream(dir + "/e.bvh.tmp1.1") << "stale";
++    std::filesystem::last_write_time(dir + "/e.bvh.tmp1.1", now - std::chrono::hours(2));
++    std::ofstream(dir + "/f.bvh.tmp2.1") << "being written";
++
++    PunkRayTrimReport r = PunkRayTrimProductCache(dir, 8u << 20);  // under the cap
++    EXPECT_EQ(1, r.removed);  // only the stale temporary file
++    EXPECT_FALSE(std::filesystem::exists(dir + "/e.bvh.tmp1.1"));
++    EXPECT_TRUE(std::filesystem::exists(dir + "/f.bvh.tmp2.1"));
++
++    // A 3 MB cap: down to 90% of it, the least recently used first (b, c).
++    r = PunkRayTrimProductCache(dir, 3u << 20);
++    EXPECT_EQ(2, r.removed);
++    EXPECT_FALSE(std::filesystem::exists(dir + "/b.dmesh"));
++    EXPECT_FALSE(std::filesystem::exists(dir + "/c.hiprt"));
++    EXPECT_TRUE(std::filesystem::exists(dir + "/a.bvh"));
++    EXPECT_TRUE(std::filesystem::exists(dir + "/d.dome"));
++    EXPECT_TRUE(std::filesystem::exists(dir + "/notes.txt"));
++    EXPECT_LE(r.bytes, (3u << 20) - (3u << 20) / 10);
++    std::filesystem::remove_all(dir);
++}
++
+ TEST(PunkRayAPI, Products) {
+     for (bool wavefront : {false, true}) {
+         Options->wavefront = wavefront;
+diff --git a/src/pbrt/punkrayremote.cpp b/src/pbrt/punkrayremote.cpp
+index 38f0229..aeb5e96 100644
+--- a/src/pbrt/punkrayremote.cpp
++++ b/src/pbrt/punkrayremote.cpp
+@@ -155,6 +155,8 @@ Status ServeApi(int fd, const ServeOptions &so) {
+     // (OpManifest below).
+     if (real && !so.snapshotPath.empty())
+         real->SetProductCache(DefaultChunkDir(so.snapshotPath), true);
++    else if (real && !so.productCache.empty())
++        real->SetProductCache(so.productCache, true, so.productCacheMaxBytes);
+     SceneInterface *into = so.target ? so.target : real.get();
+     std::unique_ptr<SceneInterface> trace;
+     if (so.trace && (into || !so.apply)) {
+diff --git a/src/pbrt/punkrayremote.h b/src/pbrt/punkrayremote.h
+index 4c1a0bb..9e3a52a 100644
+--- a/src/pbrt/punkrayremote.h
++++ b/src/pbrt/punkrayremote.h
+@@ -56,6 +56,11 @@ struct ServeOptions {
+     // chunk record is an error); verifyChunks hashes each one again.
+     std::string chunkDir;
+     bool verifyChunks = false;
++    // PERFPLAN P10.6: a product cache of its own (punkray --product-cache):
++    // builds read and write their products there, kept under maxBytes (0: no
++    // cap). A snapshot's replay uses the snapshot's chunks instead.
++    std::string productCache;
++    uint64_t productCacheMaxBytes = 0;
+     // Serve into this scene instead of one made from the hello (whose
+     // options are then not used).
+     SceneInterface *target = nullptr;
+diff --git a/src/pbrt/util/punkrayproducts.cpp b/src/pbrt/util/punkrayproducts.cpp
+index b87fa79..7609c86 100644
+--- a/src/pbrt/util/punkrayproducts.cpp
++++ b/src/pbrt/util/punkrayproducts.cpp
+@@ -16,7 +16,9 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <filesystem>
+ #include <cstring>
+ #include <mutex>
+@@ -303,7 +305,70 @@ bool PunkRayProductReader::Finish() {
+             Warning("scene cache: %s is damaged (checksum); building instead.", path);
+         return ok = false;
+     }
++    // A hit is a use: the trim (PunkRayTrimProductCache) removes the least
++    // recently used first.
++    futimens(fd, nullptr);
+     return true;
+ }
+ 
++namespace {
++
++bool IsProductFile(const std::filesystem::path &p) {
++    const std::string ext = p.extension().string();
++    return ext == ".dmesh" || ext == ".bvh" || ext == ".hiprt" || ext == ".dome";
++}
++
++}  // namespace
++
++PunkRayTrimReport PunkRayTrimProductCache(const std::string &dir, uint64_t maxBytes) {
++    PunkRayTrimReport rep;
++    struct File {
++        std::filesystem::path path;
++        std::filesystem::file_time_type time;
++        uint64_t bytes;
++    };
++    std::vector<File> files;
++    std::error_code ec;
++    const auto now = std::filesystem::file_time_type::clock::now();
++    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
++         it.increment(ec)) {
++        const std::filesystem::path p = it->path();
++        std::error_code e2;
++        if (!it->is_regular_file(e2) || e2)
++            continue;
++        const auto time = it->last_write_time(e2);
++        const uint64_t bytes = it->file_size(e2);
++        if (e2)
++            continue;
++        // A writer's temporary file ("<name>.tmp<pid>.<n>") left by a
++        // process that died: gone after an hour.
++        if (p.filename().string().find(".tmp") != std::string::npos) {
++            if (now - time > std::chrono::hours(1) && std::filesystem::remove(p, e2))
++                ++rep.removed, rep.removedBytes += bytes;
++            continue;
++        }
++        if (!IsProductFile(p))
++            continue;
++        files.push_back({p, time, bytes});
++        rep.bytes += bytes;
++    }
++    if (rep.bytes <= maxBytes)
++        return rep;
++    std::sort(files.begin(), files.end(),
++              [](const File &a, const File &b) { return a.time < b.time; });
++    // Down to 90% of the cap, so the next writes don't trim again at once.
++    const uint64_t target = maxBytes - maxBytes / 10;
++    for (const File &f : files) {
++        if (rep.bytes <= target)
++            break;
++        std::error_code e2;
++        if (std::filesystem::remove(f.path, e2)) {
++            rep.bytes -= f.bytes;
++            ++rep.removed;
++            rep.removedBytes += f.bytes;
++        }
++    }
++    return rep;
++}
++
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/punkrayproducts.h b/src/pbrt/util/punkrayproducts.h
+index 6784824..c9bc81e 100644
+--- a/src/pbrt/util/punkrayproducts.h
++++ b/src/pbrt/util/punkrayproducts.h
+@@ -111,6 +111,20 @@ class PunkRayProductReader {
+     std::string path;
+ };
+ 
++// A product directory of its own (the delegate's, PERFPLAN P10.6) kept
++// under maxBytes: when over, the least recently used product files (a hit
++// touches its file) go until it is under 90% of the cap. Only product files
++// (and writers' temporary files over an hour old) are removed, never a
++// snapshot's chunks. Other processes may share the directory: a file
++// removed while another reads it is read to the end; one removed before is
++// a miss.
++struct PunkRayTrimReport {
++    uint64_t bytes = 0;  // product bytes left
++    int removed = 0;
++    uint64_t removedBytes = 0;
++};
++PunkRayTrimReport PunkRayTrimProductCache(const std::string &dir, uint64_t maxBytes);
++
+ // The hex file name for a 128-bit key hash of these bytes plus ext.
+ std::string PunkRayProductName(const void *keyBytes, size_t n, const char *ext);
+ 
+-- 
+2.43.0
+
