@@ -379,6 +379,9 @@ such as fire).
 
 ### P5 design (2026-12-09): for Jens to agree before any code
 
+**Agreed (Jens, 2026-12-09):** the field is saved in L16 checkpoints (bit-identical guided
+resumes); Open PGL is built from source by `build.sh`; start the P5.0 spike.
+
 **What guiding is allowed to change.** Guiding only changes *where* directions are sampled.
 Any guiding field is a valid pdf, mixed with the BSDF's by MIS, so a guided render converges to
 the same image as an unguided one (PERFPLAN's correctness bar). A stale or poor field costs
@@ -1243,8 +1246,8 @@ built.
 3. P1.5: ~~is everything-as-instance OK if it costs up to about 5% in traversal?~~ Narrowed
    2026-12-05: only shapes that have been moved become instances (P1.5b), so the cost applies
    only to them.
-4. P5: are guided resumes that aren't bit-identical acceptable, or must the guiding field be
-   saved?
+4. ~~P5: are guided resumes that aren't bit-identical acceptable, or must the guiding field be
+   saved?~~ Saved (Jens, 2026-12-09).
 5. P1.0: should the scene API be public and stable (so other tools could drive Punk Ray), or
    internal and free to change? Internal is proposed until P10 has settled the data layout.
 
