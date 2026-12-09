@@ -377,6 +377,108 @@ such as fire).
 - Check: equal-time error maps against unguided renders on the interior and pyro scenes, and no
   bias (a converged guided render matches a converged unguided one within noise).
 
+### P5 design (2026-12-09): for Jens to agree before any code
+
+**What guiding is allowed to change.** Guiding only changes *where* directions are sampled.
+Any guiding field is a valid pdf, mixed with the BSDF's by MIS, so a guided render converges to
+the same image as an unguided one (PERFPLAN's correctness bar). A stale or poor field costs
+noise, never bias. That needs exact BSDF pdfs at the mixed vertex. `punkraylayered`, dielectric,
+conductor, diffuse and hair have analytic `f()`/`PDF()` today. CLOSUREPLAN's random-walk
+layering (C2) will have estimated pdfs: C2's unbiasedness check (BSDF only, light only, MIS)
+then gets guided sampling as a fourth strategy.
+
+**Library.** Intel Open PGL (Apache-2.0), built from source by `build.sh` like OIDN and HIPRT,
+statically linked, hidden symbols (P1.8's version script). It needs oneTBB; pbrt keeps its own
+thread pool and TBB is capped to the same thread count. On this machine Houdini 22 ships Open PGL
+0.5.0 (`libopenpgl_sidefx`, renamed) and Blender 0.6.0 (prebuilt, headers included). Proposal:
+the newest release at implementation time (0.6.0 or later). The 0.6.0 API has what this design
+needs: `deterministic` field arguments, `pglFieldStoreToFile` / `pglDeviceNewFieldFromFile`,
+`pglFieldCompare`, path segment storage (MIS and radiance bookkeeping per path), surface and
+volume distributions with a cosine product.
+
+**Where.** CPU `volpath` only (Open PGL has no GPU path). Wavefront/GPU guiding is a separate,
+later design. With guiding on and `pbrt:device` gpu, the delegate warns and renders unguided on the
+GPU (not silently on the CPU).
+
+**Training schedule (deterministic).**
+- Training samples are kept in the image (as Cycles does): each wave renders with a fixed
+  field, so every sample is a valid estimate.
+- While training, each wave is one sample per pixel, and the field is updated after it. Training
+  ends after `pbrt:guidingTrainingSamples` (default 128, at most the target). After that the
+  field is frozen and waves grow as now (1, 2, 4, ... 64). One spp per update keeps a training
+  wave's samples small: a 1.4 Mpixel frame at ~3 vertices per path is ~200 MB, not gigabytes.
+- Same order every run: samples go to per-tile buffers and are merged in tile order before
+  each update, so the thread schedule doesn't matter. Open PGL's `deterministic` flag on top.
+  The P5.0 spike checks it: two trainings must give `pglFieldCompare`-equal fields, and the
+  images must be byte-identical.
+- L16 time clips end waves early. During training they can only end on a wave boundary (one
+  sample per pixel), so training updates stay at fixed sample counts.
+
+**Resume (the open question).** Proposal: the L16 checkpoint stores the field
+(`pglFieldStoreToFile` bytes inside the checkpoint; the layout string says "guided"), so a
+resumed guided render is bit-identical to an uninterrupted one, as L16 promises for unguided
+ones. The P5.0 spike checks that store, load and continue-training give an equal field. If
+it can't be made exact, the fallback is documenting that guided resumes are statistically, not
+bit-wise, identical. That needs your OK.
+
+**At each vertex (volpath).**
+- Surfaces: BxDFs with a non-delta lobe (above a roughness floor, `pbrt:guidingRoughness`,
+  default 0.05 alpha). With probability `pbrt:guidingProbability` (default 0.5) the direction
+  comes from the field's distribution (cosine product), otherwise from the BSDF. pdf =
+  p_g pdf_guide + (1 - p_g) pdf_bsdf, used for the throughput and for light-sampling MIS.
+  Delta lobes and smooth glass are never guided.
+- Volumes: medium scatter events mix the guided volume distribution with the phase function the
+  same way (the pyro case: fire lighting smoke from inside).
+- Training data: each path's vertices go through a path segment storage (position, direction,
+  pdf, MIS flags, scattered contribution). Spectral to scalar: the contribution's
+  wavelength average, as RGB (r = g = b). Cycles uses RGB luminance, which a spectral path
+  doesn't have.
+- Punk Ray behaviour has to stay right:
+  - Light linking (an unlit vertex contributes nothing to train on, as it renders).
+  - Thin-wall pass-through (patch 27: no vertex, so no segment).
+  - Nested false interfaces (patch 75: skipped).
+  - Interface emitters ending paths (patch 14).
+  - Subsurface walks: not guided, no segments inside. The entry and exit are ordinary vertices.
+  - Light-path and light-group AOVs (classification at the first vertex is unchanged).
+- Guiding off: volpath is bit-identical to today (no extra sampler dimensions, no code on
+  the path). Checked like patch 49 ("keeps its own copy" lesson: FMA contraction).
+
+**Live sessions.** The field lives in world space. Camera moves keep it, so the viewport
+continues guided after a move. Light, material and geometry edits keep it too, with training
+restarted on the kept field, because a stale field can't bias. Later: fields as cached build
+products (P10), keyed by the world description, so a re-render of the same frame skips
+training.
+
+**Settings.**
+- `pbrt:guiding`: off | surface | volume | both. Default off until P5.4's measurements; then
+  your call.
+- `pbrt:guidingTrainingSamples`, `pbrt:guidingProbability`, `pbrt:guidingRoughness`.
+- Render stat `guiding_training_seconds`.
+
+**Steps.**
+- **P5.0 spike (1-2 days, a go/no-go gate):**
+  - Build Open PGL.
+  - Determinism, store/load and continue checks.
+  - Surface guiding in volpath without the Punk Ray edge cases.
+  - Equal-time error maps on three scenes against a 4096 spp unguided reference: a room lit
+    through a gap (new test scene), shaderballs, and a caustic (glass on a floor under a
+    small light).
+  - No go if equal-time error doesn't drop clearly on the interior scene.
+- **P5.1 surface guiding** with every Punk Ray case above, determinism, tests:
+  - off = bit-identical;
+  - converged guided = converged unguided within noise;
+  - BSDF / light / MIS / guided strategies agree.
+- **P5.2 volume guiding** (pyro, cloud, honey).
+- **P5.3 checkpoints, delegate settings, husk, live sessions** (field kept across camera moves).
+- **P5.4 measurements** on the showcase scenes. The default is decided there.
+
+**Risks.**
+- TBB inside a host that has its own (Houdini runs pbrt as a child process; in-process
+  libpunkray in Punk-Manager would carry a hidden static TBB).
+- Training cost on big frames (128 updates).
+- Hair (a curve "surface" whose lobes Open PGL's cosine product doesn't fit; guided only
+  through the BSDF mix).
+
 ## P6. Volumes
 
 Goal: faster fire, smoke and clouds.
