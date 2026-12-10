@@ -1,7 +1,7 @@
 From b69f890c2308d863531e9784eb201e4b434a7957 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 28 Nov 2026 21:41:56 +0100
-Subject: [PATCH 051/134] GPU ray tracing with pbrt's BVH and primitives (for
+Subject: [PATCH 051/135] GPU ray tracing with pbrt's BVH and primitives (for
  hdPbrt, GPUPLAN H3a)
 
 pbrt-hip --gpu traces rays in kernels through pbrt's own BVH and primitive

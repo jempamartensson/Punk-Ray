@@ -26,6 +26,7 @@
             "float OpenEXR:punkray:timeToFirstPixel": "${render_stats.time_to_first_pixel}",
             "float OpenEXR:punkray:spp": "${render_stats.samples_per_pixel}",
             "string OpenEXR:punkray:limits": "${render_stats.punkray_limits}",
+            "float OpenEXR:punkray:guidingTrainingSeconds": "${render_stats.guiding_training_seconds}",
             "string OpenEXR:punkray:engine": "${render_stats.engine}",
             "string OpenEXR:punkray:commit": "${render_stats.punkray_commit}",
             "string OpenEXR:punkray:renderSettings": "${render_stats.render_settings}",

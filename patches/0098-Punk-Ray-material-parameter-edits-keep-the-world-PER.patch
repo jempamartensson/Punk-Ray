@@ -1,7 +1,7 @@
 From 681beac00518b3378643632f4d889a2ecc604378 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 10:46:15 +0100
-Subject: [PATCH 098/134] Punk Ray: material parameter edits keep the world
+Subject: [PATCH 098/135] Punk Ray: material parameter edits keep the world
  (PERFPLAN P1.4)
 
 A material's parameters leave the world description (its type and

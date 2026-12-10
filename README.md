@@ -75,7 +75,11 @@ against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the gene
   the Blender build) and choose **Hydra pbrt** as the render engine.
 
 Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:integrator`, `pbrt:sampler`,
-`pbrt:threads`, `pbrt:regularize`, `pbrt:depthOfField` (default on),
+`pbrt:threads`, `pbrt:regularize`, `pbrt:guiding` (path guiding with Open PGL: `off` (default),
+`surface`, `volume` or `both`; CPU volpath only, the GPU renders unguided; less noise where light
+arrives through small openings or into fog, ~1.5x the time per sample; the field is kept across
+camera moves and edits, and in checkpoints), `pbrt:guidingTrainingSamples` (128),
+`pbrt:guidingProbability` (0.5), `pbrt:depthOfField` (default on),
 `pbrt:motionBlur` (default on),
 `pbrt:xformSamples` / `pbrt:geoSamples` (motion keys over the shutter, default 2),
 `pbrt:subdivLevel` (uniform subdivision of catmullClark/loop meshes, default 2, 0 = off),

@@ -62,6 +62,9 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((sampler, "pbrt:sampler"))                 \
     ((threads, "pbrt:threads"))                 \
     ((regularize, "pbrt:regularize"))           \
+    ((guiding, "pbrt:guiding"))                 \
+    ((guidingTrainingSamples, "pbrt:guidingTrainingSamples")) \
+    ((guidingProbability, "pbrt:guidingProbability")) \
     ((denoise, "pbrt:denoise"))                 \
     ((splatIntensity, "pbrt:splatIntensity"))   \
     ((depthOfField, "pbrt:depthOfField"))       \

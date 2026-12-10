@@ -340,6 +340,89 @@
     }
 
     parm {
+        name    "xn__pbrtguiding_control_y6a"
+        label   "Path Guiding"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtguiding_xta"
+        label   "Path Guiding"
+        type    string
+        size    1
+        default { "off" }
+        menu {
+            "off" "off"
+            "surface" "surface"
+            "volume" "volume"
+            "both" "both"
+        }
+        help    "Learn where light comes from while rendering (Open PGL) and send rays there: less noise where light arrives through small openings or into fog. CPU volpath only; costs ~1.5x per sample, so it only pays where light is hard to find."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "token" }
+        disablewhen "{ xn__pbrtguiding_control_y6a == block } { xn__pbrtguiding_control_y6a == none }"
+    }
+
+    parm {
+        name    "xn__pbrtguidingTrainingSamples_control_ewb"
+        label   "Guiding Training Samples"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'int')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtguidingTrainingSamples_djb"
+        label   "Guiding Training Samples"
+        type    integer
+        size    1
+        default { 128 }
+        range   { 0 1024 }
+        help    "Samples per pixel that train the guiding field (they stay in the image)."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "int" }
+        disablewhen "{ xn__pbrtguidingTrainingSamples_control_ewb == block } { xn__pbrtguidingTrainingSamples_control_ewb == none }"
+    }
+
+    parm {
+        name    "xn__pbrtguidingProbability_control_vpb"
+        label   "Guiding Probability"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtguidingProbability_ucb"
+        label   "Guiding Probability"
+        type    float
+        size    1
+        default { 0.5 }
+        range   { 0.0 1.0 }
+        help    "How much the guiding field weighs against the BSDF/phase function when choosing a direction."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtguidingProbability_control_vpb == block } { xn__pbrtguidingProbability_control_vpb == none }"
+    }
+
+    parm {
         name    "xn__pbrtsplatIntensity_control_djb"
         label   "Splat Intensity"
         type    string

@@ -533,6 +533,26 @@ training.
   - Guiding off is pixel-identical to the build without the patch on 8 scenes.
   - `tests/guiding/run.sh` adds a fog scene (`fog.pbrt.in`) to the convergence check.
 - **P5.3 checkpoints, delegate settings, husk, live sessions** (field kept across camera moves).
+- **P5.3 results (2026-12-10, pbrt patch 135, local).**
+  - Checkpoints: an optional trailer after the film holds the integrator's state (the field
+    and the samples waiting for its next update, through Open PGL's store/load files), so
+    older checkpoints still load and the layout string is unchanged (the design said it would
+    say "guided"). A guided render stopped at 20 spp (training 32), resumed to 50 and then to
+    64 equals an uninterrupted one pixel for pixel; without the field it differs. A checkpoint
+    without a field resumes with a warning (training again, or unguided after training).
+  - Live sessions: the CPU world keeps its field across renders (camera moves, in-place
+    edits; a full rebuild makes a new world and a new field), when guiding is still on and
+    the scene stays inside the field's bounds. Training continues on it. Door scene after a
+    camera move at 8 spp: relMSE 0.242 kept vs 0.292 cold guided (0.241 unguided).
+  - Delegate: `pbrt:guiding` off | surface | volume | both (volpath `"string
+    punkrayguidingvertices"`; training records both kinds either way),
+    `pbrt:guidingTrainingSamples`, `pbrt:guidingProbability`; Houdini .ds, Blender add-on,
+    README. GPU and the wavefront integrator warn once and render unguided; a non-volpath
+    integrator warns. Render stat and EXR metadata `guiding_training_seconds` /
+    `punkray:guidingTrainingSeconds`. Checked through husk.
+  - Not done: `pbrt:guidingRoughness` (pbrt has no roughness getter; P5.1 deviation).
+  - `tests/guiding/run.sh` adds the resume check; `tests/limits/run.sh` (GPU=0),
+    `camera_moves.py` (cpu, cpu-wf) pass; guiding off pixel-identical on the 8 scenes.
 - **P5.4 measurements** on the showcase scenes. The default is decided there.
 
 **Risks.**

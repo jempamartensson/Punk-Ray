@@ -1,7 +1,7 @@
 From e0b8595fd61c75e69a9f3d85e59053ec7434330d Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 23 Nov 2026 19:08:08 +0100
-Subject: [PATCH 023/134] Subsurface random walk: hdpbrtlayered "subsurface"
+Subject: [PATCH 023/135] Subsurface random walk: hdpbrtlayered "subsurface"
  boundary + "hdpbrtsss" media with their own step budget (for hdPbrt)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

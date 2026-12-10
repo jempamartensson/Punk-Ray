@@ -250,6 +250,12 @@ void HdPunkRayRenderDelegate::_Init()
         HdPunkRaySettingsTokens->sampler, VtValue(std::string("zsobol")));
     add("Threads (0 = all but two)", HdPunkRaySettingsTokens->threads, VtValue(0));
     add("Regularize BSDFs", HdPunkRaySettingsTokens->regularize, VtValue(false));
+    // PERFPLAN P5: path guiding (Open PGL; CPU volpath only).
+    add("Path Guiding (off, surface, volume, both)", HdPunkRaySettingsTokens->guiding,
+        VtValue(std::string("off")));
+    add("Guiding Training Samples", HdPunkRaySettingsTokens->guidingTrainingSamples,
+        VtValue(128));
+    add("Guiding Probability", HdPunkRaySettingsTokens->guidingProbability, VtValue(0.5f));
     add("Denoise", HdPunkRaySettingsTokens->denoise, VtValue(false));
     add("Splat Intensity", HdPunkRaySettingsTokens->splatIntensity, VtValue(1.0f));
     add("Depth of Field (camera fStop / focusDistance)", HdPunkRaySettingsTokens->depthOfField,
@@ -445,6 +451,9 @@ VtDictionary HdPunkRayRenderDelegate::GetRenderStats() const
         mem["peak"] = int64_t(memPeak);
         d["system_memory"] = mem;
     }
+    // PERFPLAN P5.3: seconds spent updating the guiding field.
+    if (!stat("guiding_training_seconds").empty())
+        d["guiding_training_seconds"] = atof(stat("guiding_training_seconds").c_str());
     const double ttfp = _session.TimeToFirstPixel();
     if (ttfp >= 0)
         d["time_to_first_pixel"] = ttfp;
@@ -1478,6 +1487,31 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
        << std::max(1, GetSetting<int>(HdPunkRaySettingsTokens->maxDepth, 5));
     if (GetSetting<bool>(HdPunkRaySettingsTokens->regularize, false))
         os << " \"bool regularize\" true";
+    // PERFPLAN P5.3: path guiding. Only pbrt's CPU volpath guides; the GPU and
+    // the wavefront integrator ignore these parameters (warned when started).
+    const std::string guiding = GetSetting<std::string>(HdPunkRaySettingsTokens->guiding, "off");
+    if (guiding != "off") {
+        if (guiding != "surface" && guiding != "volume" && guiding != "both")
+            PUNKRAY_WARN("hdPunkRay: pbrt:guiding \"%s\" isn't off, surface, volume or both: "
+                         "rendering unguided.", guiding.c_str());
+        else if (GetSetting<std::string>(HdPunkRaySettingsTokens->integrator, "volpath") !=
+                 "volpath")
+            PUNKRAY_WARN("hdPunkRay: path guiding needs the volpath integrator: rendering "
+                         "unguided.");
+        else {
+            char g[192];
+            snprintf(g, sizeof(g),
+                     " \"bool punkrayguiding\" true \"string punkrayguidingvertices\" \"%s\""
+                     " \"integer punkrayguidingtraining\" %d"
+                     " \"float punkrayguidingprobability\" %.9g",
+                     guiding.c_str(),
+                     std::max(0, GetSetting<int>(HdPunkRaySettingsTokens->guidingTrainingSamples,
+                                                 128)),
+                     std::clamp(GetSetting<float>(HdPunkRaySettingsTokens->guidingProbability,
+                                                  0.5f), 0.f, 1.f));
+            os << g;
+        }
+    }
     os << "\n";
 
     // Camera. USD camera space looks down -Z (right-handed); pbrt's looks
@@ -1849,6 +1883,11 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
                     !haveHip ? ("no " + hip).c_str() : "no AMD GPU (/dev/kfd)");
         }
     }
+    if (GetSetting<std::string>(HdPunkRaySettingsTokens->guiding, "off") != "off" &&
+        (_renderDevice == "gpu" ||
+         std::find(extra.begin(), extra.end(), "--wavefront") != extra.end()))
+        PUNKRAY_WARN("hdPunkRay: path guiding is CPU volpath only: the %s renders unguided.",
+                     _renderDevice == "gpu" ? "GPU" : "wavefront integrator");
     // The GPU line is in the log of the render that started pbrt; a persistent
     // pbrt's later renders don't print it again, so keep the name while the
     // command line (executable, device) stays the same.

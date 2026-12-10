@@ -57,6 +57,15 @@ SETTINGS = [
      'Integrator', "pbrt's integrator. volpath handles media, light linking and all hdPunkRay features."),
     ('pbrt:regularize', 'Regularize BSDFs', 'bool', False, None, 'Integrator',
      'Roughen near-specular BSDFs after the first diffuse bounce (fewer caustic fireflies, biased).'),
+    ('pbrt:guiding', 'Path Guiding', 'menu', 'off', ['off', 'surface', 'volume', 'both'],
+     'Integrator', 'Learn where light comes from while rendering (Open PGL) and send rays there: '
+     'less noise where light arrives through small openings or into fog. CPU volpath only; '
+     'costs ~1.5x per sample, so it only pays where light is hard to find.'),
+    ('pbrt:guidingTrainingSamples', 'Guiding Training Samples', 'int', 128, (0, 1024),
+     'Integrator', 'Samples per pixel that train the guiding field (they stay in the image).'),
+    ('pbrt:guidingProbability', 'Guiding Probability', 'float', 0.5, (0.0, 1.0), 'Integrator',
+     "How much the guiding field weighs against the BSDF/phase function when choosing a "
+     "direction."),
     ('pbrt:splatIntensity', 'Splat Intensity', 'float', 1.0, (0.0, 10.0), 'Integrator',
      'Multiplies the radiance of Gaussian splat captures (UsdVol ParticleField3DGaussianSplat), '
      'for matching their exposure to the CG.'),

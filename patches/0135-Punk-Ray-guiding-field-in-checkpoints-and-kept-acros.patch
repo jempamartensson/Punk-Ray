@@ -1,0 +1,552 @@
+From caf2bd2e05bd6fad5abe7d0afa1194064fb79d3e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 10 Dec 2026 18:29:48 +0100
+Subject: [PATCH 135/135] Punk Ray: guiding field in checkpoints and kept
+ across renders (PERFPLAN P5.3)
+
+L16 checkpoints carry the integrator's state as an optional trailer after the
+film (older checkpoints still load): the guiding field and the samples waiting
+for its next update, so a guided render resumed from a checkpoint equals an
+uninterrupted one. A kept CPU world holds its field across renders (camera
+moves, in-place edits), and training continues on it. volpath
+"string punkrayguidingvertices" surface|volume|both picks which vertices are
+guided; the training time is sent as render stat guiding_training_seconds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cpu/integrators.cpp    |  55 ++++++++++++-
+ src/pbrt/cpu/integrators.h      |  11 ++-
+ src/pbrt/cpu/punkrayguiding.cpp | 140 ++++++++++++++++++++++++++++++--
+ src/pbrt/cpu/punkrayguiding.h   |  18 ++++
+ src/pbrt/cpu/render.cpp         |   7 ++
+ src/pbrt/film.cpp               |  18 +++-
+ src/pbrt/film.h                 |   3 +
+ src/pbrt/punkraylimits.cpp      |   2 +
+ src/pbrt/punkraylimits.h        |   7 ++
+ 9 files changed, 251 insertions(+), 10 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 127d7c0..b4d3fbe 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -143,6 +143,11 @@ void ImageTileIntegrator::Render() {
+     // Punk Ray (GPUPLAN L16): limits, and the samples a checkpoint brought.
+     PunkRayLimiter limiter(camera.GetFilm(), spp);
+     spp = limiter.Target();
++    // PERFPLAN P5.3: the guiding field travels with the checkpoint.
++    if (limiter.Active()) {
++        PunkRayLoadState(limiter.IntegratorState(), limiter.Start());
++        limiter.SetIntegratorState([this]() { return PunkRaySaveState(); });
++    }
+     ProgressReporter progress(int64_t(std::max(0, spp - limiter.Start())) * pixelBounds.Area(),
+                               "Rendering", Options->quiet);
+ 
+@@ -1445,7 +1450,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                     gp.Volume(p, -ray.d, beta.Average());
+                                     gMeanCosine = intr.phase.Cast<HGPhaseFunction>()
+                                                       ->PunkRayMeanCosine();
+-                                    guidedM = gd->FieldReady() &&
++                                    guidedM = gd->FieldReady() && gd->GuideVolumes() &&
+                                               gvm.InitVolume(p, ray.d, gMeanCosine,
+                                                              sampler.Get1D());
+                                 }
+@@ -1699,7 +1704,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         // estimate theirs), where the field has data.
+         PunkRayGuiding::Vertex gv(gd);
+         const bool guided =
+-            gd && gd->FieldReady() && !atMaxDepth && !canPass &&
++            gd && gd->FieldReady() && gd->GuideSurfaces() && !atMaxDepth && !canPass &&
+             IsNonSpecular(bsdf.Flags()) && !IsSpecular(bsdf.Flags()) &&
+             !IsTransmissive(bsdf.Flags()) && !bsdf.GetBxDF().Is<CoatedDiffuseBxDF>() &&
+             !bsdf.GetBxDF().Is<CoatedConductorBxDF>() &&
+@@ -2085,6 +2090,13 @@ std::unique_ptr<VolPathIntegrator> VolPathIntegrator::Create(
+     g.enabled = parameters.GetOneBool("punkrayguiding", false);
+     g.trainingSamples = std::max(0, parameters.GetOneInt("punkrayguidingtraining", 128));
+     g.probability = Clamp(parameters.GetOneFloat("punkrayguidingprobability", 0.5f), 0, 1);
++    // PERFPLAN P5.3: "surface", "volume" or "both" (default) vertices sample the field.
++    const std::string kinds = parameters.GetOneString("punkrayguidingvertices", "both");
++    if (kinds != "both" && kinds != "surface" && kinds != "volume")
++        ErrorExit(loc, "%s: \"punkrayguidingvertices\" must be surface, volume or both.",
++                  kinds);
++    g.surfaces = kinds != "volume";
++    g.volumes = kinds != "surface";
+     integrator->PunkRaySetGuiding(g);
+     return integrator;
+ }
+@@ -2096,17 +2108,54 @@ void VolPathIntegrator::PunkRaySetGuiding(const PunkRayGuidingParams &params) {
+ 
+ int VolPathIntegrator::PunkRayClipWave(int waveStart, int waveEnd) {
+     if (guidingParams.enabled && !guiding)
+-        guiding = std::make_unique<PunkRayGuiding>(guidingParams, aggregate.Bounds());
++        guiding = std::make_shared<PunkRayGuiding>(guidingParams, aggregate.Bounds());
+     return guiding ? guiding->ClipWave(waveStart, waveEnd) : waveEnd;
+ }
+ 
++void VolPathIntegrator::PunkRayTakeGuiding(std::shared_ptr<PunkRayGuiding> *kept) {
++    if (*kept && (*kept)->Reusable(guidingParams, aggregate.Bounds())) {
++        guiding = *kept;
++        guiding->SetParams(guidingParams);
++        LOG_VERBOSE("Punk Ray guiding: field kept from the last render (%s)", guiding->Stats());
++    }
++}
++
++void VolPathIntegrator::PunkRayGiveGuiding(std::shared_ptr<PunkRayGuiding> *kept) const {
++    *kept = guiding && guiding->Enabled() ? guiding : nullptr;
++}
++
++std::string VolPathIntegrator::PunkRaySaveState() {
++    return guiding ? guiding->Save() : std::string();
++}
++
++void VolPathIntegrator::PunkRayLoadState(const std::string &state, int startSamples) {
++    if (!guidingParams.enabled || startSamples <= 0)
++        return;
++    if (!guiding)
++        guiding = std::make_shared<PunkRayGuiding>(guidingParams, aggregate.Bounds());
++    if (!guiding->Enabled())
++        return;
++    if (guiding->Load(state))
++        LOG_VERBOSE("Punk Ray guiding: field from the checkpoint (%s)", guiding->Stats());
++    else
++        Warning("Punk Ray: the checkpoint has no guiding field: %s.",
++                startSamples < guidingParams.trainingSamples
++                    ? "training starts again from an empty field"
++                    : "the rest of the render is unguided");
++}
++
+ void VolPathIntegrator::PunkRayWaveDone(int waveStart, int waveEnd) {
+     if (!guiding)
+         return;
+     guiding->WaveDone(waveStart, waveEnd);
+     if (guiding->Enabled() && waveStart < guidingParams.trainingSamples &&
+         waveEnd >= guidingParams.trainingSamples)
++    {
+         LOG_VERBOSE("Punk Ray guiding trained: %s", guiding->Stats());
++        // PERFPLAN P5.3: the delegate's render stat.
++        PunkRayDisplayStat("guiding_training_seconds",
++                           StringPrintf("%.3f", guiding->TrainingSeconds()));
++    }
+ }
+ 
+ // AOIntegrator Method Definitions
+diff --git a/src/pbrt/cpu/integrators.h b/src/pbrt/cpu/integrators.h
+index 140f1e3..c67c6d9 100644
+--- a/src/pbrt/cpu/integrators.h
++++ b/src/pbrt/cpu/integrators.h
+@@ -94,6 +94,9 @@ class ImageTileIntegrator : public Integrator {
+     // (path guiding trains one sample per pixel per wave), and after a wave.
+     virtual int PunkRayClipWave(int waveStart, int waveEnd) { return waveEnd; }
+     virtual void PunkRayWaveDone(int waveStart, int waveEnd) {}
++    // PERFPLAN P5.3: state kept in L16 checkpoints (the guiding field).
++    virtual std::string PunkRaySaveState() { return {}; }
++    virtual void PunkRayLoadState(const std::string &state, int startSamples) {}
+ 
+   protected:
+     // ImageTileIntegrator Protected Members
+@@ -282,8 +285,14 @@ class VolPathIntegrator : public RayIntegrator {
+ 
+     // Punk Ray (PERFPLAN P5): path guiding.
+     void PunkRaySetGuiding(const PunkRayGuidingParams &params);
++    // PERFPLAN P5.3: the field a kept world holds: taken before the render
++    // (when it still fits), the render's field given back after it.
++    void PunkRayTakeGuiding(std::shared_ptr<PunkRayGuiding> *kept);
++    void PunkRayGiveGuiding(std::shared_ptr<PunkRayGuiding> *kept) const;
+     int PunkRayClipWave(int waveStart, int waveEnd) override;
+     void PunkRayWaveDone(int waveStart, int waveEnd) override;
++    std::string PunkRaySaveState() override;
++    void PunkRayLoadState(const std::string &state, int startSamples) override;
+ 
+     static std::unique_ptr<VolPathIntegrator> Create(
+         const ParameterDictionary &parameters, Camera camera, Sampler sampler,
+@@ -310,7 +319,7 @@ class VolPathIntegrator : public RayIntegrator {
+     LightSampler lightSampler;
+     bool regularize;
+     PunkRayGuidingParams guidingParams;
+-    std::unique_ptr<PunkRayGuiding> guiding;  // made at the render's first wave
++    std::shared_ptr<PunkRayGuiding> guiding;  // made at the render's first wave
+ };
+ 
+ // AOIntegrator Definition
+diff --git a/src/pbrt/cpu/punkrayguiding.cpp b/src/pbrt/cpu/punkrayguiding.cpp
+index 53ff3e5..bd01ffe 100644
+--- a/src/pbrt/cpu/punkrayguiding.cpp
++++ b/src/pbrt/cpu/punkrayguiding.cpp
+@@ -10,9 +10,16 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
+ #include <utility>
+ #include <vector>
+ 
++#include <unistd.h>
++
+ #ifdef PBRT_HAS_OPENPGL
+ #include <openpgl/cpp/OpenPGL.h>
+ #endif
+@@ -62,11 +69,12 @@ struct PunkRayGuiding::Impl {
+     };
+     std::unique_ptr<pgl::Device> device;
+     std::unique_ptr<pgl::Field> field;
+-    pgl::SampleStorage storage;
++    std::unique_ptr<pgl::SampleStorage> storage = std::make_unique<pgl::SampleStorage>();
+     ThreadLocal<std::shared_ptr<Thread>> threads{
+         []() { return std::make_shared<Thread>(); }};
+     double updateSeconds = 0;
+     size_t trainSamples = 0;
++    Bounds3f fieldBounds;
+ 
+     // pbrt's ThreadLocal locks per Get, which cost more than the guiding
+     // itself: cache it per thread, keyed by a generation so a later field
+@@ -102,6 +110,7 @@ PunkRayGuiding::PunkRayGuiding(const PunkRayGuidingParams &p, Bounds3f bounds) :
+     impl->field = std::make_unique<pgl::Field>(impl->device.get(), cfg);
+     // Slightly larger than the scene, as Cycles does.
+     const Vector3f d = bounds.Diagonal() * 0.01f;
++    impl->fieldBounds = Bounds3f(bounds.pMin - d, bounds.pMax + d);
+     impl->field->SetSceneBounds({{bounds.pMin.x - d.x, bounds.pMin.y - d.y, bounds.pMin.z - d.z},
+                                  {bounds.pMax.x + d.x, bounds.pMax.y + d.y, bounds.pMax.z + d.z}});
+ }
+@@ -112,6 +121,11 @@ bool PunkRayGuiding::FieldReady() const {
+     return impl && impl->field->GetIteration() > 0;
+ }
+ 
++bool PunkRayGuiding::Reusable(const PunkRayGuidingParams &p, Bounds3f b) const {
++    return impl && p.enabled && Inside(b.pMin, impl->fieldBounds) &&
++           Inside(b.pMax, impl->fieldBounds);
++}
++
+ std::string PunkRayGuiding::Stats() const {
+     if (!impl)
+         return "off";
+@@ -120,6 +134,110 @@ std::string PunkRayGuiding::Stats() const {
+                         impl->updateSeconds);
+ }
+ 
++double PunkRayGuiding::TrainingSeconds() const {
++    return impl ? impl->updateSeconds : 0;
++}
++
++// Open PGL only stores to and loads from files: a private temporary file.
++static std::string TempPath() {
++    const char *dir = getenv("TMPDIR");
++    std::string t = std::string(dir && *dir ? dir : "/tmp") + "/punkray-guiding-XXXXXX";
++    int fd = mkstemp(t.data());
++    if (fd < 0)
++        return {};
++    close(fd);
++    return t;
++}
++
++static bool ReadAll(const std::string &path, std::string *out) {
++    std::ifstream in(path, std::ios::binary);
++    if (!in)
++        return false;
++    out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++    return true;
++}
++
++static bool WriteAll(const std::string &path, const char *data, size_t n) {
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    out.write(data, n);
++    return bool(out);
++}
++
++// Layout: "PRGUID01", u64 field size, field, u64 storage size, storage,
++// u64 training samples, f64 update seconds.
++static constexpr char kGuidingMagic[8] = {'P', 'R', 'G', 'U', 'I', 'D', '0', '1'};
++
++std::string PunkRayGuiding::Save() const {
++    if (!impl || impl->field->GetIteration() == 0)
++        return {};
++    const std::string t = TempPath();
++    if (t.empty())
++        return {};
++    std::string field, storage, out;
++    bool ok = impl->field->Store(t) && ReadAll(t, &field);
++    ok = ok && impl->storage->Store(t) && ReadAll(t, &storage);
++    std::remove(t.c_str());
++    if (!ok)
++        return {};
++    auto put = [&](const void *p, size_t n) { out.append((const char *)p, n); };
++    put(kGuidingMagic, 8);
++    for (const std::string *b : {&field, &storage}) {
++        uint64_t n = b->size();
++        put(&n, 8);
++        out += *b;
++    }
++    uint64_t ts = impl->trainSamples;
++    put(&ts, 8);
++    put(&impl->updateSeconds, 8);
++    return out;
++}
++
++bool PunkRayGuiding::Load(const std::string &bytes) {
++    if (!impl || bytes.size() < 8 || memcmp(bytes.data(), kGuidingMagic, 8) != 0)
++        return false;
++    size_t at = 8;
++    auto get = [&](void *p, size_t n) {
++        if (at + n > bytes.size())
++            return false;
++        memcpy(p, bytes.data() + at, n);
++        at += n;
++        return true;
++    };
++    std::string blob[2];
++    for (std::string &b : blob) {
++        uint64_t n = 0;
++        if (!get(&n, 8) || at + n > bytes.size())
++            return false;
++        b = bytes.substr(at, n);
++        at += n;
++    }
++    uint64_t ts = 0;
++    double sec = 0;
++    if (!get(&ts, 8) || !get(&sec, 8))
++        return false;
++    const std::string t = TempPath();
++    if (t.empty())
++        return false;
++    std::unique_ptr<pgl::Field> field;
++    std::unique_ptr<pgl::SampleStorage> storage;
++    try {
++        if (WriteAll(t, blob[0].data(), blob[0].size()))
++            field = std::make_unique<pgl::Field>(impl->device.get(), t);
++        if (field && WriteAll(t, blob[1].data(), blob[1].size()))
++            storage = std::make_unique<pgl::SampleStorage>(t);
++    } catch (...) {
++        field.reset();
++    }
++    std::remove(t.c_str());
++    if (!field || !storage || field->GetIteration() == 0)
++        return false;
++    impl->field = std::move(field);
++    impl->storage = std::move(storage);
++    impl->trainSamples = ts;
++    impl->updateSeconds = sec;
++    return true;
++}
++
+ int PunkRayGuiding::ClipWave(int waveStart, int waveEnd) const {
+     if (impl && waveStart < params.trainingSamples)
+         return std::min(waveEnd, waveStart + 1);
+@@ -144,11 +262,11 @@ void PunkRayGuiding::WaveDone(int waveStart, int waveEnd) {
+         s[i] = all[i].second;
+     // As Cycles: samples gather until there are 1024 for an update.
+     if (!s.empty())
+-        impl->storage.AddSamples(s.data(), s.size());
++        impl->storage->AddSamples(s.data(), s.size());
+     impl->trainSamples += s.size();
+-    if (impl->storage.GetSizeSurface() + impl->storage.GetSizeVolume() >= 1024) {
+-        impl->field->Update(impl->storage);
+-        impl->storage.Clear();
++    if (impl->storage->GetSizeSurface() + impl->storage->GetSizeVolume() >= 1024) {
++        impl->field->Update(*impl->storage);
++        impl->storage->Clear();
+     }
+     impl->updateSeconds +=
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+@@ -342,6 +460,18 @@ bool PunkRayGuiding::FieldReady() const {
+ std::string PunkRayGuiding::Stats() const {
+     return "off";
+ }
++double PunkRayGuiding::TrainingSeconds() const {
++    return 0;
++}
++bool PunkRayGuiding::Reusable(const PunkRayGuidingParams &, Bounds3f) const {
++    return false;
++}
++std::string PunkRayGuiding::Save() const {
++    return {};
++}
++bool PunkRayGuiding::Load(const std::string &) {
++    return false;
++}
+ int PunkRayGuiding::ClipWave(int, int waveEnd) const {
+     return waveEnd;
+ }
+diff --git a/src/pbrt/cpu/punkrayguiding.h b/src/pbrt/cpu/punkrayguiding.h
+index 5e292fb..7ea53fc 100644
+--- a/src/pbrt/cpu/punkrayguiding.h
++++ b/src/pbrt/cpu/punkrayguiding.h
+@@ -40,6 +40,9 @@ struct PunkRayGuidingParams {
+     // Weight of the field's incident radiance in the RIS target (the rest is
+     // uniform): Cycles' surface guiding probability.
+     Float probability = 0.5f;
++    // Which vertices sample from the field (PERFPLAN P5.3). Training records
++    // every vertex either way: a path's light reaches it through both kinds.
++    bool surfaces = true, volumes = true;
+ };
+ 
+ // One per render (a VolPathIntegrator's). Without Open PGL Enabled() is false
+@@ -50,6 +53,12 @@ class PunkRayGuiding {
+     ~PunkRayGuiding();
+ 
+     bool Enabled() const { return impl != nullptr; }
++    // PERFPLAN P5.3: a field kept for the next render of the same world (a
++    // camera move, an edit) when guiding is still on and the scene still fits
++    // the field's bounds; then it takes the new parameters. Training starts
++    // again on top of it: a stale field costs noise, never bias.
++    bool Reusable(const PunkRayGuidingParams &p, Bounds3f sceneBounds) const;
++    void SetParams(const PunkRayGuidingParams &p) { params = p; }
+     // Can vertices sample from the field (it has been updated at least once)?
+     bool FieldReady() const;
+     // Do paths of this sample index record training data?
+@@ -57,6 +66,8 @@ class PunkRayGuiding {
+         return impl && sampleIndex < params.trainingSamples;
+     }
+     Float Probability() const { return params.probability; }
++    bool GuideSurfaces() const { return params.surfaces; }
++    bool GuideVolumes() const { return params.volumes; }
+ 
+     // The wave end the training schedule allows (one sample per pixel while
+     // training), and after a wave: the field update.
+@@ -65,6 +76,13 @@ class PunkRayGuiding {
+ 
+     // Field updates, training samples and seconds spent updating, for the log.
+     std::string Stats() const;
++    double TrainingSeconds() const;
++
++    // The field and the samples waiting for the next update, as bytes for an
++    // L16 checkpoint; Load continues from them (empty or bad bytes: false,
++    // the field stays as it was).
++    std::string Save() const;
++    bool Load(const std::string &bytes);
+ 
+     // The (pixel, sample index) of the path the calling thread traces next.
+     static void SetPathKey(Point2i pPixel, int sampleIndex);
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 74812c2..2e94e58 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -189,6 +189,8 @@ struct PunkRayCPUWorld {
+     std::vector<Material> materials;
+     std::vector<Primitive> shapeRoots, otherRoots;
+     const ParameterDictionary *accelParams = nullptr;
++    // PERFPLAN P5.3: the guiding field, kept across renders of this world.
++    std::shared_ptr<PunkRayGuiding> guiding;
+ };
+ 
+ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+@@ -491,7 +493,12 @@ void PunkRayRenderCPUWorld(BasicScene &scene, PunkRayCPUWorld *world) {
+     Sampler sampler = scene.GetSampler();
+     std::unique_ptr<Integrator> integrator(
+         scene.CreateIntegrator(camera, sampler, world->accel, world->lights));
++    VolPathIntegrator *volpath = dynamic_cast<VolPathIntegrator *>(integrator.get());
++    if (volpath)
++        volpath->PunkRayTakeGuiding(&world->guiding);
+     integrator->Render();
++    if (volpath)
++        volpath->PunkRayGiveGuiding(&world->guiding);
+ }
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 1975851..55f9727 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -1176,6 +1176,13 @@ bool RGBFilm::PunkRaySaveCheckpoint(const std::string &path,
+         w.bytes.append(reinterpret_cast<const char *>(aux.begin()), n * sizeof(AuxPixel));
+     if (aovStride > 0)
+         w.bytes.append(reinterpret_cast<const char *>(aovSum), n * aovStride * sizeof(float));
++    // PERFPLAN P5.3: an optional trailer after the film, so checkpoints
++    // without one (and older ones) still load.
++    if (!state.integratorState.empty()) {
++        w.bytes.append("INTG", 4);
++        w.Put(uint64_t(state.integratorState.size()));
++        w.bytes.append(state.integratorState);
++    }
+ 
+     const std::string tmp = path + ".tmp";
+     {
+@@ -1223,7 +1230,7 @@ bool RGBFilm::PunkRayLoadCheckpoint(const std::string &path, PunkRayCheckpointSt
+     const size_t n = size_t(pixels.XSize()) * pixels.YSize();
+     const size_t need = n * sizeof(Pixel) + (writeDenoiseAux ? n * sizeof(AuxPixel) : 0) +
+                         n * aovStride * sizeof(float);
+-    if (!r.ok || bytes.size() - r.at != need) {
++    if (!r.ok || bytes.size() - r.at < need) {
+         *why = "the file is truncated or damaged";
+         return false;
+     }
+@@ -1232,6 +1239,15 @@ bool RGBFilm::PunkRayLoadCheckpoint(const std::string &path, PunkRayCheckpointSt
+         r.GetRaw(aux.begin(), n * sizeof(AuxPixel));
+     if (aovStride > 0)
+         r.GetRaw(aovSum, n * aovStride * sizeof(float));
++    if (r.at < bytes.size()) {
++        char tag[4];
++        uint64_t len = 0;
++        if (r.GetRaw(tag, 4) && memcmp(tag, "INTG", 4) == 0 && (len = r.Get<uint64_t>(), r.ok) &&
++            len == bytes.size() - r.at)
++            st.integratorState = bytes.substr(r.at, len);
++        else
++            Warning("Punk Ray: checkpoint %s: unknown data after the film, ignored.", path);
++    }
+     *state = st;
+     return true;
+ }
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 8da4163..6e80473 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -469,6 +469,9 @@ struct PunkRayCheckpointState {
+     int samples = 0;  // samples per pixel in the film (every pixel the same)
+     double wallSeconds = 0, cpuSeconds = 0;
+     int sessions = 0;
++    // PERFPLAN P5.3: the integrator's own state (the guiding field), opaque
++    // here; empty when there is none.
++    std::string integratorState;
+ };
+ 
+ class RGBFilm : public FilmBase {
+diff --git a/src/pbrt/punkraylimits.cpp b/src/pbrt/punkraylimits.cpp
+index 5697786..1ec93b9 100644
+--- a/src/pbrt/punkraylimits.cpp
++++ b/src/pbrt/punkraylimits.cpp
+@@ -139,6 +139,8 @@ void PunkRayLimiter::Save(int samples) {
+     st.wallSeconds = prev.wallSeconds + WallNow();
+     st.cpuSeconds = prev.cpuSeconds + CpuNow();
+     st.sessions = prev.sessions + 1;
++    if (integratorState)
++        st.integratorState = integratorState();
+     if (!film->PunkRaySaveCheckpoint(limits->checkpoint, st))
+         Warning("Punk Ray: couldn't write the checkpoint %s.", limits->checkpoint);
+ }
+diff --git a/src/pbrt/punkraylimits.h b/src/pbrt/punkraylimits.h
+index db72d27..c0f1dd5 100644
+--- a/src/pbrt/punkraylimits.h
++++ b/src/pbrt/punkraylimits.h
+@@ -16,6 +16,7 @@
+ #include <pbrt/base/film.h>
+ #include <pbrt/film.h>
+ 
++#include <functional>
+ #include <string>
+ 
+ namespace pbrt {
+@@ -46,6 +47,11 @@ class PunkRayLimiter {
+     // summary line in the log.
+     void Finish(int samples);
+ 
++    // PERFPLAN P5.3: the integrator state the checkpoint brought, and how to
++    // get the current one when saving.
++    const std::string &IntegratorState() const { return prev.integratorState; }
++    void SetIntegratorState(std::function<std::string()> f) { integratorState = std::move(f); }
++
+   private:
+     double WallNow() const;
+     double CpuNow() const;
+@@ -61,6 +67,7 @@ class PunkRayLimiter {
+     double wallPerSample = 0, cpuPerSample = 0;
+     double lastSave = 0;
+     std::string stoppedBy;
++    std::function<std::string()> integratorState;
+ };
+ 
+ }  // namespace pbrt
+-- 
+2.43.0
+

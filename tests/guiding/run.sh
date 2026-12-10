@@ -1,5 +1,5 @@
 #!/bin/bash
-# PERFPLAN P5.1/P5.2: path guiding (Open PGL) in volpath.
+# PERFPLAN P5.1-P5.3: path guiding (Open PGL) in volpath.
 #   tests/guiding/run.sh        (PBRT overrides the binary; PBRT_BASE, a build without
 #                                the P5 patch, adds the guiding-off == unpatched check)
 # On door.pbrt.in (a room lit only through a gap under a wall):
@@ -7,7 +7,9 @@
 # - two guided renders are identical (the training doesn't depend on the threads);
 # - a guided render converges to the unguided reference (no bias) and has clearly
 #   less error at equal spp;
-# - a time limit during training stops cleanly.
+# - a time limit during training stops cleanly;
+# - a guided render stopped during training and resumed twice from its checkpoint
+#   (which holds the field) equals an uninterrupted one, pixel for pixel.
 # On fog.pbrt.in (the same rooms filled with fog: medium vertices are guided too):
 # - guided converges to the unguided reference and has clearly less error.
 set -uo pipefail
@@ -73,6 +75,16 @@ sed -i 's#"string filename"#"float punkraytimelimit" 1 "string filename"#' t.pfm
 "$PBRT" t.pfm.pbrt > t.log 2>&1
 name="a time limit during training stops the render"
 check grep -q "stopped by time limit" t.log
+
+# resume: checkpoints at 20 spp (training: 32) and 50 spp, then to 64
+mkr() {  # out checkpoint target
+    mk "$1" 64 "$G \"integer punkrayguidingtraining\" 32"
+    sed -i "/^Film/s#\"string filename\"#\"string punkraycheckpoint\" \"$2\" \"bool punkrayresume\" true \"integer punkrayspptarget\" $3 \"string filename\"#" "$1.pbrt"
+}
+rm -f whole.ckpt split.ckpt
+mkr whole.pfm whole.ckpt 64; "$PBRT" --quiet whole.pfm.pbrt > whole.log 2>&1
+for t in 20 50 64; do mkr split$t.pfm split.ckpt $t; "$PBRT" --quiet split$t.pfm.pbrt > split$t.log 2>&1; done
+name="a guided render resumed twice equals an uninterrupted one"; check cmp -s whole.pfm split64.pfm
 
 echo "results in $out"
 exit $fail

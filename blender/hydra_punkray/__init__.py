@@ -75,6 +75,9 @@ class PunkRayHydraRenderEngine(bpy.types.HydraRenderEngine):
             'pbrt:threads': s.threads,
             'pbrt:regularize': s.regularize,
             'pbrt:denoise': s.denoise,
+            'pbrt:guiding': s.guiding,
+            'pbrt:guidingTrainingSamples': s.guiding_training_samples,
+            'pbrt:guidingProbability': s.guiding_probability,
         }
         if not viewport:
             result['aovToken:Combined'] = "color"
@@ -129,6 +132,18 @@ class PunkRaySceneProperties(bpy.types.PropertyGroup):
     regularize: bpy.props.BoolProperty(
         name="Regularize", description="Roughen near-specular paths to reduce fireflies",
         default=False)
+    guiding: bpy.props.EnumProperty(
+        name="Path Guiding",
+        description="Learn where light comes from while rendering and send rays there "
+                    "(CPU volumetric path only; pays off where light is hard to find)",
+        items=[('off', "Off", ""), ('surface', "Surfaces", ""), ('volume', "Volumes", ""),
+               ('both', "Surfaces and Volumes", "")],
+        default='off')
+    guiding_training_samples: bpy.props.IntProperty(
+        name="Training Samples", description="Samples per pixel that train the guiding field",
+        default=128, min=0, soft_max=1024)
+    guiding_probability: bpy.props.FloatProperty(
+        name="Guiding Probability", default=0.5, min=0.0, max=1.0)
     export_path: bpy.props.StringProperty(
         name="Export .pbrt", description="Also write the pbrt scene file here on final renders",
         subtype='FILE_PATH', default="")
@@ -163,6 +178,12 @@ class PUNKRAY_RENDER_PT_settings(bpy.types.Panel):
         layout.prop(s, "sampler")
         layout.prop(s, "threads")
         layout.prop(s, "regularize")
+        col = layout.column()
+        col.enabled = s.device == 'cpu' and s.integrator == 'volpath'
+        col.prop(s, "guiding")
+        if s.guiding != 'off':
+            col.prop(s, "guiding_training_samples")
+            col.prop(s, "guiding_probability")
         layout.prop(s, "denoise")
         layout.prop(s, "export_path")
 
