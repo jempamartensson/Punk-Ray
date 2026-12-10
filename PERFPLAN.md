@@ -554,6 +554,26 @@ training.
   - `tests/guiding/run.sh` adds the resume check; `tests/limits/run.sh` (GPU=0),
     `camera_moves.py` (cpu, cpu-wf) pass; guiding off pixel-identical on the 8 scenes.
 - **P5.4 measurements** on the showcase scenes. The default is decided there.
+- **P5.4 results (2026-12-10, CPU, patches 133-135).** relMSE against a 2048 spp unguided
+  reference; equal time = the unguided 256 spp time, guided `both` with default training.
+  An error ratio above 1 means guiding wins.
+
+  | scene        | 256 spp ratio | equal time u / g spp | equal-time ratio |
+  |--------------|---------------|----------------------|------------------|
+  | volumes      | 1.16x         | 250 / 119            | 0.57x            |
+  | transmission | 1.06x         | 246 / 164            | 1.89x            |
+  | skin         | 1.08x         | 239 / 167            | 0.79x            |
+  | hair         | 0.71x         | 238 / 153            | 0.49x            |
+  | shaderballs  | 0.87x         | 243 / 177            | 0.71x            |
+
+  - All guided means match the reference to 0.1% (unbiased). No NaNs.
+  - A guided sample costs 1.4-2.1x an unguided one (training and field queries). On these
+    directly lit showcase scenes, only transmission gains enough to pay for that. Hair and
+    shaderballs are worse even at equal spp: the guided mix takes samples from the BSDF lobes
+    that already worked.
+  - P5.2's fog and fire scenes (indirect light through media) gain 2.9-3.4x at equal time.
+  - Proposal: keep guiding off by default, as an opt-in for indirect-heavy scenes (glass,
+    fog, fire, interiors). The default stays Jens's decision.
 
 **Risks.**
 - TBB inside a host that has its own (Houdini runs pbrt as a child process; in-process
