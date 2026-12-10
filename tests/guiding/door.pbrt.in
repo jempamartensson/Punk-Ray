@@ -1,0 +1,28 @@
+# PERFPLAN P5 test scene: a room lit only through a 2 m x 0.15 m gap under a wall
+# (the light is in the next room). Path guiding should cut its noise clearly.
+Film "rgb" "string filename" "OUT" "integer xresolution" 160 "integer yresolution" 120
+Sampler "zsobol" "integer pixelsamples" SPP
+Integrator "volpath" "integer maxdepth" 12 GUIDING
+LookAt 2 1.5 0.3  2 0.8 4  0 1 0
+Camera "perspective" "float fov" 75
+WorldBegin
+AttributeBegin
+AreaLightSource "diffuse" "rgb L" [40 40 40]
+Material "diffuse" "rgb reflectance" [0 0 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [1.5 2.99 5 2.5 2.99 5 2.5 2.99 5.8 1.5 2.99 5.8]
+AttributeEnd
+Material "diffuse" "rgb reflectance" [0.7 0.7 0.7]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 0 4 0 0 4 0 6 0 0 6]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 3 0 0 3 6 4 3 6 4 3 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 0 0 0 6 0 3 6 0 3 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [4 0 0 4 3 0 4 3 6 4 0 6]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 0 0 3 0 4 3 0 4 0 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 6 4 0 6 4 3 6 0 3 6]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0.15 4 4 0.15 4 4 3 4 0 3 4]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 4 1 0 4 1 0.15 4 0 0.15 4]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [3 0 4 4 0 4 4 0.15 4 3 0.15 4]
+AttributeBegin
+Material "diffuse" "rgb reflectance" [0.2 0.5 0.8]
+Translate 1.3 0.5 2.4
+Shape "sphere" "float radius" 0.5
+AttributeEnd

@@ -488,6 +488,34 @@ training.
   - off = bit-identical;
   - converged guided = converged unguided within noise;
   - BSDF / light / MIS / guided strategies agree.
+- **P5.1 results (2026-12-10, pbrt patch 133, local).** volpath `"bool punkrayguiding"`
+  (off), `"integer punkrayguidingtraining"` (128), `"float punkrayguidingprobability"` (0.5).
+  Open PGL 0.7.1 over oneTBB 2022.3.0, both static with hidden symbols (build.sh builds
+  them from source, sha256-checked; CMake `PBRT_OPENPGL_PATH`; `GUIDING=0` leaves them out,
+  then guiding warns). libpunkray.so still exports its 2 symbols; punkray has no TBB
+  dependency.
+  - Cycles' RIS: one BSDF and one guided candidate, target = f cos x ((1 - p) / 2pi + p x
+    incoming-radiance pdf); the MIS pdf (and light sampling's) is the candidates' average;
+    Russian roulette follows the unguided throughput.
+  - Relative MSE at 512 spp, unguided / one-sample mix / RIS: gap room 0.00439 / 0.00102 /
+    0.00101, shaderballs 0.00453 / 0.00779 / 0.00503, room 0.00925 / 0.00616 / 0.00593,
+    caustic 0.00642 / 0.00487 / 0.00504. RIS took most of shaderballs' loss away.
+  - Equal time (long budgets), RIS vs unguided: gap room 3.15x better, room 1.02x, caustic
+    0.74x, shaderballs 0.81x. A guided sample costs ~1.7x. Default stays off.
+  - Showcase exports at 256 spp (unguided / guided): hair 130 / 185 s, shaderballs 151 /
+    192 s, skin 77 / 99 s, transmission 49 / 64 s, volumes 19 / 20 s (nothing guided: all
+    in media). Field updates 9-24 s of that (128 updates). Frame means within 0.03% of
+    unguided, median 16x16 block ratio 1.000, no NaNs.
+  - Deviations from the design: guided only at diffuse/glossy reflection (not transmission,
+    specular, coateddiffuse/coatedconductor or thin-wall vertices); paths through media,
+    subsurface walks (pbrt's BSSRDF and Punk Ray's walk media) or thin-wall pass-through
+    record nothing (P5.2). No roughness threshold yet (pbrt has no roughness getter).
+    Checkpoints don't hold the field yet: a resumed render continues unguided (P5.3).
+  - Test `tests/guiding/run.sh` (PBRT, optional PBRT_BASE; ~1 min): guiding off == a build
+    without the patch, two guided renders identical, guided mean within 1% of a 8192 spp
+    reference (1.0014), error < 0.5x unguided at 512 spp (0.35x), a time limit stops in
+    training. Guiding off is pixel-identical to patch 132 on the 5 showcase exports and the
+    3 P5.0 scenes.
 - **P5.2 volume guiding** (pyro, cloud, honey).
 - **P5.3 checkpoints, delegate settings, husk, live sessions** (field kept across camera moves).
 - **P5.4 measurements** on the showcase scenes. The default is decided there.

@@ -5,6 +5,7 @@
 #   BLENDER=1 scripts/build.sh       # also the Blender 5.3 flavor (see docs/BUILD_NOTES.md)
 #   GPU=1 scripts/build.sh           # also punkray-hip (AMD GPUs: ROCm in $ROCM, HIPRT 3.2)
 #   OIDN=0 scripts/build.sh          # without OpenImageDenoise (pbrt:denoise then warns)
+#   GUIDING=0 scripts/build.sh       # without Open PGL (path guiding then warns)
 #
 # Variables: WORK (default ./_work: pbrt source + build dirs), PREFIX (default ./install),
 # HFS (default /opt/hfs22.0.508), J (parallel jobs, default 8).
@@ -39,6 +40,34 @@ if [ "${OIDN:-1}" = 1 ]; then
   fi
 fi
 
+# 0b. Open PGL 0.7.1 over oneTBB 2022.3.0 (both Apache-2.0), built from source as
+# static libraries with hidden symbols, for path guiding (volpath "punkrayguiding")
+PGL_DIR=""
+if [ "${GUIDING:-1}" = 1 ]; then
+  PGL_DIR="$WORK/openpgl-static"
+  if [ ! -f "$PGL_DIR/lib/libopenpgl.a" ]; then
+    fetch() {  # url file sha256
+      [ -f "$WORK/$2" ] || curl -fsSL -o "$WORK/$2" "$1"
+      echo "$3  $WORK/$2" | sha256sum -c -
+      tar xzf "$WORK/$2" -C "$WORK"
+    }
+    fetch https://github.com/uxlfoundation/oneTBB/archive/refs/tags/v2022.3.0.tar.gz \
+          oneTBB-2022.3.0.tar.gz 01598a46c1162c27253a0de0236f520fd8ee8166e9ebb84a4243574f88e6e50a
+    fetch https://github.com/RenderKit/openpgl/archive/refs/tags/v0.7.1.tar.gz \
+          openpgl-0.7.1.tar.gz d62d24241232a526491328f341df9add274fc84ae9818470d3edb5ae6141ac63
+    cmake -G Ninja -S "$WORK/oneTBB-2022.3.0" -B "$WORK/build/tbb-static" -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_SHARED_LIBS=OFF -DTBB_TEST=OFF -DTBB_EXAMPLES=OFF -DTBBMALLOC_BUILD=OFF \
+          -DTBB_STRICT=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_VISIBILITY_PRESET=hidden \
+          -DCMAKE_INSTALL_PREFIX="$PGL_DIR"
+    ninja -C "$WORK/build/tbb-static" -j$J install
+    cmake -G Ninja -S "$WORK/openpgl-0.7.1" -B "$WORK/build/openpgl-static" -DCMAKE_BUILD_TYPE=Release \
+          -DOPENPGL_BUILD_STATIC=ON -DOPENPGL_BUILD_TOOLS=OFF -DTBB_DIR="$PGL_DIR/lib/cmake/TBB" \
+          -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_VISIBILITY_PRESET=hidden \
+          -DCMAKE_INSTALL_PREFIX="$PGL_DIR"
+    ninja -C "$WORK/build/openpgl-static" -j$J install
+  fi
+fi
+
 # 1. pbrt-v4 at a known commit + patches (parent-PID watchdog, depth, id and alpha channels, deformation and N-key motion blur)
 if [ ! -d "$WORK/pbrt-v4/.git" ]; then
   git clone --recursive https://github.com/mmp/pbrt-v4.git "$WORK/pbrt-v4"
@@ -48,7 +77,7 @@ if [ ! -d "$WORK/pbrt-v4/.git" ]; then
 fi
 cmake -G Ninja -S "$WORK/pbrt-v4" -B "$WORK/build/pbrt" -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPBRT_BUILD_NATIVE_EXECUTABLE=ON \
-      -DPBRT_OIDN_PATH="$OIDN_DIR"
+      -DPBRT_OIDN_PATH="$OIDN_DIR" -DPBRT_OPENPGL_PATH="$PGL_DIR"
 ninja -C "$WORK/build/pbrt" -j$J pbrt_exe imgtool punkray_inproc
 
 # 2. hdPunkRay for Houdini 22

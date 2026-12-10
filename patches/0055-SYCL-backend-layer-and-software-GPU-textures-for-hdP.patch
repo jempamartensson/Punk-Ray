@@ -1,7 +1,7 @@
 From 312cca87998b299ab3379b488a839805be482493 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 29 Nov 2026 11:08:31 +0100
-Subject: [PATCH 055/122] SYCL backend layer and software GPU textures (for
+Subject: [PATCH 055/133] SYCL backend layer and software GPU textures (for
  hdPbrt, GPUPLAN S2/S3)
 
 PBRT_GPU_BACKEND=SYCL (DPC++, PBRT_SYCL_TARGETS default native_cpu): USM
