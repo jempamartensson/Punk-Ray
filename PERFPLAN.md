@@ -282,6 +282,59 @@ only the tiles and levels that rays actually hit, inside a memory budget.
   - texture-heavy scene: load stage time and peak RSS before and after;
   - images within noise of the MIPMap path (filtering differs slightly: document it).
 
+**P2 design (2026-12-10, proposed).**
+
+Measured first (`texture wall`: 32 quads, each with its own 4K texture: 24 8-bit PNGs and
+8 half EXRs, 1.3 GB of files; 640x400, 16 spp, CPU):
+
+| | today |
+|---|---|
+| texture stage (32 threads) | 1.6 s |
+| resident image maps (`--stats`) | 2.50 GiB |
+| peak RSS | 7.6 GB |
+| render | 0.2 s |
+
+- Each quad covers about 70 pixels, so the render reads MIP levels around 64x64: a few KB
+  per texture out of ~80 MB.
+- The peak is GeneratePyramid: every image is converted to float (192 MB at 4K RGB) while
+  its pyramid is built, and the loads run in parallel.
+- Since P1.1 (patch 94) a process keeps textures across worlds, so what's left is the
+  first load, the memory and the peak.
+
+Two ways to do it:
+
+- **A. OIIO TextureSystem** (the plan above).
+  - Reads `.tx` and every format.
+  - Filtering is OIIO's, not pbrt's EWA: images differ from the MIPMap path.
+  - Houdini's OIIO is `HOIIO_v2_5` (namespaced, needs $HFS at run time). The standalone, the
+    Blender flavor and in-process libpunkray would need OIIO built from source with its
+    dependencies (libtiff, libjpeg, OpenEXR, ...).
+  - The GPU can't use it.
+- **B. Punk Ray's own tile cache (proposed).**
+  - pbrt's `MIPMap` reads texels through a cache of 64x64 tiles instead of whole levels.
+  - The tiles come from a tiled pyramid file that holds pbrt's own `GeneratePyramid` output.
+    Texels and filtering are therefore unchanged: images bit-identical to today's, evicted
+    or not.
+  - Conversion happens on first sight, one image at a time, into a cache dir keyed by path,
+    mtime, size, encoding, colour space and wrap mode, as Arnold and Karma do.
+  - Memory budget: `PUNKRAY_TEXTURE_CACHE_MB` (P1.1's), with clock eviction and lock-free
+    lookups for resident tiles.
+  - No new dependency: pbrt's own readers and OpenEXR.
+  - The same tiles later feed a GPU tile pool.
+  - `.tx` (TIFF) input isn't read directly. The Houdini delegate can convert it with
+    Houdini's OIIO, and the source image is used where there is one.
+
+**Steps (B):**
+
+- **P2.0:** cap concurrent pyramid builds by memory. This lowers the peak today, on its own.
+- **P2.1:** tiled pyramid file plus converter (`punkray-imgtool maketiles`). Tiles must equal
+  GeneratePyramid's levels.
+- **P2.2:** tile-cached `MIPMap` on the CPU. Bit-identical on the 80 delegate scenes and the
+  texture wall, with a tiny budget.
+- **P2.3:** convert at load, cache dir, UDIM tiles, delegate.
+- **P2.4:** measurements: the texture wall, and a 200-tile UDIM set; first load, peak RSS,
+  render time with a small budget.
+
 ## P3. Embree on the CPU — design first
 
 Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
