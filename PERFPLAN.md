@@ -572,8 +572,8 @@ training.
     shaderballs are worse even at equal spp: the guided mix takes samples from the BSDF lobes
     that already worked.
   - P5.2's fog and fire scenes (indirect light through media) gain 2.9-3.4x at equal time.
-  - Proposal: keep guiding off by default, as an opt-in for indirect-heavy scenes (glass,
-    fog, fire, interiors). The default stays Jens's decision.
+  - Decided (Jens, 2026-12-10): guiding stays off by default, an opt-in for indirect-heavy
+    scenes (glass, fog, fire, interiors).
 
 **Risks.**
 - TBB inside a host that has its own (Houdini runs pbrt as a child process; in-process
