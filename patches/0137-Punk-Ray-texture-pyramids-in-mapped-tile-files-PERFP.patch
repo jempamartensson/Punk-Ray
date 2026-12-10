@@ -1,0 +1,730 @@
+From e037ce414019c9e1e2954126778010d3be289d8e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 10 Dec 2026 20:07:35 +0100
+Subject: [PATCH 137/137] Punk Ray: texture pyramids in mapped tile files
+ (PERFPLAN P2.1-P2.2)
+
+With PUNKRAY_TILED_TEXTURES (1: ~/.cache/punkray/tiles, or a directory),
+MIPMap::CreateFromFile writes the texture's pyramid (pbrt's own levels) to a
+tile file on first load and memory-maps it on later loads. Levels of 64x64
+and up are stored in 64x64 tiles; Image reads them through PunkRayExternal
+(tiled PixelOffset, read-only, non-owned pixels), so lookups are pbrt's own
+and images bit-identical. The kernel keeps only touched pages (clean,
+file-backed). Keyed by absolute path, mtime, size, encoding, wrap mode.
+Off on GPU runs and with --disable-image-textures; color spaces and
+encodings without a name keep the in-memory path. The texture cache counts
+mapped levels by their pixel size.
+
+Texture wall (32 4K textures): second load 1.55 -> 0.003 s, peak RSS
+7.8 GB -> 49 MB; first load +0.2 s (writing). 43 delegate scenes with
+textures bit-identical off / cold / warm.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ CMakeLists.txt                 |   1 +
+ src/pbrt/textures.cpp          |   2 +-
+ src/pbrt/util/color.h          |   1 +
+ src/pbrt/util/image.cpp        |  33 +++-
+ src/pbrt/util/image.h          |  53 +++++-
+ src/pbrt/util/mipmap.cpp       |  46 ++++-
+ src/pbrt/util/mipmap.h         |   6 +
+ src/pbrt/util/punkraytiles.cpp | 299 +++++++++++++++++++++++++++++++++
+ src/pbrt/util/punkraytiles.h   |  44 +++++
+ 9 files changed, 469 insertions(+), 16 deletions(-)
+ create mode 100644 src/pbrt/util/punkraytiles.cpp
+ create mode 100644 src/pbrt/util/punkraytiles.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 38b34e7..f8ef05e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -750,6 +750,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/punkraymikk.cpp
+   src/pbrt/util/punkraypoints.cpp
+   src/pbrt/util/punkrayproducts.cpp
++  src/pbrt/util/punkraytiles.cpp
+   src/pbrt/util/mipmap.cpp
+   src/pbrt/util/noise.cpp
+   src/pbrt/util/parallel.cpp
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 288981b..6466332 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -482,7 +482,7 @@ MIPMap *ImageTextureBase::CachedMIPMap(const TexInfo &texInfo, Allocator alloc)
+                                texInfo.encoding, mipAlloc, texInfo.colorSpace);
+     size_t bytes = 0;
+     for (int i = 0; i < mipmap->Levels(); ++i)
+-        bytes += mipmap->GetLevel(i).BytesUsed();
++        bytes += mipmap->GetLevel(i).PunkRayPixelBytes();  // mapped levels too (P2)
+ 
+     lock.lock();
+     if (auto iter = textureCache.find(texInfo); iter != textureCache.end()) {
+diff --git a/src/pbrt/util/color.h b/src/pbrt/util/color.h
+index 3e829d2..aa67f8a 100644
+--- a/src/pbrt/util/color.h
++++ b/src/pbrt/util/color.h
+@@ -477,6 +477,7 @@ class GammaColorEncoding {
+     void FromLinear(pstd::span<const Float> vin, pstd::span<uint8_t> vout) const;
+ 
+     std::string ToString() const;
++    Float PunkRayGamma() const { return gamma; }  // Punk Ray (P2): tile file keys
+ 
+   private:
+     Float gamma;
+diff --git a/src/pbrt/util/image.cpp b/src/pbrt/util/image.cpp
+index 45e2134..bf62148 100644
+--- a/src/pbrt/util/image.cpp
++++ b/src/pbrt/util/image.cpp
+@@ -436,6 +436,25 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
+     return pyramid;
+ }
+ 
++Image Image::PunkRayExternal(PixelFormat format, Point2i resolution,
++                             pstd::span<const std::string> channelNames,
++                             ColorEncoding encoding, const void *data, int tileLog2,
++                             Allocator alloc) {
++    // Empty storage in `alloc` (the names too), pixels from `data`.
++    Image image(alloc);
++    image.format = format;
++    image.resolution = resolution;
++    for (const std::string &n : channelNames)
++        image.channelNames.push_back(n);
++    image.encoding = encoding;
++    image.punkrayExt = data;
++    image.punkrayTileLog2 = tileLog2;
++    CHECK(data);
++    if (tileLog2)
++        CHECK(resolution.x % (1 << tileLog2) == 0 && resolution.y % (1 << tileLog2) == 0);
++    return image;
++}
++
+ Image::Image(PixelFormat format, Point2i resolution,
+              pstd::span<const std::string> channels, ColorEncoding encoding,
+              Allocator alloc)
+@@ -487,17 +506,17 @@ ImageChannelValues Image::GetChannels(Point2i p, const ImageChannelDesc &desc,
+     switch (format) {
+     case PixelFormat::U256: {
+         for (int i = 0; i < desc.offset.size(); ++i)
+-            encoding.ToLinear({&p8[pixelOffset + desc.offset[i]], 1}, {&cv[i], 1});
++            encoding.ToLinear({&P8()[pixelOffset + desc.offset[i]], 1}, {&cv[i], 1});
+         break;
+     }
+     case PixelFormat::Half: {
+         for (int i = 0; i < desc.offset.size(); ++i)
+-            cv[i] = Float(p16[pixelOffset + desc.offset[i]]);
++            cv[i] = Float(P16()[pixelOffset + desc.offset[i]]);
+         break;
+     }
+     case PixelFormat::Float: {
+         for (int i = 0; i < desc.offset.size(); ++i)
+-            cv[i] = p32[pixelOffset + desc.offset[i]];
++            cv[i] = P32()[pixelOffset + desc.offset[i]];
+         break;
+     }
+     default:
+@@ -568,18 +587,18 @@ ImageChannelValues Image::GetChannels(Point2i p, WrapMode2D wrapMode) const {
+     size_t pixelOffset = PixelOffset(p);
+     switch (format) {
+     case PixelFormat::U256: {
+-        encoding.ToLinear({&p8[pixelOffset], size_t(NChannels())},
++        encoding.ToLinear({&P8()[pixelOffset], size_t(NChannels())},
+                           {&cv[0], size_t(NChannels())});
+         break;
+     }
+     case PixelFormat::Half: {
+         for (int i = 0; i < NChannels(); ++i)
+-            cv[i] = Float(p16[pixelOffset + i]);
++            cv[i] = Float(P16()[pixelOffset + i]);
+         break;
+     }
+     case PixelFormat::Float: {
+         for (int i = 0; i < NChannels(); ++i)
+-            cv[i] = p32[pixelOffset + i];
++            cv[i] = P32()[pixelOffset + i];
+         break;
+     }
+     default:
+@@ -716,6 +735,7 @@ ImageChannelValues Image::Average(const ImageChannelDesc &desc) const {
+ 
+ void Image::CopyRectOut(const Bounds2i &extent, pstd::span<float> buf,
+                         WrapMode2D wrapMode) const {
++    CHECK(!punkrayExt);  // Punk Ray (P2): rows of owned pixels only
+     CHECK_GE(buf.size(), extent.Area() * NChannels());
+ 
+     auto bufIter = buf.begin();
+@@ -768,6 +788,7 @@ void Image::CopyRectOut(const Bounds2i &extent, pstd::span<float> buf,
+ }
+ 
+ void Image::CopyRectIn(const Bounds2i &extent, pstd::span<const float> buf) {
++    CHECK(!punkrayExt);  // Punk Ray (P2): rows of owned pixels only
+     CHECK_GE(buf.size(), extent.Area() * NChannels());
+ 
+     auto bufIter = buf.begin();
+diff --git a/src/pbrt/util/image.h b/src/pbrt/util/image.h
+index 7ed026b..810483e 100644
+--- a/src/pbrt/util/image.h
++++ b/src/pbrt/util/image.h
+@@ -219,7 +219,9 @@ class Image {
+   public:
+     // Image Public Methods
+     Image(Allocator alloc = {})
+-        : p8(alloc),
++        // Punk Ray (P2): the names in `alloc` too (PunkRayExternal fills them).
++        : channelNames(alloc),
++          p8(alloc),
+           p16(alloc),
+           p32(alloc),
+           format(PixelFormat::U256),
+@@ -250,9 +252,28 @@ class Image {
+     PBRT_CPU_GPU
+     size_t PixelOffset(Point2i p) const {
+         DCHECK(InsideExclusive(p, Bounds2i({0, 0}, resolution)));
++        // Punk Ray (PERFPLAN P2): levels mapped from a tile file are stored
++        // in square tiles of 2^punkrayTileLog2 pixels, tiles in row order.
++        if (punkrayTileLog2) {
++            const int t = punkrayTileLog2, m = (1 << t) - 1;
++            size_t tile = size_t(p.y >> t) * size_t(resolution.x >> t) + (p.x >> t);
++            return NChannels() * ((tile << (2 * t)) + (size_t(p.y & m) << t) + (p.x & m));
++        }
+         return NChannels() * (p.y * resolution.x + p.x);
+     }
+ 
++    // Punk Ray (PERFPLAN P2): a read-only image over memory it doesn't own
++    // (a mapped tile file), in tiles of 2^tileLog2 pixels (0: rows). Only
++    // lookups work on it (GetChannel(s), Bilerp*, RawPointer).
++    static Image PunkRayExternal(PixelFormat format, Point2i resolution,
++                                 pstd::span<const std::string> channelNames,
++                                 ColorEncoding encoding, const void *data,
++                                 int tileLog2, Allocator alloc);
++    PBRT_CPU_GPU
++    bool PunkRayIsExternal() const { return punkrayExt != nullptr; }
++    PBRT_CPU_GPU
++    int PunkRayTileLog2() const { return punkrayTileLog2; }
++
+     PBRT_CPU_GPU
+     Float GetChannel(Point2i p, int c, WrapMode2D wrapMode = WrapMode::Clamp) const {
+         // Remap provided pixel coordinates before reading channel
+@@ -262,14 +283,14 @@ class Image {
+         switch (format) {
+         case PixelFormat::U256: {  // Return _U256_-encoded pixel channel value
+             Float r;
+-            encoding.ToLinear({&p8[PixelOffset(p) + c], 1}, {&r, 1});
++            encoding.ToLinear({&P8()[PixelOffset(p) + c], 1}, {&r, 1});
+             return r;
+         }
+         case PixelFormat::Half: {  // Return _Half_-encoded pixel channel value
+-            return Float(p16[PixelOffset(p) + c]);
++            return Float(P16()[PixelOffset(p) + c]);
+         }
+         case PixelFormat::Float: {  // Return _Float_-encoded pixel channel value
+-            return p32[PixelOffset(p) + c];
++            return P32()[PixelOffset(p) + c];
+         }
+         default:
+             LOG_FATAL("Unhandled PixelFormat");
+@@ -385,16 +406,21 @@ class Image {
+ 
+     PBRT_CPU_GPU
+     size_t BytesUsed() const { return p8.size() + 2 * p16.size() + 4 * p32.size(); }
++    // Punk Ray (P2): the pixels' size, owned or mapped (BytesUsed counts owned only).
++    size_t PunkRayPixelBytes() const {
++        return size_t(resolution.x) * resolution.y * NChannels() *
++               (Is8Bit(format) ? 1 : Is16Bit(format) ? 2 : 4);
++    }
+ 
+     PBRT_CPU_GPU
+     const void *RawPointer(Point2i p) const {
+         if (Is8Bit(format))
+-            return p8.data() + PixelOffset(p);
++            return (void *)(P8() + PixelOffset(p));
+         if (Is16Bit(format))
+-            return p16.data() + PixelOffset(p);
++            return (void *)(P16() + PixelOffset(p));
+         else {
+             CHECK(Is32Bit(format));
+-            return p32.data() + PixelOffset(p);
++            return (void *)(P32() + PixelOffset(p));
+         }
+     }
+     PBRT_CPU_GPU
+@@ -426,6 +452,19 @@ class Image {
+     pstd::vector<uint8_t> p8;
+     pstd::vector<Half> p16;
+     pstd::vector<float> p32;
++    // Punk Ray (PERFPLAN P2): external read-only pixels (see PunkRayExternal).
++    const void *punkrayExt = nullptr;
++    int punkrayTileLog2 = 0;
++    PBRT_CPU_GPU
++    const uint8_t *P8() const {
++        return punkrayExt ? (const uint8_t *)punkrayExt : p8.data();
++    }
++    PBRT_CPU_GPU
++    const Half *P16() const { return punkrayExt ? (const Half *)punkrayExt : p16.data(); }
++    PBRT_CPU_GPU
++    const float *P32() const {
++        return punkrayExt ? (const float *)punkrayExt : p32.data();
++    }
+ };
+ 
+ // Image Inline Method Definitions
+diff --git a/src/pbrt/util/mipmap.cpp b/src/pbrt/util/mipmap.cpp
+index 6dc6142..057edb7 100644
+--- a/src/pbrt/util/mipmap.cpp
++++ b/src/pbrt/util/mipmap.cpp
+@@ -5,6 +5,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/mipmap.h>
++#include <pbrt/util/punkraytiles.h>
+ 
+ #include <pbrt/options.h>
+ #include <pbrt/util/check.h>
+@@ -208,6 +209,17 @@ MIPMap::MIPMap(Image image, const RGBColorSpace *colorSpace, WrapMode wrapMode,
+                   [](const Image &im) { imageMapBytes += im.BytesUsed(); });
+ }
+ 
++MIPMap::MIPMap(pstd::vector<Image> levels, const RGBColorSpace *colorSpace,
++               WrapMode wrapMode, const MIPMapFilterOptions &options,
++               std::shared_ptr<void> mapping)
++    : pyramid(std::move(levels)),
++      colorSpace(colorSpace),
++      wrapMode(wrapMode),
++      options(options),
++      punkrayMapping(std::move(mapping)) {
++    CHECK(colorSpace);
++}
++
+ template <>
+ PBRT_CPU_GPU Float MIPMap::Texel(int level, Point2i st) const {
+     DCHECK(level >= 0 && level < pyramid.size());
+@@ -355,6 +367,25 @@ MIPMap *MIPMap::CreateFromFile(const std::string &filename,
+                                const MIPMapFilterOptions &options, WrapMode wrapMode,
+                                ColorEncoding encoding, Allocator alloc,
+                                const RGBColorSpace *colorSpaceOverride) {
++    // Punk Ray (PERFPLAN P2): a tile file made by an earlier load is mapped
++    // instead (same levels, so the same lookups).
++    const std::string tilePath = PunkRayTileFilePath(filename, encoding, wrapMode);
++    auto mapTiles = [&]() -> MIPMap * {
++        pstd::vector<Image> levels(alloc);
++        const RGBColorSpace *fileSpace = nullptr;
++        std::shared_ptr<void> mapping;
++        if (!PunkRayMapTileFile(tilePath, alloc, &levels, &fileSpace, &mapping))
++            return nullptr;
++        return alloc.new_object<MIPMap>(
++            std::move(levels), colorSpaceOverride ? colorSpaceOverride : fileSpace,
++            wrapMode, options, std::move(mapping));
++    };
++    if (!tilePath.empty())
++        if (MIPMap *m = mapTiles()) {
++            LOG_VERBOSE("%s: mapped %s", filename, tilePath);
++            return m;
++        }
++
+     ImageAndMetadata imageAndMetadata = Image::Read(filename, alloc, encoding);
+ 
+     Image &image = imageAndMetadata.image;
+@@ -391,8 +422,19 @@ MIPMap *MIPMap::CreateFromFile(const std::string &filename,
+     const RGBColorSpace *colorSpace = colorSpaceOverride
+                                           ? colorSpaceOverride
+                                           : imageAndMetadata.metadata.GetColorSpace();
+-    return alloc.new_object<MIPMap>(std::move(image), colorSpace, wrapMode, alloc,
+-                                    options);
++    MIPMap *mipmap = alloc.new_object<MIPMap>(std::move(image), colorSpace, wrapMode,
++                                              alloc, options);
++    // Punk Ray (PERFPLAN P2): write the tile file and use it already (the levels in
++    // memory go back to `alloc`).
++    if (!tilePath.empty() &&
++        PunkRayWriteTileFile(tilePath, mipmap->pyramid,
++                             imageAndMetadata.metadata.GetColorSpace()))
++        if (MIPMap *m = mapTiles()) {
++            LOG_VERBOSE("%s: wrote %s", filename, tilePath);
++            alloc.delete_object(mipmap);
++            return m;
++        }
++    return mipmap;
+ }
+ 
+ template <typename T>
+diff --git a/src/pbrt/util/mipmap.h b/src/pbrt/util/mipmap.h
+index b80dd57..0382e35 100644
+--- a/src/pbrt/util/mipmap.h
++++ b/src/pbrt/util/mipmap.h
+@@ -53,6 +53,11 @@ class MIPMap {
+     // MIPMap Public Methods
+     MIPMap(Image image, const RGBColorSpace *colorSpace, WrapMode wrapMode,
+            Allocator alloc, const MIPMapFilterOptions &options);
++    // Punk Ray (PERFPLAN P2): levels mapped from a tile file (they stay valid while
++    // `mapping` lives).
++    MIPMap(pstd::vector<Image> levels, const RGBColorSpace *colorSpace,
++           WrapMode wrapMode, const MIPMapFilterOptions &options,
++           std::shared_ptr<void> mapping);
+     static MIPMap *CreateFromFile(const std::string &filename,
+                                   const MIPMapFilterOptions &options, WrapMode wrapMode,
+                                   ColorEncoding encoding, Allocator alloc,
+@@ -90,6 +95,7 @@ class MIPMap {
+     const RGBColorSpace *colorSpace;
+     WrapMode wrapMode;
+     MIPMapFilterOptions options;
++    std::shared_ptr<void> punkrayMapping;  // Punk Ray (P2): the tile file's mapping
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/punkraytiles.cpp b/src/pbrt/util/punkraytiles.cpp
+new file mode 100644
+index 0000000..172112f
+--- /dev/null
++++ b/src/pbrt/util/punkraytiles.cpp
+@@ -0,0 +1,299 @@
++// Punk Ray (PERFPLAN P2): texture pyramids in tile files, mapped on load.
++
++#include <pbrt/util/punkraytiles.h>
++
++#include <pbrt/options.h>
++#include <pbrt/util/colorspace.h>
++#include <pbrt/util/error.h>
++#include <pbrt/util/log.h>
++#include <pbrt/util/print.h>
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace pbrt {
++
++namespace {
++
++constexpr char kMagic[8] = {'P', 'R', 'T', 'I', 'L', 'E', 'S', '1'};
++constexpr uint32_t kVersion = 1;
++constexpr int kTileLog2 = 6;
++constexpr uint64_t kAlign = 4096;
++
++struct LevelEntry {
++    int32_t w, h, tileLog2, pad;
++    uint64_t offset, bytes;
++};
++
++uint64_t Fnv(const std::string &s, uint64_t h = 1469598103934665603ull) {
++    for (unsigned char c : s)
++        h = (h ^ c) * 1099511628211ull;
++    return h;
++}
++
++std::string EncodingName(ColorEncoding e) {
++    if (!e)
++        return "none";
++    if (e == ColorEncoding::Linear)
++        return "linear";
++    if (e == ColorEncoding::sRGB)
++        return "sRGB";
++    if (e.Is<GammaColorEncoding>())
++        return StringPrintf("gamma %.9g", e.Cast<GammaColorEncoding>()->PunkRayGamma());
++    return "";
++}
++
++std::string ColorSpaceName(const RGBColorSpace *cs) {
++    for (const char *n : {"srgb", "acescg", "rec2020", "dci-p3", "aces2065-1"})
++        if (cs == RGBColorSpace::GetNamed(n))
++            return n;
++    return "";
++}
++
++const std::string &CacheDir() {
++    static const std::string dir = []() -> std::string {
++        const char *e = getenv("PUNKRAY_TILED_TEXTURES");
++        if (!e || !*e || std::string(e) == "0")
++            return "";
++        std::string d;
++        if (std::string(e) == "1") {
++            if (const char *x = getenv("XDG_CACHE_HOME"); x && *x)
++                d = std::string(x) + "/punkray/tiles";
++            else if (const char *h = getenv("HOME"); h && *h)
++                d = std::string(h) + "/.cache/punkray/tiles";
++            else
++                return "";
++        } else
++            d = e;
++        // mkdir -p
++        for (size_t i = 1; i <= d.size(); ++i)
++            if (i == d.size() || d[i] == '/')
++                mkdir(d.substr(0, i).c_str(), 0755);
++        struct stat st;
++        if (stat(d.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
++            Warning("PUNKRAY_TILED_TEXTURES: can't use \"%s\"; tile files are off.", d);
++            return "";
++        }
++        LOG_VERBOSE("Punk Ray tile files in %s", d);
++        return d;
++    }();
++    return dir;
++}
++
++bool WriteAll(int fd, const void *p, size_t n) {
++    const char *c = (const char *)p;
++    while (n > 0) {
++        ssize_t w = write(fd, c, n);
++        if (w <= 0)
++            return false;
++        c += w;
++        n -= size_t(w);
++    }
++    return true;
++}
++
++void PutString(std::string *h, const std::string &s) {
++    uint32_t n = uint32_t(s.size());
++    h->append((const char *)&n, 4);
++    h->append(s);
++}
++
++size_t BytesPerChannel(PixelFormat f) {
++    return Is8Bit(f) ? 1 : Is16Bit(f) ? 2 : 4;
++}
++
++}  // namespace
++
++std::string PunkRayTileFilePath(const std::string &filename, ColorEncoding encoding,
++                                WrapMode wrapMode) {
++    if (Options->useGPU || Options->disableImageTextures || CacheDir().empty())
++        return "";
++    std::string enc = EncodingName(encoding);
++    if (enc.empty())
++        return "";
++    char *abs = realpath(filename.c_str(), nullptr);
++    if (!abs)
++        return "";
++    std::string path(abs);
++    free(abs);
++    struct stat st;
++    if (stat(path.c_str(), &st) != 0)
++        return "";
++    std::string key = StringPrintf("%s|%lld.%09ld|%lld|%s|%d|%u", path,
++                                   (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec,
++                                   (long long)st.st_size, enc, int(wrapMode), kVersion);
++    return StringPrintf("%s/%016llx.prtiles", CacheDir(), (unsigned long long)Fnv(key));
++}
++
++bool PunkRayWriteTileFile(const std::string &path, const pstd::vector<Image> &pyramid,
++                          const RGBColorSpace *colorSpace) {
++    if (pyramid.empty())
++        return false;
++    const Image &top = pyramid[0];
++    std::string enc = EncodingName(top.Encoding());
++    std::string cs = ColorSpaceName(colorSpace);
++    if (enc.empty() || cs.empty()) {
++        LOG_VERBOSE("%s: no tile file (unnamed encoding or color space)", path);
++        return false;
++    }
++    const PixelFormat format = top.Format();
++    const int nc = top.NChannels();
++    const size_t bpp = BytesPerChannel(format) * nc;
++
++    std::string header(kMagic, 8);
++    uint32_t u[4] = {kVersion, uint32_t(format), uint32_t(nc), uint32_t(pyramid.size())};
++    header.append((const char *)u, sizeof(u));
++    PutString(&header, enc);
++    PutString(&header, cs);
++    for (const std::string &n : top.ChannelNames())
++        PutString(&header, n);
++    size_t tableAt = header.size();
++    std::vector<LevelEntry> levels(pyramid.size());
++    header.resize(header.size() + levels.size() * sizeof(LevelEntry));
++    uint64_t offset = (header.size() + kAlign - 1) / kAlign * kAlign;
++    for (size_t i = 0; i < pyramid.size(); ++i) {
++        const Image &im = pyramid[i];
++        if (im.Format() != format || im.NChannels() != nc || im.PunkRayIsExternal())
++            return false;
++        Point2i r = im.Resolution();
++        int t = (r.x >= (1 << kTileLog2) && r.y >= (1 << kTileLog2) &&
++                 r.x % (1 << kTileLog2) == 0 && r.y % (1 << kTileLog2) == 0)
++                    ? kTileLog2
++                    : 0;
++        uint64_t bytes = uint64_t(r.x) * r.y * bpp;
++        levels[i] = LevelEntry{r.x, r.y, t, 0, offset, bytes};
++        offset += (bytes + kAlign - 1) / kAlign * kAlign;
++    }
++    memcpy(&header[tableAt], levels.data(), levels.size() * sizeof(LevelEntry));
++
++    static std::atomic<int> counter{0};
++    std::string tmp = StringPrintf("%s.tmp.%d.%d", path, int(getpid()), counter++);
++    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
++    if (fd < 0)
++        return false;
++    bool ok = WriteAll(fd, header.data(), header.size());
++    std::vector<char> buf;
++    uint64_t at = header.size();
++    for (size_t i = 0; ok && i < pyramid.size(); ++i) {
++        const Image &im = pyramid[i];
++        const LevelEntry &L = levels[i];
++        if (at < L.offset) {
++            std::vector<char> zero(L.offset - at, 0);
++            ok = WriteAll(fd, zero.data(), zero.size());
++            at = L.offset;
++        }
++        buf.resize(L.bytes);
++        if (L.tileLog2 == 0)
++            memcpy(buf.data(), im.RawPointer({0, 0}), L.bytes);
++        else {
++            const int ts = 1 << L.tileLog2, tx = L.w / ts, ty = L.h / ts;
++            char *dst = buf.data();
++            for (int by = 0; by < ty; ++by)
++                for (int bx = 0; bx < tx; ++bx)
++                    for (int y = 0; y < ts; ++y, dst += ts * bpp)
++                        memcpy(dst, im.RawPointer({bx * ts, by * ts + y}), ts * bpp);
++        }
++        ok = ok && WriteAll(fd, buf.data(), buf.size());
++        at += L.bytes;
++    }
++    // Pad the end to the last level's aligned size, so the mapping covers it.
++    if (ok && at % kAlign) {
++        std::vector<char> zero(kAlign - at % kAlign, 0);
++        ok = WriteAll(fd, zero.data(), zero.size());
++    }
++    ok = (close(fd) == 0) && ok;
++    if (ok)
++        ok = rename(tmp.c_str(), path.c_str()) == 0;
++    if (!ok) {
++        unlink(tmp.c_str());
++        Warning("%s: couldn't write the tile file.", path);
++    }
++    return ok;
++}
++
++bool PunkRayMapTileFile(const std::string &path, Allocator alloc,
++                        pstd::vector<Image> *pyramid, const RGBColorSpace **colorSpace,
++                        std::shared_ptr<void> *mapping) {
++    int fd = open(path.c_str(), O_RDONLY);
++    if (fd < 0)
++        return false;
++    struct stat st;
++    if (fstat(fd, &st) != 0 || st.st_size < 64) {
++        close(fd);
++        return false;
++    }
++    size_t size = size_t(st.st_size);
++    void *addr = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
++    close(fd);
++    if (addr == MAP_FAILED)
++        return false;
++    std::shared_ptr<void> map(addr, [size](void *p) { munmap(p, size); });
++    madvise(addr, size, MADV_RANDOM);
++
++    const char *base = (const char *)addr, *p = base, *end = base + size;
++    auto get = [&](void *dst, size_t n) {
++        if (size_t(end - p) < n)
++            return false;
++        memcpy(dst, p, n);
++        p += n;
++        return true;
++    };
++    auto getString = [&](std::string *s) {
++        uint32_t n;
++        if (!get(&n, 4) || size_t(end - p) < n)
++            return false;
++        s->assign(p, n);
++        p += n;
++        return true;
++    };
++    char magic[8];
++    uint32_t u[4];
++    std::string enc, cs;
++    if (!get(magic, 8) || memcmp(magic, kMagic, 8) != 0 || !get(u, sizeof(u)) ||
++        u[0] != kVersion || !getString(&enc) || !getString(&cs))
++        return false;
++    PixelFormat format = PixelFormat(u[1]);
++    int nc = int(u[2]), nLevels = int(u[3]);
++    if (nc < 1 || nc > 4 || nLevels < 1 || nLevels > 32 ||
++        !(Is8Bit(format) || Is16Bit(format) || Is32Bit(format)))
++        return false;
++    std::vector<std::string> names(nc);
++    for (auto &n : names)
++        if (!getString(&n))
++            return false;
++    std::vector<LevelEntry> levels(nLevels);
++    if (!get(levels.data(), levels.size() * sizeof(LevelEntry)))
++        return false;
++    const size_t bpp = BytesPerChannel(format) * nc;
++    for (const LevelEntry &L : levels)
++        if (L.w < 1 || L.h < 1 || uint64_t(L.w) * L.h * bpp != L.bytes ||
++            L.offset % kAlign || L.offset + L.bytes > size ||
++            (L.tileLog2 != 0 && L.tileLog2 != kTileLog2))
++            return false;
++    const RGBColorSpace *space = RGBColorSpace::GetNamed(cs);
++    if (!space)
++        return false;
++    ColorEncoding encoding = enc == "none" ? ColorEncoding(nullptr)
++                                           : ColorEncoding::Get(enc, alloc);
++    if (Is8Bit(format) && !encoding)
++        return false;
++
++    pyramid->clear();
++    pyramid->reserve(nLevels);
++    for (const LevelEntry &L : levels)
++        pyramid->push_back(Image::PunkRayExternal(format, {L.w, L.h}, names, encoding,
++                                                  base + L.offset, L.tileLog2, alloc));
++    *colorSpace = space;
++    *mapping = std::move(map);
++    return true;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkraytiles.h b/src/pbrt/util/punkraytiles.h
+new file mode 100644
+index 0000000..59bca11
+--- /dev/null
++++ b/src/pbrt/util/punkraytiles.h
+@@ -0,0 +1,44 @@
++// Punk Ray (PERFPLAN P2): texture pyramids in tile files, mapped on load.
++//
++// A texture's MIP pyramid (pbrt's own GeneratePyramid levels, so lookups and
++// images are unchanged) is written once to a cache dir and memory-mapped by later
++// loads: levels of 64x64 pixels and up are stored in 64x64 tiles, so a lookup
++// touches a few pages, and the kernel keeps only the pages rays reach (clean,
++// file-backed pages it can drop under pressure).
++
++#ifndef PBRT_UTIL_PUNKRAYTILES_H
++#define PBRT_UTIL_PUNKRAYTILES_H
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/color.h>
++#include <pbrt/util/image.h>
++#include <pbrt/util/pstd.h>
++
++#include <memory>
++#include <string>
++
++namespace pbrt {
++
++class RGBColorSpace;
++
++// The tile file for a texture, or "" when tile files are off: PUNKRAY_TILED_TEXTURES
++// unset or 0 (1: ~/.cache/punkray/tiles, else a directory), GPU runs,
++// --disable-image-textures. Keyed by the file's absolute path, mtime and size, the
++// encoding and the wrap mode (they shape the levels) and the format version.
++std::string PunkRayTileFilePath(const std::string &filename, ColorEncoding encoding,
++                                WrapMode wrapMode);
++
++// Writes the pyramid (temp file + rename). False when it can't be described
++// (a color space or encoding without a name) or the write fails.
++bool PunkRayWriteTileFile(const std::string &path, const pstd::vector<Image> &pyramid,
++                          const RGBColorSpace *colorSpace);
++
++// Maps a tile file: levels as external images (names in `alloc`), its color space and
++// the mapping (unmapped when the last copy goes). False if missing or not valid.
++bool PunkRayMapTileFile(const std::string &path, Allocator alloc,
++                        pstd::vector<Image> *pyramid, const RGBColorSpace **colorSpace,
++                        std::shared_ptr<void> *mapping);
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYTILES_H
+-- 
+2.43.0
+

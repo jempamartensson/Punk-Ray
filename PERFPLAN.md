@@ -342,6 +342,35 @@ Two ways to do it:
   GeneratePyramid's levels.
 - **P2.2:** tile-cached `MIPMap` on the CPU. Bit-identical on the 80 delegate scenes and the
   texture wall, with a tiny budget.
+- **P2.1-P2.2 results (2026-12-10, pbrt patch 137, local).** Jens chose B.
+  - `PUNKRAY_TILED_TEXTURES` (off by default for now; `1` = `~/.cache/punkray/tiles`, or a
+    directory). The first load writes the texture's pyramid (pbrt's own levels) to a tile
+    file; later loads memory-map it.
+  - Levels of 64x64 and up are stored in 64x64 tiles. `Image::PunkRayExternal` gives a
+    tiled `PixelOffset` over read-only pixels it doesn't own, so the lookups are pbrt's own.
+  - The file is keyed by absolute path, mtime, size, encoding and wrap mode.
+  - Not used on GPU runs, with `--disable-image-textures`, or for colour spaces and
+    encodings without a name (those keep the in-memory path).
+
+  | texture wall (32 4K textures) | today | tile files, first load | tile files, later loads |
+  |---|---|---|---|
+  | texture stage | 1.55 s | 1.78 s | 0.003 s |
+  | peak RSS | 7.8 GB | 6.5 GB | 49 MB |
+  | whole run | 1.85 s | 2.02 s | 0.22 s |
+
+  - Bit-identical: the texture wall, the format variants, and the 43 delegate scenes with
+    image textures (`gpu_work/scenes.txt`), each with tile files off, cold and warm.
+    `PunkRayAPI` 37/37 off, cold and warm.
+  - A GPU run with tile files set ignores them.
+  - **Deviation from the design: no own clock-evicted budget.** The kernel keeps only the
+    pages rays touch (clean, file-backed, dropped under pressure; `MADV_RANDOM`). P1.1's
+    budget counts mapped textures by pixel size, so it still evicts them; re-mapping is
+    ~0.1 ms.
+  - Files are uncompressed: 2.6 GB on disk for the wall (1.3 GB of PNG/EXR).
+  - Open:
+    - The cache dir has no size cap or cleanup.
+    - The first load still decodes the whole image.
+    - `.tx` input, UDIMs and the delegate are P2.3.
 - **P2.3:** convert at load, cache dir, UDIM tiles, delegate.
 - **P2.4:** measurements: the texture wall, and a 200-tile UDIM set; first load, peak RSS,
   render time with a small budget.
