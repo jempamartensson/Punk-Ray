@@ -467,6 +467,23 @@ training.
     through a gap (new test scene), shaderballs, and a caustic (glass on a floor under a
     small light).
   - No go if equal-time error doesn't drop clearly on the interior scene.
+- **P5.0 results (2026-12-10).** Go, guiding off by default (Jens). Spike: branch
+  `p5-guiding` of the fork worktree, local only.
+  - The first version gave no gain: Russian roulette used the guided throughput, so it killed
+    the paths guiding sends toward the light. It must use the unguided throughput (Cycles'
+    `unguided_throughput`). The field also needs small kd-tree leaves (1000 samples, not the
+    default 32000).
+  - Reference: Cycles 5.3 on the same gap scene cuts error 2.5x at equal spp; the spike 4.3x.
+  - Equal time (40-90 s, past the 128 training spp), relMSE unguided / guided: gap room
+    0.00343 / 0.00109 (3.2x better), room 0.00573 / 0.00597, caustic 0.00561 / 0.00766,
+    shaderballs 0.00427 / 0.01105. Shaderballs' loss is fireflies: at deep vertices with a poor
+    field the BSDF directions get half the samples, at every bounce. A guide probability of 0.2
+    brings it back to unguided.
+  - Cost: a guided sample after training 1.75x an unguided one (Cycles: 1.75x); a training
+    sample 2.3x; field updates 0.6 s in total.
+  - Unbiased; two guided runs give identical pixels. Store/load/continue not checked yet (P5.3).
+  - First P5.1 step: Cycles' safeguards (guide only the diffuse share of the BSDF, RIS
+    sampling) until shaderballs no longer lose.
 - **P5.1 surface guiding** with every Punk Ray case above, determinism, tests:
   - off = bit-identical;
   - converged guided = converged unguided within noise;
