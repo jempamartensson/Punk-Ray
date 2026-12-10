@@ -1,7 +1,7 @@
 From 4eaccd35ebd40fb6a0fa35097f8932ae72352975 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 6 Dec 2026 09:51:40 +0100
-Subject: [PATCH 116/137] Punk Ray: dome light setup in parallel and alongside
+Subject: [PATCH 116/138] Punk Ray: dome light setup in parallel and alongside
  the shapes (SCENEAPI step 24)
 
 An image infinite light's setup took ~0.15 s on shaderballs (2048x2048

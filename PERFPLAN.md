@@ -372,6 +372,28 @@ Two ways to do it:
     - The first load still decodes the whole image.
     - `.tx` input, UDIMs and the delegate are P2.3.
 - **P2.3:** convert at load, cache dir, UDIM tiles, delegate.
+- **P2.3 results (2026-12-10, pbrt patch 138, local).**
+  - pbrt: `--tiled-textures <dir|1|0>`, and a cap on the tile dir: `PUNKRAY_TILED_TEXTURES_MB`
+    (20480), least recently used files first, stale temp files removed. Cap test:
+    1000 MB -> 897 MB on disk, same image.
+  - The delegate passes `--tiled-textures` to every pbrt it starts. It is on by default,
+    under `~/.cache/punkray/tiles`, as the P10.6 product cache is; `PUNKRAY_TILED_TEXTURES=0`
+    turns it off, or names another dir. Bit-identical, so on by default changes no image.
+  - husk on a USD texture wall (32 4K UsdUVTextures, 640x400):
+
+    | husk | off | cold | warm |
+    |---|---|---|---|
+    | wall time | 12.4 s | 12.1 s | 9.8 s |
+    | peak RSS (largest process) | 6.5 GB | 6.7 GB | 0.69 GB |
+
+    Images bit-identical; 0 "hdpbrt failed". Warm is what every later frame and session
+    on the same textures gets, e.g. a farm running one husk per frame.
+  - Regressions pass: `camera_moves.py` (cpu, cpu-wf, gpu), `tests/limits/run.sh` (with GPU
+    and husk), `tests/guiding/run.sh`, husk on `tests/test_scene.usda` (off, cold and warm
+    identical).
+  - Not done, proposed as their own items (new features, not speed):
+    - `.tx` input: the Houdini delegate converting it with the HDK's image library.
+    - UDIM textures: the delegate reports `<UDIM>` paths and uses the input's value today.
 - **P2.4:** measurements: the texture wall, and a 200-tile UDIM set; first load, peak RSS,
   render time with a small budget.
 

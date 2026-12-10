@@ -1,0 +1,198 @@
+From 576ba060e1e1d347e3dd8e50c4a1cd58c584a61b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 10 Dec 2026 20:18:44 +0100
+Subject: [PATCH 138/138] Punk Ray: --tiled-textures and a size cap for tile
+ files (PERFPLAN P2.3)
+
+--tiled-textures <dir|1|0> (CPU runs; default PUNKRAY_TILED_TEXTURES, else
+off). The tile dir is kept under PUNKRAY_TILED_TEXTURES_MB (20480): mapping a
+file sets its mtime, least recently used files go first (at start and after
+each cap/8 written; removing a mapped file keeps its mappings valid); temp
+files older than an hour are removed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cmd/pbrt.cpp          |  5 +++
+ src/pbrt/options.h             |  3 ++
+ src/pbrt/util/punkraytiles.cpp | 82 ++++++++++++++++++++++++++++++++--
+ 3 files changed, 86 insertions(+), 4 deletions(-)
+
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 9b23157..15cf587 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -94,6 +94,9 @@ Rendering options:
+   --disable-pixel-jitter        Always sample pixels at their centers.
+   --disable-texture-filtering   Point-sample all textures.
+   --disable-wavelength-jitter   Always sample the same %d wavelengths of light.
++  --tiled-textures <dir|1|0>    Punk Ray: image textures through tile files in <dir>
++                                (1: ~/.cache/punkray/tiles, 0: off; CPU runs). Default:
++                                PUNKRAY_TILED_TEXTURES, else off.
+   --displacement-edge-scale <s> Scale target triangle edge length by given value.
+                                 (Default: 1)
+   --display-server <addr:port>  Connect to display server at given address and port
+@@ -658,6 +661,8 @@ int main(int argc, char *argv[]) {
+             ParseArg(&iter, args.end(), "gpu-device", &options.gpuDevice, onError) ||
+             ParseArg(&iter, args.end(), "gpu-memory", &options.gpuMemory, onError) ||
+ #endif
++            ParseArg(&iter, args.end(), "tiled-textures", &options.tiledTextures,
++                     onError) ||
+             ParseArg(&iter, args.end(), "debugstart", &options.debugStart, onError) ||
+             ParseArg(&iter, args.end(), "disable-image-textures",
+                      &options.disableImageTextures, onError) ||
+diff --git a/src/pbrt/options.h b/src/pbrt/options.h
+index 83c9012..e07c94e 100644
+--- a/src/pbrt/options.h
++++ b/src/pbrt/options.h
+@@ -49,6 +49,9 @@ struct PBRTOptions : BasicPBRTOptions {
+     // Punk Ray (GPUPLAN L2): GPU scene memory, managed | device | auto (device on
+     // discrete GPUs, managed on integrated ones; HIP only).
+     std::string gpuMemory = "auto";
++    // Punk Ray (PERFPLAN P2): --tiled-textures <dir|1|0>, texture tile files
++    // (util/punkraytiles.h); empty: PUNKRAY_TILED_TEXTURES decides.
++    std::string tiledTextures;
+     LogLevel logLevel = LogLevel::Error;
+     std::string logFile;
+     bool logUtilization = false;
+diff --git a/src/pbrt/util/punkraytiles.cpp b/src/pbrt/util/punkraytiles.cpp
+index 172112f..74dbf4a 100644
+--- a/src/pbrt/util/punkraytiles.cpp
++++ b/src/pbrt/util/punkraytiles.cpp
+@@ -8,12 +8,17 @@
+ #include <pbrt/util/log.h>
+ #include <pbrt/util/print.h>
+ 
++#include <algorithm>
+ #include <atomic>
++#include <ctime>
++#include <mutex>
++#include <vector>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <thread>
+ 
++#include <dirent.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -58,13 +63,77 @@ std::string ColorSpaceName(const RGBColorSpace *cs) {
+     return "";
+ }
+ 
++// The cache dir's size cap (PUNKRAY_TILED_TEXTURES_MB, default 20480): files least
++// recently used (mapping sets the mtime) go first. A mapped file that is removed
++// stays valid for its mappings. Temp files older than an hour are left-overs.
++size_t CapBytes() {
++    static const size_t cap = [] {
++        size_t mb = 20480;
++        if (const char *e = getenv("PUNKRAY_TILED_TEXTURES_MB"); e && atoll(e) > 0)
++            mb = size_t(atoll(e));
++        return mb << 20;
++    }();
++    return cap;
++}
++
++void TrimDir(const std::string &dir) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++    DIR *d = opendir(dir.c_str());
++    if (!d)
++        return;
++    struct Entry {
++        std::string path;
++        int64_t mtime;
++        size_t size;
++    };
++    std::vector<Entry> files;
++    size_t total = 0;
++    const time_t now = time(nullptr);
++    while (struct dirent *e = readdir(d)) {
++        std::string name = e->d_name;
++        std::string path = dir + "/" + name;
++        struct stat st;
++        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
++            continue;
++        if (name.find(".prtiles.tmp.") != std::string::npos) {
++            if (now - st.st_mtime > 3600)
++                unlink(path.c_str());
++            continue;
++        }
++        if (name.size() < 8 || name.compare(name.size() - 8, 8, ".prtiles") != 0)
++            continue;
++        files.push_back({path, int64_t(st.st_mtime), size_t(st.st_size)});
++        total += size_t(st.st_size);
++    }
++    closedir(d);
++    if (total <= CapBytes())
++        return;
++    std::sort(files.begin(), files.end(),
++              [](const Entry &a, const Entry &b) { return a.mtime < b.mtime; });
++    for (const Entry &f : files) {
++        if (total <= CapBytes() * 9 / 10)
++            break;
++        if (unlink(f.path.c_str()) == 0) {
++            total -= f.size;
++            LOG_VERBOSE("Punk Ray tile files: removed %s (cap %d MB)", f.path,
++                        int(CapBytes() >> 20));
++        }
++    }
++}
++
++std::atomic<size_t> writtenSinceTrim{0};
++
+ const std::string &CacheDir() {
+     static const std::string dir = []() -> std::string {
+-        const char *e = getenv("PUNKRAY_TILED_TEXTURES");
+-        if (!e || !*e || std::string(e) == "0")
++        std::string setting = Options->tiledTextures;
++        if (setting.empty())
++            if (const char *e = getenv("PUNKRAY_TILED_TEXTURES"))
++                setting = e;
++        if (setting.empty() || setting == "0")
+             return "";
+         std::string d;
+-        if (std::string(e) == "1") {
++        if (setting == "1") {
+             if (const char *x = getenv("XDG_CACHE_HOME"); x && *x)
+                 d = std::string(x) + "/punkray/tiles";
+             else if (const char *h = getenv("HOME"); h && *h)
+@@ -72,7 +141,7 @@ const std::string &CacheDir() {
+             else
+                 return "";
+         } else
+-            d = e;
++            d = setting;
+         // mkdir -p
+         for (size_t i = 1; i <= d.size(); ++i)
+             if (i == d.size() || d[i] == '/')
+@@ -83,6 +152,7 @@ const std::string &CacheDir() {
+             return "";
+         }
+         LOG_VERBOSE("Punk Ray tile files in %s", d);
++        TrimDir(d);
+         return d;
+     }();
+     return dir;
+@@ -215,6 +285,9 @@ bool PunkRayWriteTileFile(const std::string &path, const pstd::vector<Image> &py
+     if (!ok) {
+         unlink(tmp.c_str());
+         Warning("%s: couldn't write the tile file.", path);
++    } else if ((writtenSinceTrim += size_t(offset)) > CapBytes() / 8) {
++        writtenSinceTrim = 0;
++        TrimDir(CacheDir());
+     }
+     return ok;
+ }
+@@ -232,6 +305,7 @@ bool PunkRayMapTileFile(const std::string &path, Allocator alloc,
+     }
+     size_t size = size_t(st.st_size);
+     void *addr = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
++    futimens(fd, nullptr);  // used now: the cap removes least recently used files
+     close(fd);
+     if (addr == MAP_FAILED)
+         return false;
+-- 
+2.43.0
+

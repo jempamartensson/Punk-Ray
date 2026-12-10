@@ -339,6 +339,19 @@ static void AddProductCacheArgs(std::vector<std::string> *args)
     }
 }
 
+// PERFPLAN P2: image textures through tile files (pbrt patch 137: the pyramid
+// written once, memory-mapped by later loads; bit-identical). PUNKRAY_TILED_TEXTURES:
+// the directory ("0": off; default $XDG_CACHE_HOME or ~/.cache, then
+// punkray/tiles), shared by every session and husk; pbrt reads
+// PUNKRAY_TILED_TEXTURES_MB, its cap (default 20480). CPU runs only (pbrt ignores
+// it on the GPU).
+static void AddTiledTextureArgs(std::vector<std::string> *args)
+{
+    const std::string dir = HdPunkRay_Getenv("TILED_TEXTURES");
+    args->push_back("--tiled-textures");
+    args->push_back(dir.empty() ? "1" : dir);
+}
+
 // PERFPLAN P1.8: whether the scene API server runs in this process
 // (PUNKRAY_IN_PROCESS=1, or the library's path). Never inside Houdini's
 // interactive application: a renderer crash would take the session down.
@@ -523,6 +536,7 @@ bool PbrtSession::Start(const std::string &pbrtExe, const std::string &sceneFile
     }
     for (const std::string &a : extraArgs)
         args.push_back(a);
+    AddTiledTextureArgs(&args);
     std::string key;
     for (const std::string &a : args)
         key += a + '\n';
@@ -1091,6 +1105,7 @@ bool PbrtSession::StartApi(const std::string &pbrtExe, const std::string &sceneT
     for (const std::string &a : extraArgs)
         args.push_back(a);
     AddProductCacheArgs(&args);
+    AddTiledTextureArgs(&args);
     std::string key = "api\n";
     for (const std::string &a : args)
         key += a + '\n';
