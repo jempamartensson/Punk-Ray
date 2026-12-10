@@ -517,6 +517,21 @@ training.
     training. Guiding off is pixel-identical to patch 132 on the 5 showcase exports and the
     3 P5.0 scenes.
 - **P5.2 volume guiding** (pyro, cloud, honey).
+- **P5.2 results (2026-12-10, pbrt patch 134, local).** Media scatters train and are guided:
+  Open PGL's volume distribution times the Henyey-Greenstein lobe, the same RIS as surfaces
+  (phase candidate + guided candidate, MIS pdf the average). Segment roughness 1 - |g|.
+  - Recording rewritten: each segment's transmittance = throughput now / throughput after the
+    last bounce, so null collisions, medium attenuation, thin-wall pass-through and Punk Ray's
+    subsurface walks record instead of dropping the path (the walk's entry gives no sample).
+    Medium emission is kept until the next segment, or a last segment at the emission point.
+    pbrt's own BSSRDF still drops the path.
+  - Relative MSE at 512 spp vs an 8192 spp reference (cloud 4096), unguided / guided, and
+    the equal-time ratio: fog room 0.00611 / 0.00166, 2.94x; fire in fog 0.0502 / 0.0115,
+    3.41x; honey 0.0154 / 0.0124, 0.97x; showcase cloud 0.00032 / 0.00027, 0.79x. Means
+    equal the reference to 3 digits. Guiding wins where light reaches the medium through
+    narrow paths; dense clouds lit from everywhere don't pay for the ~1.5x sample cost.
+  - Guiding off is pixel-identical to the build without the patch on 8 scenes.
+  - `tests/guiding/run.sh` adds a fog scene (`fog.pbrt.in`) to the convergence check.
 - **P5.3 checkpoints, delegate settings, husk, live sessions** (field kept across camera moves).
 - **P5.4 measurements** on the showcase scenes. The default is decided there.
 

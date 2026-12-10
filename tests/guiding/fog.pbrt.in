@@ -1,0 +1,36 @@
+# PERFPLAN P5.2 test scene: door.pbrt.in filled with thin fog (a medium box just inside
+# the walls; the camera is in it). The fog behind the wall is lit through the gap.
+Film "rgb" "string filename" "OUT" "integer xresolution" 160 "integer yresolution" 120
+Sampler "zsobol" "integer pixelsamples" SPP
+Integrator "volpath" "integer maxdepth" 24 GUIDING
+LookAt 2 1.5 0.3  2 0.8 4  0 1 0
+MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [0.02 0.02 0.02] "rgb sigma_s" [0.25 0.25 0.25] "float g" 0.3
+MediumInterface "fog" "fog"
+Camera "perspective" "float fov" 75
+WorldBegin
+AttributeBegin
+MediumInterface "fog" ""
+Material "interface"
+Shape "trianglemesh" "integer indices" [0 2 1 0 3 2  4 5 6 4 6 7  0 1 5 0 5 4  2 3 7 2 7 6  1 2 6 1 6 5  0 4 7 0 7 3]
+  "point3 P" [0.001 0.001 0.001  3.999 0.001 0.001  3.999 0.001 5.999  0.001 0.001 5.999  0.001 2.999 0.001  3.999 2.999 0.001  3.999 2.999 5.999  0.001 2.999 5.999]
+AttributeEnd
+AttributeBegin
+AreaLightSource "diffuse" "rgb L" [40 40 40]
+Material "diffuse" "rgb reflectance" [0 0 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [1.5 2.98 5 2.5 2.98 5 2.5 2.98 5.8 1.5 2.98 5.8]
+AttributeEnd
+Material "diffuse" "rgb reflectance" [0.7 0.7 0.7]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 0 4 0 0 4 0 6 0 0 6]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 3 0 0 3 6 4 3 6 4 3 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 0 0 0 6 0 3 6 0 3 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [4 0 0 4 3 0 4 3 6 4 0 6]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 0 0 3 0 4 3 0 4 0 0]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 6 4 0 6 4 3 6 0 3 6]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0.15 4 4 0.15 4 4 3 4 0 3 4]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [0 0 4 1 0 4 1 0.15 4 0 0.15 4]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [3 0 4 4 0 4 4 0.15 4 3 0.15 4]
+AttributeBegin
+Material "diffuse" "rgb reflectance" [0.2 0.5 0.8]
+Translate 1.3 0.5 2.4
+Shape "sphere" "float radius" 0.5
+AttributeEnd

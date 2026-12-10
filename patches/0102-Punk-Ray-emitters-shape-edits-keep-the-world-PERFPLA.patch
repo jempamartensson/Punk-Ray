@@ -1,7 +1,7 @@
 From 42c02ae3db976a1a12c76032f149b486633f087a Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 14:42:40 +0100
-Subject: [PATCH 102/133] Punk Ray: emitters' shape edits keep the world
+Subject: [PATCH 102/134] Punk Ray: emitters' shape edits keep the world
  (PERFPLAN P1.5)
 
 A shape with a diffuse area light (no image) can be made again alone: its

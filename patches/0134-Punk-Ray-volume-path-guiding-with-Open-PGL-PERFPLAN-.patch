@@ -1,0 +1,681 @@
+From c102aa18131ceb52ccbc13b4bc9b5fe091172b6c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 10 Dec 2026 18:16:32 +0100
+Subject: [PATCH 134/134] Punk Ray: volume path guiding with Open PGL (PERFPLAN
+ P5.2)
+
+Media scatters train and are guided: the volume distribution times the
+Henyey-Greenstein lobe, RIS with the phase function, MIS pdf the average.
+Path recording now uses throughput ratios, so null collisions, medium
+attenuation, thin-wall pass-through and Punk Ray's subsurface walks record
+instead of dropping the path; medium emission is recorded. Guiding off is
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cpu/integrators.cpp    | 118 +++++++++++++++++++++++-----
+ src/pbrt/cpu/punkrayguiding.cpp | 135 +++++++++++++++++++++++++-------
+ src/pbrt/cpu/punkrayguiding.h   | 102 +++++++++++++++++-------
+ src/pbrt/media.h                |   4 +
+ 4 files changed, 285 insertions(+), 74 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 62cf355..127d7c0 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1246,6 +1246,46 @@ static Float PunkRayGuidedSample(const BSDF &bsdf, Normal3f ns, Vector3f wo,
+     return 0.5f * (pick.pdfBSDF + pick.pdfField);
+ }
+ 
++// Punk Ray (PERFPLAN P5.2): the same for a medium vertex, with the phase
++// function in place of f cos and a uniform sphere in place of 1 / 2pi.
++static Float PunkRayGuidedPhase(PhaseFunction phase, Vector3f wo,
++                                const PunkRayGuiding::Vertex &gv, Float probability,
++                                Sampler sampler, pstd::optional<PhaseFunctionSample> *ps,
++                                Float *unguidedRatio) {
++    struct Candidate {
++        Vector3f wi;
++        Float p = 0, pdfPhase = 0, pdfField = 0, target = 0, weight = 0;
++    } c[2];
++    if (*ps && (*ps)->pdf > 0) {
++        c[0].wi = (*ps)->wi;
++        c[0].p = (*ps)->p;
++        c[0].pdfPhase = (*ps)->pdf;
++        c[0].pdfField = gv.PDF(c[0].wi);
++    }
++    c[1].wi = gv.Sample(sampler.Get2D(), &c[1].pdfField);
++    c[1].p = phase.p(wo, c[1].wi);
++    c[1].pdfPhase = phase.PDF(wo, c[1].wi);
++    const Float uSelect = sampler.Get1D();
++    Float sumWeights = 0;
++    for (Candidate &k : c) {
++        if (k.p > 0 && k.pdfPhase > 1e-10f && k.pdfField > 0) {
++            k.target = k.p * ((1 - probability) * Inv4Pi +
++                              probability * gv.IncomingRadiancePDF(k.wi));
++            k.weight = k.target / (0.5f * (k.pdfPhase + k.pdfField));
++            sumWeights += k.weight;
++        }
++    }
++    if (!(sumWeights > 1e-10f))
++        return 0;
++    const Candidate &pick = uSelect * sumWeights < c[0].weight ? c[0] : c[1];
++    const Float pdf = pick.target * 2 / sumWeights;
++    if (!(pdf > 1e-10f))
++        return 0;
++    *ps = PhaseFunctionSample{pick.p, pick.wi, pdf};
++    *unguidedRatio *= pdf / pick.pdfPhase;
++    return 0.5f * (pick.pdfPhase + pick.pdfField);
++}
++
+ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &lambda,
+                                       Sampler sampler, ScratchBuffer &scratchBuffer,
+                                       VisibleSurface *visibleSurf) const {
+@@ -1302,14 +1342,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     uint64_t prevLinkMask = ~uint64_t(0);  // Punk Ray: light linking at the last vertex
+ 
+     // Punk Ray (PERFPLAN P5): path guiding. gp records the path while the field
+-    // trains; values given to it are local to the vertex (the path's
+-    // throughput divided out) and wavelength-averaged.
++    // trains (contributions as added to L and the throughput at each vertex,
++    // wavelength-averaged).
+     PunkRayGuiding *gd = guiding && guiding->Enabled() ? guiding.get() : nullptr;
+     PunkRayGuiding::Path gp(gd, PunkRayGuiding::PathSampleIndex());
+-    auto gLocal = [&](const SampledSpectrum &c) {
+-        const Float b = beta.Average();
+-        return b > 0 ? c.Average() / b : Float(0);
+-    };
+ 
+     while (true) {
+         // Sample segment of volumetric scattering path
+@@ -1318,7 +1354,6 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                              .c_str());
+         pstd::optional<ShapeIntersection> si = Intersect(ray);
+         if (ray.medium) {
+-            gp.Discard();  // P5: surfaces only (volume guiding is P5.2)
+             // Sample the participating medium
+             bool scattered = false, terminated = false;
+             Float tMax = si ? si->tHit : Infinity;
+@@ -1353,6 +1388,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                 betap * (mp.LeIsCoefficient ? mp.Le : mp.sigma_a * mp.Le) /
+                                 PunkRayMisAverage(r_e, lambda);
+                             L += c;
++                            gp.MediumEmission(p, c.Average());
+                             lpeAdd(c, 0);
+                         }
+                     }
+@@ -1396,11 +1432,31 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                             // every light).
+                             MediumInteraction intr(p, -ray.d, ray.time, ray.medium,
+                                                    mp.phase);
++                            // Punk Ray (PERFPLAN P5.2): a medium vertex for
++                            // guiding (a subsurface walk's steps aren't: its
++                            // entry vertex gets the light through the walk).
++                            PunkRayGuiding::Vertex gvm(gd);
++                            bool guidedM = false;
++                            Float gMeanCosine = 0;
++                            if (gd) {
++                                if (mp.sss)
++                                    gp.NoSample();
++                                else {
++                                    gp.Volume(p, -ray.d, beta.Average());
++                                    gMeanCosine = intr.phase.Cast<HGPhaseFunction>()
++                                                      ->PunkRayMeanCosine();
++                                    guidedM = gd->FieldReady() &&
++                                              gvm.InitVolume(p, ray.d, gMeanCosine,
++                                                             sampler.Get1D());
++                                }
++                            }
+                             if (!mp.sss) {
+                                 SampledSpectrum c =
+                                     SampleLd(intr, nullptr, lambda, sampler, beta, r_u,
+-                                             nullptr, nullptr, &ldGroup);
++                                             nullptr, nullptr, &ldGroup,
++                                             guidedM ? &gvm : nullptr);
+                                 L += c;
++                                gp.Scattered(c.Average());
+                                 lpeAdd(c, ldGroup);
+                             }
+ 
+@@ -1408,12 +1464,28 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                             Point2f u = sampler.Get2D();
+                             pstd::optional<PhaseFunctionSample> ps =
+                                 intr.phase.Sample_p(-ray.d, u);
++                            Float misPdf = 0;
++                            if (guidedM) {
++                                misPdf = PunkRayGuidedPhase(intr.phase, -ray.d, gvm,
++                                                            gd->Probability(), sampler, &ps,
++                                                            &unguidedRatio);
++                                if (!(misPdf > 0))
++                                    ps.reset();
++                            }
+                             if (!ps || ps->pdf == 0)
+                                 terminated = true;
+                             else {
+                                 // Update ray path state for indirect volume scattering
++                                if (!mp.sss)
++                                    gp.Bounce(ps->wi, ps->pdf, false,
++                                              1 - std::min<Float>(std::abs(gMeanCosine), 0.99f));
+                                 beta *= ps->p / ps->pdf;
+-                                r_l = r_u / ps->pdf;
++                                if (!mp.sss)
++                                    gp.AfterBounce(beta.Average());
++                                if (misPdf > 0)  // Punk Ray (PERFPLAN P5.2)
++                                    r_l = r_u / misPdf;
++                                else
++                                    r_l = r_u / ps->pdf;
+                                 prevIntrContext = LightSampleContext(intr);
+                                 prevLinkMask = ~uint64_t(0);
+                                 scattered = true;
+@@ -1473,11 +1545,11 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         c = beta * Le / PunkRayMisAverage((r_u + r_l * p_l), lambda);
+                     }
+                     L += c;
+-                    gBackground += gLocal(c);
++                    gBackground += c.Average();
+                     lpeAdd(c, PunkRayLightGroup(light), true);
+                 }
+             }
+-            gp.Background(ray.o, ray.d, gBackground);
++            gp.Background(ray.o, ray.d, gBackground, beta.Average());
+ 
+             break;
+         }
+@@ -1496,8 +1568,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                            .Sample(lambda) /
+                 PunkRayMisAverage(r_u, lambda);
+             L += c;
+-            gp.Surface(isect.p(), isect.wo, Vector3f(-ray.d));
+-            gp.Emission(gLocal(c));
++            gp.Surface(isect.p(), isect.wo, Vector3f(-ray.d), beta.Average());
++            gp.Emission(c.Average());
+             lpeAdd(c, 0);
+             break;
+         }
+@@ -1549,7 +1621,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 c = beta * Le / PunkRayMisAverage((r_u + r_l), lambda);
+             }
+             L += c;
+-            gLe = gLocal(c);
++            gLe = c.Average();
+             lpeAdd(c, PunkRayLightGroup(Light(isect.areaLight)));
+         }
+ 
+@@ -1565,7 +1637,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 const DiffuseAreaLight *dl =
+                     Light(isect.areaLight).CastOrNullptr<DiffuseAreaLight>();
+                 if (depth > 0 || !dl || dl->punkrayCameraVisible) {
+-                    gp.Surface(isect.p(), isect.wo, Vector3f(-ray.d));
++                    gp.Surface(isect.p(), isect.wo, Vector3f(-ray.d), beta.Average());
+                     gp.Emission(gLe);
+                     break;
+                 }
+@@ -1573,7 +1645,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             isect.SkipIntersection(&ray, si->tHit);
+             continue;
+         }
+-        gp.Surface(isect.p(), isect.wo, Vector3f(FaceForward(isect.shading.n, isect.wo)));
++        gp.Surface(isect.p(), isect.wo, Vector3f(FaceForward(isect.shading.n, isect.wo)),
++                   beta.Average());
+         gp.Emission(gLe);
+ 
+         // Initialize _visibleSurf_ at first intersection
+@@ -1644,7 +1717,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                          first ? &share : nullptr, first ? &trans : nullptr,
+                                          &ldGroup, guided ? &gv : nullptr);
+             L += c;
+-            gp.Scattered(gLocal(c));
++            gp.Scattered(c.Average());
+             if (first)
+                 PunkRayLpeAdd(lpe, lpeGroups, lpeGa, ldGroup,
+                               trans ? PunkRayLpeKindTransmission : PunkRayLpeKindReflection,
+@@ -1674,11 +1747,14 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         if (!bs)
+             break;
+         if (canPass && bs->IsSpecular() && bs->IsTransmission()) {
+-            gp.Discard();  // P5: no vertex to train on
++            // P5: a delta event for the field; the throughput change
++            // reaches it through the next vertex's link.
++            gp.Bounce(bs->wi, bs->pdf, true);
+             // Punk Ray: straight through a thin wall (see PunkRayPassThrough):
+             // no bounce; light sampling from the last vertex passes the wall
+             // with certainty, BSDF sampling picked it with bs->pdf.
+             beta *= bs->f * AbsDot(bs->wi, isect.shading.n) / bs->pdf;
++            gp.AfterBounce(beta.Average());
+             r_l /= bs->pdf;
+             depth = depthIn;
+             prevIntrContext = prevIntrContextIn;
+@@ -1699,9 +1775,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                                   bsdf.f(wo, bs->wi));
+         }
+         // Update _beta_ and rescaled path probabilities for BSDF scattering
+-        gp.Bounce(bs->wi, bs->pdf, (bs->f * AbsDot(bs->wi, isect.shading.n) / bs->pdf).Average(),
+-                  bs->IsSpecular());
++        gp.Bounce(bs->wi, bs->pdf, bs->IsSpecular());
+         beta *= bs->f * AbsDot(bs->wi, isect.shading.n) / bs->pdf;
++        gp.AfterBounce(beta.Average());
+         if (misPdf > 0)  // Punk Ray (PERFPLAN P5): a guided bounce
+             r_l = r_u / misPdf;
+         else if (bs->pdfIsProportional)
+@@ -1899,6 +1975,8 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+         PhaseFunction phase = intr.AsMedium().phase;
+         f_hat = SampledSpectrum(phase.p(wo, wi));
+         scatterPDF = phase.PDF(wo, wi);
++        if (guided)  // Punk Ray (PERFPLAN P5.2): as the guided bounce's misPdf
++            scatterPDF = 0.5f * (scatterPDF + guided->PDF(wi));
+     }
+     if (!f_hat)
+         return SampledSpectrum(0.f);
+diff --git a/src/pbrt/cpu/punkrayguiding.cpp b/src/pbrt/cpu/punkrayguiding.cpp
+index e214a18..53ff3e5 100644
+--- a/src/pbrt/cpu/punkrayguiding.cpp
++++ b/src/pbrt/cpu/punkrayguiding.cpp
+@@ -57,6 +57,7 @@ struct PunkRayGuiding::Impl {
+         // This wave's samples, keyed by their path.
+         std::vector<std::pair<uint64_t, pgl::SampleData>> samples;
+         std::unique_ptr<pgl::SurfaceSamplingDistribution> dist;
++        std::unique_ptr<pgl::VolumeSamplingDistribution> vdist;
+         Thread() { segments.Reserve(1024); }
+     };
+     std::unique_ptr<pgl::Device> device;
+@@ -145,7 +146,7 @@ void PunkRayGuiding::WaveDone(int waveStart, int waveEnd) {
+     if (!s.empty())
+         impl->storage.AddSamples(s.data(), s.size());
+     impl->trainSamples += s.size();
+-    if (impl->storage.GetSizeSurface() >= 1024) {
++    if (impl->storage.GetSizeSurface() + impl->storage.GetSizeVolume() >= 1024) {
+         impl->field->Update(impl->storage);
+         impl->storage.Clear();
+     }
+@@ -161,6 +162,16 @@ PunkRayGuiding::Path::Path(PunkRayGuiding *g, int sampleIndex) : g(g) {
+ 
+ void PunkRayGuiding::Path::Store() {
+     Impl::Thread &t = g->impl->Local();
++    // Medium emission after the last vertex (the path was absorbed): a
++    // segment where it was seen that only carries it.
++    if (segment && pendingEmission > 0) {
++        pgl::PathSegment s;
++        pgl::SetPosition(&s, P3(emissionPoint));
++        pgl::SetScatteredContribution(&s, Gray(pendingEmission));
++        pgl::SetRoughness(&s, 0.f);
++        pgl::SetTransmittanceWeight((pgl::PathSegment *)segment, Gray(1));
++        t.segments.AddSegment(s);
++    }
+     if (t.segments.GetNumSegments() > 0) {
+         // NEE and emission arrive MIS-weighted already.
+         t.segments.PrepareSamples(false, true /* guide direct light */, true);
+@@ -172,9 +183,20 @@ void PunkRayGuiding::Path::Store() {
+     t.segments.Clear();
+ }
+ 
+-void PunkRayGuiding::Path::DoSurface(Point3f p, Vector3f wo, Vector3f n) {
++void PunkRayGuiding::Path::Link(void *next, Float beta) {
++    pgl::PathSegment *prev = (pgl::PathSegment *)segment;
++    if (!prev)
++        return;
++    const Float tr = refBeta > 0 && beta > 0 && std::isfinite(beta) ? beta / refBeta : 0;
++    pgl::SetTransmittanceWeight(prev, Gray(tr));
++    if (pendingEmission > 0 && tr > 0)
++        pgl::SetScatteredContribution((pgl::PathSegment *)next, Gray(pendingEmission / tr));
++    pendingEmission = 0;
++}
++
++void PunkRayGuiding::Path::DoVertex(Point3f p, Vector3f wo, Vector3f n, Float beta,
++                                    bool volume) {
+     pgl::PathSegment *s = g->impl->Local().segments.NextSegment();
+-    segment = s;
+     if (!s) {  // the path is longer than the storage
+         recording = false;
+         return;
+@@ -182,47 +204,79 @@ void PunkRayGuiding::Path::DoSurface(Point3f p, Vector3f wo, Vector3f n) {
+     pgl::SetPosition(s, P3(p));
+     pgl::SetDirectionOut(s, V3(wo));
+     pgl::SetNormal(s, V3(n));
+-    pgl::SetVolumeScatter(s, false);
++    pgl::SetVolumeScatter(s, volume);
+     pgl::SetScatteredContribution(s, Gray(0));
+     pgl::SetDirectContribution(s, Gray(0));
+     pgl::SetTransmittanceWeight(s, Gray(1));
++    pgl::SetScatteringWeight(s, Gray(0));
+     pgl::SetEta(s, 1.f);
++    Link(s, beta);
++    segment = s;
++    vertexBeta = refBeta = beta;
+ }
+ 
+-void PunkRayGuiding::Path::DoEmission(Float L) {
+-    pgl::SetDirectContribution((pgl::PathSegment *)segment, Gray(L));
++void PunkRayGuiding::Path::DoEmission(Float c) {
++    if (!(vertexBeta > 0) || !std::isfinite(c))
++        return;
++    pgl::SetDirectContribution((pgl::PathSegment *)segment, Gray(c / vertexBeta));
+     pgl::SetMiWeight((pgl::PathSegment *)segment, 1.f);
+ }
+ 
+-void PunkRayGuiding::Path::DoScattered(Float L) {
+-    if (std::isfinite(L))
+-        pgl::AddScatteredContribution((pgl::PathSegment *)segment, Gray(L));
++void PunkRayGuiding::Path::DoScattered(Float c) {
++    if (vertexBeta > 0 && std::isfinite(c))
++        pgl::AddScatteredContribution((pgl::PathSegment *)segment, Gray(c / vertexBeta));
+ }
+ 
+-void PunkRayGuiding::Path::DoBounce(Vector3f wi, Float pdf, Float weight, bool delta) {
++void PunkRayGuiding::Path::DoMediumEmission(Point3f p, Float c) {
++    if (refBeta > 0 && std::isfinite(c)) {
++        pendingEmission += c / refBeta;
++        emissionPoint = p;
++    }
++}
++
++void PunkRayGuiding::Path::DoBounce(Vector3f wi, Float pdf, bool delta, Float roughness) {
+     pgl::PathSegment *s = (pgl::PathSegment *)segment;
+     pgl::SetDirectionIn(s, V3(wi));
+     pgl::SetPDFDirectionIn(s, pdf);
+-    pgl::SetScatteringWeight(s, Gray(std::isfinite(weight) ? weight : 0));
+     pgl::SetIsDelta(s, delta);
+-    pgl::SetRoughness(s, delta ? 0.f : 1.f);
++    pgl::SetRoughness(s, delta ? 0.f : roughness);
++}
++
++void PunkRayGuiding::Path::DoAfterBounce(Float beta) {
++    // The scattering weight is the throughput's own ratio, so the field's
++    // products over the path give back exactly the throughput we divided by.
++    const Float w = vertexBeta > 0 && std::isfinite(beta) ? beta / vertexBeta : 0;
++    pgl::SetScatteringWeight((pgl::PathSegment *)segment, Gray(w));
++    refBeta = w > 0 ? beta : 0;
+ }
+ 
+ void PunkRayGuiding::Path::DoRussianRoulette(Float survival) {
+     pgl::SetRussianRouletteProbability((pgl::PathSegment *)segment, survival);
++    if (survival > 0)
++        refBeta /= survival;
++}
++
++void PunkRayGuiding::Path::DoNoSample() {
++    pgl::SetRoughness((pgl::PathSegment *)segment, 0.f);
+ }
+ 
+-void PunkRayGuiding::Path::DoBackground(Point3f o, Vector3f d, Float L) {
+-    if (!std::isfinite(L))
++void PunkRayGuiding::Path::DoBackground(Point3f o, Vector3f d, Float c, Float beta) {
++    // Nothing from the background: pending medium emission is stored at the
++    // end (Store).
++    if (!(c > 0) || !std::isfinite(c) || !(beta > 0))
+         return;
+     // As Cycles: the environment is a vertex far away in its direction.
+-    pgl::PathSegment s;
+-    pgl::SetPosition(&s, P3(o + 1e6f * d));
+-    pgl::SetNormal(&s, V3(-d));
+-    pgl::SetDirectionOut(&s, V3(-d));
+-    pgl::SetDirectContribution(&s, Gray(L));
+-    pgl::SetMiWeight(&s, 1.f);
+-    g->impl->Local().segments.AddSegment(s);
++    pgl::PathSegment *s = g->impl->Local().segments.NextSegment();
++    if (!s)
++        return;
++    pgl::SetPosition(s, P3(o + 1e6f * d));
++    pgl::SetNormal(s, V3(-d));
++    pgl::SetDirectionOut(s, V3(-d));
++    pgl::SetScatteredContribution(s, Gray(0));
++    pgl::SetDirectContribution(s, Gray(c / beta));
++    pgl::SetMiWeight(s, 1.f);
++    Link(s, beta);
++    segment = nullptr;  // nothing follows
+ }
+ 
+ bool PunkRayGuiding::Vertex::Init(Point3f p, Vector3f n, Float u) {
+@@ -236,21 +290,41 @@ bool PunkRayGuiding::Vertex::Init(Point3f p, Vector3f n, Float u) {
+         return false;
+     t.dist->ApplyCosineProduct(V3(n));
+     dist = t.dist.get();
++    volume = false;
++    return true;
++}
++
++bool PunkRayGuiding::Vertex::InitVolume(Point3f p, Vector3f d, Float meanCosine, Float u) {
++    if (!g || !g->FieldReady())
++        return false;
++    Impl::Thread &t = g->impl->Local();
++    if (!t.vdist)
++        t.vdist = std::make_unique<pgl::VolumeSamplingDistribution>(g->impl->field.get());
++    float u1 = u;
++    if (!t.vdist->Init(g->impl->field.get(), P3(p), u1))
++        return false;
++    if (t.vdist->SupportsApplySingleLobeHenyeyGreensteinProduct())
++        t.vdist->ApplySingleLobeHenyeyGreensteinProduct(V3(d), meanCosine);
++    dist = t.vdist.get();
++    volume = true;
+     return true;
+ }
+ 
+ Vector3f PunkRayGuiding::Vertex::Sample(Point2f u, Float *pdf) const {
+     pgl_vec3f d;
+-    *pdf = ((pgl::SurfaceSamplingDistribution *)dist)->SamplePDF({u.x, u.y}, d);
++    *pdf = volume ? ((pgl::VolumeSamplingDistribution *)dist)->SamplePDF({u.x, u.y}, d)
++                  : ((pgl::SurfaceSamplingDistribution *)dist)->SamplePDF({u.x, u.y}, d);
+     return Vector3f(d.x, d.y, d.z);
+ }
+ 
+ Float PunkRayGuiding::Vertex::PDF(Vector3f wi) const {
+-    return ((pgl::SurfaceSamplingDistribution *)dist)->PDF(V3(wi));
++    return volume ? ((pgl::VolumeSamplingDistribution *)dist)->PDF(V3(wi))
++                  : ((pgl::SurfaceSamplingDistribution *)dist)->PDF(V3(wi));
+ }
+ 
+ Float PunkRayGuiding::Vertex::IncomingRadiancePDF(Vector3f wi) const {
+-    return ((pgl::SurfaceSamplingDistribution *)dist)->IncomingRadiancePDF(V3(wi));
++    return volume ? ((pgl::VolumeSamplingDistribution *)dist)->IncomingRadiancePDF(V3(wi))
++                  : ((pgl::SurfaceSamplingDistribution *)dist)->IncomingRadiancePDF(V3(wi));
+ }
+ 
+ #else  // no Open PGL: guiding is never enabled
+@@ -274,15 +348,22 @@ int PunkRayGuiding::ClipWave(int, int waveEnd) const {
+ void PunkRayGuiding::WaveDone(int, int) {}
+ PunkRayGuiding::Path::Path(PunkRayGuiding *g, int) : g(g) {}
+ void PunkRayGuiding::Path::Store() {}
+-void PunkRayGuiding::Path::DoSurface(Point3f, Vector3f, Vector3f) {}
++void PunkRayGuiding::Path::Link(void *, Float) {}
++void PunkRayGuiding::Path::DoVertex(Point3f, Vector3f, Vector3f, Float, bool) {}
+ void PunkRayGuiding::Path::DoEmission(Float) {}
+ void PunkRayGuiding::Path::DoScattered(Float) {}
+-void PunkRayGuiding::Path::DoBounce(Vector3f, Float, Float, bool) {}
++void PunkRayGuiding::Path::DoMediumEmission(Point3f, Float) {}
++void PunkRayGuiding::Path::DoBounce(Vector3f, Float, bool, Float) {}
++void PunkRayGuiding::Path::DoAfterBounce(Float) {}
+ void PunkRayGuiding::Path::DoRussianRoulette(Float) {}
+-void PunkRayGuiding::Path::DoBackground(Point3f, Vector3f, Float) {}
++void PunkRayGuiding::Path::DoNoSample() {}
++void PunkRayGuiding::Path::DoBackground(Point3f, Vector3f, Float, Float) {}
+ bool PunkRayGuiding::Vertex::Init(Point3f, Vector3f, Float) {
+     return false;
+ }
++bool PunkRayGuiding::Vertex::InitVolume(Point3f, Vector3f, Float, Float) {
++    return false;
++}
+ Vector3f PunkRayGuiding::Vertex::Sample(Point2f, Float *pdf) const {
+     *pdf = 0;
+     return {};
+diff --git a/src/pbrt/cpu/punkrayguiding.h b/src/pbrt/cpu/punkrayguiding.h
+index 159d64c..5e292fb 100644
+--- a/src/pbrt/cpu/punkrayguiding.h
++++ b/src/pbrt/cpu/punkrayguiding.h
+@@ -10,6 +10,10 @@
+ // bias). Russian roulette uses the unguided throughput, else it would kill
+ // exactly the paths guiding sends toward the light.
+ //
++// Media (P5.2): real scattering events in media are vertices too (recorded,
++// and guided the same way with the phase function in place of the BSDF);
++// subsurface walks are not.
++//
+ // Training: while the sample index is below the training count, each wave is
+ // one sample per pixel and the field is updated after it from that wave's
+ // paths, merged in (pixel, sample index) order, so the field and the image
+@@ -67,7 +71,12 @@ class PunkRayGuiding {
+     static int PathSampleIndex();
+ 
+     // Per path (calling thread): records segments while training. Values are
+-    // local to the vertex (the path's throughput divided out), wavelength-averaged.
++    // wavelength averages. Contributions are given as they are added to L; the
++    // path divides them by its throughput at the vertex (beta, also given), so
++    // the field sees radiance local to each vertex. The throughput ratio
++    // between one vertex's bounce and the next vertex becomes the segment's
++    // transmittance: media, null collisions, thin walls passed and subsurface
++    // walks in between are all accounted for by it.
+     class Path {
+       public:
+         Path(PunkRayGuiding *g, int sampleIndex);
+@@ -75,70 +84,109 @@ class PunkRayGuiding {
+             if (recording)
+                 Store();
+         }
+-        // The path left what guiding trains on (media, subsurface walks,
+-        // thin-wall pass-through): its samples are dropped.
++        // The path left what guiding can train on (pbrt's BSSRDF probes):
++        // its samples are dropped.
+         void Discard() { recording = false; }
+         // A surface vertex: position, direction to the previous vertex, normal
+-        // on the side of wo.
+-        void Surface(Point3f p, Vector3f wo, Vector3f n) {
++        // on the side of wo, the path throughput there.
++        void Surface(Point3f p, Vector3f wo, Vector3f n, Float beta) {
++            if (recording)
++                DoVertex(p, wo, n, beta, false);
++        }
++        // A real scattering event in a medium (not in a subsurface walk).
++        void Volume(Point3f p, Vector3f wo, Float beta) {
+             if (recording)
+-                DoSurface(p, wo, n);
++                DoVertex(p, wo, wo, beta, true);
+         }
+         // Emission seen at the current vertex, MIS applied.
+-        void Emission(Float L) {
+-            if (recording && segment && L > 0)
+-                DoEmission(L);
++        void Emission(Float c) {
++            if (recording && segment && c > 0)
++                DoEmission(c);
+         }
+         // Light from NEE scattered at the current vertex toward wo.
+-        void Scattered(Float L) {
+-            if (recording && segment && L > 0)
+-                DoScattered(L);
++        void Scattered(Float c) {
++            if (recording && segment && c > 0)
++                DoScattered(c);
++        }
++        // Medium emission at p on the way from the current vertex to the next.
++        void MediumEmission(Point3f p, Float c) {
++            if (recording && segment && c > 0)
++                DoMediumEmission(p, c);
+         }
+         // The bounce at the current vertex: direction, its (sampling) pdf,
+-        // f cos / pdf, and whether it was a delta lobe.
+-        void Bounce(Vector3f wi, Float pdf, Float weight, bool delta) {
++        // whether it was a delta event (also a thin wall passed), roughness
++        // (Open PGL's: 1 for surfaces, 1 - |g| for media).
++        void Bounce(Vector3f wi, Float pdf, bool delta, Float roughness = 1) {
+             if (recording && segment)
+-                DoBounce(wi, pdf, weight, delta);
++                DoBounce(wi, pdf, delta, roughness);
++        }
++        // The throughput right after the bounce.
++        void AfterBounce(Float beta) {
++            if (recording && segment)
++                DoAfterBounce(beta);
+         }
+         void RussianRoulette(Float survival) {
+             if (recording && segment)
+                 DoRussianRoulette(survival);
+         }
+-        // An escaped ray: emission L (MIS applied) from direction d.
+-        void Background(Point3f o, Vector3f d, Float L) {
+-            if (recording && segment && L > 0)
+-                DoBackground(o, d, L);
++        // The current vertex trains nothing (a subsurface walk's entry: the
++        // light it gets comes through the walk).
++        void NoSample() {
++            if (recording && segment)
++                DoNoSample();
++        }
++        // An escaped ray: emission (MIS applied) from direction d.
++        void Background(Point3f o, Vector3f d, Float c, Float beta) {
++            if (recording && segment)
++                DoBackground(o, d, c, beta);
+         }
+ 
+       private:
+         void Store();
+-        void DoSurface(Point3f p, Vector3f wo, Vector3f n);
+-        void DoEmission(Float L);
+-        void DoScattered(Float L);
+-        void DoBounce(Vector3f wi, Float pdf, Float weight, bool delta);
++        void DoVertex(Point3f p, Vector3f wo, Vector3f n, Float beta, bool volume);
++        void DoEmission(Float c);
++        void DoScattered(Float c);
++        void DoMediumEmission(Point3f p, Float c);
++        void DoBounce(Vector3f wi, Float pdf, bool delta, Float roughness);
++        void DoAfterBounce(Float beta);
+         void DoRussianRoulette(Float survival);
+-        void DoBackground(Point3f o, Vector3f d, Float L);
++        void DoNoSample();
++        void DoBackground(Point3f o, Vector3f d, Float c, Float beta);
++        // Links a new segment to the previous one (transmittance, pending
++        // medium emission).
++        void Link(void *next, Float beta);
+ 
+         PunkRayGuiding *g;
+         bool recording = false;
+         void *segment = nullptr;
++        Float vertexBeta = 0;  // throughput at the current vertex
++        Float refBeta = 0;     // after its bounce and Russian roulette
++        // Medium emission since the current vertex, relative to refBeta.
++        Float pendingEmission = 0;
++        Point3f emissionPoint;
+     };
+ 
+     // A vertex's guided distribution (the calling thread's; valid until the
+-    // thread's next Init). Init returns false where there's no field data.
++    // thread's next Init of the same kind). Init returns false where there's
++    // no field data.
+     class Vertex {
+       public:
+         explicit Vertex(const PunkRayGuiding *g) : g(g) {}
++        // A surface vertex: the field times the cosine around n.
+         bool Init(Point3f p, Vector3f nTowardWo, Float u);
+-        // A direction from the field (cosine product) and its pdf.
++        // A medium vertex: the field times the Henyey-Greenstein lobe of mean
++        // cosine g around the ray's direction d (when Open PGL supports it).
++        bool InitVolume(Point3f p, Vector3f d, Float meanCosine, Float u);
++        // A direction from the distribution and its pdf.
+         Vector3f Sample(Point2f u, Float *pdf) const;
+         Float PDF(Vector3f wi) const;
+-        // The field's incident radiance at wi as a pdf (no cosine product).
++        // The field's incident radiance at wi as a pdf (no product).
+         Float IncomingRadiancePDF(Vector3f wi) const;
+ 
+       private:
+         const PunkRayGuiding *g;
+         void *dist = nullptr;
++        bool volume = false;
+     };
+ 
+   private:
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 3d8a89c..f48fcb2 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -61,6 +61,10 @@ class HGPhaseFunction {
+     PBRT_CPU_GPU
+     HGPhaseFunction(Float g) : g(g) {}
+ 
++    // Punk Ray (PERFPLAN P5.2): the mean cosine, for path guiding.
++    PBRT_CPU_GPU
++    Float PunkRayMeanCosine() const { return g; }
++
+     PBRT_CPU_GPU
+     Float p(Vector3f wo, Vector3f wi) const { return HenyeyGreenstein(Dot(wo, wi), g); }
+ 
+-- 
+2.43.0
+

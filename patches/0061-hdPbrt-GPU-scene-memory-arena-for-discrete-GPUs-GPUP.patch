@@ -1,7 +1,7 @@
 From 5601bacc57130487575b3ee845168348f4a27f3f Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 29 Nov 2026 21:55:56 +0100
-Subject: [PATCH 061/133] hdPbrt: GPU scene memory arena for discrete GPUs
+Subject: [PATCH 061/134] hdPbrt: GPU scene memory arena for discrete GPUs
  (GPUPLAN L2)
 
 --gpu-memory managed|device|host|auto (HIP; auto = device on discrete
