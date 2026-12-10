@@ -1,0 +1,432 @@
+From 32b3c3568ced8e43e398892bc00e0fdf2c9ad2be Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 10 Dec 2026 20:56:34 +0100
+Subject: [PATCH 139/139] Punk Ray: UDIM and UVTILE image textures (PERFPLAN
+ P2)
+
+An imagemap filename with <UDIM> (1001 + u + 10 v), Houdini's %(UDIM)d or
+<UVTILE> (Mari's u<u+1>_v<v+1>) in its file name loads the tiles that match
+on disk (util/punkrayudim.h; scene.cpp's missing-file check accepts a set
+with any tile). ImageTextureBase::PunkRayLookup picks the tile from the
+integer part of st and uses the fraction (tiles clamp at their edges); a
+missing tile reads "float punkraydefault" (1 or 3 values, 0 by default) in
+the scene's working space, unscaled. Each tile goes through the texture cache
+and tile files. GPU runs use the software path (hardware textures don't take
+sets). Textures without a token are unchanged (43 delegate scenes
+bit-identical).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ CMakeLists.txt                |  1 +
+ src/pbrt/scene.cpp            |  5 ++-
+ src/pbrt/textures.cpp         | 73 +++++++++++++++++++++++++++---
+ src/pbrt/textures.h           | 52 ++++++++++++++++++---
+ src/pbrt/util/punkrayudim.cpp | 85 +++++++++++++++++++++++++++++++++++
+ src/pbrt/util/punkrayudim.h   | 33 ++++++++++++++
+ 6 files changed, 235 insertions(+), 14 deletions(-)
+ create mode 100644 src/pbrt/util/punkrayudim.cpp
+ create mode 100644 src/pbrt/util/punkrayudim.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f8ef05e..9118fc2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -751,6 +751,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/punkraypoints.cpp
+   src/pbrt/util/punkrayproducts.cpp
+   src/pbrt/util/punkraytiles.cpp
++  src/pbrt/util/punkrayudim.cpp
+   src/pbrt/util/mipmap.cpp
+   src/pbrt/util/noise.cpp
+   src/pbrt/util/parallel.cpp
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 4079e9d..936954c 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -7,6 +7,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/scene.h>
++#include <pbrt/util/punkrayudim.h>
+ 
+ #include <pbrt/cpu/aggregates.h>
+ #include <pbrt/cpu/integrators.h>
+@@ -1193,7 +1194,7 @@ void BasicScene::AddFloatTexture(std::string name, TextureSceneEntity texture) {
+         ++nMissingTextures;
+         return;
+     }
+-    if (!FileExists(filename)) {
++    if (!PunkRayTextureFileExists(filename)) {  // Punk Ray: UDIM sets too
+         Error(&texture.loc, "%s: file not found.", filename);
+         ++nMissingTextures;
+         return;
+@@ -1241,7 +1242,7 @@ void BasicScene::AddSpectrumTexture(std::string name, TextureSceneEntity texture
+         ++nMissingTextures;
+         return;
+     }
+-    if (!FileExists(filename)) {
++    if (!PunkRayTextureFileExists(filename)) {  // Punk Ray: UDIM sets too
+         Error(&texture.loc, "%s: file not found.", filename);
+         ++nMissingTextures;
+         return;
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 6466332..ac9994b 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -8,6 +8,7 @@
+ #include <pbrt/util/punkrayenv.h>
+ #include <pbrt/util/memory.h>
+ #include <pbrt/textures.h>
++#include <pbrt/util/punkrayudim.h>
+ 
+ #include <pbrt/gpu/memory.h>
+ 
+@@ -378,11 +379,27 @@ PBRT_CPU_GPU SampledSpectrum SpectrumImageTexture::Evaluate(TextureEvalContext c
+                                                SampledWavelengths lambda) const {
+     // Apply texture mapping and flip $t$ coordinate for image texture lookup
+     TexCoord2D c = mapping.Map(ctx);
+-    c.st[1] = 1 - c.st[1];
++    // (Punk Ray: PunkRayLookup flips t, picks the UDIM tile.)
++    const MIPMap *m = PunkRayLookup(&c);
+ 
+     // Lookup filtered RGB value in _MIPMap_
+-    RGB rgb = scale * mipmap->Filter<RGB>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy});
+-    rgb = ClampZero(invert ? (RGB(1, 1, 1) - rgb) : rgb);
++    RGB rgb;
++    if (m) {
++        rgb = scale * m->Filter<RGB>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy});
++        rgb = ClampZero(invert ? (RGB(1, 1, 1) - rgb) : rgb);
++    } else {
++        // A missing UDIM tile: the default, in the working space.
++        rgb = ClampZero(punkrayDefault);
++        if (const RGBColorSpace *cs = punkrayDefaultSpace ? punkrayDefaultSpace
++                                                          : mipmap->GetRGBColorSpace()) {
++            if (spectrumType == SpectrumType::Unbounded)
++                return RGBUnboundedSpectrum(*cs, rgb).Sample(lambda);
++            else if (spectrumType == SpectrumType::Albedo)
++                return RGBAlbedoSpectrum(*cs, Clamp(rgb, 0, 1)).Sample(lambda);
++            else
++                return RGBIlluminantSpectrum(*cs, rgb).Sample(lambda);
++        }
++    }
+ 
+     // Return _SampledSpectrum_ for RGB image texture value
+     if (const RGBColorSpace *cs = mipmap->GetRGBColorSpace(); cs) {
+@@ -402,6 +419,40 @@ PBRT_CPU_GPU SampledSpectrum SpectrumImageTexture::Evaluate(TextureEvalContext c
+     return SampledSpectrum(rgb[0]);
+ }
+ 
++bool ImageTextureBase::PunkRayLoadTiles(const MIPMapFilterOptions &filterOptions,
++                                        ColorEncoding encoding,
++                                        const RGBColorSpace *colorSpace,
++                                        Allocator alloc) {
++    if (!PunkRayIsTilePattern(filename))
++        return false;
++    PunkRayTileSet set = PunkRayFindTiles(filename);
++    if (set.tiles.empty())
++        ErrorExit("%s: no tiles found", filename);
++    punkrayTileCols = set.cols;
++    punkrayTileRows = set.rows;
++    const size_t n = size_t(set.cols) * set.rows;
++    punkrayTiles = alloc.allocate_object<MIPMap *>(n);
++    for (size_t i = 0; i < n; ++i)
++        punkrayTiles[i] = nullptr;
++    // Tiles clamp at their edges (repeat would filter in the tile's other side).
++    mipmap = nullptr;
++    for (const PunkRayTileSet::Tile &t : set.tiles) {
++        MIPMap *m = CachedMIPMap(
++            TexInfo(t.filename, filterOptions, WrapMode::Clamp, encoding, colorSpace),
++            alloc);
++        punkrayTiles[size_t(t.v) * set.cols + t.u] = m;
++        if (!mipmap)
++            mipmap = m;
++        else if (m->GetRGBColorSpace() != mipmap->GetRGBColorSpace())
++            Warning("%s: tiles in different color spaces; %s is read as the first "
++                    "tile's where it emits light.",
++                    filename, t.filename);
++    }
++    LOG_VERBOSE("%s: %d tiles (%d x %d)", filename, int(set.tiles.size()), set.cols,
++                set.rows);
++    return true;
++}
++
+ std::string SpectrumImageTexture::ToString() const {
+     return StringPrintf("[ SpectrumImageTexture filename: %s mapping: %s scale: %f "
+                         "invert: %s mipmap: %s ]",
+@@ -565,8 +616,10 @@ FloatImageTexture *FloatImageTexture::Create(const Transform &renderFromTexture,
+     std::string encodingString = parameters.GetOneString("encoding", defaultEncoding);
+     ColorEncoding encoding = ColorEncoding::Get(encodingString, alloc);
+ 
+-    return alloc.new_object<FloatImageTexture>(map, filename, filterOptions, *wrapMode,
+-                                               scale, invert, encoding, alloc);
++    FloatImageTexture *tex = alloc.new_object<FloatImageTexture>(
++        map, filename, filterOptions, *wrapMode, scale, invert, encoding, alloc);
++    tex->PunkRaySetDefault(parameters.GetFloatArray("punkraydefault"));
++    return tex;
+ }
+ 
+ SpectrumImageTexture *SpectrumImageTexture::Create(
+@@ -611,9 +664,11 @@ SpectrumImageTexture *SpectrumImageTexture::Create(
+     SpectrumImageTexture *tex = alloc.new_object<SpectrumImageTexture>(
+         map, filename, filterOptions, *wrapMode, scale, invert, encoding, spectrumType, alloc,
+         colorSpace);
++    tex->PunkRaySetDefault(parameters.GetFloatArray("punkraydefault"));
+     // Punk Ray (patch 79): emission in the working space's white.
+     const RGBColorSpace *working =
+         static_cast<const ParameterDictionary &>(parameters).ColorSpace();
++    tex->punkrayDefaultSpace = working;  // Punk Ray: UDIM defaults
+     if (spectrumType == SpectrumType::Illuminant && tex->mipmap && working)
+         if (const RGBColorSpace *cs = tex->mipmap->GetRGBColorSpace(); cs && !(*cs == *working)) {
+             tex->punkrayIllumSpace = working;
+@@ -1973,7 +2028,9 @@ FloatTexture FloatTexture::Create(const std::string &name,
+     else if (name == "bilerp")
+         tex = FloatBilerpTexture::Create(renderFromTexture, parameters, loc, alloc);
+     else if (name == "imagemap") {
+-        if (gpu && GPUHardwareTextures())
++        // (Punk Ray: UDIM sets always in software.)
++        if (gpu && GPUHardwareTextures() &&
++            !PunkRayIsTilePattern(parameters.GetOneString("filename", "")))
+             tex = GPUFloatImageTexture::Create(renderFromTexture, parameters, loc, alloc);
+         else
+             tex = FloatImageTexture::Create(renderFromTexture, parameters, loc, alloc);
+@@ -2033,7 +2090,9 @@ SpectrumTexture SpectrumTexture::Create(const std::string &name,
+         tex = SpectrumBilerpTexture::Create(renderFromTexture, parameters, spectrumType,
+                                             loc, alloc);
+     else if (name == "imagemap") {
+-        if (gpu && GPUHardwareTextures())
++        // (Punk Ray: UDIM sets always in software.)
++        if (gpu && GPUHardwareTextures() &&
++            !PunkRayIsTilePattern(parameters.GetOneString("filename", "")))
+             tex = GPUSpectrumImageTexture::Create(renderFromTexture, parameters,
+                                                   spectrumType, loc, alloc);
+         else
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 900f0f1..65b0445 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -892,6 +892,9 @@ class ImageTextureBase {
+                      bool invert, ColorEncoding encoding, Allocator alloc,
+                      const RGBColorSpace *colorSpace = nullptr)
+         : mapping(mapping), filename(filename), scale(scale), invert(invert) {
++        // Punk Ray: a UDIM/UVTILE pattern loads its tiles (PunkRayLoadTiles).
++        if (PunkRayLoadTiles(filterOptions, encoding, colorSpace, alloc))
++            return;
+         // Get _MIPMap_ from texture cache if present (Punk Ray: see
+         // CachedMIPMap)
+         mipmap = CachedMIPMap(TexInfo(filename, filterOptions, wrapMode, encoding,
+@@ -899,6 +902,15 @@ class ImageTextureBase {
+                               alloc);
+     }
+ 
++    // Punk Ray: the value where a UDIM set has no tile ("float punkraydefault",
++    // 1 or 3 values; 0 by default). Not scaled or inverted.
++    void PunkRaySetDefault(pstd::span<const Float> v) {
++        if (v.size() == 1)
++            punkrayDefault = RGB(v[0], v[0], v[0]);
++        else if (v.size() >= 3)
++            punkrayDefault = RGB(v[0], v[1], v[2]);
++    }
++
+     // Punk Ray (PERFPLAN P1.1): the end of a world (the world-cache registry):
+     // drops MIPMaps in the world's memory, evicts kept ones over the budget.
+     static void EndWorld();
+@@ -911,12 +923,38 @@ class ImageTextureBase {
+     void MultiplyScale(Float s) { scale *= s; }
+ 
+   protected:
++    // Punk Ray: the MIPMap for c (nullptr: a UDIM tile that isn't there), with
++    // c's st made the tile's image coordinates (t flipped, as pbrt does).
++    PBRT_CPU_GPU
++    const MIPMap *PunkRayLookup(TexCoord2D *c) const {
++        if (!punkrayTiles) {
++            c->st[1] = 1 - c->st[1];
++            return mipmap;
++        }
++        const int u = pstd::floor(c->st[0]), v = pstd::floor(c->st[1]);
++        if (u < 0 || v < 0 || u >= punkrayTileCols || v >= punkrayTileRows)
++            return nullptr;
++        c->st[0] -= u;
++        c->st[1] = 1 - (c->st[1] - v);
++        return punkrayTiles[v * punkrayTileCols + u];
++    }
++    bool PunkRayLoadTiles(const MIPMapFilterOptions &filterOptions, ColorEncoding encoding,
++                          const RGBColorSpace *colorSpace, Allocator alloc);
++
+     // ImageTextureBase Protected Members
+     TextureMapping2D mapping;
+     std::string filename;
+     Float scale;
+     bool invert;
+     MIPMap *mipmap;
++    // Punk Ray: UDIM/UVTILE tiles, row v at [v * cols], nullptr where none
++    // (mipmap is then the first tile: its color space).
++    MIPMap **punkrayTiles = nullptr;
++    int punkrayTileCols = 0, punkrayTileRows = 0;
++    RGB punkrayDefault = RGB(0, 0, 0);
++    // The default's color space: the scene's working space, as for constants
++    // (null: the first tile's).
++    const RGBColorSpace *punkrayDefaultSpace = nullptr;
+ 
+   private:
+     // ImageTextureBase Private Members
+@@ -954,17 +992,21 @@ class FloatImageTexture : public ImageTextureBase {
+     Float Evaluate(TextureEvalContext ctx) const {
+         TexCoord2D c = mapping.Map(ctx);
+         // Texture coordinates are (0,0) in the lower left corner, but
+-        // image coordinates are (0,0) in the upper left.
+-        c.st[1] = 1 - c.st[1];
+-        Float v = scale * mipmap->Filter<Float>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy});
++        // image coordinates are (0,0) in the upper left (PunkRayLookup flips t).
++        const MIPMap *m = PunkRayLookup(&c);
++        if (!m)
++            return punkrayDefault[0];
++        Float v = scale * m->Filter<Float>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy});
+         return invert ? std::max<Float>(0, 1 - v) : v;
+     }
+ 
+     // Punk Ray: the first three channels (vector displacement maps), CPU only.
+     RGB EvaluateRGB(TextureEvalContext ctx) const {
+         TexCoord2D c = mapping.Map(ctx);
+-        c.st[1] = 1 - c.st[1];
+-        return scale * mipmap->Filter<RGB>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy});
++        const MIPMap *m = PunkRayLookup(&c);
++        if (!m)
++            return punkrayDefault;
++        return scale * m->Filter<RGB>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy});
+     }
+ 
+     static FloatImageTexture *Create(const Transform &renderFromTexture,
+diff --git a/src/pbrt/util/punkrayudim.cpp b/src/pbrt/util/punkrayudim.cpp
+new file mode 100644
+index 0000000..8d5840c
+--- /dev/null
++++ b/src/pbrt/util/punkrayudim.cpp
+@@ -0,0 +1,85 @@
++// Punk Ray: UDIM and UVTILE texture sets.
++
++#include <pbrt/util/punkrayudim.h>
++
++#include <pbrt/util/file.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <regex>
++
++namespace pbrt {
++
++namespace {
++
++const char *kTokens[] = {"<UDIM>", "%(UDIM)d", "<UVTILE>"};
++
++std::string RegexEscape(const std::string &s) {
++    static const std::regex special(R"([.^$|()\[\]{}*+?\\])");
++    return std::regex_replace(s, special, R"(\$&)");
++}
++
++}  // namespace
++
++bool PunkRayIsTilePattern(const std::string &filename) {
++    std::string name = std::filesystem::path(filename).filename().string();
++    for (const char *t : kTokens)
++        if (name.find(t) != std::string::npos)
++            return true;
++    return false;
++}
++
++PunkRayTileSet PunkRayFindTiles(const std::string &pattern) {
++    PunkRayTileSet set;
++    std::filesystem::path p(pattern);
++    std::string name = p.filename().string(), token;
++    size_t at = std::string::npos;
++    for (const char *t : kTokens)
++        if ((at = name.find(t)) != std::string::npos) {
++            token = t;
++            break;
++        }
++    if (token.empty())
++        return set;
++    const bool uvtile = token == "<UVTILE>";
++    std::regex re(RegexEscape(name.substr(0, at)) +
++                  (uvtile ? R"(u(\d+)_v(\d+))" : R"((\d{4}))") +
++                  RegexEscape(name.substr(at + token.size())));
++    std::filesystem::path dir = p.parent_path();
++    std::error_code ec;
++    for (const auto &e : std::filesystem::directory_iterator(
++             dir.empty() ? std::filesystem::path(".") : dir, ec)) {
++        std::smatch m;
++        std::string f = e.path().filename().string();
++        if (!std::regex_match(f, m, re))
++            continue;
++        int u, v;
++        if (uvtile) {
++            u = std::stoi(m[1]) - 1;
++            v = std::stoi(m[2]) - 1;
++        } else {
++            int n = std::stoi(m[1]) - 1001;
++            u = n % 10;
++            v = n / 10;
++            if (n < 0)
++                continue;
++        }
++        if (u < 0 || v < 0 || u > 999 || v > 999)
++            continue;
++        set.tiles.push_back({u, v, (dir / f).string()});
++        set.cols = std::max(set.cols, u + 1);
++        set.rows = std::max(set.rows, v + 1);
++    }
++    std::sort(set.tiles.begin(), set.tiles.end(), [](const auto &a, const auto &b) {
++        return std::make_pair(a.v, a.u) < std::make_pair(b.v, b.u);
++    });
++    return set;
++}
++
++bool PunkRayTextureFileExists(const std::string &filename) {
++    if (PunkRayIsTilePattern(filename))
++        return !PunkRayFindTiles(filename).tiles.empty();
++    return FileExists(filename);
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkrayudim.h b/src/pbrt/util/punkrayudim.h
+new file mode 100644
+index 0000000..0b717d9
+--- /dev/null
++++ b/src/pbrt/util/punkrayudim.h
+@@ -0,0 +1,33 @@
++// Punk Ray: UDIM and UVTILE texture sets.
++//
++// An image texture filename with <UDIM> (or Houdini's %(UDIM)d: 1001 + u + 10 v)
++// or <UVTILE> (Mari's u<u+1>_v<v+1>) in its file name stands for the tiles on
++// disk that match it; tile (u, v) covers texture coordinates [u, u+1) x [v, v+1).
++
++#ifndef PBRT_UTIL_PUNKRAYUDIM_H
++#define PBRT_UTIL_PUNKRAYUDIM_H
++
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++struct PunkRayTileSet {
++    int cols = 0, rows = 0;
++    struct Tile {
++        int u, v;
++        std::string filename;
++    };
++    std::vector<Tile> tiles;  // sorted by (v, u)
++};
++
++// Whether the file name (not the directory) has a tile token.
++bool PunkRayIsTilePattern(const std::string &filename);
++// The tiles on disk matching the pattern (empty if none).
++PunkRayTileSet PunkRayFindTiles(const std::string &pattern);
++// FileExists, or for a tile pattern, whether any tile exists.
++bool PunkRayTextureFileExists(const std::string &filename);
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYUDIM_H
+-- 
+2.43.0
+

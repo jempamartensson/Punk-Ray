@@ -196,6 +196,10 @@ void HdPunkRay_ClearProblems();
 
 // Format helpers shared by the scene writers.
 std::string HdPunkRay_Quote(const std::string &s);
+// UDIM / UVTILE sets (material.cpp): the file name's tile token ("<UDIM>",
+// "%(UDIM)d", "<UVTILE>") or null, and the tiles on disk (tile text, path).
+const char *HdPunkRay_TileToken(const std::string &path);
+std::vector<std::pair<std::string, std::string>> HdPunkRay_ListTiles(const std::string &pattern);
 std::string HdPunkRay_Matrix(const GfMatrix4d &m);
 std::string HdPunkRay_Rgb(const GfVec3f &c);
 
@@ -1011,6 +1015,10 @@ public:
     // anything when a COP changes, so the scene text can't depend on it).
     // Empty on failure (warns).
     std::string GetHoudiniImage(const std::string &opPath);
+    // PERFPLAN P2: an image pbrt can't read (.tx, TIFF, .rat) converted with
+    // Houdini's image library into the conversion cache (UDIM sets tile by tile;
+    // the pattern comes back). "" without Houdini or if it can't be read.
+    std::string GetConvertedImage(const std::string &file);
     // The same for a dome light: the image in pbrt's equal-area layout.
     std::string GetHoudiniEquiArea(const std::string &opPath);
     // Called by the render pass on every execute (at most 4 checks a second).
@@ -1059,6 +1067,7 @@ private:
     std::string _tempDir;
     std::atomic<int> _tempCounter{0};
     std::mutex _texMutex;
+    std::mutex _convertMutex;
     std::map<std::string, std::string> _equiAreaCache;
     std::map<std::string, std::pair<std::string, GfRange3d>> _nanoVdbCache;
     std::map<std::string, std::string> _iesCache;

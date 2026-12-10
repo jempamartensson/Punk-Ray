@@ -125,7 +125,8 @@ Debug: `PUNKRAY_KEEP_TMP=1` keeps them (scene_N.pbrt, mesh_N.ply, pbrt.log);
   material, so: metallic >= 0.5 -> `conductor` (reflectance = base color); transmission >= 0.5
   -> `dielectric`; else `coateddiffuse`. Roughness r is passed as GGX alpha r^2
   (`remaproughness false`). Base color, roughness and opacity can come from image textures
-  (UsdUVTexture / MaterialX image), exr/png/hdr/pfm/jpg/tga only (no .rat/.tx/.tif, no UDIMs).
+  (UsdUVTexture / MaterialX image): exr/png/hdr/pfm/jpg/tga, UDIM/UVTILE sets (pbrt patch 139),
+  and in Houdini .tx/.tif/.rat converted with the HDK's IMG library (PERFPLAN P2).
   Opacity becomes the shape's alpha (cut-out). Emission becomes a diffuse area light on the
   mesh (not for instances). No material -> diffuse with displayColor.
 - **Lights:** distant, sphere (point if treatAsPoint/radius 0), rect, disk, cylinder (emissive

@@ -137,7 +137,12 @@ sending it through the scene API; also what `PUNKRAY_PERSISTENT=0` does),
 `PUNKRAY_WORLD_IN_PLACE=0` (start a new pbrt when the scene changes, instead of
 rebuilding it in the running one), `PUNKRAY_TEXTURE_CACHE_MB` (pbrt keeps image textures
 between scene changes while their file is unchanged, up to this many MB, default a quarter
-of the RAM; 0 keeps none), `PUNKRAY_TIMING=1` (prints each render's phases to stderr: scene
+of the RAM; 0 keeps none), `PUNKRAY_TILED_TEXTURES` (on the CPU, image textures are
+written once as tile files and memory-mapped after that: later renders, sessions and husk
+frames load them in milliseconds and keep only what rays touch; the directory, default
+`~/.cache/punkray/tiles`, or 0 for off; `PUNKRAY_TILED_TEXTURES_MB` caps it, default 20480),
+`PUNKRAY_CONVERTED_IMAGES` (Houdini: where `.tx`, TIFF and `.rat` textures are converted to,
+default `~/.cache/punkray/converted`), `PUNKRAY_TIMING=1` (prints each render's phases to stderr: scene
 text, sent, pbrt's commit, first pixels), `PUNKRAY_IN_PROCESS=1` (pbrt runs inside the host
 process as `libpunkray.so`, next to `punkray`, or the path given, instead of as a child
 process: for render servers, not for an artist's application; ignored inside Houdini's).
@@ -150,7 +155,9 @@ occlude and shadow CG and show in its reflections; they don't receive CG light),
 basis curves (bspline, bezier, catmullRom, linear; tubes or ribbons), points (spheres),
 point instancers, volumes (OpenVDB fields as a pbrt NanoVDB medium); UsdPreviewSurface and MaterialX standard_surface /
 open_pbr_surface (mapped to pbrt conductor, dielectric or coateddiffuse) with image textures
-(in Houdini also `op:` paths to COP nodes, updating live when the COP changes);
+(exr, png, hdr, pfm, jpg, tga; UDIM sets as `<UDIM>`, `<UVTILE>` or `%(UDIM)d`, with the
+node's fallback where a tile is missing; in Houdini also `.tx`, TIFF and `.rat`, converted
+with Houdini's image library, and `op:` paths to COP nodes, updating live when the COP changes);
 distant, sphere, rect, disk, cylinder and dome lights, light shaping (cone, focus, IES
 profiles) on sphere, rect and disk lights, light linking and shadow linking; perspective and orthographic cameras,
 depth of field from the camera's fStop and focusDistance (thin lens), camera exposure
@@ -291,7 +298,8 @@ every camera move. That's expected: they don't get the faster camera moves.
 
 `tests/`: hython and Blender render scripts and a test scene. `tests/viewport/vp_test.py`
 drives a live Solaris viewport and flipbooks it (see the Tests section of the build notes for
-running it in a headless compositor). `tests/restart/camera_moves.py` checks the persistent
+running it in a headless compositor). `tests/textures/run.sh` checks UDIM sets (against Karma), tile files and `.tx`/TIFF conversion.
+`tests/restart/camera_moves.py` checks the persistent
 pbrt's camera-only fast path (no Houdini needed); `tests/restart/restart_timing.py` times camera
 moves through Hydra.
 `tests/soak/soak.py` is a long live session through Hydra (hython, no GUI): seeded random

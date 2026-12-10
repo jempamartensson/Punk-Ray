@@ -1,7 +1,7 @@
 From 9050c6a4058da919cbad7ed19cbeda53e68e7eed Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 21:01:29 +0100
-Subject: [PATCH 110/138] Punk Ray: splats from buffers; big buffers hashed and
+Subject: [PATCH 110/139] Punk Ray: splats from buffers; big buffers hashed and
  compared once (SCENEAPI step 18)
 
 punkraygaussians reads its splats from parameters when it has no file

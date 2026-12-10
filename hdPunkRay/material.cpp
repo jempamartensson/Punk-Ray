@@ -37,6 +37,46 @@ HdPunkRayMaterialDesc HdPunkRay_DefaultMaterial()
     return d;
 }
 
+// UDIM and UVTILE sets (pbrt reads them: 1001 + u + 10 v, Houdini's %(UDIM)d, Mari's
+// u<u+1>_v<v+1>): the token in the file name, and the tiles on disk.
+const char *HdPunkRay_TileToken(const std::string &path)
+{
+    const std::string name = std::filesystem::path(path).filename().string();
+    for (const char *t : {"<UDIM>", "%(UDIM)d", "<UVTILE>"})
+        if (name.find(t) != std::string::npos)
+            return t;
+    return nullptr;
+}
+
+std::vector<std::pair<std::string, std::string>> HdPunkRay_ListTiles(const std::string &pattern)
+{
+    std::vector<std::pair<std::string, std::string>> tiles;
+    const char *token = HdPunkRay_TileToken(pattern);
+    if (!token)
+        return tiles;
+    const std::filesystem::path p(pattern);
+    const std::string name = p.filename().string();
+    const size_t at = name.find(token);
+    const std::string pre = name.substr(0, at), post = name.substr(at + strlen(token));
+    const bool uvtile = std::string(token) == "<UVTILE>";
+    std::error_code ec;
+    const std::filesystem::path dir = p.parent_path().empty() ? "." : p.parent_path();
+    for (const auto &e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string f = e.path().filename().string();
+        if (f.size() <= pre.size() + post.size() || f.compare(0, pre.size(), pre) != 0 ||
+            f.compare(f.size() - post.size(), post.size(), post) != 0)
+            continue;
+        const std::string mid = f.substr(pre.size(), f.size() - pre.size() - post.size());
+        const bool ok =
+            uvtile ? (mid.size() >= 4 && mid[0] == 'u' && mid.find("_v") != std::string::npos)
+                   : (mid.size() == 4 && std::all_of(mid.begin(), mid.end(), ::isdigit));
+        if (ok)
+            tiles.emplace_back(mid, (dir / f).string());
+    }
+    std::sort(tiles.begin(), tiles.end());
+    return tiles;
+}
+
 const char *const HdPunkRay_DisplayColorTexture = "punkray_displayColor";
 
 // GPUPLAN L9.2: a measured reflectance CSV (wavelength_nm,reflectance; '#'
@@ -231,11 +271,20 @@ void _PrimvarReader(const HdMaterialNode2 &n, std::string *name, int *width, GfV
         *def = GfVec4f((*def)[0]);
 }
 
+bool _TilesExist(const std::string &pattern)
+{
+    return HdPunkRay_TileToken(pattern) ? !HdPunkRay_ListTiles(pattern).empty()
+                                        : std::filesystem::exists(pattern);
+}
+
+const char *_TileToken(const std::string &path) { return HdPunkRay_TileToken(path); }
+
 bool _SupportedImage(const std::string &path)
 {
     std::string ext = TfStringToLower(TfGetExtension(path));
     static const char *ok[] = {"exr", "png", "pfm", "hdr", "qoi", "jpg", "jpeg", "tga", "bmp"};
-    if (path.find('<') != std::string::npos)  // UDIM or other tokens
+    // Other tokens (<attr:...>, ...) aren't.
+    if (!_TileToken(path) && path.find('<') != std::string::npos)
         return false;
     for (const char *e : ok)
         if (ext == e)
@@ -532,17 +581,32 @@ struct _Builder {
         const bool houdiniImage = TfStringStartsWith(file, "op:");
         if (houdiniImage)
             file = delegate ? delegate->GetHoudiniImage(file) : std::string();
+        // PERFPLAN P2: .tx, TIFF and .rat through Houdini's image library.
+        bool converted = false;
+        if (!houdiniImage && !file.empty() && delegate) {
+            const std::string ext = TfStringToLower(TfGetExtension(file));
+            if (ext == "tx" || ext == "tif" || ext == "tiff" || ext == "rat") {
+                const std::string c = delegate->GetConvertedImage(file);
+                if (!c.empty()) {
+                    file = c;
+                    converted = true;
+                }
+            }
+        }
+        if (houdiniImage || converted)
+            ;
         else if (!file.empty() && !_SupportedImage(file)) {
             // GPUPLAN L11.3: say so instead of dropping it (pbrt would stop
             // the whole render on a file it can't read).
             if (file.find('<') != std::string::npos)
-                PUNKRAY_WARN("hdPunkRay: texture %s: UDIM and other <token> paths aren't "
-                             "supported yet; using the input's value", file.c_str());
+                PUNKRAY_WARN("hdPunkRay: texture %s: <token> paths other than <UDIM> and "
+                             "<UVTILE> aren't supported; using the input's value",
+                             file.c_str());
             else
                 PUNKRAY_WARN("hdPunkRay: texture %s: unsupported image format; using the "
                              "input's value", file.c_str());
             file.clear();
-        } else if (!file.empty() && !std::filesystem::exists(file)) {
+        } else if (!file.empty() && !_TilesExist(file)) {
             PUNKRAY_WARN("hdPunkRay: texture file not found: %s; using the input's value",
                          file.c_str());
             file.clear();
@@ -607,6 +671,19 @@ struct _Builder {
            << " \"string encoding\" " << HdPunkRay_Quote(encoding);
         if (isColor && !primaries.empty())
             os << " \"string colorspace\" " << HdPunkRay_Quote(primaries);
+        // A UDIM set's missing tiles read the node's fallback (UsdUVTexture) or
+        // default (MaterialX image), as a missing file does.
+        if (_TileToken(file)) {
+            const bool usd = !TfStringStartsWith(up->nodeTypeId.GetString(), "ND_");
+            VtValue d = _Param(*up, usd ? "fallback" : "default");
+            GfVec4f f(0.f);
+            if (d.IsHolding<GfVec4f>()) f = d.UncheckedGet<GfVec4f>();
+            else if (d.IsHolding<GfVec3f>()) { auto c = d.UncheckedGet<GfVec3f>(); f = GfVec4f(c[0], c[1], c[2], 0); }
+            else if (d.IsHolding<float>()) f = GfVec4f(d.UncheckedGet<float>());
+            if (!d.IsEmpty())
+                os << " \"float punkraydefault\" [" << f[0] << " " << f[1] << " " << f[2]
+                   << "]";
+        }
         // MaterialX tiledimage: uvtiling (often fed by a convert node from a
         // float) scales the texture coordinates, as pbrt's uscale/vscale.
         if (TfStringStartsWith(up->nodeTypeId.GetString(), "ND_tiledimage_")) {

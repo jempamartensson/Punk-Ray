@@ -15,10 +15,22 @@
 #include "pxr/base/gf/color.h"
 #include "pxr/base/gf/colorSpace.h"
 #include "pxr/base/tf/stringUtils.h"
+#include "pxr/base/tf/pathUtils.h"
 
 #include <cmath>
 
 PXR_NAMESPACE_OPEN_SCOPE
+
+// PERFPLAN P2: .tx, TIFF and .rat light images through Houdini's image library
+// (HdPunkRayRenderDelegate::GetConvertedImage); others as they are.
+static std::string _ReadableImage(HdPunkRayRenderDelegate *d, const std::string &file)
+{
+    const std::string ext = TfStringToLower(TfGetExtension(file));
+    if (!d || !(ext == "tx" || ext == "tif" || ext == "tiff" || ext == "rat"))
+        return file;
+    const std::string c = d->GetConvertedImage(file);
+    return c.empty() ? file : c;
+}
 
 namespace {
 
@@ -292,7 +304,8 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
             if (TfStringStartsWith(emissionImage, "op:")) {  // Houdini COP node
                 emissionImage = _delegate->GetHoudiniImage(emissionImage);
                 emissionColorSpace = ws.pbrtName;  // COPs hold working-space values
-            }
+            } else
+                emissionImage = _ReadableImage(_delegate, emissionImage);
         }
     }
     auto areaHeader = [&](double area) {
@@ -385,7 +398,8 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
         }
         std::string eq = tex.empty()                     ? std::string()
                          : TfStringStartsWith(tex, "op:") ? _delegate->GetHoudiniEquiArea(tex)
-                                                          : _delegate->GetEquiAreaTexture(tex);
+                                                          : _delegate->GetEquiAreaTexture(
+                                                                _ReadableImage(_delegate, tex));
         // pbrt's environment frame is +Z up with phi = atan2(y, x); USD's dome
         // is +Y up with the lat-long image's center toward +Z and u growing
         // toward -X (OpenEXR convention). d_usd = (p.y, p.z, -p.x).

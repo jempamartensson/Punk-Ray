@@ -1,7 +1,7 @@
 From 6d384f13ff99d20f75d9ff0ac34ff3d523f91736 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 6 Dec 2026 10:47:25 +0100
-Subject: [PATCH 118/138] Punk Ray: fix the dome light distribution race from
+Subject: [PATCH 118/139] Punk Ray: fix the dome light distribution race from
  step 24
 
 Step 24 built PiecewiseConstant2D's rows in parallel, each allocating its

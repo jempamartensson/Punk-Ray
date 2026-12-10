@@ -1,7 +1,7 @@
 From 6954e8a007f946722614b37748a028a18bbe7eba Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 3 Dec 2026 21:59:34 +0100
-Subject: [PATCH 086/138] Punk Ray: scene API, step 1 (punkray::Scene)
+Subject: [PATCH 086/139] Punk Ray: scene API, step 1 (punkray::Scene)
 
 src/pbrt/punkrayapi.h/.cpp (SCENEAPI.md step 1, PERFPLAN P1.0): hosts build
 the scene through typed handles, pbrt's own parameters (Params) and

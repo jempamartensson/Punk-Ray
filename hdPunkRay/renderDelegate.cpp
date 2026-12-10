@@ -35,6 +35,8 @@
 extern char **environ;
 
 #ifdef PUNKRAY_HOUDINI
+std::string HdPunkRay_HoudiniImageKind(const std::string &src);
+bool HdPunkRay_HoudiniConvertImage(const std::string &src, const std::string &dst);
 // houdiniImage.cpp (HDK)
 bool HdPunkRay_HoudiniImage(const std::string &path, std::string *version,
                          std::string (*writeTo)(void *ctx, const std::string &version),
@@ -1020,6 +1022,81 @@ std::string HdPunkRayRenderDelegate::GetHoudiniImage(const std::string &opPath)
     std::lock_guard<std::mutex> l(_texMutex);
     _HoudiniImage &img = _houdiniImages[opPath];
     return _CookHoudiniImage(opPath, img) ? img.file : std::string();
+}
+
+// PERFPLAN P2: images pbrt can't read, converted once into
+// $XDG_CACHE_HOME (or ~/.cache)/punkray/converted (PUNKRAY_CONVERTED_IMAGES: another
+// dir), named by a hash of the source path; a file is converted again when its
+// source is newer. pbrt then makes its tile files from the converted image.
+std::string HdPunkRayRenderDelegate::GetConvertedImage(const std::string &file)
+{
+#ifdef PUNKRAY_HOUDINI
+    std::lock_guard<std::mutex> l(_convertMutex);
+    namespace fs = std::filesystem;
+    static const std::string dir = [] {
+        std::string d = HdPunkRay_Getenv("CONVERTED_IMAGES");
+        if (d.empty()) {
+            const char *xdg = getenv("XDG_CACHE_HOME");
+            const char *home = getenv("HOME");
+            d = xdg && *xdg ? std::string(xdg) + "/punkray/converted"
+                : home && *home ? std::string(home) + "/.cache/punkray/converted"
+                                : std::string();
+        }
+        std::error_code ec;
+        if (!d.empty())
+            fs::create_directories(d, ec);
+        return d;
+    }();
+    if (dir.empty())
+        return {};
+    std::error_code ec;
+    const std::string abs = fs::absolute(file, ec).lexically_normal().string();
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : abs)
+        h = (h ^ c) * 1099511628211ull;
+    char hash[32];
+    snprintf(hash, sizeof(hash), "%016llx", (unsigned long long)h);
+
+    // (tile text, source) pairs; one pair with empty text for a plain file.
+    std::vector<std::pair<std::string, std::string>> sources;
+    const char *token = HdPunkRay_TileToken(abs);
+    if (token)
+        sources = HdPunkRay_ListTiles(abs);
+    else
+        sources.emplace_back("", abs);
+    if (sources.empty() || !fs::exists(sources[0].second))
+        return {};
+    const std::string kind = HdPunkRay_HoudiniImageKind(sources[0].second);
+    if (kind.empty()) {
+        PUNKRAY_WARN("hdPunkRay: texture %s: Houdini can't read it; using the input's value",
+                     file.c_str());
+        return {};
+    }
+    auto out = [&](const std::string &tile) {
+        return dir + "/" + hash + (tile.empty() ? "" : "." + tile) + "." + kind;
+    };
+    for (const auto &[tile, src] : sources) {
+        const std::string dst = out(tile);
+        if (fs::exists(dst, ec) && fs::last_write_time(dst, ec) >= fs::last_write_time(src, ec))
+            continue;
+        const std::string tmp = dir + "/" + hash + (tile.empty() ? "" : "." + tile) + ".tmp" +
+                                std::to_string(getpid()) + "." + kind;
+        if (!HdPunkRay_HoudiniConvertImage(src, tmp) || rename(tmp.c_str(), dst.c_str()) != 0) {
+            unlink(tmp.c_str());
+            PUNKRAY_WARN("hdPunkRay: texture %s: couldn't convert it; using the input's value",
+                         src.c_str());
+            return {};
+        }
+    }
+    if (!token)
+        return out("");
+    // The set as a pattern again (Houdini's %(UDIM)d as <UDIM>).
+    const std::string t = std::string(token) == "<UVTILE>" ? "<UVTILE>" : "<UDIM>";
+    return dir + "/" + hash + "." + t + "." + kind;
+#else
+    (void)file;
+    return {};
+#endif
 }
 
 std::string HdPunkRayRenderDelegate::GetHoudiniEquiArea(const std::string &opPath)

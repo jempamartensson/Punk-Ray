@@ -7,6 +7,9 @@
 // op:/path/to/cop{output}[frame](xres,yres), cooks the node (Copernicus,
 // image networks or old COP2s) and returns a raster.
 
+#include <IMG/IMG_File.h>
+#include <IMG/IMG_Plane.h>
+#include <IMG/IMG_Stat.h>
 #include <TIL/TIL_CopResolver.h>
 #include <TIL/TIL_Raster.h>
 
@@ -79,4 +82,25 @@ bool HdPunkRay_HoudiniImage(const std::string &path, std::string *version,
     }
     TIL_CopResolver::doneWithRaster(ras);
     return ok;
+}
+
+// PERFPLAN P2 (.tx and TIFF input): pbrt reads neither, Houdini's image library
+// does. The format to convert `src` to: "png" for 8- and 16-bit integer images
+// (8-bit keeps its encoding: sRGB or raw as the material says, as the original),
+// "exr" for half and float. "" if Houdini can't open it.
+std::string HdPunkRay_HoudiniImageKind(const std::string &src)
+{
+    IMG_FilePtr f = IMG_File::open(src.c_str());
+    if (!f)
+        return {};
+    const IMG_Stat &st = f->getStat();
+    const IMG_DataType dt = st.getNumPlanes() > 0 ? st.getPlane(0)->getDataType() : IMG_FLOAT;
+    f->close();
+    return (dt == IMG_UCHAR || dt == IMG_USHORT) ? "png" : "exr";
+}
+
+// Writes `src` (its top level) to `dst`, in the format dst's extension names.
+bool HdPunkRay_HoudiniConvertImage(const std::string &src, const std::string &dst)
+{
+    return IMG_File::copyToFile(src.c_str(), dst.c_str());
 }

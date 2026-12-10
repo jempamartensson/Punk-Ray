@@ -394,6 +394,37 @@ Two ways to do it:
   - Not done, proposed as their own items (new features, not speed):
     - `.tx` input: the Houdini delegate converting it with the HDK's image library.
     - UDIM textures: the delegate reports `<UDIM>` paths and uses the input's value today.
+- **P2.3b: UDIM and `.tx` (2026-12-10, pbrt patch 139, local; Jens: "textures including
+  udim").**
+  - pbrt: imagemap filenames with `<UDIM>`, `%(UDIM)d` or `<UVTILE>` load the matching
+    tiles.
+    - Each tile clamps at its edges and goes through the texture cache and tile files.
+    - A missing tile reads `"float punkraydefault"`, in the working space like any
+      constant.
+    - GPU runs use the software path.
+    - A set equals one quad per tile to float rounding (0.001% of pixels over 1e-3, at
+      tile corners). CPU wavefront and GPU give the same means.
+  - Delegate: `<UDIM>`/`<UVTILE>`/`%(UDIM)d` paths are accepted when a tile exists.
+    UsdUVTexture `fallback` and MaterialX image `default` become the missing-tile value.
+  - Against Karma (husk, `tests/textures/udim.usda`): tiles within 2.2%, and the
+    missing-tile fallback within 0.5%.
+  - Houdini flavor: `.tx`, `.tif`/`.tiff` and `.rat` (materials, rect and dome lights)
+    are converted with the HDK's `IMG_File::copyToFile`.
+    - 8- and 16-bit images become PNG, which keeps the material's encoding; half and
+      float become EXR.
+    - The converted files go to `~/.cache/punkray/converted` (`PUNKRAY_CONVERTED_IMAGES`),
+      tile by tile for sets, and are converted again when the source is newer.
+    - Results: a `.tx` UDIM set and a `.tif` render bit-identical to their PNG sources;
+      a half `.tx` equals its top level as read by OIIO; a `.tx` dome is bit-identical.
+    - Not converted in the Blender flavor (it warns as before).
+  - Non-UDIM textures are unchanged: the 43 delegate texture scenes are bit-identical to
+    patch 137.
+  - Test: `tests/textures/run.sh` (pbrt and husk).
+  - Open:
+    - The conversion cache has no cap.
+    - A tile edited during a live session is only picked up when the world is rebuilt.
+    - Pre-existing: MaterialX images without a colour space are read as linear (Typhoon's
+      rule); Karma decodes 8-bit PNGs as sRGB.
 - **P2.4:** measurements: the texture wall, and a 200-tile UDIM set; first load, peak RSS,
   render time with a small budget.
 

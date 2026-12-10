@@ -1,7 +1,7 @@
 From 0c090f2c56478742d6d0ca6e4edfd09c18713ec4 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 10 Dec 2026 19:55:20 +0100
-Subject: [PATCH 136/138] Punk Ray: pyramid builds share a memory budget
+Subject: [PATCH 136/139] Punk Ray: pyramid builds share a memory budget
  (PERFPLAN P2.0)
 
 GeneratePyramid builds from a float copy of each image and the scene loads
