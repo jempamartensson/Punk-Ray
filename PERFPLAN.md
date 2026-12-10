@@ -327,6 +327,17 @@ Two ways to do it:
 **Steps (B):**
 
 - **P2.0:** cap concurrent pyramid builds by memory. This lowers the peak today, on its own.
+- **P2.0 results (2026-12-10, pbrt patch 136, local).**
+  - Done independently of the A/B choice: pyramid builds share `PUNKRAY_PYRAMID_BUDGET_MB`
+    (4096 by default; an image larger than the budget is built alone).
+  - Two smaller changes: `ConvertToFormat` runs its rows in parallel, and an image already
+    in R, G, B order isn't copied.
+  - Texture wall: peak RSS 7.8 -> 5.9 GB, texture stage 1.55 -> 1.62 s. With a 2048 MB
+    budget: 5.2-5.3 GB and 1.75 s.
+  - Pixels unchanged against the old binary: the wall, plus RGBA non-power-of-two PNG with
+    alpha, 1-channel float EXR, float EXR with EWA filtering, gray PNG.
+  - The rest of the peak is decoded originals and the pyramids themselves (2.5 GB): that
+    part is P2.1-P2.3's.
 - **P2.1:** tiled pyramid file plus converter (`punkray-imgtool maketiles`). Tiles must equal
   GeneratePyramid's levels.
 - **P2.2:** tile-cached `MIPMap` on the CPU. Bit-identical on the 80 delegate scenes and the

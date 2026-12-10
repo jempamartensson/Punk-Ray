@@ -1,0 +1,124 @@
+From 0c090f2c56478742d6d0ca6e4edfd09c18713ec4 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 10 Dec 2026 19:55:20 +0100
+Subject: [PATCH 136/136] Punk Ray: pyramid builds share a memory budget
+ (PERFPLAN P2.0)
+
+GeneratePyramid builds from a float copy of each image and the scene loads
+textures in parallel, so the peak grew with the texture count (32 4K
+textures: 7.8 GB peak for 2.5 GB of pyramids). Builds now share
+PUNKRAY_PYRAMID_BUDGET_MB (4096): peak 5.9 GB, load 1.55 -> 1.62 s.
+ConvertToFormat runs rows in parallel; MIPMap::CreateFromFile doesn't copy
+an image that is already R, G, B in order. Pixels unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/util/image.cpp  | 56 +++++++++++++++++++++++++++++++++++++---
+ src/pbrt/util/mipmap.cpp |  7 ++++-
+ 2 files changed, 58 insertions(+), 5 deletions(-)
+
+diff --git a/src/pbrt/util/image.cpp b/src/pbrt/util/image.cpp
+index 2e0d428..45e2134 100644
+--- a/src/pbrt/util/image.cpp
++++ b/src/pbrt/util/image.cpp
+@@ -24,6 +24,7 @@
+ #ifndef PBRT_IS_GPU_CODE
+ // Work around conflict with "half".
+ #include <atomic>
++#include <condition_variable>
+ #include <mutex>
+ #include <thread>
+ #include <ImfChannelList.h>
+@@ -320,8 +321,51 @@ Image Image::FloatResizeUp(Point2i newRes, WrapMode2D wrapMode) const {
+     return resampledImage;
+ }
+ 
++// Punk Ray (PERFPLAN P2.0): the pyramid is built from a float copy of the image
++// (192 MB for a 4K RGB image) and the scene loads every texture in parallel, so
++// peak memory grew with the number of textures (32 4K textures: 7.6 GB peak for
++// 2.5 GB of pyramids). Pyramid builds now share a memory budget
++// (PUNKRAY_PYRAMID_BUDGET_MB, default 4096); an image larger than the budget is
++// built alone. Each build is itself a ParallelFor, so this costs little time.
++namespace {
++class PunkRayPyramidBudget {
++  public:
++    explicit PunkRayPyramidBudget(size_t bytes) : need(bytes) {
++        std::unique_lock<std::mutex> lock(mutex);
++        cv.wait(lock, [&] { return used == 0 || used + need <= Budget(); });
++        used += need;
++    }
++    ~PunkRayPyramidBudget() {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            used -= need;
++        }
++        cv.notify_all();
++    }
++
++  private:
++    static size_t Budget() {
++        static size_t budget = [] {
++            size_t mb = 4096;
++            if (const char *e = getenv("PUNKRAY_PYRAMID_BUDGET_MB"); e && atoll(e) > 0)
++                mb = size_t(atoll(e));
++            return mb << 20;
++        }();
++        return budget;
++    }
++    size_t need;
++    static inline std::mutex mutex;
++    static inline std::condition_variable cv;
++    static inline size_t used = 0;
++};
++}  // namespace
++
+ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
+                                            Allocator alloc) {
++    // Float working image plus the next level (a quarter) of it.
++    PunkRayPyramidBudget budget(size_t(RoundUpPow2(image.resolution[0])) *
++                                RoundUpPow2(image.resolution[1]) * image.NChannels() *
++                                sizeof(float) * 5 / 4);
+     PixelFormat origFormat = image.format;
+     int nChannels = image.NChannels();
+     ColorEncoding origEncoding = image.encoding;
+@@ -505,10 +549,14 @@ Image Image::ConvertToFormat(PixelFormat newFormat, ColorEncoding encoding) cons
+         return *this;
+ 
+     Image newImage(newFormat, resolution, channelNames, encoding);
+-    for (int y = 0; y < resolution.y; ++y)
+-        for (int x = 0; x < resolution.x; ++x)
+-            for (int c = 0; c < NChannels(); ++c)
+-                newImage.SetChannel({x, y}, c, GetChannel({x, y}, c));
++    // Punk Ray (PERFPLAN P2.0): rows in parallel (the pyramid's float copy of a
++    // 4K texture took ~0.1 s on one thread); every pixel is written once, same values.
++    ParallelFor(0, resolution.y, [&](int64_t y0, int64_t y1) {
++        for (int y = y0; y < y1; ++y)
++            for (int x = 0; x < resolution.x; ++x)
++                for (int c = 0; c < NChannels(); ++c)
++                    newImage.SetChannel({x, y}, c, GetChannel({x, y}, c));
++    });
+     return newImage;
+ }
+ 
+diff --git a/src/pbrt/util/mipmap.cpp b/src/pbrt/util/mipmap.cpp
+index 5cb39ab..6dc6142 100644
+--- a/src/pbrt/util/mipmap.cpp
++++ b/src/pbrt/util/mipmap.cpp
+@@ -374,7 +374,12 @@ MIPMap *MIPMap::CreateFromFile(const std::string &filename,
+             else
+                 image = image.SelectChannels(rgbaDesc, alloc);
+         } else {
+-            if (rgbDesc)
++            // Punk Ray (PERFPLAN P2.0): an image that is already R, G, B in order
++            // isn't copied.
++            if (rgbDesc && image.NChannels() == 3 && rgbDesc.offset[0] == 0 &&
++                rgbDesc.offset[1] == 1 && rgbDesc.offset[2] == 2)
++                ;
++            else if (rgbDesc)
+                 image = image.SelectChannels(rgbDesc, alloc);
+             else
+                 ErrorExit("%s: image doesn't have R, G, and B channels", filename);
+-- 
+2.43.0
+

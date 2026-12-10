@@ -1,7 +1,7 @@
 From 08ed01cfd2a438e05b64c30c1a9962855ea94b7b Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 30 Nov 2026 08:03:16 +0100
-Subject: [PATCH 062/135] hdPbrt: warm spare process (--serve) and prompt
+Subject: [PATCH 062/136] hdPbrt: warm spare process (--serve) and prompt
  thread wake-ups (GPUPLAN L4 A)
 
 --serve initializes (tables, threads, GPU context, HIPRT build kernels) and

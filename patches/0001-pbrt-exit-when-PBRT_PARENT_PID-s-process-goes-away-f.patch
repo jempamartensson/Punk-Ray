@@ -1,7 +1,7 @@
 From e11c98c15285519ba1c1bc72c8e583765c087bab Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 22 Nov 2026 14:06:20 +0100
-Subject: [PATCH 001/135] pbrt: exit when PBRT_PARENT_PID's process goes away
+Subject: [PATCH 001/136] pbrt: exit when PBRT_PARENT_PID's process goes away
  (for hdPbrt)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
