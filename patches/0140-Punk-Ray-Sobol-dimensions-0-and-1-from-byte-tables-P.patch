@@ -1,0 +1,81 @@
+From 7391b76868127a0cb9a0d899c5d081815f70e88a Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 10 Dec 2026 21:14:35 +0100
+Subject: [PATCH 140/140] Punk Ray: Sobol dimensions 0 and 1 from byte tables
+ (PERFPLAN P3.0)
+
+ZSobolSampler (the delegate's sampler) only asks SobolSample for dimensions
+0 and 1, which XOR one generator-matrix column per set bit of a ~30-bit index
+with a branch per bit: 11-25% of CPU render time. Host code now XORs one
+precomputed column combination per index byte (2 x 7 x 256 words, filled at
+static initialization from SobolMatrices32). Same bits; device code keeps the
+loop. Wall time at 32 spp: shaderballs 18.9 -> 17.1 s, hair 16.4 -> 15.1,
+skin 9.5 -> 7.8, transmission 6.1 -> 5.4, volumes 2.3 -> 1.8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/util/lowdiscrepancy.cpp | 16 ++++++++++++++++
+ src/pbrt/util/lowdiscrepancy.h   | 13 +++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/src/pbrt/util/lowdiscrepancy.cpp b/src/pbrt/util/lowdiscrepancy.cpp
+index be11e27..89bdf8d 100644
+--- a/src/pbrt/util/lowdiscrepancy.cpp
++++ b/src/pbrt/util/lowdiscrepancy.cpp
+@@ -11,6 +11,22 @@
+ 
+ namespace pbrt {
+ 
++uint32_t PunkRaySobolBytes[2][(SobolMatrixSize + 7) / 8][256];
++
++static struct PunkRaySobolBytesInit {
++    PunkRaySobolBytesInit() {
++        for (int d = 0; d < 2; ++d)
++            for (int b = 0; b < (SobolMatrixSize + 7) / 8; ++b)
++                for (int x = 0; x < 256; ++x) {
++                    uint32_t v = 0;
++                    for (int k = 0; k < 8; ++k)
++                        if ((x >> k & 1) && 8 * b + k < SobolMatrixSize)
++                            v ^= SobolMatrices32[d * SobolMatrixSize + 8 * b + k];
++                    PunkRaySobolBytes[d][b][x] = v;
++                }
++    }
++} punkraySobolBytesInit;
++
+ std::string DigitPermutation::ToString() const {
+     std::string s = StringPrintf(
+         "[ DigitPermitation base: %d nDigits: %d permutations: ", base, nDigits);
+diff --git a/src/pbrt/util/lowdiscrepancy.h b/src/pbrt/util/lowdiscrepancy.h
+index dfa9231..0b10033 100644
+--- a/src/pbrt/util/lowdiscrepancy.h
++++ b/src/pbrt/util/lowdiscrepancy.h
+@@ -164,12 +164,25 @@ PBRT_CPU_GPU inline uint32_t MultiplyGenerator(pstd::span<const uint32_t> C, uin
+     return v;
+ }
+ 
++// Punk Ray: XOR of SobolMatrices32 columns for each byte of the index, dimensions
++// 0 and 1 (util/lowdiscrepancy.cpp), host only.
++extern uint32_t PunkRaySobolBytes[2][(SobolMatrixSize + 7) / 8][256];
++
+ template <typename R>
+ PBRT_CPU_GPU inline Float SobolSample(int64_t a, int dimension, R randomizer) {
+     DCHECK_LT(dimension, NSobolDimensions);
+     DCHECK(a >= 0 && a < (1ull << SobolMatrixSize));
+     // Compute initial Sobol\+$'$ sample _v_ using generator matrices
+     uint32_t v = 0;
++#ifndef PBRT_IS_GPU_CODE
++    // Punk Ray (PERFPLAN P3.0): dimensions 0 and 1 (all ZSobol uses) from byte
++    // tables, the same XOR of matrix columns as the loop below.
++    if (dimension < 2) {
++        const uint32_t(*t)[256] = PunkRaySobolBytes[dimension];
++        for (int b = 0; a != 0; a >>= 8, ++b)
++            v ^= t[b][a & 0xff];
++    } else
++#endif
+     for (int i = dimension * SobolMatrixSize; a != 0; a >>= 1, i++)
+         if (a & 1)
+             v ^= SobolMatrices32[i];
+-- 
+2.43.0
+

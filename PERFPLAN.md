@@ -445,6 +445,66 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
   - light linking and the per-ray filters (patches 9, 27, 57) still work. They become Embree
     filter functions, as the HIPRT ones did (GPUPLAN L5 note).
 
+**P3.0 measurements and design (2026-12-10).**
+
+- Profile: CPU volpath at 32 spp, sampled with an LD_PRELOAD SIGPROF sampler (`perf` is
+  blocked here: `perf_event_paranoid` 4, no sudo). Shares of CPU time:
+
+  | scene | traversal + intersection | materials | sampling/spectra/film | media |
+  |---|---|---|---|---|
+  | shaderballs | 35% | 23% | 19% | 0% |
+  | skin | 34% | 13% | 31% | 1% |
+  | hair | 21% (+ part of the 15% unattributed) | 19% | 18% | – |
+  | volumes | 12% | – | 41% | 19% |
+  | transmission | 10% | 34% | 24% | 0% |
+
+- **Found on the way: P3.0 Sobol (pbrt patch 140, done locally).** `SobolSample` was
+  11-25% of all CPU time: ZSobol asks only for dimensions 0 and 1, and each call XORed one
+  matrix column per index bit, with a branch per bit. Host code now uses byte tables
+  (2 x 7 x 256 words), giving the same bits. Wall time at 32 spp: shaderballs 18.9 -> 17.1 s,
+  hair 16.4 -> 15.1, skin 9.5 -> 7.8, transmission 6.1 -> 5.4, volumes 2.3 -> 1.8 (A/B from
+  the same source). Results:
+  - the 43 delegate texture scenes are bit-identical;
+  - camera_moves (cpu, cpu-wf, gpu) passes;
+  - tests/limits passes;
+  - the sampler and PunkRayAPI tests pass.
+  GPU device code keeps the loop.
+- **What Embree can win:** traversal is at most a third of CPU time. Embree traversal is
+  typically 1.5-3x faster than pbrt's BVH. That makes about 12-23% on shaderballs and skin,
+  5-8% on transmission and volumes. Hair gains more only if its curves go native.
+- **Embree build:** the downloaded 4.5.0 SYCL package's `libembree4.so` needs `libsycl`.
+  Embree will instead be built from source, CPU-only:
+  - static, with tasking on the oneTBB we already have;
+  - ISAs SSE4.2/AVX2/AVX-512 (Zen 5 has AVX-512);
+  - Apache-2.0, added to NOTICE.
+- **Design:**
+  - `EmbreeAggregate` is a Primitive at the root of CPU worlds. Wavefront's CPUAggregate
+    uses it too; GPU worlds keep HIPRT.
+  - Triangle meshes: native, sharing pbrt's vertex and index arrays (no copy). A hit maps
+    geomID/primID to pbrt's GeometricPrimitive and calls the triangle's own
+    `InteractionFromIntersection` with Embree's barycentrics. Shading, primvars, ids,
+    nesting and the terminator lift are therefore unchanged, and pbrt's error bounds keep
+    the ray offsets.
+  - Bilinear patches, curves, analytic shapes and splats: user geometry calling pbrt's own
+    intersection, so they look identical.
+  - Alpha cut-outs and splat acceptance are intersection filters. Linking, thin walls and
+    nesting stay in the integrator, as they are now.
+  - Instances: Embree instances.
+  - Two-key motion: Embree motion instances (quaternion decomposition, like pbrt's
+    AnimatedTransform). N-key motion: N-1 time segments.
+  - Deforming meshes: motion triangles, with the same linear blend as patch 5.
+  - Live edits (P1.3-P1.7): one Embree geometry per top-level shape under a top scene.
+    Deformation uses `RTC_BUILD_QUALITY_REFIT`. Embree BVHs can't be written to the
+    product cache (patch 127); they build fast enough not to need it.
+  - Selection: `pbrt:accelerator` = `bvh` | `embree`.
+- **Not bit-identical:** Embree's triangle test gives different t and barycentrics in the
+  last bits. Checks:
+  - `tests/gpu/compare_backends.py` (RMSE within the noise floor, all 80 scenes);
+  - the Typhoon suites;
+  - camera_moves;
+  - the soak test.
+- **Estimate:** 4-6 days, as planned.
+
 ## P4. Adaptive sampling — design first
 
 Goal: stop sampling pixels that have converged.

@@ -1,7 +1,7 @@
 From 4b2e46ae933a3620eef04c09928708d0038c324e Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 30 Nov 2026 10:06:32 +0100
-Subject: [PATCH 063/139] hdPbrt: persistent session with a camera-only fast
+Subject: [PATCH 063/140] hdPbrt: persistent session with a camera-only fast
  path (GPUPLAN L4 B)
 
 --serve --persistent keeps the parsed world, lights, aggregate (CPU) or
