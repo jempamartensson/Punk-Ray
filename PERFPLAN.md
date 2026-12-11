@@ -1921,10 +1921,43 @@ geometry; deferred emitters are the next step once deferred procedurals run.
       clean under ASan. LeakSanitizer finds nothing of the procedural code.
   - Regressions: the 80 scenes are pixel-identical to all7. The API suite passes 42/42 with
     BVH and with Embree. camera_moves passes in all three modes.
-  - Two load-sensitive memory tests failed once each and pass on re-runs: `MemoryFlat`
-    (while the 80 scenes rendered alongside) and `MemoryFlatDenoise` (Embree; usually tens
-    of KB against a 512 KB bound). Neither touches procedurals.
-- **Next:** products, the fur pixels, Typhoon.
+  - `MemoryFlat` and `MemoryFlatDenoise` failed now and then, by about 1 MB. P12.7 found
+    the cause (below); it was in the tests, not a leak.
+- **P12.7 Products (patch 148):** cooked chunks are P10 products (`.pgchunk`), so a new
+  scene, session or process cooks nothing that was cooked before.
+  - A product is the chunk's cooked output in object space: per part, what the shapes are
+    made from (mesh P, face counts and indices, normals, st; curve P, vertex counts, widths;
+    curve type, basis and wrap). It is made into shapes as a fresh cook would be, so moves
+    hit the same products.
+  - The key holds the build id, Punk Post's id, the graph text, every `input:` parameter
+    (sorted, by content), time, dev mode, the output and the chunk index.
+    - Punk Post's id is its commit plus a hash of uncommitted changes; the build-id step
+      writes it as `PUNKRAY_PUNKPOST_ID`.
+  - A procedural keeps the product directory it was made under. Chunks cook during renders,
+    after the commit that set the directory, so product names may be absolute paths.
+  - Writes happen during renders. The size cap's trim also runs after a commit when chunk
+    products were written since the last trim.
+  - Counters `chunkHits/Misses/Writes`; the verbose product line reports them.
+  - Test `PunkRayAPI.DeferredProceduralProducts`, on foam (meshes) and a small fur (curves):
+    - the first render writes every chunk it cooks;
+    - a second scene takes all of them from the cache and gives the same image;
+    - a moved procedural hits the same products and equals a cold render;
+    - a changed knob misses and equals a cold render;
+    - a damaged file is a miss.
+    - GPU runs skip it (procedurals are expanded there). Clean under ASan and LSan.
+  - The memory tests' 1 MB:
+    - The camera and sampler are made by async jobs. Each pool thread that runs one gets a
+      scene thread allocator whose first block is 1 MB, so a world holds one or two such
+      blocks depending on scheduling.
+    - The tests take the minimum over a window of iterations, which hid this until the
+      procedural tests made the two-block case last a whole window.
+    - The tests also read only glibc's arena chunks (`uordblks`). A 1 MB block is mmapped
+      (not counted) unless the allocating thread's arena has room, which it has after
+      chunks were cooked there.
+    - Now they count arena chunks plus mmapped bytes, and accept growth within the bound of
+      zero or of exactly one block.
+    - The API suite passes 43/43 five times in a row (Embree x3, BVH x2).
+- **Next:** the fur pixels, Typhoon.
 
 ## Estimates
 
