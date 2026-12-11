@@ -557,8 +557,7 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
   - the soak test with `pbrt:accelerator=embree` (150 edits, checked every 25 against cold
     renders) has 0 failures;
   - Hydra (render_settings.py): embree differs from bvh in 0.001% of pixels.
-- Next (P3.2 and P3.3 below are done):
-  - native round curves as an option;
+- Next (P3.2-P3.4 below are done):
   - Typhoon suites with embree;
   - then Jens picks the default.
 
@@ -637,6 +636,33 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
   - API tests pass on the GPU.
 - Open: a shape's first edit rebuilds the group (0.16 s on shaderballs, once per shape). A
   deformed mesh is made again as Embree geometry, not refit (refit quality is possible).
+
+**P3.4 Embree round curves, opt-in (2026-12-11, pbrt patch 144, local).**
+
+- How to turn it on: `Accelerator "embree" "string curves" "round"`; in the delegate,
+  `pbrt:roundCurves` (with `pbrt:accelerator embree`; Houdini .ds, Blender, README).
+- What becomes round: alpha-free flat and cylinder curves whose transform is a similarity.
+  They become Embree round Bezier tubes (radius half the width, linear like pbrt's).
+  Ribbon curves (with normals) and everything else stay on pbrt's curve code.
+- Shading is pbrt's own: `Curve::PunkRayRoundHit` builds the hit as pbrt's cylinder curves
+  do.
+  - u is where the axis passes closest to the ray. Embree's u is where the ray meets the
+    tube's surface; on a fiber inclined to the ray that is a different point. Using it first
+    lost a highlight and made isolated fibers 5% darker.
+  - v comes from that closest distance, and dpdv is bent as pbrt bends it.
+- Self-hits: a ray leaving a round curve skips that curve (an Embree filter: a segment whose
+  axis passes within 1.5 radii of the ray's origin), because the fiber's own scattering is
+  already in its BSDF. Round hits use a small error bound, so new rays start at the tube.
+  pbrt's ribbons offset new rays by the curve's width instead.
+- Checks:
+  - isolated fibers (hair BSDF; dome, front and back lights) are within 1% of pbrt's curves;
+    the tubes' end caps add 1% coverage;
+  - white furnace, 600 fibers in a uniform dome: 1.000 with both;
+  - showcase hair: 3.9% darker with tubes (occlusion between strands as tubes rather than
+    ray-facing ribbons) and 1.13x slower;
+  - furnace scene: 1.3x slower (Embree's round-curve intersection);
+  - Hydra `curves_points.usda`: the same picture.
+- No Typhoon or Karma reference for dense hair yet. Karma and Cycles trace round curves.
 
 ## P4. Adaptive sampling — design first
 

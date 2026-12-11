@@ -199,6 +199,18 @@
     }
 
     parm {
+        name    "xn__pbrtroundCurves_g0a"
+        label   "Round Curves (Embree)"
+        type    toggle
+        size    1
+        default { 0 }
+        help    "With the embree accelerator: curves are round tubes (their real shape) instead of pbrt's ribbons that face each ray. Shading is unchanged; shadows and occlusion between strands follow the tubes. Slower to trace."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+    }
+
+    parm {
         name    "xn__pbrtguiding_xta"
         label   "Path Guiding"
         type    string

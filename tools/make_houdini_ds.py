@@ -60,6 +60,10 @@ SETTINGS = [
     ('pbrt:accelerator', 'Accelerator', 'menu', 'bvh', ['bvh', 'embree'], 'Integrator',
      "How the CPU finds what rays hit: pbrt's BVH, or Intel Embree (faster on large scenes; "
      'the same hits within rounding). The GPU always uses HIPRT.'),
+    ('pbrt:roundCurves', 'Round Curves (Embree)', 'bool', False, None, 'Integrator',
+     'With the embree accelerator: curves are round tubes (their real shape) instead of pbrt\'s '
+     'ribbons that face each ray. Shading is unchanged; shadows and occlusion between strands '
+     'follow the tubes. Slower to trace.'),
     ('pbrt:guiding', 'Path Guiding', 'menu', 'off', ['off', 'surface', 'volume', 'both'],
      'Integrator', 'Learn where light comes from while rendering (Open PGL) and send rays there: '
      'less noise where light arrives through small openings or into fog. CPU volpath only; '

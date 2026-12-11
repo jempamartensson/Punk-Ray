@@ -76,6 +76,7 @@ class PunkRayHydraRenderEngine(bpy.types.HydraRenderEngine):
             'pbrt:regularize': s.regularize,
             'pbrt:denoise': s.denoise,
             'pbrt:accelerator': s.accelerator,
+            'pbrt:roundCurves': s.round_curves,
             'pbrt:guiding': s.guiding,
             'pbrt:guidingTrainingSamples': s.guiding_training_samples,
             'pbrt:guidingProbability': s.guiding_probability,
@@ -139,6 +140,11 @@ class PunkRaySceneProperties(bpy.types.PropertyGroup):
                     "large scenes; the same hits within rounding). The GPU always uses HIPRT",
         items=[('bvh', "BVH", ""), ('embree', "Embree", "")],
         default='bvh')
+    round_curves: bpy.props.BoolProperty(
+        name="Round Curves",
+        description="With Embree: curves are round tubes instead of ribbons facing each ray "
+                    "(same shading; shadows between strands follow the tubes; slower)",
+        default=False)
     guiding: bpy.props.EnumProperty(
         name="Path Guiding",
         description="Learn where light comes from while rendering and send rays there "
@@ -188,6 +194,9 @@ class PUNKRAY_RENDER_PT_settings(bpy.types.Panel):
         row = layout.row()
         row.enabled = s.device == 'cpu'
         row.prop(s, "accelerator")
+        row = layout.row()
+        row.enabled = s.device == 'cpu' and s.accelerator == 'embree'
+        row.prop(s, "round_curves")
         col = layout.column()
         col.enabled = s.device == 'cpu' and s.integrator == 'volpath'
         col.prop(s, "guiding")

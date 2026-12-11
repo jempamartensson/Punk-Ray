@@ -255,6 +255,8 @@ void HdPunkRayRenderDelegate::_Init()
     // PERFPLAN P3: Embree on the CPU (opt-in; GPU runs keep HIPRT).
     add("Accelerator (bvh, embree)", HdPunkRaySettingsTokens->accelerator,
         VtValue(std::string("bvh")));
+    // PERFPLAN P3.4: curves as round tubes in Embree (opt-in; embree only).
+    add("Round Curves (Embree)", HdPunkRaySettingsTokens->roundCurves, VtValue(false));
     // PERFPLAN P5: path guiding (Open PGL; CPU volpath only).
     add("Path Guiding (off, surface, volume, both)", HdPunkRaySettingsTokens->guiding,
         VtValue(std::string("off")));
@@ -1599,9 +1601,13 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     {
         const std::string accel =
             GetSetting<std::string>(HdPunkRaySettingsTokens->accelerator, "bvh");
+        const bool round = GetSetting<bool>(HdPunkRaySettingsTokens->roundCurves, false);
         if (accel == "embree")
-            os << "Accelerator \"embree\"\n";
-        else if (accel != "bvh")
+            os << "Accelerator \"embree\"" << (round ? " \"string curves\" \"round\"" : "")
+               << "\n";
+        else if (round)
+            PUNKRAY_WARN("hdPunkRay: pbrt:roundCurves needs pbrt:accelerator embree.");
+        if (accel != "bvh" && accel != "embree")
             PUNKRAY_WARN("hdPunkRay: pbrt:accelerator \"%s\" isn't bvh or embree: using bvh.",
                          accel.c_str());
     }

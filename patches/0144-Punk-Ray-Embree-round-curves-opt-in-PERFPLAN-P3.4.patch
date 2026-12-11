@@ -1,0 +1,380 @@
+From a94689b9ba84a6aa1d988226b146ba8e943820d5 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 08:36:33 +0100
+Subject: [PATCH 144/144] Punk Ray: Embree round curves, opt-in (PERFPLAN P3.4)
+
+Accelerator "embree" "string curves" "round": alpha-free flat and cylinder
+curves with a similarity transform are Embree round Bezier tubes (radius
+half the width, linear as pbrt's), instead of user geometry testing pbrt's
+ray-facing ribbons; ribbon curves (normals) and the rest stay pbrt's.
+Shading is pbrt's (Curve::PunkRayRoundHit, as its cylinder curves): u where
+the axis passes closest to the ray, v from that distance, the bent dpdv.
+A ray leaving a round curve skips it (an Embree filter: a segment whose axis
+passes within 1.5 radii of the origin), as the fiber's own scattering is in
+its BSDF; rays start at the tube (small error bound).
+
+Isolated fibers match pbrt's curves within 1% (the tubes' end caps add 1%
+coverage); a hair furnace (600 white fibers, uniform dome) reads 1.000 with
+both. Dense hair reads 3.9% darker than with ribbons (occlusion between
+strands as tubes) and renders 1.1-1.3x slower (Embree's round-curve test).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cpu/punkrayembree.cpp | 135 +++++++++++++++++++++++++++++++--
+ src/pbrt/shapes.cpp            |  89 ++++++++++++++++++++++
+ src/pbrt/shapes.h              |  10 +++
+ 3 files changed, 229 insertions(+), 5 deletions(-)
+
+diff --git a/src/pbrt/cpu/punkrayembree.cpp b/src/pbrt/cpu/punkrayembree.cpp
+index 74e49d8..841ca7f 100644
+--- a/src/pbrt/cpu/punkrayembree.cpp
++++ b/src/pbrt/cpu/punkrayembree.cpp
+@@ -67,6 +67,7 @@ STAT_COUNTER("Punk Ray Embree/Other leaves", nEmbreeUserLeaves);
+ STAT_COUNTER("Punk Ray Embree/Instances", nEmbreeInstances);
+ STAT_COUNTER("Punk Ray Embree/Deforming triangle leaves", nEmbreeMotionTriangles);
+ STAT_COUNTER("Punk Ray Embree/Moving instances", nEmbreeMovingInstances);
++STAT_COUNTER("Punk Ray Embree/Round curve leaves", nEmbreeRoundCurves);
+ STAT_COUNTER("Punk Ray Embree/User leaf tests", nEmbreeUserTests);
+ STAT_COUNTER("Punk Ray Embree/pbrt misses on Embree triangle hits", nEmbreeFallbacks);
+ 
+@@ -88,13 +89,15 @@ static RTCDevice Device() {
+ 
+ // One Embree geometry's leaves.
+ struct EmbreeGeom {
+-    enum Kind { Triangles, User, Instance } kind;
+-    // Triangles: by primID.
++    enum Kind { Triangles, User, Instance, Curves } kind;
++    // Triangles, Curves (PERFPLAN P3.4: round Bezier tubes): by primID.
+     std::vector<const GeometricPrimitive *> tris;
+     // User: by primID, and their bounds (Embree tests a leaf at the root of a
+     // BVH without its box: one user leaf alone was tested by every ray).
+     std::vector<Primitive> user;
+     std::vector<Bounds3f> bounds;
++    // Curves: their control points and radii (Embree's vertex buffer).
++    const float *curveVertices = nullptr;
+     // Instance: the pbrt instance (a TransformedPrimitive, or an Animated or
+     // MotionPrimitive: PERFPLAN P3.2) and its prototype's scene.
+     Primitive inst;
+@@ -247,6 +250,72 @@ static const GeometricPrimitive *NativeTriangle(Primitive prim, Point3f v[3]) {
+     return tri && tri->PunkRayStaticVertices(v) ? g : nullptr;
+ }
+ 
++// PERFPLAN P3.4: a ray leaving a round curve never meets that curve again: a
++// hit on a segment whose axis passes within 1.5 radii of the ray's origin is
++// the curve the ray left (round hits start their rays at the surface: a small
++// error bound, PunkRayRoundHit). Its scattering (hair: R, TT, TRT inside the
++// fiber) is in its BSDF already; without this, shadow rays toward a light
++// behind a fiber were blocked by the fiber itself, as Cycles' self-intersection
++// skip avoids. (The axis as 16 chords: closest point anywhere along it, since
++// a ray along a fiber leaves it far from where it started.)
++static bool LeavesCurve(const EmbreeGeom *g, unsigned primID, float ox, float oy, float oz) {
++    const float *v = g->curveVertices + 16 * size_t(primID);
++    // The curve lies in its control points' box: an origin outside it (grown
++    // by 1.5 radii) is no origin on it.
++    const float o[3] = {ox, oy, oz};
++    const float pad = 1.5f * std::max({v[3], v[7], v[11], v[15]});
++    for (int j = 0; j < 3; ++j) {
++        const float lo = std::min({v[j], v[4 + j], v[8 + j], v[12 + j]}) - pad;
++        const float hi = std::max({v[j], v[4 + j], v[8 + j], v[12 + j]}) + pad;
++        if (o[j] < lo || o[j] > hi)
++            return false;
++    }
++    auto at = [&](float u, float c[4]) {
++        const float t = 1 - u;
++        const float b[4] = {t * t * t, 3 * t * t * u, 3 * t * u * u, u * u * u};
++        for (int j = 0; j < 4; ++j)
++            c[j] = b[0] * v[j] + b[1] * v[4 + j] + b[2] * v[8 + j] + b[3] * v[12 + j];
++    };
++    float prev[4];
++    at(0, prev);
++    for (int k = 1; k <= 16; ++k) {
++        float c[4];
++        at(k / 16.f, c);
++        const float ex = c[0] - prev[0], ey = c[1] - prev[1], ez = c[2] - prev[2];
++        const float px = ox - prev[0], py = oy - prev[1], pz = oz - prev[2];
++        const float len2 = ex * ex + ey * ey + ez * ez;
++        float f = len2 > 0 ? (px * ex + py * ey + pz * ez) / len2 : 0;
++        f = std::min(1.f, std::max(0.f, f));
++        const float r = prev[3] + f * (c[3] - prev[3]);
++        const float d2 = Sqr(px - f * ex) + Sqr(py - f * ey) + Sqr(pz - f * ez);
++        if (d2 < Sqr(1.5f * r))
++            return true;
++        for (int j = 0; j < 4; ++j)
++            prev[j] = c[j];
++    }
++    return false;
++}
++
++static void CurveFilter(const RTCFilterFunctionNArguments *a) {
++    if (!a->valid[0])
++        return;
++    const EmbreeGeom *g = (const EmbreeGeom *)a->geometryUserPtr;
++    if (LeavesCurve(g, RTCHitN_primID(a->hit, a->N, 0), RTCRayN_org_x(a->ray, a->N, 0),
++                    RTCRayN_org_y(a->ray, a->N, 0), RTCRayN_org_z(a->ray, a->N, 0)))
++        a->valid[0] = 0;
++}
++
++// PERFPLAN P3.4: an alpha-free flat or cylinder Curve with a similarity
++// transform, as a round Bezier tube.
++static const GeometricPrimitive *RoundCurve(Primitive prim, Point3f cp[4],
++                                            Float radius[4]) {
++    const GeometricPrimitive *g = prim.CastOrNullptr<GeometricPrimitive>();
++    if (!g || g->PunkRayHasAlpha())
++        return nullptr;
++    const Curve *c = g->PunkRayShape().CastOrNullptr<Curve>();
++    return c && c->PunkRayRoundControlPoints(cp, radius) ? g : nullptr;
++}
++
+ // PERFPLAN P3.2: a deforming alpha-free Triangle (patch 5's poses).
+ static const GeometricPrimitive *MotionTriangle(Primitive prim, const TriangleMesh **mesh,
+                                                 int *tri) {
+@@ -307,6 +376,13 @@ static bool EmbreeKey(const Transform &xf, Quaternion *prev, bool first,
+     return true;
+ }
+ 
++static bool RoundCurvesParam(const ParameterDictionary &parameters) {
++    std::string c = parameters.GetOneString("curves", "pbrt");
++    if (c != "pbrt" && c != "round")
++        Warning("Accelerator \"embree\": \"curves\" \"%s\" unknown; using \"pbrt\".", c);
++    return c == "round";
++}
++
+ static RTCBuildQuality Quality(const std::string &q) {
+     if (q == "low")
+         return RTC_BUILD_QUALITY_LOW;
+@@ -319,6 +395,7 @@ struct EmbreeBuilder {
+     RTCBuildQuality quality = RTC_BUILD_QUALITY_MEDIUM;
+     bool instances = true;
+     bool motion = true;
++    bool roundCurves = false;  // PERFPLAN P3.4: "string curves" "round"
+     // PERFPLAN P3.2: the motion range, from the first moving object seen;
+     // objects whose keys or poses aren't uniform over it stay user geometry.
+     bool haveRange = false;
+@@ -398,15 +475,20 @@ struct EmbreeBuilder {
+ 
+         // Leaves: triangles (static, or deforming by number of poses),
+         // instances of BVHs (static or moving), others.
+-        std::vector<size_t> triIdx, instIdx, userIdx;
++        std::vector<size_t> triIdx, instIdx, userIdx, curveIdx;
+         std::map<int, std::vector<size_t>> moTriIdx;
+-        std::vector<int> kind(n);  // 1 static triangle, 2 + poses: deforming
++        // 1 static triangle, 2 + poses: deforming, -1 round curve
++        std::vector<int> kind(n);
+         ParallelFor(0, n, [&](int64_t i) {
+             Point3f v[3];
+             const TriangleMesh *mesh;
+             int tri;
++            Point3f cp[4];
++            Float radius[4];
+             if (NativeTriangle(prims[i], v))
+                 kind[i] = 1;
++            else if (roundCurves && RoundCurve(prims[i], cp, radius))
++                kind[i] = -1;
+             else if (motion && MotionTriangle(prims[i], &mesh, &tri) &&
+                      Uniform(mesh->poseTimes, mesh->nPoses))
+                 kind[i] = 2 + mesh->nPoses;
+@@ -418,6 +500,8 @@ struct EmbreeBuilder {
+             std::vector<Float> t;
+             if (kind[i] == 1)
+                 triIdx.push_back(i);
++            else if (kind[i] == -1)
++                curveIdx.push_back(i);
+             else if (kind[i] > 2)
+                 moTriIdx[kind[i] - 2].push_back(i);
+             else if (top && instances && InstanceOfBvh(prims[i]))
+@@ -464,6 +548,38 @@ struct EmbreeBuilder {
+             Attach(s, geom, id, ids);
+             nEmbreeTriangles += triIdx.size();
+         }
++        if (!curveIdx.empty()) {
++            const unsigned id = NewSlot(s);
++            EmbreeGeom &g = s->geoms[id];
++            g.kind = EmbreeGeom::Curves;
++            g.tris.resize(curveIdx.size());
++            RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_ROUND_BEZIER_CURVE);
++            float *vb = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 0,
++                                                         RTC_FORMAT_FLOAT4,
++                                                         4 * sizeof(float),
++                                                         4 * curveIdx.size());
++            unsigned *ib = (unsigned *)rtcSetNewGeometryBuffer(
++                geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT, sizeof(unsigned),
++                curveIdx.size());
++            ParallelFor(0, curveIdx.size(), [&](int64_t c) {
++                Point3f cp[4];
++                Float radius[4];
++                g.tris[c] = RoundCurve(prims[curveIdx[c]], cp, radius);
++                for (int k = 0; k < 4; ++k) {
++                    vb[16 * c + 4 * k] = cp[k].x;
++                    vb[16 * c + 4 * k + 1] = cp[k].y;
++                    vb[16 * c + 4 * k + 2] = cp[k].z;
++                    vb[16 * c + 4 * k + 3] = radius[k];
++                }
++                ib[c] = unsigned(4 * c);
++            });
++            g.curveVertices = vb;
++            rtcSetGeometryUserData(geom, &g);
++            rtcSetGeometryIntersectFilterFunction(geom, CurveFilter);
++            rtcSetGeometryOccludedFilterFunction(geom, CurveFilter);
++            Attach(s, geom, id, ids);
++            nEmbreeRoundCurves += curveIdx.size();
++        }
+         for (const auto &[nPoses, idx] : moTriIdx) {
+             const unsigned id = NewSlot(s);
+             EmbreeGeom &g = s->geoms[id];
+@@ -585,6 +701,7 @@ EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive> prims,
+     b.quality = Quality(parameters.GetOneString("quality", "medium"));
+     b.instances = parameters.GetOneBool("instances", true);
+     b.motion = parameters.GetOneBool("motion", true);
++    b.roundCurves = RoundCurvesParam(parameters);
+     EmbreeAggregate *a = new EmbreeAggregate;
+     for (const Primitive &p : prims)
+         a->bounds = Union(a->bounds, p.Bounds());
+@@ -686,6 +803,7 @@ EmbreeAggregate *EmbreeAggregate::CreateKept(const std::vector<Primitive> &shape
+     b.quality = Quality(parameters.GetOneString("quality", "medium"));
+     b.instances = parameters.GetOneBool("instances", true);
+     b.motion = parameters.GetOneBool("motion", true);
++    b.roundCurves = RoundCurvesParam(parameters);
+     EmbreeAggregate *a = new EmbreeAggregate;
+     a->kept = k;
+     // One level until the first edit (as fast as a flat scene: the two-level
+@@ -803,7 +921,14 @@ pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScen
+     Ray r = LeafRay(&q, inst, &leafTMax, &interp);
+     if (g.kind == EmbreeGeom::User)
+         si = std::move(q.userHit);
+-    else {
++    else if (g.kind == EmbreeGeom::Curves) {
++        // The round tube's hit, made by pbrt's curve as its cylinder curves are.
++        const GeometricPrimitive *gp = g.tris[rh.hit.primID];
++        SurfaceInteraction intr = gp->PunkRayShape().Cast<Curve>()->PunkRayRoundHit(
++            r, rh.ray.tfar, rh.hit.u);
++        gp->PunkRayFinishOpaque(intr, r);
++        si = ShapeIntersection{intr, rh.ray.tfar};
++    } else {
+         // pbrt's own test of the triangle Embree found: pbrt's interaction.
+         const GeometricPrimitive *gp = g.tris[rh.hit.primID];
+         si = gp->Intersect(r, leafTMax);
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index b1239fb..2c22b0a 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -585,6 +585,95 @@ PBRT_CPU_GPU Float Curve::Area() const {
+     return approxLength * avgWidth;
+ }
+ 
++bool Curve::PunkRayRoundControlPoints(Point3f cp[4], Float radius[4]) const {
++    if (common->type == CurveType::Ribbon)
++        return false;
++    const SquareMatrix<4> &m = common->renderFromObject->GetMatrix();
++    Vector3f c[3] = {Vector3f(m[0][0], m[1][0], m[2][0]), Vector3f(m[0][1], m[1][1], m[2][1]),
++                     Vector3f(m[0][2], m[1][2], m[2][2])};
++    const Float s2 = LengthSquared(c[0]);
++    if (!(s2 > 0))
++        return false;
++    for (int i = 0; i < 3; ++i)
++        for (int j = i; j < 3; ++j)
++            if (std::abs(Dot(c[i], c[j]) - (i == j ? s2 : 0)) > 1e-4f * s2)
++                return false;
++    const Float scale = std::sqrt(s2);
++    pstd::array<Point3f, 4> cpObj =
++        CubicBezierControlPoints(pstd::span<const Point3f>(common->cpObj), uMin, uMax);
++    for (int i = 0; i < 4; ++i) {
++        cp[i] = (*common->renderFromObject)(cpObj[i]);
++        // A linear width has Bezier control values on its line.
++        radius[i] = 0.5f * scale *
++                    Lerp(Lerp(i / Float(3), uMin, uMax), common->width[0], common->width[1]);
++    }
++    return true;
++}
++
++SurfaceInteraction Curve::PunkRayRoundHit(const Ray &r, Float tHit, Float w) const {
++    // As IntersectRay and RecursiveIntersect, at the segment's parameter w.
++    Ray ray = (*common->objectFromRender)(r);
++    pstd::array<Point3f, 4> cpObj =
++        CubicBezierControlPoints(pstd::span<const Point3f>(common->cpObj), uMin, uMax);
++    Vector3f dx = Cross(ray.d, cpObj[3] - cpObj[0]);
++    if (LengthSquared(dx) == 0) {
++        Vector3f dy;
++        CoordinateSystem(ray.d, &dx, &dy);
++    }
++    Transform rayFromObject = LookAt(ray.o, ray.o + ray.d, dx);
++    Transform objectFromRay = Inverse(rayFromObject);
++    pstd::array<Point3f, 4> cp = {rayFromObject(cpObj[0]), rayFromObject(cpObj[1]),
++                                  rayFromObject(cpObj[2]), rayFromObject(cpObj[3])};
++    // pbrt's u is where the axis passes closest to the ray (in the plane
++    // perpendicular to it), not where the ray meets the tube's surface (they
++    // differ on a fiber inclined to the ray): search near Embree's.
++    auto dist2 = [&](Float x) {
++        Point3f p = EvaluateCubicBezier(pstd::span<const Point3f>(cp), x);
++        return Sqr(p.x) + Sqr(p.y);
++    };
++    Float lo = std::max<Float>(0, w - 0.1f), hi = std::min<Float>(1, w + 0.1f);
++    for (int it = 0; it < 32; ++it) {
++        Float m0 = lo + (hi - lo) / 3, m1 = hi - (hi - lo) / 3;
++        if (dist2(m0) < dist2(m1))
++            hi = m1;
++        else
++            lo = m0;
++    }
++    w = Clamp((lo + hi) / 2, 0, 1);
++    Float u = Lerp(w, uMin, uMax);
++    Float hitWidth = Lerp(u, common->width[0], common->width[1]);
++    Vector3f dpcdw;
++    Point3f pc = EvaluateCubicBezier(pstd::span<const Point3f>(cp), w, &dpcdw);
++    Float ptCurveDist = std::sqrt(Sqr(pc.x) + Sqr(pc.y));
++    Float edgeFunc = dpcdw.x * -pc.y + pc.x * dpcdw.y;
++    Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / hitWidth : 0.5f - ptCurveDist / hitWidth;
++    v = Clamp(v, 0, 1);
++    Vector3f dpdu, dpdv;
++    EvaluateCubicBezier(pstd::MakeConstSpan(common->cpObj), u, &dpdu);
++    Vector3f dpduPlane = objectFromRay.ApplyInverse(dpdu);
++    Vector3f dpdvPlane = Normalize(Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * hitWidth;
++    if (common->type == CurveType::Cylinder) {
++        Float theta = Lerp(v, -90, 90);
++        Transform rot = Rotate(-theta, dpduPlane);
++        dpdvPlane = rot(dpdvPlane);
++    }
++    dpdv = objectFromRay(dpdvPlane);
++    // Embree's hit is on the tube: rays leave from close to it (pbrt's curves
++    // offset by the width; Embree skips the curve a ray leaves instead).
++    Point3f pHit = ray(tHit);
++    Float e = 1e-3f * hitWidth +
++              8 * MachineEpsilon * std::max({std::abs(pHit.x), std::abs(pHit.y), std::abs(pHit.z)});
++    Vector3f pError(e, e, e);
++    bool flipNormal = common->reverseOrientation ^ common->transformSwapsHandedness;
++    Point3fi pi(pHit, pError);
++    SurfaceInteraction intr(pi, {u, v}, -ray.d, dpdu, dpdv, Normal3f(), Normal3f(), ray.time,
++                            flipNormal);
++    intr = (*common->renderFromObject)(intr);
++    intr.punkrayPrimvars.v[0] = common->punkraySeg;
++    intr.punkrayPrimvars.b[0] = u;
++    return intr;
++}
++
+ PBRT_CPU_GPU pstd::optional<ShapeIntersection> Curve::Intersect(const Ray &ray, Float tMax) const {
+     pstd::optional<ShapeIntersection> si;
+     IntersectRay(ray, tMax, &si);
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 80995f6..b87cdc8 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1331,6 +1331,16 @@ class Curve {
+     Curve(const CurveCommon *common, Float uMin, Float uMax)
+         : common(common), uMin(uMin), uMax(uMax) {}
+ 
++    // Punk Ray (PERFPLAN P3.4): Embree round curves. The segment's Bezier control
++    // points in render space and its radius at each (linear in u, as the
++    // width), when it is a flat or cylinder curve whose transform keeps shapes
++    // (a similarity: a round tube stays one); false otherwise.
++    bool PunkRayRoundControlPoints(Point3f cp[4], Float radius[4]) const;
++    // The interaction for a hit at tHit on the round tube around the segment
++    // at its parameter w (0..1 over the segment): pbrt's own, as its cylinder
++    // curves make it (v from the ray's distance to the axis, the bent dpdv).
++    SurfaceInteraction PunkRayRoundHit(const Ray &r, Float tHit, Float w) const;
++
+     PBRT_CPU_GPU
+     DirectionCone NormalBounds() const { return DirectionCone::EntireSphere(); }
+ 
+-- 
+2.43.0
+
