@@ -808,6 +808,36 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// One output of a deferred Punk Post procedural (PERFPLAN P12, procedural.cpp):
+// prim <procedural>/<output> of type punkRayProceduralOutput, made by
+// HdPunkRay's procedural scene index from a PunkGraph generative procedural.
+// It writes Shape "punkgraph": pbrt cooks the graph's chunks where rays go.
+class HdPunkRayProcedural final : public HdRprim, public HdPunkRayGeom {
+public:
+    HdPunkRayProcedural(SdfPath const &id, HdPunkRayRenderDelegate *delegate);
+    ~HdPunkRayProcedural() override;
+    HdDirtyBits GetInitialDirtyBitsMask() const override;
+    void Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *renderParam,
+              HdDirtyBits *dirtyBits, TfToken const &reprToken) override;
+    void Finalize(HdRenderParam *renderParam) override;
+    TfTokenVector const &GetBuiltinPrimvarNames() const override;
+    // The prim type (registered with Punk Post's runtime only).
+    static TfToken const &PrimType();
+    static bool Available();  // built with Punk Post
+
+protected:
+    HdRprim const &_Prim() const override { return *this; }
+    std::string _Shapes(std::string const &extra) const override;
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
+    void _InitRepr(TfToken const &reprToken, HdDirtyBits *dirtyBits) override {}
+
+private:
+    void _SyncGraph(HdSceneDelegate *sd);
+    struct _Data;  // graph text, output and bound inputs (procedural.cpp)
+    std::shared_ptr<const _Data> _data;
+};
+
+// ---------------------------------------------------------------------------
 // Camera that keeps its transform samples (over HdPunkRay_SampleWindow) for
 // camera motion blur.
 class HdPunkRayCamera final : public HdCamera {

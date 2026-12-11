@@ -1837,8 +1837,27 @@ geometry; deferred emitters are the next step once deferred procedurals run.
     one chunk, with hair only and with Embree. The chunk hairs equal the full cook's, byte for
     byte, and no chunk's shapes leave its box. The cause is open: something in pbrt's nested
     aggregate (the chunk primitive inside the top level) against a flat one.
-- **Next:** the delegate (scene index plugin, Sprim reader shared with `pgProcedural`), then
-  the GPU (cook at world build), the memory limit, products, live edits and Typhoon.
+- **P12.3 delegate (done):**
+  - Punk Post builds against Houdini's USD (`-DHFS`). Its Hydra binding moved into `pgHydra`,
+    shared by the HdGp plugin and HdPunkRay.
+  - HdPunkRay's procedural scene index (`procedural.cpp`) gives each output of a PunkGraph
+    procedural its own Rprim, `<procedural>/<output>`. That keeps the output's material.
+    Design deviations:
+    - an Rprim per output, instead of an Sprim, so materials, ids and linking work as for other
+      geometry;
+    - a per-procedural primvar `pbrt:procedural` (plus the env `PUNKRAY_PROCEDURALS`) instead
+      of a render setting, because scene index plugins don't see render settings.
+  - **Houdini resolves HdGp procedurals itself**, before any delegate plugin runs. Deferred
+    therefore needs husk `--disable-hydra-generative-procedurals`; the viewport has no switch
+    yet. Without the flag, Punk Ray renders HdGp's children as before.
+  - Foam example in husk: deferred and eager equal the HdGp render pixel for pixel.
+  - Found along the way, both for Jens:
+    - Houdini's Hydra drops relationship primvars on generative procedurals. String paths
+      work.
+    - A primvar named `points` never arrives, so foam's `points` input can't be bound in
+      Houdini.
+- **Next:** the GPU (cook at world build), the memory limit, products, live edits, the fur
+  pixels, Typhoon.
 
 ## Estimates
 

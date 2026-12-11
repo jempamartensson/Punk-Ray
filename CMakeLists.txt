@@ -35,6 +35,7 @@ add_library(hdPunkRay SHARED
   hdPunkRay/curves.cpp
   hdPunkRay/points.cpp
   hdPunkRay/implicit.cpp
+  hdPunkRay/procedural.cpp
   hdPunkRay/splats.cpp
   hdPunkRay/subdiv.cpp
   hdPunkRay/volume.cpp
@@ -113,6 +114,18 @@ if(PBRT_SOURCE AND EXISTS ${PBRT_SOURCE}/src/pbrt/punkraybuilder.cpp)
   target_compile_definitions(hdPunkRay PRIVATE PUNKRAY_SCENE_API=1)
 else()
   message(STATUS "hdPunkRay: no PBRT_SOURCE with the scene API client: scene files only")
+endif()
+
+# Deferred Punk Post procedurals (PERFPLAN P12, Houdini flavor): with
+# -DPUNKPOST_SOURCE=<Punk Post tree> the delegate reads PunkGraph procedurals
+# itself (Punk Post's pgHydra, built against the same USD) and pbrt cooks them.
+# The punkray it runs needs PBRT_PUNKPOST_PATH too.
+set(PUNKPOST_SOURCE "" CACHE PATH "Punk Post source tree (deferred procedurals)")
+if(PUNKPOST_SOURCE AND PUNKRAY_FLAVOR STREQUAL "houdini")
+  set(PUNKGRAPH_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+  add_subdirectory(${PUNKPOST_SOURCE} punkpost EXCLUDE_FROM_ALL)
+  target_link_libraries(hdPunkRay PRIVATE punkGraphHydra punkGraphUsd)
+  target_compile_definitions(hdPunkRay PRIVATE PUNKRAY_HAS_PUNKGRAPH=1)
 endif()
 
 # punkray_vdb2nvdb: OpenVDB -> NanoVDB for volumes (Houdini flavor; it's a

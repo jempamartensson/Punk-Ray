@@ -338,7 +338,17 @@ HdPunkRayRenderDelegate::~HdPunkRayRenderDelegate()
     }
 }
 
-const TfTokenVector &HdPunkRayRenderDelegate::GetSupportedRprimTypes() const { return _supportedRprims; }
+const TfTokenVector &HdPunkRayRenderDelegate::GetSupportedRprimTypes() const
+{
+    // PERFPLAN P12: deferred Punk Post procedurals, when built with Punk Post.
+    static const TfTokenVector types = [] {
+        TfTokenVector t = _supportedRprims;
+        if (HdPunkRayProcedural::Available())
+            t.push_back(HdPunkRayProcedural::PrimType());
+        return t;
+    }();
+    return types;
+}
 const TfTokenVector &HdPunkRayRenderDelegate::GetSupportedSprimTypes() const { return _supportedSprims; }
 const TfTokenVector &HdPunkRayRenderDelegate::GetSupportedBprimTypes() const { return _SupportedBprims(); }
 
@@ -696,6 +706,8 @@ HdRprim *HdPunkRayRenderDelegate::CreateRprim(TfToken const &typeId, SdfPath con
         return new HdPunkRayPoints(rprimId, this);
     if (typeId == TfToken("particleField"))  // GPUPLAN L5: Gaussian splats
         return new HdPunkRayParticleField(rprimId, this);
+    if (typeId == HdPunkRayProcedural::PrimType())  // PERFPLAN P12
+        return new HdPunkRayProcedural(rprimId, this);
     if (typeId == HdPrimTypeTokens->volume)
         return new HdPunkRayVolume(rprimId, this);
     if (typeId == HdPrimTypeTokens->sphere || typeId == HdPrimTypeTokens->cylinder ||
