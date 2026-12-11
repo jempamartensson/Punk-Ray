@@ -1,0 +1,828 @@
+From 310df80d5e1306b7baa789dfb327421540ab3848 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 17:05:43 +0100
+Subject: [PATCH 153/153] Punk Ray (PERFPLAN P6.2): pyro fire as a light
+
+PunkRayFireLight samples fire cells by power (mean emission times the
+share of light leaving the smoke), then a uniform point in the cell,
+for next-event estimation from surfaces and smoke. MIS against the
+track-length side uses pdf_volume x r^2 x l (l: a cell's edge) on both
+sides. Made in volpath, the wavefront integrator and the scene API (again
+when a medium is remade or moved). Track-length emission is now also
+collected on a path's last ray, as surface emission is.
+
+PUNKRAY_FIRE_NEE=0 turns it off; PUNKRAY_FIRE_BRICK=B makes a light per
+B^3 cells (default one light). Test NanoVDBMedium.PyroFireLightUnbiased.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/base/light.h             |   3 +-
+ src/pbrt/cpu/integrators.cpp      |  10 +-
+ src/pbrt/cpu/render.cpp           |  10 ++
+ src/pbrt/cpu/render.h             |   3 +
+ src/pbrt/lights.cpp               |  37 +++++++
+ src/pbrt/lights.h                 |  95 ++++++++++++++++
+ src/pbrt/media.cpp                | 177 +++++++++++++++++++++++++++++-
+ src/pbrt/media.h                  | 101 +++++++++++++++--
+ src/pbrt/media_test.cpp           | 106 ++++++++++++++++++
+ src/pbrt/punkrayapi.cpp           |   8 ++
+ src/pbrt/wavefront/integrator.cpp |   9 +-
+ src/pbrt/wavefront/media.cpp      |   9 +-
+ 12 files changed, 550 insertions(+), 18 deletions(-)
+
+diff --git a/src/pbrt/base/light.h b/src/pbrt/base/light.h
+index ad205ff..e71d366 100644
+--- a/src/pbrt/base/light.h
++++ b/src/pbrt/base/light.h
+@@ -33,6 +33,7 @@ class UniformInfiniteLight;
+ class ImageInfiniteLight;
+ class PortalImageInfiniteLight;
+ class SpotLight;
++class PunkRayFireLight;  // Punk Ray (PERFPLAN P6.2)
+ 
+ class LightSampleContext;
+ class LightBounds;
+@@ -49,7 +50,7 @@ int PunkRayLightGroupId(const std::string &name);
+ class Light : public TaggedPointer<  // Light Source Types
+                   PointLight, DistantLight, ProjectionLight, GoniometricLight, SpotLight,
+                   DiffuseAreaLight, UniformInfiniteLight, ImageInfiniteLight,
+-                  PortalImageInfiniteLight
++                  PortalImageInfiniteLight, PunkRayFireLight
+ 
+                   > {
+   public:
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index ee576cb..758c42d 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1521,13 +1521,19 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 // in place of the collision density.
+                 [&](Point3f p, const SampledSpectrum &Le, Float dt,
+                     const SampledSpectrum &T_maj) {
+-                    if (depth >= maxDepth || !beta || !(T_maj[0] > 0))
++                    if (depth > maxDepth || !beta || !(T_maj[0] > 0))
+                         return;
+                     const SampledSpectrum betap = beta * T_maj / T_maj[0];
+                     const SampledSpectrum r_e = r_u * T_maj / T_maj[0];
++                    // PERFPLAN P6.2: MIS with the fire light's samples (as
++                    // an area light hit), after a bounce that sampled lights.
++                    SampledSpectrum r_le(0.f);
++                    if (depth > 0 && !specularBounce)
++                        r_le = r_l * T_maj / T_maj[0] *
++                               PunkRayFireLightPDF(lightSampler, prevIntrContext, ray.medium, p);
+                     if (r_e) {
+                         const SampledSpectrum c =
+-                            dt * betap * Le / PunkRayMisAverage(r_e, lambda);
++                            dt * betap * Le / PunkRayMisAverage(r_e + r_le, lambda);
+                         L += c;
+                         gp.MediumEmission(p, c.Average());
+                         lpeAdd(c, 0);
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index a3fa819..81966ae 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -45,6 +45,7 @@ void RenderCPU(BasicScene &parsedScene) {
+     std::map<int, pstd::vector<Light> *> shapeIndexToAreaLights;
+     std::vector<Light> lights =
+         parsedScene.CreateLights(textures, &shapeIndexToAreaLights);
++    PunkRayAddFireLights(media, &lights, alloc);  // PERFPLAN P6.2
+ 
+     LOG_VERBOSE("Starting materials");
+     std::map<std::string, pbrt::Material> namedMaterials;
+@@ -206,6 +207,7 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+     world->lights = scene.CreateLights(world->textures, &shapeIndexToAreaLights,
+                                        /*nonAreaLater=*/true);
+     world->areaLights = shapeIndexToAreaLights;
++    PunkRayAddFireLights(world->media, &world->lights, Allocator());  // PERFPLAN P6.2
+     LOG_VERBOSE("Punk Ray build: lights made");
+     std::map<std::string, pbrt::Material> namedMaterials;
+     std::vector<pbrt::Material> materials;
+@@ -430,6 +432,14 @@ std::vector<Light> &PunkRayCPULights(PunkRayCPUWorld *world) {
+     return world->lights;
+ }
+ 
++void PunkRayRemakeFireLights(PunkRayCPUWorld *world, Allocator alloc) {
++    std::vector<Light> &lights = world->lights;
++    lights.erase(std::remove_if(lights.begin(), lights.end(),
++                                [](Light l) { return l.Is<PunkRayFireLight>(); }),
++                 lights.end());
++    PunkRayAddFireLights(world->media, &lights, alloc);
++}
++
+ PunkRayCPUWorld *PunkRayMakeLightWorld(const std::map<std::string, Medium> &media,
+                                        const NamedTextures &textures,
+                                        std::vector<Light> lights,
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index 457537a..a6e1368 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -41,6 +41,9 @@ class Light;
+ class Medium;
+ struct NamedTextures;
+ std::vector<Light> &PunkRayCPULights(PunkRayCPUWorld *world);
++// PERFPLAN P6.2: the world's fire lights made again (after a medium was made
++// again or moved); alloc: the new lights' memory.
++void PunkRayRemakeFireLights(PunkRayCPUWorld *world, Allocator alloc);
+ // The same record without an aggregate, for a wavefront integrator's lights
+ // (the functions here work on it; PunkRayDeleteCPUWorld deletes it).
+ class Material;
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index c5f5522..007e1e1 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -2121,4 +2121,41 @@ Light Light::CreateArea(const std::string &name, const ParameterDictionary &para
+     return area;
+ }
+ 
++// Punk Ray (PERFPLAN P6.2)
++pstd::optional<LightBounds> PunkRayFireLight::Bounds() const {
++    return LightBounds(medium->PunkRayFireBounds(brick), Vector3f(0, 0, 1),
++                       4 * Pi * medium->PunkRayFirePower(brick), std::cos(Pi),
++                       std::cos(Pi / 2), false);
++}
++
++std::string PunkRayFireLight::ToString() const {
++    return StringPrintf("[ PunkRayFireLight %s brick: %d power: %f ]", BaseToString(), brick,
++                        medium->PunkRayFirePower(brick));
++}
++
++void PunkRayAddFireLights(const std::map<std::string, Medium> &media,
++                          std::vector<Light> *lights, Allocator alloc) {
++    // In front: the scene API's light edits keep the lights before the
++    // non-area ones (see Scene::Impl::LightsBuild).
++    std::vector<Light> fire;
++    // PUNKRAY_FIRE_NEE=0: no fire lights (track-length emission only).
++    const char *env = getenv("PUNKRAY_FIRE_NEE");
++    const bool on = !env || std::string(env) != "0";
++    for (const auto &[name, m] : media) {
++        if (!m || !m.Is<NanoVDBMedium>())
++            continue;
++        NanoVDBMedium *v = const_cast<NanoVDBMedium *>(m.Cast<NanoVDBMedium>());
++        for (const void *&key : v->punkrayFireLights)
++            key = nullptr;
++        if (!on)
++            continue;
++        for (int b = 0; b < v->PunkRayFireBricks(); ++b) {
++            PunkRayFireLight *l = alloc.new_object<PunkRayFireLight>(v, b);
++            v->punkrayFireLights[b] = l;
++            fire.push_back(Light(l));
++        }
++    }
++    lights->insert(lights->begin(), fire.begin(), fire.end());
++}
++
+ }  // namespace pbrt
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index c4ffd40..a36ae4d 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -19,6 +19,7 @@
+ #include <pbrt/base/medium.h>
+ #include <pbrt/base/texture.h>
+ #include <pbrt/interaction.h>
++#include <pbrt/media.h>
+ #include <pbrt/shapes.h>
+ #include <pbrt/textures.h>
+ #include <pbrt/util/image.h>
+@@ -1040,6 +1041,100 @@ class SpotLight : public LightBase {
+     Float scale, cosFalloffStart, cosFalloffEnd;
+ };
+ 
++// Punk Ray (PERFPLAN P6.2): a brick of a pyro medium's fire as a light, so
++// fire lights its smoke and surroundings by next-event estimation. Points
++// are sampled in fire cells by power (NanoVDBMedium::PunkRayFireSample). Unidirectional
++// paths collect the same emission by track length along rays (SampleT_maj's
++// emission callback), a line rather than a point; for MIS both sides use
++// pdf_volume x r^2 x l (l: a fire cell's edge) as the light's "solid angle"
++// pdf, with Le x l as its radiance. Any positive weights that sum to one
++// keep the estimate unbiased, so the stand-in measure is fine.
++class PunkRayFireLight : public LightBase {
++  public:
++    PunkRayFireLight(NanoVDBMedium *medium, int brick)
++        : LightBase(LightType::Area, Transform(), MediumInterface(Medium(medium))),
++          medium(medium),
++          brick(brick) {}
++
++    SampledSpectrum Phi(SampledWavelengths lambda) const {
++        return SampledSpectrum(4 * Pi * medium->PunkRayFirePower(brick));
++    }
++    void Preprocess(const Bounds3f &sceneBounds) {}
++
++    PBRT_CPU_GPU
++    pstd::optional<LightLiSample> SampleLi(LightSampleContext ctx, Point2f u,
++                                           SampledWavelengths lambda,
++                                           bool allowIncompletePDF) const {
++        // Only while the medium knows this light (see the unidirectional side).
++        if (brick >= int(medium->punkrayFireLights.size()) ||
++            medium->punkrayFireLights[brick] != this)
++            return {};
++        Point3f p;
++        Float pdf;
++        if (!medium->PunkRayFireSample(brick, u, &p, &pdf))
++            return {};
++        const Float r2 = DistanceSquared(p, ctx.p());
++        if (r2 == 0)
++            return {};
++        const SampledSpectrum Le = medium->PunkRayTrackLe(p, lambda);
++        if (!Le)
++            return {};
++        const Float l = medium->PunkRayFireLength();
++        return LightLiSample(Le * l, Normalize(p - ctx.p()), pdf * r2 * l,
++                             Interaction(p, &mediumInterface));
++    }
++
++    PBRT_CPU_GPU
++    Float PDF_Li(LightSampleContext, Vector3f, bool allowIncompletePDF) const { return 0; }
++
++    // No light paths (BDPT, light tracing) from fire.
++    PBRT_CPU_GPU
++    pstd::optional<LightLeSample> SampleLe(Point2f, Point2f, SampledWavelengths &,
++                                           Float) const {
++        return {};
++    }
++    PBRT_CPU_GPU
++    void PDF_Le(const Ray &, Float *pdfPos, Float *pdfDir) const {
++        *pdfPos = *pdfDir = 0;
++    }
++    PBRT_CPU_GPU
++    void PDF_Le(const Interaction &, Vector3f, Float *pdfPos, Float *pdfDir) const {
++        *pdfPos = *pdfDir = 0;
++    }
++
++    pstd::optional<LightBounds> Bounds() const;
++    std::string ToString() const;
++
++  private:
++    NanoVDBMedium *medium;
++    int brick;
++};
++
++// Punk Ray (PERFPLAN P6.2): the light-sampling pdf (light sampler PMF x the
++// fire light's stand-in pdf) of fire point p seen from ctx, for MIS on the
++// track-length side; 0 outside sampled fire cells.
++template <typename LS>
++PBRT_CPU_GPU inline Float PunkRayFireLightPDF(const LS &lightSampler,
++                                              const LightSampleContext &ctx, Medium medium,
++                                              Point3f p) {
++    const NanoVDBMedium *m = medium ? medium.CastOrNullptr<NanoVDBMedium>() : nullptr;
++    if (!m)
++        return 0;
++    int brick = -1;
++    const Float pdf = m->PunkRayFirePDF(p, &brick);
++    if (pdf == 0 || brick >= int(m->punkrayFireLights.size()) ||
++        !m->punkrayFireLights[brick])
++        return 0;
++    const Light light((PunkRayFireLight *)m->punkrayFireLights[brick]);
++    return lightSampler.PMF(ctx, light) * pdf * DistanceSquared(p, ctx.p()) *
++           m->PunkRayFireLength();
++}
++
++// Punk Ray (PERFPLAN P6.2): the fire lights of each medium with fire (pyro
++// fire with track-length emission and some power), put before the others.
++void PunkRayAddFireLights(const std::map<std::string, Medium> &media,
++                          std::vector<Light> *lights, Allocator alloc);
++
+ PBRT_CPU_GPU inline pstd::optional<LightLiSample> Light::SampleLi(LightSampleContext ctx, Point2f u,
+                                                      SampledWavelengths lambda,
+                                                      bool allowIncompletePDF) const {
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 549613b..532dcbf 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -526,6 +526,13 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+       majorantGrid(Bounds3f(), {64, 64, 64}, alloc),
+       // Its allocator, for SetPyro's (pstd::vector assignment keeps it).
+       emissiveGrid(Bounds3f(), {1, 1, 1}, alloc),
++      punkrayFireLights(alloc),
++      fireCellIndex(alloc),
++      fireCellBrick(alloc),
++      fireBrickStart(alloc),
++      fireCdf(alloc),
++      fireBrickPower(alloc),
++      fireBrickBounds(alloc),
+       densityGrid(std::move(dg)),
+       temperatureGrid(std::move(tg)),
+       LeScale(LeScale),
+@@ -741,6 +748,7 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+                                  d.z / majorantGrid.res.z});
+     pyro.nullSigma = 4 / std::max<Float>(cell, 1e-6f);
+     int gridSize = majorantGrid.res.x * majorantGrid.res.y * majorantGrid.res.z;
++    std::vector<Float> fireWeight(gridSize, 0.f);  // P6.2
+     ParallelFor(0, gridSize, [&](size_t index) {
+         int x = index % majorantGrid.res.x;
+         int y = (index / majorantGrid.res.x) % majorantGrid.res.y;
+@@ -769,14 +777,179 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+             float tMax = temperatureFloatGrid.Max({nx0, ny0, nz0}, {nx1, ny1, nz1},
+                                                   -Infinity);
+             if (tMax > pyro.intLo) {
+-                if (pyro.trackEmission)
++                if (pyro.trackEmission) {
+                     emissiveGrid.Set(x, y, z, 1);
+-                else
++                    const RGB c = PyroRGB(tMax);
++                    fireWeight[index] = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
++                } else
+                     v = std::max<Float>(v, 1);
+             }
+         }
+         majorantGrid.Set(x, y, z, v);
+     });
++
++    // P6.2: the fire cells' distribution (for PunkRayFireLight).
++    if (pyro.fire && pyro.trackEmission) {
++        Allocator alloc = majorantGrid.voxels.get_allocator();
++        std::vector<Float> weights;
++        std::vector<int> cells;
++        for (int i = 0; i < gridSize; ++i) {
++            const int x = i % majorantGrid.res.x, y = (i / majorantGrid.res.x) % majorantGrid.res.y,
++                      z = i / (majorantGrid.res.x * majorantGrid.res.y);
++            if (emissiveGrid.Lookup(x, y, z) <= 0)
++                continue;
++            weights.push_back(fireWeight[i]);
++            cells.push_back(i);
++        }
++        // The weights: each fire cell's mean emission (4^3 points), times the
++        // share of its light that leaves the smoke (the mean over the six
++        // axis directions of the transmittance to the grid's edge, from each
++        // cell's mean density at 2^3 points).
++        const Point3i res = majorantGrid.res;
++        auto cellPoint = [&](int x, int y, int z, Float fx, Float fy, Float fz) {
++            const Point3f q = majorantGrid.bounds.Lerp(
++                Point3f((x + fx) / res.x, (y + fy) / res.y, (z + fz) / res.z));
++            return nanovdb::Vec3<float>(q.x, q.y, q.z);
++        };
++        ParallelFor(0, cells.size(), [&](size_t k) {
++                const int i = cells[k];
++                const int x = i % res.x, y = (i / res.x) % res.y, z = i / (res.x * res.y);
++                double sum = 0;
++                for (int s = 0; s < 64; ++s) {
++                    const nanovdb::Vec3<float> q =
++                        cellPoint(x, y, z, (s % 4 + 0.5f) / 4, ((s / 4) % 4 + 0.5f) / 4,
++                                  (s / 16 + 0.5f) / 4);
++                    const RGB c = PyroRGB(
++                        temperatureFloatGrid.Sample(temperatureFloatGrid.worldToIndexF(q)));
++                    sum += 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
++                }
++                weights[k] = Float(sum / 64);
++            });
++        {
++            const Float sigma_t = sigma_a_spec(550) + sigma_s_spec(550);
++            const Vector3f cl(majorantGrid.bounds.Diagonal().x / res.x,
++                              majorantGrid.bounds.Diagonal().y / res.y,
++                              majorantGrid.bounds.Diagonal().z / res.z);
++            std::vector<Float> dens(gridSize);
++            ParallelFor(0, gridSize, [&](size_t i) {
++                const int x = i % res.x, y = (i / res.x) % res.y, z = i / (res.x * res.y);
++                Float sum = 0;
++                for (int s = 0; s < 8; ++s) {
++                    const nanovdb::Vec3<float> q = cellPoint(
++                        x, y, z, (s & 1) ? 0.75f : 0.25f, (s & 2) ? 0.75f : 0.25f,
++                        (s & 4) ? 0.75f : 0.25f);
++                    Float d = densityFloatGrid.Sample(densityFloatGrid.worldToIndexF(q));
++                    if (pyro.densityHi > pyro.densityLo)
++                        d = Clamp((d - pyro.densityLo) / (pyro.densityHi - pyro.densityLo),
++                                  0, 1);
++                    sum += d;
++                }
++                dens[i] = sigma_t * sum / 8;
++            });
++            auto at = [&](int x, int y, int z) { return x + res.x * (y + res.y * z); };
++            std::vector<Float> escape(gridSize, 0.f);
++            // Per axis: optical depth to each end, from cumulative sums.
++            for (int axis = 0; axis < 3; ++axis) {
++                const int n = res[axis], u = res[(axis + 1) % 3], v = res[(axis + 2) % 3];
++                ParallelFor(0, u * v, [&](size_t line) {
++                    const int a = line % u, b = line / u;
++                    auto idx = [&](int t) {
++                        int c[3];
++                        c[axis] = t;
++                        c[(axis + 1) % 3] = a;
++                        c[(axis + 2) % 3] = b;
++                        return at(c[0], c[1], c[2]);
++                    };
++                    Float total = 0;
++                    for (int t = 0; t < n; ++t)
++                        total += dens[idx(t)] * cl[axis];
++                    Float before = 0;
++                    for (int t = 0; t < n; ++t) {
++                        const Float tau = dens[idx(t)] * cl[axis];
++                        const Float lo = before + tau / 2, hi = total - before - tau / 2;
++                        escape[idx(t)] += (std::exp(-lo) + std::exp(-hi)) / 6;
++                        before += tau;
++                    }
++                });
++            }
++            for (size_t k = 0; k < cells.size(); ++k)
++                weights[k] *= escape[cells[k]];
++        }
++        PunkRaySetFireCellVolume();
++        // Bricks of B^3 cells, a light each (PUNKRAY_FIRE_BRICK; default 0:
++        // one brick; bricks cost more than they gain, see PERFPLAN P6.2), the
++        // cells with weight 0 left out (the track-length side finds them).
++        const char *be = getenv("PUNKRAY_FIRE_BRICK");
++        const int B = be ? atoi(be) : 0;
++        const Point3i nb = B > 0 ? Point3i((res.x + B - 1) / B, (res.y + B - 1) / B,
++                                           (res.z + B - 1) / B)
++                                 : Point3i(1, 1, 1);
++        std::map<int, std::vector<int>> byBrick;  // brick key -> indices into cells
++        for (size_t k = 0; k < cells.size(); ++k) {
++            if (!(weights[k] > 0) || !(fireCellVolume > 0))
++                continue;
++            const int i = cells[k];
++            const int x = i % res.x, y = (i / res.x) % res.y, z = i / (res.x * res.y);
++            const int key = B > 0 ? x / B + nb.x * (y / B + nb.y * (z / B)) : 0;
++            byBrick[key].push_back(int(k));
++        }
++        std::vector<int> cellIndex, cellBrick, brickStart;
++        std::vector<Float> cdf, brickPower;
++        std::vector<Bounds3f> brickBounds;
++        std::vector<int> slot(gridSize, 0);  // emissiveGrid values (index + 1)
++        for (const auto &[key, ks] : byBrick) {
++            const int brick = int(brickStart.size());
++            brickStart.push_back(int(cellIndex.size()));
++            double total = 0;
++            for (int k : ks)
++                total += weights[k];
++            double run = 0;
++            Bounds3f bb;
++            for (int k : ks) {
++                const int i = cells[k];
++                const int x = i % res.x, y = (i / res.x) % res.y, z = i / (res.x * res.y);
++                run += weights[k];
++                slot[i] = int(cellIndex.size()) + 1;
++                cellIndex.push_back(i);
++                cellBrick.push_back(brick);
++                cdf.push_back(Float(run / total));
++                bb = Union(bb, majorantGrid.bounds.Lerp(
++                                   Point3f(Float(x) / res.x, Float(y) / res.y, Float(z) / res.z)));
++                bb = Union(bb, majorantGrid.bounds.Lerp(Point3f(
++                                   Float(x + 1) / res.x, Float(y + 1) / res.y, Float(z + 1) / res.z)));
++            }
++            cdf.back() = 1;
++            brickPower.push_back(Float(total) * fireCellVolume);
++            brickBounds.push_back(bb);
++        }
++        brickStart.push_back(int(cellIndex.size()));
++        // Emissive cells keep a value > 0 (track length), the sampled ones
++        // their index + 1, the others a value past the arrays' end.
++        for (int i : cells) {
++            const int x = i % res.x, y = (i / res.x) % res.y, z = i / (res.x * res.y);
++            emissiveGrid.Set(x, y, z, slot[i] ? Float(slot[i]) : Float(cellIndex.size() + 1));
++        }
++        fireCellIndex = pstd::vector<int>(cellIndex.begin(), cellIndex.end(), alloc);
++        fireCellBrick = pstd::vector<int>(cellBrick.begin(), cellBrick.end(), alloc);
++        fireBrickStart = pstd::vector<int>(brickStart.begin(), brickStart.end(), alloc);
++        fireCdf = pstd::vector<Float>(cdf.begin(), cdf.end(), alloc);
++        fireBrickPower = pstd::vector<Float>(brickPower.begin(), brickPower.end(), alloc);
++        fireBrickBounds =
++            pstd::vector<Bounds3f>(brickBounds.begin(), brickBounds.end(), alloc);
++        punkrayFireLights = pstd::vector<const void *>(brickPower.size(), nullptr, alloc);
++    }
++}
++
++void NanoVDBMedium::PunkRaySetFireCellVolume() {
++    // A cell's render-space volume: the medium-space volume x |det|.
++    const Vector3f d = majorantGrid.bounds.Diagonal();
++    const Point3i res = majorantGrid.res;
++    const SquareMatrix<4> &m = renderFromMedium.GetMatrix();
++    const Float det = std::abs(m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
++                               m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++                               m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]));
++    fireCellVolume = d.x * d.y * d.z / (res.x * res.y * res.z) * det;
++    fireLength = std::cbrt(fireCellVolume);
+ }
+ 
+ Medium Medium::Create(const std::string &name, const ParameterDictionary &parameters,
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index df5da31..7c1d2f0 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -20,6 +20,7 @@
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/pstd.h>
++#include <pbrt/util/sampling.h>
+ #include <pbrt/util/scattering.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/transform.h>
+@@ -880,8 +881,75 @@ class NanoVDBMedium {
+         return PyroLe(renderFromMedium.ApplyInverse(p), lambda);
+     }
+ 
++    // PERFPLAN P6.2: fire as lights (PunkRayFireLight), one per brick of
++    // fire cells, so the light sampler prefers fire near the shading point.
++    // In a brick, cells are sampled by power (their mean emission x the
++    // share of it leaving the smoke), then a uniform point in the cell.
++    // Densities are per unit volume in render space.
++    int PunkRayFireBricks() const {
++        return pyro.on && pyro.fire ? int(fireBrickPower.size()) : 0;
++    }
++    PBRT_CPU_GPU
++    bool PunkRayFireSample(int brick, Point2f u, Point3f *p, Float *pdf) const {
++        int lo = fireBrickStart[brick], hi = fireBrickStart[brick + 1] - 1;
++        if (hi < lo)
++            return false;
++        while (lo < hi) {  // the first cell whose cdf exceeds u[0]
++            const int mid = (lo + hi) / 2;
++            if (fireCdf[mid] <= u[0])
++                lo = mid + 1;
++            else
++                hi = mid;
++        }
++        const Float c0 = lo > fireBrickStart[brick] ? fireCdf[lo - 1] : 0;
++        const Float pmf = fireCdf[lo] - c0;
++        if (pmf <= 0)
++            return false;
++        const Float uRemapped = std::min<Float>((u[0] - c0) / pmf, OneMinusEpsilon);
++        const int i = fireCellIndex[lo];
++        const Point3i res = majorantGrid.res;
++        const int x = i % res.x, y = (i / res.x) % res.y, z = i / (res.x * res.y);
++        // Third coordinate: hashed from the two (uniform; the pdf is the cell's).
++        const Float w = Float(Hash(u[0], u[1]) & 0xffffff) / Float(1 << 24);
++        const Point3f q((x + uRemapped) / res.x, (y + u[1]) / res.y, (z + w) / res.z);
++        *p = renderFromMedium(majorantGrid.bounds.Lerp(q));
++        *pdf = pmf / fireCellVolume;
++        return true;
++    }
++    // The pdf of render-space point p in its brick's light (0 outside fire
++    // cells), and the brick.
++    PBRT_CPU_GPU
++    Float PunkRayFirePDF(Point3f p, int *brick) const {
++        if (fireCellBrick.size() == 0)
++            return 0;
++        const Vector3f o = majorantGrid.bounds.Offset(renderFromMedium.ApplyInverse(p));
++        const Point3i res = majorantGrid.res;
++        const int x = int(o.x * res.x), y = int(o.y * res.y), z = int(o.z * res.z);
++        if (x < 0 || y < 0 || z < 0 || x >= res.x || y >= res.y || z >= res.z)
++            return 0;
++        const int k = int(emissiveGrid.Lookup(x, y, z)) - 1;
++        if (k < 0 || k >= int(fireCellBrick.size()))
++            return 0;
++        *brick = fireCellBrick[k];
++        const Float c0 = k > fireBrickStart[*brick] ? fireCdf[k - 1] : 0;
++        return (fireCdf[k] - c0) / fireCellVolume;
++    }
++    // The MIS length scale: a fire cell's edge (render space).
++    PBRT_CPU_GPU Float PunkRayFireLength() const { return fireLength; }
++    Float PunkRayFirePower(int brick) const { return fireBrickPower[brick]; }
++    Bounds3f PunkRayFireBounds(int brick) const {
++        return renderFromMedium(fireBrickBounds[brick]);
++    }
++    // The PunkRayFireLight of each brick (keys: compared, never read).
++    pstd::vector<const void *> punkrayFireLights;
++
+     // Punk Ray (PERFPLAN P1.7): a move of the medium keeps everything else.
+-    void PunkRaySetRenderFromMedium(const Transform &t) { renderFromMedium = t; }
++    void PunkRaySetRenderFromMedium(const Transform &t) {
++        renderFromMedium = t;
++        PunkRaySetFireCellVolume();  // P6.2: a scale changes it
++    }
++    // P6.2: fireCellVolume and fireLength from renderFromMedium.
++    void PunkRaySetFireCellVolume();
+ 
+   private:
+     PBRT_CPU_GPU
+@@ -890,12 +958,21 @@ class NanoVDBMedium {
+             return SampledSpectrum(0.f);
+         nanovdb::Vec3<float> pIndex =
+             temperatureFloatGrid.worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z));
+-        const Float T = temperatureFloatGrid.Sample(pIndex);
++        const RGB c = PyroRGB(temperatureFloatGrid.Sample(pIndex));
++        if (c.r <= 0 && c.g <= 0 && c.b <= 0)
++            return SampledSpectrum(0.f);
++        return pyro.illuminantScale *
++               RGBIlluminantSpectrum(*pyro.colorSpace, c).Sample(lambda);
++    }
++
++    // Fire color x intensity at temperature T (before the illuminant spectrum).
++    PBRT_CPU_GPU
++    RGB PyroRGB(Float T) const {
+         const Float intensity =
+             pyro.intScale *
+             Clamp((T - pyro.intLo) / std::max<Float>(pyro.intHi - pyro.intLo, 1e-6f), 0, 1);
+         if (intensity <= 0)
+-            return SampledSpectrum(0.f);
++            return RGB(0, 0, 0);
+         RGB c;
+         if (pyro.colorMode == 0) {
+             const Float t = Clamp((T - pyro.colorLo) /
+@@ -904,11 +981,7 @@ class NanoVDBMedium {
+             c = pyro.c0 * (1 - t) + pyro.c1 * t;
+         } else
+             c = PyroBlackbody(T * pyro.tempScale);
+-        c = ClampZero(c * intensity);
+-        if (c.r <= 0 && c.g <= 0 && c.b <= 0)
+-            return SampledSpectrum(0.f);
+-        return pyro.illuminantScale *
+-               RGBIlluminantSpectrum(*pyro.colorSpace, c).Sample(lambda);
++        return ClampZero(c * intensity);
+     }
+ 
+     PBRT_CPU_GPU
+@@ -965,7 +1038,17 @@ class NanoVDBMedium {
+     DenselySampledSpectrum sigma_a_spec, sigma_s_spec;
+     HGPhaseFunction phase;
+     MajorantGrid majorantGrid;
+-    MajorantGrid emissiveGrid;  // P6: fire cells (> 0) with track-length emission
++    // P6: fire cells (> 0) with track-length emission; the value is the
++    // cell's index in the fire arrays + 1 (P6.2).
++    MajorantGrid emissiveGrid;
++    // P6.2, by fire cell (in brick order): majorant-grid index, the cdf in
++    // its brick, and the brick; by brick: the first cell (and one past the
++    // last), power (weight x volume) and medium-space bounds. One cell's
++    // render-space volume and edge.
++    pstd::vector<int> fireCellIndex, fireCellBrick, fireBrickStart;
++    pstd::vector<Float> fireCdf, fireBrickPower;
++    pstd::vector<Bounds3f> fireBrickBounds;
++    Float fireCellVolume = 0, fireLength = 0;
+     nanovdb::GridHandle<NanoVDBBuffer> densityGrid;
+     nanovdb::GridHandle<NanoVDBBuffer> temperatureGrid;
+     // Float or half-bit grids (P6a); the names are pbrt's.
+diff --git a/src/pbrt/media_test.cpp b/src/pbrt/media_test.cpp
+index eb57607..4621a8e 100644
+--- a/src/pbrt/media_test.cpp
++++ b/src/pbrt/media_test.cpp
+@@ -7,6 +7,7 @@
+ #include <pbrt/pbrt.h>
+ 
+ #include <pbrt/media.h>
++#include <pbrt/lights.h>
+ #include <pbrt/util/rng.h>
+ #include <pbrt/util/sampling.h>
+ 
+@@ -273,3 +274,108 @@ TEST(NanoVDBMedium, PyroTrackEmissionUnbiased) {
+         EXPECT_NEAR(sum / n, expected, 0.01 * expected) << (track ? "track" : "collisions");
+     }
+ }
++
++// PERFPLAN P6.2: fire as a light. The fire's "irradiance" at a point outside
++// a uniform fire block, the integral of Le T / r^2 over the block, by
++// uniform directions with track-length emission, by the fire light alone,
++// and by both with the MIS weights the integrators use.
++TEST(NanoVDBMedium, PyroFireLightUnbiased) {
++    const float density = 0.5f, temperature = 0.6f;
++    nanovdb::GridBuilder<float> db(0.f), tb(0.f);
++    auto da = db.getAccessor();
++    auto ta = tb.getAccessor();
++    for (int z = 0; z < 40; ++z)
++        for (int y = 0; y < 40; ++y)
++            for (int x = 0; x < 40; ++x) {
++                da.setValue(nanovdb::Coord(x, y, z), density);
++                // A hotter corner, so cells differ.
++                ta.setValue(nanovdb::Coord(x, y, z), x < 20 && y < 20 ? 1.f : temperature);
++            }
++    NanoVDBBuffer buf{Allocator()};
++    auto dh = db.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(0.1, nanovdb::Vec3d(0), "density",
++                                                            nanovdb::AbsDiff(), buf);
++    auto th = tb.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
++        0.1, nanovdb::Vec3d(0), "temperature", nanovdb::AbsDiff(), buf);
++    Allocator alloc;
++    ConstantSpectrum sa(3.f), ss(0.f);
++    // A scale, so render and medium space differ.
++    const Transform renderFromMedium = Scale(1.5f, 1.5f, 1.5f);
++    NanoVDBMedium medium(renderFromMedium, &sa, &ss, 1.f, 0.f, std::move(dh), std::move(th),
++                         1.f, 0.f, 1.f, alloc);
++    PunkRayPyro pyro;
++    pyro.on = pyro.fire = true;
++    pyro.intLo = 0;
++    pyro.intHi = 1;
++    pyro.c0 = RGB(0, 0, 0);
++    pyro.c1 = RGB(1, 0.5f, 0.25f);
++    pyro.colorSpace = RGBColorSpace::sRGB;
++    unsetenv("PUNKRAY_PYRO_TRACK");
++    medium.SetPyro(pyro);
++    std::map<std::string, Medium> media{{"fire", Medium(&medium)}};
++    std::vector<Light> lights;
++    PunkRayAddFireLights(media, &lights, alloc);
++    ASSERT_EQ(lights.size(), 1u);
++    const Light light = lights[0];
++    struct OneLight {
++        Float PMF(const LightSampleContext &, Light) const { return 1; }
++    } sampler;
++
++    const SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
++    const Point3f o(-1.f, 2.5f, 3.f);
++    const LightSampleContext ctx{Point3fi(o), Normal3f(0, 0, 0), Normal3f(0, 0, 0)};
++    // Render-space box [0, 6]^3 (index 0..40 x 0.1 x 1.5); sigma_t 1.5 (per
++    // unit of render-space distance: SampleT_maj's t, as pbrt's media).
++    const Bounds3f box(Point3f(0, 0, 0), Point3f(6, 6, 6));
++    auto transmittance = [&](Point3f p) {
++        Float t0, t1;
++        const Vector3f w = p - o;
++        if (!box.IntersectP(o, w, 1.f, &t0, &t1))
++            return Float(1);
++        return std::exp(-1.5f * (t1 - t0) * Length(w));
++    };
++    const int n = 400000;
++    RNG rng;
++    double uni = 0, nee = 0, mis = 0;
++    for (int i = 0; i < n; ++i) {
++        // Uniform directions: 4 pi x the line integral of Le T.
++        const Vector3f w = SampleUniformSphere(Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
++        const Float pw = UniformSpherePDF();
++        Float line = 0, lineMis = 0;
++        SampleT_maj(
++            Ray(o, w, 0.f, Medium(&medium)), 20.f, rng.Uniform<Float>(), rng, lambda,
++            [&](Point3f, MediumProperties mp, SampledSpectrum sigma_maj, SampledSpectrum) {
++                return rng.Uniform<Float>() >= mp.sigma_a[0] / sigma_maj[0];
++            },
++            [&](Point3f p, const SampledSpectrum &le, Float dt, const SampledSpectrum &T) {
++                line += dt * le[0];
++                const Float pl = PunkRayFireLightPDF(sampler, ctx, Medium(&medium), p);
++                lineMis += dt * le[0] * pw / (pw + pl);
++            });
++        uni += line / pw;
++        mis += lineMis / pw;
++        // The fire light.
++        pstd::optional<LightLiSample> ls = light.SampleLi(
++            ctx, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()), lambda, true);
++        if (ls && ls->pdf > 0) {
++            const Float c = ls->L[0] * transmittance(ls->pLight.p()) / ls->pdf;
++            nee += c;
++            mis += c * ls->pdf / (ls->pdf + pw);
++        }
++    }
++    uni /= n;
++    nee /= n;
++    mis /= n;
++    ASSERT_GT(uni, 0);
++    EXPECT_NEAR(nee, uni, 0.02 * uni);
++    EXPECT_NEAR(mis, uni, 0.02 * uni);
++    // The fire light's pdf for the point it sampled is the one the
++    // track-length side computes.
++    for (int i = 0; i < 100; ++i) {
++        pstd::optional<LightLiSample> ls = light.SampleLi(
++            ctx, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()), lambda, true);
++        ASSERT_TRUE(ls.has_value());
++        EXPECT_NEAR(PunkRayFireLightPDF(sampler, ctx, Medium(&medium), ls->pLight.p()),
++                    ls->pdf, 1e-3f * ls->pdf);
++    }
++}
++
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 83cc6a3..5f5dc3e 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1823,6 +1823,14 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+     world->lightMem = std::move(mem);
+     world->lightBytes = desc.lights;
+     world->nonAreaLights = next.size();
++    // PERFPLAN P6.2: a medium made again or moved: its fire lights again
++    // (their memory stays until the world is freed, as the area lights').
++    if (!meds.empty()) {
++        LightMemory &m = world->areaMem.emplace_back();
++        pbrt::PunkRayRemakeFireLights(lw, m.Begin());
++        m.End();
++        lightsChanged = true;
++    }
+ 
+     // Area lights in place (the old ones' nested memory stays until the world
+     // is freed).
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index bd05398..483e590 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -146,8 +146,13 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+ #else
+     const bool nonAreaLater = true;
+ #endif
+-    for (Light l : scene.CreateLights(textures, &shapeIndexToAreaLights, nonAreaLater))
+-        addLight(l);
++    {
++        std::vector<Light> made =
++            scene.CreateLights(textures, &shapeIndexToAreaLights, nonAreaLater);
++        PunkRayAddFireLights(media, &made, alloc);  // PERFPLAN P6.2
++        for (Light l : made)
++            addLight(l);
++    }
+     LOG_VERBOSE("Done creating lights");
+ 
+     LOG_VERBOSE("Starting to create materials");
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index e8bc85b..82dc20d 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -148,12 +148,17 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                 // (as volpath's).
+                 [&](Point3f p, const SampledSpectrum &Le, Float dt,
+                     const SampledSpectrum &T_maj) {
+-                    if (w.depth >= maxDepth || !beta || !(T_maj[0] > 0))
++                    if (w.depth > maxDepth || !beta || !(T_maj[0] > 0))
+                         return;
+                     const SampledSpectrum r_e = r_u * T_maj / T_maj[0];
++                    // PERFPLAN P6.2: MIS with the fire light (as volpath's).
++                    SampledSpectrum r_le(0.f);
++                    if (w.depth > 0 && !w.specularBounce)
++                        r_le = r_l * T_maj / T_maj[0] *
++                               PunkRayFireLightPDF(lightSampler, w.prevIntrCtx, ray.medium, p);
+                     if (r_e)
+                         L += dt * beta * Le * T_maj /
+-                             (T_maj[0] * PunkRayMisAverage(r_e, lambda));
++                             (T_maj[0] * PunkRayMisAverage(r_e + r_le, lambda));
+                 });
+             if (!scattered && beta) {
+                 beta *= T_maj / T_maj[0];
+-- 
+2.43.0
+

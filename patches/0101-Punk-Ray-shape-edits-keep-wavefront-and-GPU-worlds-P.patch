@@ -1,7 +1,7 @@
 From 32d570cbd6944b2a902fd867422111ed789b9554 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 14:20:57 +0100
-Subject: [PATCH 101/152] Punk Ray: shape edits keep wavefront and GPU worlds
+Subject: [PATCH 101/153] Punk Ray: shape edits keep wavefront and GPU worlds
  (PERFPLAN P1.5)
 
 Wavefront aggregates keep the per-shape roots and remake the top level;

@@ -1029,9 +1029,56 @@ Goal: faster fire, smoke and clouds.
     lookups.
   - The CPU wavefront integrator is 2.2× slower than volpath on fire (6.28 against 2.91 s at
     64 spp, before this change).
-  - Emission as a light (fire lighting its own smoke by NEE) is still to do.
+  - Emission as a light (fire lighting its own smoke by NEE): done in P6.2.
 - **Found on the way:** `punkray-imgtool convert` to PFM aborts on a multi-channel EXR
   (Printf in WritePFM); `--channels R,G,B` works.
+
+**P6.2 results (2026-12-11, pbrt patch 153): fire as a light.**
+
+- **Change:**
+  - New light type `PunkRayFireLight`, one per pyro medium with fire (made with the other
+    lights in volpath, the wavefront integrator and the scene API; made again when a medium is
+    made again or moved).
+  - SampleLi picks a fire cell (64³ majorant cells) by power, then a uniform point in it.
+    - A cell's power is its mean emission (4³ points) times the share of its light that
+      leaves the smoke: the mean over the six axis directions of the transmittance to the
+      grid's edge, from each cell's mean density (2³ points).
+  - MIS against the track-length side (P6.1). A point light inside a volume has no solid-angle
+    pdf the line integral can match, so both sides use pdf_volume × r² × l as the light's pdf
+    (l: a cell's edge) and Le × l as its radiance. Any positive weights that sum to one keep
+    the sum unbiased.
+  - Track-length emission is now also collected on a path's last ray (`depth == maxDepth`), as
+    surface emitters are. Before, a path's last ray skipped it, which MIS would turn into lost
+    energy.
+  - `PUNKRAY_FIRE_NEE=0`: no fire lights. `PUNKRAY_FIRE_BRICK=B`: a light per B³ cells (default
+    0, one light; see below).
+  - Test `NanoVDBMedium.PyroFireLightUnbiased`: uniform directions, the fire light alone, and
+    both with MIS agree within 2% (a scaled medium); the light's pdf matches the one the
+    track-length side computes.
+- **Night scenes (`p6a/nee`, CPU volpath, 64 spp, rel RMSE against 1024 spp):**
+
+  | scene | fire NEE off | on | time off -> on |
+  |---|---|---|---|
+  | fire only, direct light (maxdepth 1), ground | 0.423 | 0.181 | 0.78 -> 1.09 s |
+  | fire only, maxdepth 20, ground | 0.488 | 0.390 | 0.89 -> 1.33 s |
+  | fire only, maxdepth 20, whole image | 0.1098 | 0.0909 | |
+  | moon, sky and fire, whole image | 0.0764 | 0.0683 | 1.00 -> 1.15 s |
+  | thin smoke (density 1/3), ground | 0.515 | 0.415 | 0.90 -> 1.24 s |
+  | CPU wavefront, fire only, ground | 0.625 | 0.552 | 5.10 -> 5.77 s |
+  | GPU (HIP), fire only, ground | 0.625 | 0.549 | 2.80 -> 3.81 s |
+
+  - All means within 0.2% of the reference.
+  - Direct fire light on surfaces: variance about 7× lower for 1.4× the time.
+  - With all bounces, most of the noise on the ground is fire light scattered by the smoke
+    (BSDF rays that have to find the smoke), which fire NEE doesn't reach. Equal-time gain
+    there: 1.0-1.15×.
+  - Fire NEE alone (no MIS) is much worse (rel RMSE 6): points sampled near the shading point
+    give 1/r² spikes, which the track-length side covers under MIS.
+  - Cell weights: max temperature 0.0697, mean emission 0.0687, × escaping share 0.0683.
+  - Bricks (a light per 16³/8³/4³ cells, so the BVH light sampler prefers near fire): 0.0671,
+    0.0670, 0.0668, for 20-45% more time (PMF lookups for every emissive piece). Not worth it.
+- **Open:** default on or off (Jens). On: surfaces lit directly by fire get about 5× the
+  efficiency. Full paths through dense smoke break even (CPU 1.0-1.15×, GPU about 0.95×).
 
 ### P6a. Half-precision grids and loading only the grids used (from RenderMan 28, Jens 2026-12-09)
 
@@ -2391,3 +2438,8 @@ hashes.)
   per traversed piece of a fire cell, and NanoVDB lookups go through a ReadAccessor. Pyro fire
   256 spp: CPU 11.65 -> 3.03 s, GPU 54.7 -> 6.83 s, unbiased (mean 0.99995 at 1024 spp). Husk
   example 12.86 -> 5.72 s. Table in P6 ("P6.1 results").
+- **2026-12-11, P6.2 fire as a light (pbrt patch 153).** `PunkRayFireLight`: NEE to fire cells
+  sampled by escaping power, with MIS against the track-length side; unbiased (test and renders).
+  Direct fire light on surfaces: about 5× the efficiency. Full paths in dense smoke: about even
+  (the noise there is light scattered by the smoke). Default on; on or off is for Jens. Table in
+  P6 ("P6.2 results").

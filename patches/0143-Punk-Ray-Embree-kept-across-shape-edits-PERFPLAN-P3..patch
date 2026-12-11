@@ -1,7 +1,7 @@
 From c87b4f274529d34cb7335c807435ed9bb209343c Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 08:17:11 +0100
-Subject: [PATCH 143/152] Punk Ray: Embree kept across shape edits (PERFPLAN
+Subject: [PATCH 143/153] Punk Ray: Embree kept across shape edits (PERFPLAN
  P3.3)
 
 Scene-API worlds with Accelerator "embree" keep their shapes too
