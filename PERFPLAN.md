@@ -993,6 +993,9 @@ Goal: faster fire, smoke and clouds.
   - This track-length estimator of ∫T·Le is unbiased for any majorant. Collisions carry no pyro
     emission.
   - `PUNKRAY_PYRO_TRACK=0` restores the old way.
+  - Only volpath and wavefront ever handled pyro emission (`LeIsCoefficient`). Other
+    integrators (bdpt...) now get no pyro fire at all, where before they got it at collisions
+    without the coefficient handling.
   - Shadow rays now see the smoke's majorant, which also keeps light MIS consistent: both
     strategies see the same majorants.
 - **Second change (patch 152):** NanoVDB samples go through a ReadAccessor. Same values, so
