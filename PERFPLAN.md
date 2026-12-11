@@ -1797,6 +1797,49 @@ Questions for Jens:
    calling a per-procedural entry point, as the standalone `PunkFoam` has, which is simpler but
    is foam-only and not graphs.
 
+**Decisions (Jens, 2026-12-11):** go. Punk Post is a local git repository now (not pushed).
+The plan and chunk API is in Punk Post's runtime. For now Punk Post expands no emissive
+geometry; deferred emitters are the next step once deferred procedurals run.
+
+**Progress.**
+- **P12.1 Punk Post (done, local commits in `~/dev/punk-post`):**
+  - `Evaluator::Plan` and `Evaluator::CookChunk`. Fur, foam and ocean nodes plan: each source
+    node gives an anchor and a reach per element, and chain nodes (clump, frizz, cut, width,
+    foam walls) grow the reach and name the elements they need.
+  - Graphs as text (`GraphToText`/`GraphFromText`, USD-free), which is what pbrt reads.
+  - `pgChunkTest` checks, for fur, foam films and walls and ocean, that chunk geometry equals
+    the full cook byte for byte, that each element is in exactly one chunk and that every chunk
+    lies inside its box. Concurrent chunk cooks are clean under TSAN.
+    `pgChunkTest <graph> <output>` runs the curve checks on any graph file.
+- **P12.2 pbrt (done, patch 145):**
+  - A `punkgraph` shape (`graph`/`graphfile`, `output`, `mode` deferred|expanded, toolbox
+    inputs in dev mode, `input:<name>...` geometry). Deferred gives one lazy primitive per
+    chunk, cooked by the first ray inside its box. The chunk then builds the scene's
+    accelerator (Embree or BVH). Expanded cooks the whole output at world build.
+  - Outputs that can't be planned (a skin mesh with no source node) are expanded at world build.
+  - Meshes made while rendering get room in the mesh list that was promised at world build,
+    so the list never moves under running rays.
+  - Builds without `PBRT_PUNKPOST_PATH` (the GPU build) get stubs. The GPU doesn't take
+    `punkgraph` yet.
+- **Measured (16 spp, 480x360, CPU):**
+
+  | scene | chunks cooked/planned | deferred | expanded | image |
+  |---|---|---|---|---|
+  | fur, 48k hairs | 12/12 | 0.83 s, 741 MB | 0.79 s, 748 MB | 14 pixels differ (see below) |
+  | fur close-up, 1.2M hairs | 352/352 | 11.5 s, 17.2 GB | 13.0 s, 19.8 GB | 135 pixels differ |
+  | foam, 2751 bubbles | 28/28 | 2.28 s | 1.51 s | identical (Embree) |
+  | ocean 500x500, horizon | 11/16 | 0.26 s, 148 MB | 0.24 s, 218 MB | identical |
+
+  - In these small scenes the deferred path has nothing to win on time. Most chunks are hit:
+    secondary rays from the close-up still reach every fur chunk. Foam pays per chunk (8–17 ms
+    per chunk cook, mesh and accelerator build) while the full cook runs once in parallel.
+  - Fur images differ in 14 of 172,800 pixels (MSE 5e-8), and the same 14 pixels differ with
+    one chunk, with hair only and with Embree. The chunk hairs equal the full cook's, byte for
+    byte, and no chunk's shapes leave its box. The cause is open: something in pbrt's nested
+    aggregate (the chunk primitive inside the top level) against a flat one.
+- **Next:** the delegate (scene index plugin, Sprim reader shared with `pgProcedural`), then
+  the GPU (cook at world build), the memory limit, products, live edits and Typhoon.
+
 ## Estimates
 
 Measured in working days of focused sessions, at this project's pace so far (L4 A and B took

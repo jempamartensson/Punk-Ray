@@ -1,0 +1,1118 @@
+From a8f0ba3e84ae6fff8d4562794dd2a22c63b4542f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 11:21:39 +0100
+Subject: [PATCH 145/145] Punk Ray: deferred Punk Post procedurals, the
+ punkgraph shape (PERFPLAN P12.2)
+
+Shape "punkgraph" cooks a PunkGraph (graph text or file) through Punk Post's
+USD-free runtime, linked when PBRT_PUNKPOST_PATH names a Punk Post tree
+(stubs otherwise, e.g. the GPU build).
+
+- mode "deferred" (default): one lazy primitive per planned chunk, with the
+  plan's bounds. The first ray inside cooks the chunk (one cook per chunk,
+  others wait), makes Curve/Triangle shapes and builds the scene's
+  accelerator (Embree or BVH) for it. Outputs that can't be planned are
+  expanded at world build.
+- mode "expanded": the whole output at world build, as a reference.
+- Inputs: toolbox inputs in dev mode, or input:<name>:... geometry buffers.
+- Meshes made while rendering use room in the mesh list promised at world
+  build, so the list never moves under running rays.
+- PunkRaySerialScope: pbrt's ParallelFor runs inline during a chunk cook, so
+  a cooking thread never picks up render work.
+
+Fur, foam and ocean test scenes: deferred equals expanded (foam and ocean
+pixel for pixel; fur in all but 14 of 172,800 pixels, open). The 80 delegate
+scenes and the API tests are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ CMakeLists.txt                |  15 +
+ src/pbrt/cpu/primitive.cpp    |   1 +
+ src/pbrt/cpu/primitive.h      |   3 +-
+ src/pbrt/cpu/punkraygraph.cpp | 661 ++++++++++++++++++++++++++++++++++
+ src/pbrt/cpu/punkraygraph.h   |  96 +++++
+ src/pbrt/scene.cpp            |  35 +-
+ src/pbrt/shapes.cpp           |  40 +-
+ src/pbrt/shapes.h             |   7 +
+ src/pbrt/util/parallel.cpp    |  11 +-
+ src/pbrt/util/parallel.h      |  13 +
+ 10 files changed, 875 insertions(+), 7 deletions(-)
+ create mode 100644 src/pbrt/cpu/punkraygraph.cpp
+ create mode 100644 src/pbrt/cpu/punkraygraph.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d92b38d..8e3c831 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -694,6 +694,7 @@ SET (PBRT_CPU_SOURCE
+   src/pbrt/cpu/integrators.cpp
+   src/pbrt/cpu/primitive.cpp
+   src/pbrt/cpu/punkrayembree.cpp
++  src/pbrt/cpu/punkraygraph.cpp
+   src/pbrt/cpu/punkrayguiding.cpp
+   src/pbrt/cpu/render.cpp
+ )
+@@ -1093,6 +1094,20 @@ if (PBRT_OPENPGL_PATH)
+   target_compile_definitions (pbrt_lib PRIVATE PBRT_HAS_OPENPGL)
+ endif ()
+ 
++# Punk Ray (PERFPLAN P12): optional Punk Post graph runtime for "punkgraph"
++# shapes (deferred procedurals). PBRT_PUNKPOST_PATH is a Punk Post source tree;
++# only its USD-free core is built. Empty: "punkgraph" shapes are an error.
++set (PBRT_PUNKPOST_PATH "" CACHE PATH "Punk Post source tree (empty: no punkgraph shapes)")
++if (PBRT_PUNKPOST_PATH)
++  set (PUNKGRAPH_BUILD_USD OFF CACHE BOOL "" FORCE)
++  set (PUNKGRAPH_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
++  set (PUNKFOAM_BUILD_PLUGIN OFF CACHE BOOL "" FORCE)
++  add_subdirectory ("${PBRT_PUNKPOST_PATH}" punkpost EXCLUDE_FROM_ALL)
++  message (STATUS "Punk Post: ${PBRT_PUNKPOST_PATH}")
++  target_link_libraries (pbrt_lib PRIVATE punkGraphCore)
++  target_compile_definitions (pbrt_lib PRIVATE PBRT_HAS_PUNKGRAPH)
++endif ()
++
+ # Punk Ray (PERFPLAN P3): optional Embree 4 CPU aggregate (Accelerator "embree").
+ # PBRT_EMBREE_PATH is an install prefix of a static, CPU-only Embree built with
+ # TBB tasking (scripts/build.sh builds it from source); its oneTBB comes from
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index 53645e4..55bf04c 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <pbrt/cpu/aggregates.h>
+ #include <pbrt/cpu/punkrayembree.h>
++#include <pbrt/cpu/punkraygraph.h>
+ #include <pbrt/gpu/memory.h>
+ #include <pbrt/options.h>
+ #include <pbrt/interaction.h>
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index f15dae0..47eb2e3 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -34,12 +34,13 @@ class MotionPrimitive;
+ class BVHAggregate;
+ class KdTreeAggregate;
+ class EmbreeAggregate;  // Punk Ray (PERFPLAN P3)
++class PunkGraphChunkPrimitive;  // Punk Ray (PERFPLAN P12)
+ 
+ // Primitive Definition
+ class Primitive
+     : public TaggedPointer<SimplePrimitive, GeometricPrimitive, TransformedPrimitive,
+                            AnimatedPrimitive, MotionPrimitive, BVHAggregate,
+-                           KdTreeAggregate, EmbreeAggregate> {
++                           KdTreeAggregate, EmbreeAggregate, PunkGraphChunkPrimitive> {
+   public:
+     // Primitive Interface
+     using TaggedPointer::TaggedPointer;
+diff --git a/src/pbrt/cpu/punkraygraph.cpp b/src/pbrt/cpu/punkraygraph.cpp
+new file mode 100644
+index 0000000..e4e3e68
+--- /dev/null
++++ b/src/pbrt/cpu/punkraygraph.cpp
+@@ -0,0 +1,661 @@
++// Punk Ray (PERFPLAN P12): deferred procedurals (see punkraygraph.h).
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++//
++// Parameters of a "punkgraph" shape:
++//   "string graph"      the graph as Punk Post text (GraphToText), or
++//   "string graphfile"  a file holding it
++//   "string output"     the graph output this shape is
++//   "float time"        the time to cook at (frames, as the graph's time.current)
++//   "integer devmode"   1: dev sources for geometry inputs (toolbox inputs)
++//   "string mode"       "deferred" (default) or "expanded"
++// Graph inputs, by name n (types from the graph's input):
++//   Float / Int / String: "float input:n" / "integer input:n" / "string input:n"
++//   Points: "point3 input:n:P", "float input:n:attr:<a>" (one per point)
++//   Mesh:   "point3 input:n:P", "integer input:n:faceCounts",
++//           "integer input:n:faceIndices", "float input:n:attr:<a>" with
++//           "integer input:n:attrinfo:<a>" [interp comps] (interp 0 uniform,
++//           1 vertex, 2 face-varying), "integer input:n:uniform:<a>" (per face)
++//   Curves: "point3 input:n:P", "integer input:n:vertexCounts",
++//           "float input:n:widths" (per vertex), "string input:n:curves"
++//           [type basis wrap], "float input:n:vattr:<a>" (per vertex),
++//           "float input:n:cattr:<a>" (per curve), "integer input:n:cint:<a>"
++// Meshes become triangle meshes (faces as fans; "st" as uv, normals kept);
++// curves become pbrt curves exactly as HdPunkRay writes BasisCurves (bspline
++// and bezier as they are, catmullRom and linear as bezier, cylinders, the
++// first and last widths).
++
++#include <pbrt/cpu/punkraygraph.h>
++
++#include <pbrt/cpu/aggregates.h>
++#include <pbrt/cpu/primitive.h>
++#include <pbrt/cpu/punkrayembree.h>
++#include <pbrt/gpu/memory.h>
++#include <pbrt/options.h>
++#include <pbrt/paramdict.h>
++#include <pbrt/shapes.h>
++#include <pbrt/util/error.h>
++#include <pbrt/util/file.h>
++#include <pbrt/util/memory.h>
++#include <pbrt/util/mesh.h>
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/splines.h>
++#include <pbrt/util/stats.h>
++
++#ifdef PBRT_HAS_PUNKGRAPH
++#include <pgCore.h>
++#endif
++
++#include <atomic>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++
++namespace pbrt {
++
++// shapes.cpp (declared here: not part of the shapes interface).
++pstd::vector<Shape> CreateCurve(const Transform *renderFromObject,
++                                const Transform *objectFromRender, bool reverseOrientation,
++                                pstd::span<const Point3f> c, Float w0, Float w1,
++                                CurveType type, pstd::span<const Normal3f> norm,
++                                int splitDepth, Allocator alloc, int punkraySeg);
++
++STAT_COUNTER("Punk Ray graphs/Chunks planned", nChunksPlanned);
++STAT_COUNTER("Punk Ray graphs/Chunks cooked", nChunksCooked);
++STAT_COUNTER("Punk Ray graphs/Outputs expanded", nOutputsExpanded);
++
++// The scene's accelerator (PunkGraphSetAccelerator).
++static std::string accelName = "bvh";
++static const ParameterDictionary *accelParams = nullptr;
++
++void PunkGraphSetAccelerator(const std::string &name, const ParameterDictionary *parameters) {
++    accelName = name;
++    accelParams = parameters;
++}
++
++#ifndef PBRT_HAS_PUNKGRAPH
++
++pstd::vector<Shape> PunkGraphCreateShapes(const Transform *, const Transform *, bool,
++                                          const ParameterDictionary &, const FileLoc *loc,
++                                          Allocator) {
++    Error(loc, "\"punkgraph\" shapes need Punk Post in the build (PBRT_PUNKPOST_PATH).");
++    return {};
++}
++bool PunkGraphDefers(const ParameterDictionary &, const FileLoc *) {
++    return false;
++}
++void PunkGraphDeferredPrimitives(const Transform *, const Transform *, bool,
++                                 const ParameterDictionary &, const FileLoc *,
++                                 PunkGraphMakePrimitives, Allocator, std::vector<Primitive> *) {}
++pstd::optional<ShapeIntersection> PunkGraphChunkIntersect(PunkGraphChunk *, const Ray &,
++                                                          Float) {
++    return {};
++}
++bool PunkGraphChunkIntersectP(PunkGraphChunk *, const Ray &, Float) {
++    return false;
++}
++
++#else  // PBRT_HAS_PUNKGRAPH
++
++namespace {
++
++namespace pg = punkgraph;
++
++// One graph with its inputs and time, shared by the shapes of its outputs.
++struct Proc {
++    std::string label;  // for messages
++    std::shared_ptr<pg::Graph> graph;
++    std::shared_ptr<pg::Evaluator> eval;
++    std::map<std::string, pg::Value> inputs;
++    double time = 0;
++    bool dev = false;
++
++    std::once_flag planned;
++    pg::PlanResult plan;
++
++    std::mutex fullMutex;
++    bool fullDone = false;
++    pg::CookResult full;
++
++    std::mutex chunksMutex;
++    std::vector<std::unique_ptr<PunkGraphChunk>> chunks;
++
++    const pg::PlanResult &Plan() {
++        std::call_once(planned, [&] {
++            plan = eval->Plan(inputs, dev, 0, time);
++            for (const std::string &m : plan.messages)
++                Warning("punkgraph %s: %s", label, m);
++            for (auto &kv : plan.outputs)
++                nChunksPlanned += kv.second.bounds.size();
++        });
++        return plan;
++    }
++    const pg::CookResult &Full() {
++        std::lock_guard<std::mutex> lock(fullMutex);
++        if (!fullDone) {
++            full = eval->Cook(inputs, dev, 0, time);
++            for (const std::string &m : full.messages)
++                Warning("punkgraph %s: %s", label, m);
++            fullDone = true;
++        }
++        return full;
++    }
++};
++
++// Graphs alive in this world, by their content (graph, inputs, time).
++std::mutex registryMutex;
++std::map<uint64_t, std::shared_ptr<Proc>> *registry = nullptr;
++
++uint64_t HashParam(const ParsedParameter &p, uint64_t h) {
++    h = pg::HashCombine(h, pg::HashString(p.type + " " + p.name));
++    pstd::span<const Float> f = p.FloatValues();
++    pstd::span<const int> i = p.IntValues();
++    h = pg::HashCombine(h, pg::HashBytes(f.data(), f.size() * sizeof(Float)));
++    h = pg::HashCombine(h, pg::HashBytes(i.data(), i.size() * sizeof(int)));
++    for (const std::string &s : p.strings)
++        h = pg::HashCombine(h, pg::HashString(s));
++    for (uint8_t b : p.bools)
++        h = pg::HashCombine(h, b);
++    return h;
++}
++
++bool Starts(const std::string &s, const std::string &prefix) {
++    return s.compare(0, prefix.size(), prefix) == 0;
++}
++
++std::vector<float> Floats(const ParameterDictionary &d, const std::string &name) {
++    std::vector<Float> v = d.GetFloatArray(name);
++    return std::vector<float>(v.begin(), v.end());
++}
++
++std::vector<float> Points(const ParameterDictionary &d, const std::string &name) {
++    std::vector<Point3f> v = d.GetPoint3fArray(name);
++    std::vector<float> out(3 * v.size());
++    for (size_t i = 0; i < v.size(); ++i)
++        for (int a = 0; a < 3; ++a)
++            out[3 * i + a] = float(v[i][a]);
++    return out;
++}
++
++// Names after "prefix" among the parameters of one type.
++std::vector<std::string> Suffixes(const ParameterDictionary &d, const std::string &type,
++                                  const std::string &prefix) {
++    std::vector<std::string> out;
++    for (const ParsedParameter *p : d.GetParameterVector())
++        if (p->type == type && Starts(p->name, prefix))
++            out.push_back(p->name.substr(prefix.size()));
++    return out;
++}
++
++// The graph input `in` from the shape's parameters; empty if not given.
++pg::Value ReadInput(const ParameterDictionary &d, const pg::GraphInputDef &in) {
++    const std::string n = "input:" + in.name;
++    if (in.type == pg::types::Float) {
++        std::vector<Float> v = d.GetFloatArray(n);
++        return v.empty() ? pg::Value() : pg::Value::FromFloat(v[0]);
++    }
++    if (in.type == pg::types::Int) {
++        std::vector<int> v = d.GetIntArray(n);
++        return v.empty() ? pg::Value() : pg::Value::FromInt(v[0]);
++    }
++    if (in.type == pg::types::String) {
++        std::vector<std::string> v = d.GetStringArray(n);
++        return v.empty() ? pg::Value() : pg::Value::FromString(v[0]);
++    }
++    std::vector<float> P = Points(d, n + ":P");
++    if (P.empty())
++        return pg::Value();
++    if (in.type == pg::types::Points) {
++        auto pts = std::make_shared<pg::PointsData>();
++        pts->P = std::move(P);
++        for (const std::string &a : Suffixes(d, "float", n + ":attr:"))
++            pts->floatAttrs[a] = Floats(d, n + ":attr:" + a);
++        return pg::Value::FromData<pg::PointsData>(pts, pts->ComputeHash());
++    }
++    if (in.type == pg::types::Mesh) {
++        auto mesh = std::make_shared<pg::MeshData>();
++        pg::MeshPart part;
++        part.P = std::move(P);
++        part.faceCounts = d.GetIntArray(n + ":faceCounts");
++        part.faceIndices = d.GetIntArray(n + ":faceIndices");
++        for (const std::string &a : Suffixes(d, "float", n + ":attr:")) {
++            pg::MeshAttr attr;
++            attr.data = Floats(d, n + ":attr:" + a);
++            std::vector<int> info = d.GetIntArray(n + ":attrinfo:" + a);
++            attr.interp = info.size() > 0 && info[0] == 0   ? pg::MeshAttr::Uniform
++                          : info.size() > 0 && info[0] == 2 ? pg::MeshAttr::FaceVarying
++                                                            : pg::MeshAttr::Vertex;
++            attr.comps = info.size() > 1 ? std::max(1, info[1]) : 1;
++            part.attrs[a] = std::move(attr);
++        }
++        for (const std::string &a : Suffixes(d, "integer", n + ":uniform:"))
++            part.uniformInts[a] = d.GetIntArray(n + ":uniform:" + a);
++        for (size_t i = 0; i < part.P.size(); i += 3)
++            for (int a = 0; a < 3; ++a) {
++                part.bmin[a] = std::min(part.bmin[a], part.P[i + a]);
++                part.bmax[a] = std::max(part.bmax[a], part.P[i + a]);
++            }
++        mesh->parts.push_back(std::move(part));
++        return pg::Value::FromData<pg::MeshData>(mesh, mesh->ComputeHash());
++    }
++    if (in.type == pg::types::Curves) {
++        auto crv = std::make_shared<pg::CurvesData>();
++        std::vector<std::string> kind = d.GetStringArray(n + ":curves");
++        if (kind.size() > 0) crv->type = kind[0];
++        if (kind.size() > 1) crv->basis = kind[1];
++        if (kind.size() > 2) crv->wrap = kind[2];
++        pg::CurvesPart part;
++        part.P = std::move(P);
++        part.vertexCounts = d.GetIntArray(n + ":vertexCounts");
++        part.widths = Floats(d, n + ":widths");
++        for (const std::string &a : Suffixes(d, "float", n + ":vattr:"))
++            part.vertexAttrs[a] = Floats(d, n + ":vattr:" + a);
++        for (const std::string &a : Suffixes(d, "float", n + ":cattr:"))
++            part.curveAttrs[a] = Floats(d, n + ":cattr:" + a);
++        for (const std::string &a : Suffixes(d, "integer", n + ":cint:"))
++            part.curveInts[a] = d.GetIntArray(n + ":cint:" + a);
++        part.ComputeBounds();
++        crv->parts.push_back(std::move(part));
++        return pg::Value::FromData<pg::CurvesData>(crv, crv->ComputeHash());
++    }
++    return pg::Value();
++}
++
++// The graph behind a shape's parameters, made once per world for every
++// shape that has the same graph, inputs and time.
++std::shared_ptr<Proc> GetProc(const ParameterDictionary &d, const FileLoc *loc) {
++    uint64_t key = 0x70756e6b67726170ull;
++    for (const ParsedParameter *p : d.GetParameterVector())
++        if (p->name == "graph" || p->name == "graphfile" || p->name == "time" ||
++            p->name == "devmode" || Starts(p->name, "input:"))
++            key = HashParam(*p, key);
++    {
++        std::lock_guard<std::mutex> lock(registryMutex);
++        if (!registry) {
++            registry = new std::map<uint64_t, std::shared_ptr<Proc>>;
++            PunkRayRegisterWorldCache([] {
++                std::lock_guard<std::mutex> lock(registryMutex);
++                registry->clear();
++            });
++        }
++        auto it = registry->find(key);
++        if (it != registry->end()) {
++            // Mark this shape's parameters used, as reading them would.
++            for (const ParsedParameter *p : d.GetParameterVector())
++                if (p->name == "graph" || p->name == "graphfile" || p->name == "time" ||
++                    p->name == "devmode" || Starts(p->name, "input:"))
++                    p->lookedUp = true;
++            return it->second;
++        }
++    }
++
++    auto proc = std::make_shared<Proc>();
++    std::string text = d.GetOneString("graph", "");
++    const std::string file = d.GetOneString("graphfile", "");
++    if (text.empty() && !file.empty())
++        text = ReadFileContents(ResolveFilename(file));
++    std::string err;
++    proc->graph = pg::GraphFromText(text, &err);
++    if (!proc->graph) {
++        Error(loc, "punkgraph: can't read the graph: %s", err);
++        return nullptr;
++    }
++    proc->label = proc->graph->Name();
++    for (const std::string &e : proc->graph->Validate())
++        Warning(loc, "punkgraph %s: %s", proc->label, e);
++    proc->eval = std::make_shared<pg::Evaluator>(proc->graph);
++    proc->time = d.GetOneFloat("time", 0.f);
++    proc->dev = d.GetOneInt("devmode", 0) != 0;
++    for (const pg::GraphInputDef &in : proc->graph->Inputs()) {
++        pg::Value v = ReadInput(d, in);
++        if (!v.IsEmpty())
++            proc->inputs[in.name] = v;
++    }
++    for (const ParsedParameter *p : d.GetParameterVector())
++        if (Starts(p->name, "input:"))
++            p->lookedUp = true;  // attributes of unknown inputs: ignored
++
++    std::lock_guard<std::mutex> lock(registryMutex);
++    auto [it, added] = registry->emplace(key, proc);
++    return it->second;
++}
++
++// HdPunkRay's BasisCurves conversion (curves.cpp: _Convert), on float points.
++struct CubicCurve {
++    std::vector<Point3f> cp;
++    bool bspline = false;
++};
++
++void CatmullRomToBezier(Point3f p0, Point3f p1, Point3f p2, Point3f p3,
++                        std::vector<Point3f> *out) {
++    if (out->empty())
++        out->push_back(p1);
++    out->push_back(p1 + (p2 - p0) / 6.f);
++    out->push_back(p2 - (p3 - p1) / 6.f);
++    out->push_back(p2);
++}
++
++CubicCurve Convert(std::vector<Point3f> p, const std::string &type, const std::string &basis,
++                   const std::string &wrap) {
++    CubicCurve c;
++    const size_t n = p.size();
++    if (n < 2)
++        return c;
++    const bool periodic = wrap == "periodic", pinned = wrap == "pinned";
++    if (type == "linear" || n < 4) {
++        if (periodic)
++            p.push_back(p[0]);
++        c.cp.push_back(p[0]);
++        for (size_t i = 0; i + 1 < p.size(); ++i) {
++            const Vector3f d = p[i + 1] - p[i];
++            c.cp.push_back(p[i] + d / 3.f);
++            c.cp.push_back(p[i] + d * (2.f / 3.f));
++            c.cp.push_back(p[i + 1]);
++        }
++        return c;
++    }
++    if (basis == "bspline") {
++        c.bspline = true;
++        if (periodic) {
++            p.push_back(p[0]);
++            p.push_back(p[1]);
++            p.push_back(p[2]);
++        } else if (pinned) {
++            p.insert(p.begin(), Point3f(2.f * Vector3f(p[0]) - Vector3f(p[1])));
++            p.push_back(Point3f(2.f * Vector3f(p[p.size() - 1]) - Vector3f(p[p.size() - 2])));
++        }
++        c.cp = std::move(p);
++        return c;
++    }
++    if (basis == "catmullRom" || basis == "centripetalCatmullRom") {
++        if (periodic) {
++            for (size_t i = 0; i < n; ++i)
++                CatmullRomToBezier(p[(i + n - 1) % n], p[i], p[(i + 1) % n], p[(i + 2) % n],
++                                   &c.cp);
++        } else {
++            if (pinned) {
++                p.insert(p.begin(), Point3f(2.f * Vector3f(p[0]) - Vector3f(p[1])));
++                p.push_back(
++                    Point3f(2.f * Vector3f(p[p.size() - 1]) - Vector3f(p[p.size() - 2])));
++            }
++            for (size_t i = 1; i + 2 < p.size(); ++i)
++                CatmullRomToBezier(p[i - 1], p[i], p[i + 1], p[i + 2], &c.cp);
++        }
++        return c;
++    }
++    if (periodic)
++        p.push_back(p[0]);
++    const size_t segs = (p.size() - 1) / 3;
++    p.resize(segs * 3 + 1);
++    c.cp = std::move(p);
++    return c;
++}
++
++// pbrt shapes for a cooked output value (a whole output or a chunk). One
++// triangle mesh for all of a mesh value's parts (so a chunk adds one mesh).
++pstd::vector<Shape> ToShapes(const pg::Value &v, const Transform *renderFromObject,
++                             const Transform *objectFromRender, bool reverseOrientation,
++                             const std::string &label, bool rendering, Allocator alloc) {
++    pstd::vector<Shape> shapes(alloc);
++    if (auto mesh = v.As<pg::MeshData>()) {
++        std::vector<int> indices;
++        std::vector<Point3f> P;
++        std::vector<Normal3f> N;
++        std::vector<Point2f> uv;
++        bool anyN = false, anyUV = false;
++        for (const pg::MeshPart &p : mesh->parts) {
++            anyN = anyN || p.normals.size() == 3 * p.faceIndices.size();
++            const pg::MeshAttr *st = p.Attr("st");
++            anyUV = anyUV || (st && st->comps >= 2);
++        }
++        struct Key {
++            uint32_t part, point, n[3], uv[2];
++            bool operator==(const Key &o) const { return std::memcmp(this, &o, sizeof(Key)) == 0; }
++        };
++        struct KeyHash {
++            size_t operator()(const Key &k) const { return size_t(pg::HashBytes(&k, sizeof(k))); }
++        };
++        std::unordered_map<Key, int, KeyHash> welded;
++        for (size_t pi = 0; pi < mesh->parts.size(); ++pi) {
++            const pg::MeshPart &p = mesh->parts[pi];
++            const bool hasN = p.normals.size() == 3 * p.faceIndices.size();
++            const pg::MeshAttr *st = p.Attr("st");
++            if (st && st->comps < 2)
++                st = nullptr;
++            size_t k = 0;
++            for (size_t f = 0; f < p.faceCounts.size(); ++f) {
++                const int nv = p.faceCounts[f];
++                std::vector<int> corner(std::max(nv, 0));
++                for (int c = 0; c < nv; ++c, ++k) {
++                    Key key;
++                    std::memset(&key, 0, sizeof(key));
++                    key.part = uint32_t(pi);
++                    key.point = uint32_t(p.faceIndices[k]);
++                    float nn[3] = {0, 0, 0}, tt[2] = {0, 0};
++                    if (hasN)
++                        std::memcpy(nn, &p.normals[3 * k], sizeof(nn));
++                    if (st) {
++                        const size_t e = st->Element(p.faceIndices, f, k);
++                        tt[0] = st->data[size_t(st->comps) * e];
++                        tt[1] = st->data[size_t(st->comps) * e + 1];
++                    }
++                    std::memcpy(key.n, nn, sizeof(nn));
++                    std::memcpy(key.uv, tt, sizeof(tt));
++                    auto [it, added] = welded.emplace(key, int(P.size()));
++                    if (added) {
++                        const float *q = &p.P[3 * size_t(key.point)];
++                        P.push_back(Point3f(q[0], q[1], q[2]));
++                        if (anyN)
++                            N.push_back(Normal3f(nn[0], nn[1], nn[2]));
++                        if (anyUV)
++                            uv.push_back(Point2f(tt[0], tt[1]));
++                    }
++                    corner[c] = it->second;
++                }
++                for (int c = 1; c + 1 < nv; ++c) {
++                    indices.push_back(corner[0]);
++                    indices.push_back(corner[c]);
++                    indices.push_back(corner[c + 1]);
++                }
++            }
++        }
++        if (indices.empty())
++            return shapes;
++        if (rendering && !Triangle::PunkRayTakeMeshRoom()) {
++            Error("punkgraph %s: no room for a chunk's mesh: left out", label);
++            return shapes;
++        }
++        TriangleMesh *tm = alloc.new_object<TriangleMesh>(
++            *renderFromObject, reverseOrientation, std::move(indices), std::move(P),
++            std::vector<Vector3f>(), std::move(N), std::move(uv), std::vector<int>(), alloc);
++        return Triangle::CreateTriangles(tm, alloc);
++    }
++    if (auto crv = v.As<pg::CurvesData>()) {
++        // As Curve::Create on HdPunkRay's "curve" shapes.
++        const int splitDepth = Options->useGPU ? 0 : 3;
++        for (const pg::CurvesPart &p : crv->parts) {
++            size_t first = 0;
++            for (int count : p.vertexCounts) {
++                if (count <= 0)
++                    continue;
++                std::vector<Point3f> pts(count);
++                for (int k = 0; k < count; ++k) {
++                    const float *q = &p.P[3 * (first + size_t(k))];
++                    pts[k] = Point3f(q[0], q[1], q[2]);
++                }
++                const float w0 = p.widths.empty() ? 1.f : p.widths[first];
++                const float w1 = p.widths.empty() ? 1.f : p.widths[first + size_t(count) - 1];
++                first += size_t(count);
++                CubicCurve c = Convert(std::move(pts), crv->type, crv->basis, crv->wrap);
++                if (c.cp.size() < 4)
++                    continue;
++                const Float width0 = std::max(w0, 0.f), width1 = std::max(w1, 0.f);
++                const int nSegments =
++                    int(c.bspline ? c.cp.size() - 3 : (c.cp.size() - 1) / 3);
++                for (int seg = 0; seg < nSegments; ++seg) {
++                    pstd::array<Point3f, 4> bez;
++                    if (c.bspline)
++                        bez = CubicBSplineToBezier(
++                            pstd::MakeConstSpan(c.cp).subspan(size_t(seg), 4));
++                    else
++                        for (int i = 0; i < 4; ++i)
++                            bez[i] = c.cp[3 * size_t(seg) + size_t(i)];
++                    pstd::vector<Shape> s = CreateCurve(
++                        renderFromObject, objectFromRender, reverseOrientation, bez,
++                        Lerp(Float(seg) / Float(nSegments), width0, width1),
++                        Lerp(Float(seg + 1) / Float(nSegments), width0, width1),
++                        CurveType::Cylinder, {}, splitDepth, alloc, seg);
++                    shapes.insert(shapes.end(), s.begin(), s.end());
++                }
++            }
++        }
++        return shapes;
++    }
++    if (!v.IsEmpty())
++        Error("punkgraph %s: outputs of type %s aren't supported", label, v.Type());
++    return shapes;
++}
++
++}  // namespace
++
++struct PunkGraphChunk {
++    std::shared_ptr<Proc> proc;
++    std::string output;
++    std::shared_ptr<const pg::ChunkPlan> plan;
++    size_t index = 0;
++    const Transform *renderFromObject = nullptr, *objectFromRender = nullptr;
++    bool reverseOrientation = false;
++    PunkGraphMakePrimitives make;
++    Bounds3f bounds;
++
++    std::mutex mutex;
++    std::atomic<bool> ready{false};
++    Primitive prim = nullptr;
++
++    // The chunk's geometry, cooked by the first ray that needs it.
++    Primitive Get() {
++        if (ready.load(std::memory_order_acquire))
++            return prim;
++        std::lock_guard<std::mutex> lock(mutex);
++        if (ready.load(std::memory_order_relaxed))
++            return prim;
++        // pbrt's ParallelFor runs serially here (see PunkRaySerialScope); the
++        // graph's nodes use threads of their own, and Embree its TBB threads.
++        PunkRaySerialScope serial;
++        pg::CookResult r =
++            proc->eval->CookChunk(proc->inputs, output, *plan, index, proc->dev, 0, proc->time);
++        for (const std::string &m : r.messages)
++            Warning("punkgraph %s: %s (chunk %d)", proc->label, m, int(index));
++        Allocator alloc = PunkRayShapeAllocator();
++        pstd::vector<Shape> shapes =
++            ToShapes(r.outputs[output], renderFromObject, objectFromRender,
++                     reverseOrientation, proc->label, true, alloc);
++        std::vector<Primitive> prims;
++        if (!shapes.empty())
++            make(shapes, &prims);
++        // The scene's accelerator. Embree builds on its own (TBB) threads, in
++        // parallel; pbrt's BVH builds serially here.
++        static const ParameterDictionary none;
++        const ParameterDictionary &ap = accelParams ? *accelParams : none;
++        if (prims.size() == 1)
++            prim = prims[0];
++        else if (!prims.empty() && accelName == "embree" && PunkRayHasEmbree())
++            prim = EmbreeAggregate::Create(std::move(prims), ap);
++        else if (!prims.empty())
++            prim = BVHAggregate::Create(std::move(prims), ap);
++        ++nChunksCooked;
++        ready.store(true, std::memory_order_release);
++        return prim;
++    }
++};
++
++pstd::vector<Shape> PunkGraphCreateShapes(const Transform *renderFromObject,
++                                          const Transform *objectFromRender,
++                                          bool reverseOrientation,
++                                          const ParameterDictionary &parameters,
++                                          const FileLoc *loc, Allocator alloc) {
++    std::shared_ptr<Proc> proc = GetProc(parameters, loc);
++    const std::string output = parameters.GetOneString("output", "");
++    parameters.GetOneString("mode", "");
++    if (!proc)
++        return {};
++    if (PunkGraphDefers(parameters, loc))
++        return {};  // PunkGraphDeferredPrimitives makes it
++    const pg::CookResult &full = proc->Full();
++    auto it = full.outputs.find(output);
++    if (it == full.outputs.end()) {
++        Error(loc, "punkgraph %s: no output \"%s\"", proc->label, output);
++        return {};
++    }
++    ++nOutputsExpanded;
++    return ToShapes(it->second, renderFromObject, objectFromRender, reverseOrientation,
++                    proc->label, false, alloc);
++}
++
++bool PunkGraphDefers(const ParameterDictionary &parameters, const FileLoc *loc) {
++    if (Options->useGPU || parameters.GetOneString("mode", "deferred") == "expanded")
++        return false;
++    std::shared_ptr<Proc> proc = GetProc(parameters, loc);
++    return proc && proc->Plan().outputs.count(parameters.GetOneString("output", ""));
++}
++
++void PunkGraphDeferredPrimitives(const Transform *renderFromObject,
++                                 const Transform *objectFromRender,
++                                 bool reverseOrientation,
++                                 const ParameterDictionary &parameters, const FileLoc *loc,
++                                 PunkGraphMakePrimitives make, Allocator alloc,
++                                 std::vector<Primitive> *out) {
++    std::shared_ptr<Proc> proc = GetProc(parameters, loc);
++    const std::string output = parameters.GetOneString("output", "");
++    if (!proc)
++        return;
++    const pg::PlanResult &plan = proc->Plan();
++    auto it = plan.outputs.find(output);
++    if (it == plan.outputs.end())
++        return;
++    const pg::PlanResult::Output &po = it->second;
++    // A mesh output adds one mesh per chunk while rendering: room for them now.
++    for (const pg::GraphOutputDef &o : proc->graph->Outputs())
++        if (o.name == output && proc->graph->SourceType(o.source) == pg::types::Mesh)
++            Triangle::PunkRayReserveMeshes(po.bounds.size());
++    std::lock_guard<std::mutex> lock(proc->chunksMutex);
++    for (size_t k = 0; k < po.bounds.size(); ++k) {
++        const pg::Box &b = po.bounds[k];
++        if (b.Empty())
++            continue;
++        auto c = std::make_unique<PunkGraphChunk>();
++        c->proc = proc;
++        c->output = output;
++        c->plan = po.plan;
++        c->index = k;
++        c->renderFromObject = renderFromObject;
++        c->objectFromRender = objectFromRender;
++        c->reverseOrientation = reverseOrientation;
++        c->make = make;
++        c->bounds = (*renderFromObject)(
++            Bounds3f(Point3f(b.lo[0], b.lo[1], b.lo[2]), Point3f(b.hi[0], b.hi[1], b.hi[2])));
++        out->push_back(alloc.new_object<PunkGraphChunkPrimitive>(c.get(), c->bounds));
++        proc->chunks.push_back(std::move(c));
++    }
++}
++
++pstd::optional<ShapeIntersection> PunkGraphChunkIntersect(PunkGraphChunk *c, const Ray &r,
++                                                          Float tMax) {
++    if (!c->bounds.IntersectP(r.o, r.d, tMax))
++        return {};
++    Primitive p = c->Get();
++    return p ? p.Intersect(r, tMax) : pstd::optional<ShapeIntersection>();
++}
++
++bool PunkGraphChunkIntersectP(PunkGraphChunk *c, const Ray &r, Float tMax) {
++    if (!c->bounds.IntersectP(r.o, r.d, tMax))
++        return false;
++    Primitive p = c->Get();
++    return p && p.IntersectP(r, tMax);
++}
++
++#endif  // PBRT_HAS_PUNKGRAPH
++
++}  // namespace pbrt
+diff --git a/src/pbrt/cpu/punkraygraph.h b/src/pbrt/cpu/punkraygraph.h
+new file mode 100644
+index 0000000..e2f02e8
+--- /dev/null
++++ b/src/pbrt/cpu/punkraygraph.h
+@@ -0,0 +1,96 @@
++// Punk Ray (PERFPLAN P12): deferred procedurals. A "punkgraph" shape is one
++// output of a Punk Post graph (the graph as text, its inputs as parameters).
++// On the CPU it becomes one primitive per chunk of that output (Punk Post's
++// plan: a box per chunk, no geometry); the first ray to enter a chunk's box
++// cooks the chunk and builds its BVH, so geometry no ray reaches is never
++// made. Expanded (on the GPU, with "string mode" "expanded", or when the
++// output can't be chunked) the shape is every chunk's triangles and curves,
++// made at once by Shape::Create.
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++#ifndef PBRT_CPU_PUNKRAYGRAPH_H
++#define PBRT_CPU_PUNKRAYGRAPH_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/shapes.h>
++#include <pbrt/util/pstd.h>
++#include <pbrt/util/transform.h>
++#include <pbrt/util/vecmath.h>
++
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++class ParameterDictionary;
++class Primitive;
++struct PunkGraphChunk;
++
++// The shapes of a whole output, now ("expanded"). Errors without Punk Post in
++// the build.
++pstd::vector<Shape> PunkGraphCreateShapes(const Transform *renderFromObject,
++                                          const Transform *objectFromRender,
++                                          bool reverseOrientation,
++                                          const ParameterDictionary &parameters,
++                                          const FileLoc *loc, Allocator alloc);
++
++// Whether this shape is left to PunkGraphDeferredPrimitives (Shape::Create
++// then makes nothing): CPU, not "expanded", and its output can be chunked.
++bool PunkGraphDefers(const ParameterDictionary &parameters, const FileLoc *loc);
++
++// Makes the primitives for shapes as the shape's entity would (its material,
++// alpha, media and Punk Ray ids). Called while rendering, from any thread.
++using PunkGraphMakePrimitives =
++    std::function<void(pstd::vector<Shape> &, std::vector<Primitive> *)>;
++
++// The scene's accelerator, for chunk aggregates (BasicScene::CreateAggregate;
++// the parameters must live as long as the world).
++void PunkGraphSetAccelerator(const std::string &name, const ParameterDictionary *parameters);
++
++// One lazy primitive per chunk of a deferred shape.
++void PunkGraphDeferredPrimitives(const Transform *renderFromObject,
++                                 const Transform *objectFromRender,
++                                 bool reverseOrientation,
++                                 const ParameterDictionary &parameters, const FileLoc *loc,
++                                 PunkGraphMakePrimitives make, Allocator alloc,
++                                 std::vector<Primitive> *out);
++
++pstd::optional<ShapeIntersection> PunkGraphChunkIntersect(PunkGraphChunk *c, const Ray &r,
++                                                          Float tMax);
++bool PunkGraphChunkIntersectP(PunkGraphChunk *c, const Ray &r, Float tMax);
++
++// A chunk not yet made, as a primitive: its box until a ray enters it.
++class PunkGraphChunkPrimitive {
++  public:
++    PunkGraphChunkPrimitive(PunkGraphChunk *chunk, Bounds3f bounds)
++        : chunk(chunk), bounds(bounds) {}
++
++    Bounds3f Bounds() const { return bounds; }
++
++    PBRT_CPU_GPU
++    pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const {
++#ifdef PBRT_IS_GPU_CODE
++        return {};
++#else
++        return PunkGraphChunkIntersect(chunk, r, tMax);
++#endif
++    }
++    PBRT_CPU_GPU
++    bool IntersectP(const Ray &r, Float tMax) const {
++#ifdef PBRT_IS_GPU_CODE
++        return false;
++#else
++        return PunkGraphChunkIntersectP(chunk, r, tMax);
++#endif
++    }
++
++  private:
++    PunkGraphChunk *chunk;
++    Bounds3f bounds;
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_CPU_PUNKRAYGRAPH_H
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 7a4e6c9..71ec8c1 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -10,6 +10,7 @@
+ #include <pbrt/util/punkrayudim.h>
+ 
+ #include <pbrt/cpu/aggregates.h>
++#include <pbrt/cpu/punkraygraph.h>
+ #include <pbrt/cpu/punkrayembree.h>
+ #include <pbrt/cpu/integrators.h>
+ #include <pbrt/gpu/memory.h>  // (GPUVisibleNew: all builds)
+@@ -1870,6 +1871,30 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+                              findMedium(sh.outsideMedium, &sh.loc));
+     const int punkrayNest = PunkRayReadNest(sh.parameters, mtl);
+ 
++    // PERFPLAN P12: a deferred procedural's chunks, whose primitives are made
++    // as below (no area lights, no shape primvars) when a ray first needs them.
++    if (sh.name == "punkgraph" && shapes.empty()) {
++        PunkGraphMakePrimitives make = [=](pstd::vector<pbrt::Shape> &made,
++                                           std::vector<Primitive> *out) {
++            for (pbrt::Shape s : made) {
++                if (!mi.IsMediumTransition() && !alphaTex && punkrayPrimId < 0 &&
++                    punkrayNest < 0 && punkrayLinkMask == ~uint64_t(0))
++                    out->push_back(GPUVisibleNew<SimplePrimitive>(s, mtl));
++                else {
++                    GeometricPrimitive *gp =
++                        GPUVisibleNew<GeometricPrimitive>(s, mtl, nullptr, mi, alphaTex);
++                    gp->SetPunkRayPrimId(punkrayPrimId);
++                    gp->SetPunkRayNest(punkrayNest);
++                    gp->SetPunkRayLinkMask(punkrayLinkMask);
++                    out->push_back(gp);
++                }
++            }
++        };
++        PunkGraphDeferredPrimitives(sh.renderFromObject, sh.objectFromRender,
++                                    sh.reverseOrientation, sh.parameters, &sh.loc, make,
++                                    alloc, primitives);
++    }
++
+     for (size_t j = 0; j < shapes.size(); ++j) {
+         // Possibly create area light for shape
+         Light area = nullptr;
+@@ -1960,13 +1985,15 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+         }
+     }
+     std::vector<Primitive> prims;
+-    if (shapes.empty()) {
++    if (shapes.empty() && sh.name != "punkgraph") {  // PERFPLAN P12: deferred
+         sh.parameters.FreeParameters();
+         sh = ShapeSceneEntity();
+         return nullptr;
+     }
+     PunkRayShapePrimitives(sh, shapes, areaLights, textures, media, namedMaterials, materials,
+                            alloc, &prims);
++    if (prims.empty())  // a deferred procedural without chunks
++        return nullptr;
+     if (prims.size() == 1)
+         return prims[0];
+     if (prototype)  // as CreateAggregate's instance definitions
+@@ -2059,6 +2086,8 @@ Primitive BasicScene::CreateAggregate(
+     const std::map<std::string, Medium> &media,
+     const std::map<std::string, pbrt::Material> &namedMaterials,
+     const std::vector<pbrt::Material> &materials) {
++    // Punk Ray (PERFPLAN P12): deferred procedurals' chunks use this accelerator.
++    PunkGraphSetAccelerator(accelerator.name, &accelerator.parameters);
+     // Punk Ray (GPUPLAN L13): whether any shape has a dielectric priority.
+     {
+         bool nest = false;
+@@ -2128,7 +2157,7 @@ Primitive BasicScene::CreateAggregate(
+         for (size_t i = 0; i < shapes.size(); ++i) {
+             auto &sh = shapes[i];
+             pstd::vector<pbrt::Shape> &shapes = shapeVectors[i];
+-            if (shapes.empty())
++            if (shapes.empty() && sh.name != "punkgraph")  // PERFPLAN P12: deferred
+                 continue;
+             auto iter = shapeIndexToAreaLights.find(i);
+             PunkRayShapePrimitives(sh, shapes,
+@@ -2161,7 +2190,7 @@ Primitive BasicScene::CreateAggregate(
+         // Punk Ray (SCENEAPI step 22): in parallel (GPUVisibleNew allocates
+         // from per-thread arenas).
+         ParallelFor(0, shapes.size(), [&](int64_t i) {
+-            if (shapeVectors[i].empty())
++            if (shapeVectors[i].empty() && shapes[i].name != "punkgraph")  // P12
+                 return;
+             auto iter = shapeIndexToAreaLights.find(i);
+             perShape[i].reserve(shapeVectors[i].size());
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 2c22b0a..263b427 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <pbrt/shapes.h>
+ 
++#include <pbrt/cpu/punkraygraph.h>
++
+ #include <pbrt/textures.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/util.h>
+@@ -283,12 +285,42 @@ PBRT_CPU_GPU pstd::optional<TriangleIntersection> IntersectTriangle(const Ray &r
+ }
+ 
+ // Triangle Method Definitions
++// Punk Ray (PERFPLAN P12): file scope, so that room can be reserved under it.
++// `promised`: meshes deferred procedurals may still add while rendering. Every
++// mesh added keeps the list's spare room at least that, so those never move it.
++static std::mutex allMeshesLock;
++static size_t punkrayPromisedMeshes = 0;
++
++void Triangle::PunkRayReserveMeshes(size_t more) {
++    std::lock_guard<std::mutex> lock(allMeshesLock);
++    static bool registered = false;
++    if (!registered) {
++        registered = true;
++        PunkRayRegisterWorldCache([] {
++            std::lock_guard<std::mutex> lock(allMeshesLock);
++            punkrayPromisedMeshes = 0;
++        });
++    }
++    punkrayPromisedMeshes += more;
++    if (allMeshes->capacity() < allMeshes->size() + punkrayPromisedMeshes)
++        allMeshes->reserve(allMeshes->size() + punkrayPromisedMeshes);
++}
++
++bool Triangle::PunkRayTakeMeshRoom() {
++    std::lock_guard<std::mutex> lock(allMeshesLock);
++    if (!punkrayPromisedMeshes || allMeshes->size() >= allMeshes->capacity())
++        return false;
++    --punkrayPromisedMeshes;
++    return true;
++}
++
+ pstd::vector<Shape> Triangle::CreateTriangles(const TriangleMesh *mesh, Allocator alloc) {
+-    static std::mutex allMeshesLock;
+     allMeshesLock.lock();
+     CHECK_LT(allMeshes->size(), 1 << 31);
+     int meshIndex = int(allMeshes->size());
+     allMeshes->push_back(mesh);
++    if (allMeshes->capacity() < allMeshes->size() + punkrayPromisedMeshes)  // P12
++        allMeshes->reserve(allMeshes->size() + punkrayPromisedMeshes);
+     allMeshesLock.unlock();
+ 
+     pstd::vector<Shape> tris(mesh->nTriangles, alloc);
+@@ -1881,6 +1913,9 @@ pstd::vector<Shape> Shape::Create(
+         shapes = BilinearPatch::CreatePatches(mesh, alloc);
+     }
+     // Create multiple-_Shape_ types
++    else if (name == "punkgraph")  // Punk Ray (PERFPLAN P12)
++        shapes = PunkGraphCreateShapes(renderFromObject, objectFromRender,
++                                       reverseOrientation, parameters, loc, alloc);
+     else if (name == "curve")
+         shapes = Curve::Create(renderFromObject, objectFromRender, reverseOrientation,
+                                parameters, loc, alloc);
+@@ -2276,7 +2311,8 @@ pstd::vector<Shape> Shape::Create(
+     } else
+         ErrorExit(loc, "%s: shape type unknown.", name);
+ 
+-    if (shapes.empty())
++    // (A deferred procedural makes nothing here: PERFPLAN P12.)
++    if (shapes.empty() && name != "punkgraph")
+         ErrorExit(loc, "%s: unable to create shape.", name);
+ 
+     return shapes;
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index b87cdc8..e6a08f3 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -843,6 +843,13 @@ class Triangle {
+   public:
+     // Triangle Public Methods
+     static pstd::vector<Shape> CreateTriangles(const TriangleMesh *mesh, Allocator alloc);
++    // Punk Ray (PERFPLAN P12): meshes made while rendering (deferred
++    // procedurals) must not move the mesh list that hits read. Room for `more`
++    // such meshes is promised at build time (every mesh added keeps that much
++    // spare room); one is taken just before such a mesh is made (false: none
++    // left, don't make it).
++    static void PunkRayReserveMeshes(size_t more);
++    static bool PunkRayTakeMeshRoom();
+ 
+     Triangle() = default;
+     Triangle(int meshIndex, int triIndex) : meshIndex(meshIndex), triIndex(triIndex) {}
+diff --git a/src/pbrt/util/parallel.cpp b/src/pbrt/util/parallel.cpp
+index f70ef37..d749db6 100644
+--- a/src/pbrt/util/parallel.cpp
++++ b/src/pbrt/util/parallel.cpp
+@@ -360,10 +360,19 @@ void ParallelForLoop2D::RunStep(std::unique_lock<std::mutex> *lock) {
+ }
+ 
+ // Parallel Function Definitions
++static thread_local int punkraySerial = 0;
++PunkRaySerialScope::PunkRaySerialScope() { ++punkraySerial; }
++PunkRaySerialScope::~PunkRaySerialScope() { --punkraySerial; }
++bool PunkRaySerial() { return punkraySerial > 0; }
++
+ void ParallelFor(int64_t start, int64_t end, std::function<void(int64_t, int64_t)> func) {
+     CHECK(ParallelJob::threadPool);
+     if (start == end)
+         return;
++    if (punkraySerial) {  // PERFPLAN P12
++        func(start, end);
++        return;
++    }
+     // Compute chunk size for parallel loop
+     int64_t chunkSize = std::max<int64_t>(1, (end - start) / (8 * RunningThreads()));
+ 
+@@ -384,7 +393,7 @@ void ParallelFor2D(const Bounds2i &extent, std::function<void(Bounds2i)> func) {
+ 
+     if (extent.IsEmpty())
+         return;
+-    if (extent.Area() == 1) {
++    if (extent.Area() == 1 || punkraySerial) {
+         func(extent);
+         return;
+     }
+diff --git a/src/pbrt/util/parallel.h b/src/pbrt/util/parallel.h
+index e232d27..de5929f 100644
+--- a/src/pbrt/util/parallel.h
++++ b/src/pbrt/util/parallel.h
+@@ -364,6 +364,19 @@ class ThreadPool {
+ bool DoParallelWork();
+ // Punk Ray (PERFPLAN P1.8): ThreadPool::Drain on the pool, if there is one.
+ void PunkRayDrainParallelWork();
++// Punk Ray (PERFPLAN P12): while one of these lives, this thread's ParallelFor
++// and ParallelFor2D run their work inline. For work done inside a render's own
++// work items (a deferred procedural's chunk cooked by the ray that reaches
++// it): a nested loop would help with any queued job, render tiles included,
++// and one of those could reach the chunk being cooked.
++class PunkRaySerialScope {
++  public:
++    PunkRaySerialScope();
++    ~PunkRaySerialScope();
++    PunkRaySerialScope(const PunkRaySerialScope &) = delete;
++    PunkRaySerialScope &operator=(const PunkRaySerialScope &) = delete;
++};
++bool PunkRaySerial();
+ // Punk Ray (P1 hardening): runs or waits for job until it is done and no
+ // worker touches it any more; then it may be deleted.
+ void PunkRayWaitJobDone(ParallelJob *job);
+-- 
+2.43.0
+
