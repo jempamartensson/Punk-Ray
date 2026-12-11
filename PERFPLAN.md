@@ -1969,7 +1969,12 @@ geometry; deferred emitters are the next step once deferred procedurals run.
     are identical in all 172,800 pixels.
   - The converged image is the same. Making them bit-identical would need cooked bounds, which
     is what deferral avoids. The fur close-up's 135 pixels are the same effect.
-- **Next:** Typhoon.
+- **Pre-push checks (2026-12-11, pbrt 8e3dbe8):** clean.
+  - Section 4: volpath against CPU wavefront 80/80, CPU wavefront against GPU 80/80.
+  - Typhoon: materials 34 match / 8 close / 0 differ, usdlux 326/328, linking 2/2/1. Every
+    fixture's class equals the P3 run; no "hdpbrt failed" lines.
+- **Next:** push (waiting for Jens). Later: deferred emitters, a viewport switch for deferred
+  mode.
 
 ## Estimates
 
