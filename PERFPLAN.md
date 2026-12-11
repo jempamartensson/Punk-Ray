@@ -1857,8 +1857,16 @@ geometry; deferred emitters are the next step once deferred procedurals run.
     - A primvar named `points` never arrives. Fixed (Jens, 2026-12-11): inputs also bind from
       `primvars:pg:<input>`, which wins over the plain name. In husk, foam bound to its stage
       points renders deferred as HdGp does, pixel for pixel.
-- **Next:** the GPU (cook at world build), the memory limit, products, live edits, the fur
-  pixels, Typhoon.
+- **P12.4 GPU (done; no source change was needed):**
+  - GPU runs cook every `punkgraph` output at world build (`PunkGraphDefers` is false with
+    `--gpu`). `build/pbrt-hip` is now configured with `PBRT_PUNKPOST_PATH`.
+  - Fur, foam and ocean pass the backend criterion, GPU against CPU wavefront: means within
+    0.001%, RMSE 0.006-0.18 of the seed-to-seed floor.
+  - The CPU wavefront cooks lazily, as volpath does. Its deferred and expanded images differ
+    exactly as volpath's do (fur 14 pixels, foam 1, ocean 0).
+  - Through the delegate, `pbrt:device gpu` renders the foam example in husk (EXR: GPU 0,
+    HIP); mean within 0.002% of the CPU render.
+- **Next:** the memory limit, products, live edits, the fur pixels, Typhoon.
 
 ## Estimates
 
