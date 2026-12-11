@@ -1,7 +1,7 @@
 From 8d588dc82c31acd9f6d455bf1ba5cf0508924487 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 28 Nov 2026 23:18:18 +0100
-Subject: [PATCH 053/141] GPU delegate integration support (for hdPbrt, GPUPLAN
+Subject: [PATCH 053/142] GPU delegate integration support (for hdPbrt, GPUPLAN
  H4)
 
 Without --gpu-device, GPUInit prefers a discrete GPU, and worker threads use

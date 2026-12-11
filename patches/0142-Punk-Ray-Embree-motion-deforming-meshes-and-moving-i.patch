@@ -1,0 +1,588 @@
+From be05242b6ba45f0f92f81307c14d997c4c1b43a7 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 07:38:56 +0100
+Subject: [PATCH 142/142] Punk Ray: Embree motion: deforming meshes and moving
+ instances (PERFPLAN P3.2)
+
+Deforming triangles (patch 5's poses) whose poses are uniform over the
+motion range (the first moving object's; the delegate writes all of them
+over the shutter) are Embree motion triangles, one geometry per pose count;
+moving instances of a BVH (AnimatedPrimitive, MotionPrimitive) whose keys
+are uniform over it and decompose without shear are Embree motion instances
+(quaternion keys, shortest arc). Ray times map to 0..1 over the range,
+clamped as pbrt clamps. The hit is made again by pbrt with its own
+interpolated transform (Animated/MotionPrimitive::PunkRayAt, PunkRayFromLeaf,
+PunkRayKeys, PunkRayPrimitive). "bool motion" false: all as user geometry.
+
+User leaves now test their own bounds first: Embree tests a BVH whose root
+is a leaf without its box, so one user leaf alone (a moving sphere) was
+tested by every ray (curved_scene 4.1 -> 2.6 s).
+
+gen_primvar_motion (43k deforming triangles) 15.4 -> 2.3 s (bvh 15.4 s);
+80 delegate scenes within 0.1% of pixels of bvh, means to 1e-5.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cpu/primitive.cpp     |  51 ++++++
+ src/pbrt/cpu/primitive.h       |  16 ++
+ src/pbrt/cpu/punkrayembree.cpp | 292 ++++++++++++++++++++++++++++++---
+ 3 files changed, 335 insertions(+), 24 deletions(-)
+
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index ffdf0a7..53645e4 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -325,4 +325,55 @@ PBRT_CPU_GPU bool MotionPrimitive::IntersectP(const Ray &r, Float tMax) const {
+     return primitive.IntersectP(ray, tMax);
+ }
+ 
++// Punk Ray (PERFPLAN P3.2): host-side pieces of the moving instances' Intersect
++// for the Embree aggregate (cpu/punkrayembree.cpp).
++template <typename P>
++static void PunkRayMovingFromLeaf(const P &p, pstd::optional<ShapeIntersection> *si,
++                                  const Transform &interp, int instanceId, uint64_t links,
++                                  const Light *lights, const PunkRayMeshPrimvar *pv,
++                                  int pvCount) {
++    if (!*si)
++        return;
++    (*si)->intr = interp((*si)->intr);
++    CHECK_GE(Dot((*si)->intr.n, (*si)->intr.shading.n), 0);
++    if (instanceId >= 0)
++        (*si)->intr.punkrayInstanceId = instanceId;
++    (*si)->intr.punkrayLinkMask |= links;
++    PunkRayInstanceEmitter((*si)->intr, lights);
++    if (pvCount > 0) {
++        (*si)->intr.punkrayPrimvars.inst = pv;
++        (*si)->intr.punkrayPrimvars.instCount = pvCount;
++    }
++}
++
++void AnimatedPrimitive::PunkRayKeys(std::vector<Transform> *xf, std::vector<Float> *t) const {
++    *xf = {renderFromPrimitive.startTransform, renderFromPrimitive.endTransform};
++    *t = {renderFromPrimitive.startTime, renderFromPrimitive.endTime};
++}
++Transform AnimatedPrimitive::PunkRayAt(Float time) const {
++    return renderFromPrimitive.Interpolate(time);
++}
++void AnimatedPrimitive::PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++                                        const Transform &interp) const {
++    PunkRayMovingFromLeaf(*this, si, interp, punkrayInstanceId, punkrayInstanceLinks,
++                          punkrayLights, punkrayInstPv, punkrayInstPvCount);
++}
++
++void MotionPrimitive::PunkRayKeys(std::vector<Transform> *xf, std::vector<Float> *t) const {
++    xf->clear();
++    t->assign(keyTimes, keyTimes + nSegs + 1);
++    for (int k = 0; k < nSegs; ++k)
++        xf->push_back(segs[k].startTransform);
++    xf->push_back(segs[nSegs - 1].endTransform);
++}
++Transform MotionPrimitive::PunkRayAt(Float time) const {
++    return Segment(time).Interpolate(time);
++}
++void MotionPrimitive::PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++                                      const Transform &interp) const {
++    PunkRayMovingFromLeaf(*this, si, interp, punkrayInstanceId, punkrayInstanceLinks,
++                          punkrayLights, punkrayInstPv, punkrayInstPvCount);
++}
++
+ }  // namespace pbrt
++
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index e7f8a6b..f15dae0 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -184,6 +184,14 @@ class AnimatedPrimitive {
+     pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const;
+     PBRT_CPU_GPU
+     bool IntersectP(const Ray &r, Float tMax) const;
++    // Punk Ray (PERFPLAN P3.2, Embree): the inner primitive, the keys (render
++    // from primitive at each time), the transform at a ray's time (as
++    // Intersect makes it) and the second half of Intersect on a leaf's hit.
++    Primitive PunkRayPrimitive() const { return primitive; }
++    void PunkRayKeys(std::vector<Transform> *xf, std::vector<Float> *t) const;
++    Transform PunkRayAt(Float time) const;
++    void PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++                         const Transform &interp) const;
+     void SetPunkRayInstanceId(int id) { punkrayInstanceId = id; }
+     // Punk Ray: light-linking membership of this instance, added to the
+     // prototype shapes' own (0 = none of its own).
+@@ -222,6 +230,14 @@ class MotionPrimitive {
+     pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const;
+     PBRT_CPU_GPU
+     bool IntersectP(const Ray &r, Float tMax) const;
++    // Punk Ray (PERFPLAN P3.2, Embree): the inner primitive, the keys (render
++    // from primitive at each time), the transform at a ray's time (as
++    // Intersect makes it) and the second half of Intersect on a leaf's hit.
++    Primitive PunkRayPrimitive() const { return primitive; }
++    void PunkRayKeys(std::vector<Transform> *xf, std::vector<Float> *t) const;
++    Transform PunkRayAt(Float time) const;
++    void PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++                         const Transform &interp) const;
+     void SetPunkRayInstanceId(int id) { punkrayInstanceId = id; }
+     // Punk Ray: light-linking membership of this instance, added to the
+     // prototype shapes' own (0 = none of its own).
+diff --git a/src/pbrt/cpu/punkrayembree.cpp b/src/pbrt/cpu/punkrayembree.cpp
+index 19b1f19..3696b92 100644
+--- a/src/pbrt/cpu/punkrayembree.cpp
++++ b/src/pbrt/cpu/punkrayembree.cpp
+@@ -50,6 +50,9 @@ bool PunkRayHasEmbree() {
+ STAT_COUNTER("Punk Ray Embree/Triangle leaves", nEmbreeTriangles);
+ STAT_COUNTER("Punk Ray Embree/Other leaves", nEmbreeUserLeaves);
+ STAT_COUNTER("Punk Ray Embree/Instances", nEmbreeInstances);
++STAT_COUNTER("Punk Ray Embree/Deforming triangle leaves", nEmbreeMotionTriangles);
++STAT_COUNTER("Punk Ray Embree/Moving instances", nEmbreeMovingInstances);
++STAT_COUNTER("Punk Ray Embree/User leaf tests", nEmbreeUserTests);
+ STAT_COUNTER("Punk Ray Embree/pbrt misses on Embree triangle hits", nEmbreeFallbacks);
+ 
+ static void DeviceError(void *, RTCError code, const char *str) {
+@@ -72,10 +75,13 @@ struct EmbreeGeom {
+     enum Kind { Triangles, User, Instance } kind;
+     // Triangles: by primID.
+     std::vector<const GeometricPrimitive *> tris;
+-    // User: by primID.
++    // User: by primID, and their bounds (Embree tests a leaf at the root of a
++    // BVH without its box: one user leaf alone was tested by every ray).
+     std::vector<Primitive> user;
+-    // Instance: the pbrt instance and its prototype's scene.
+-    const TransformedPrimitive *inst = nullptr;
++    std::vector<Bounds3f> bounds;
++    // Instance: the pbrt instance (a TransformedPrimitive, or an Animated or
++    // MotionPrimitive: PERFPLAN P3.2) and its prototype's scene.
++    Primitive inst;
+     const PunkRayEmbreeScene *proto = nullptr;
+ };
+ 
+@@ -83,8 +89,24 @@ struct PunkRayEmbreeScene {
+     RTCScene scene = nullptr;
+     // By geomID (stable addresses: Embree's user data points at them).
+     std::deque<EmbreeGeom> geoms;
++    // PERFPLAN P3.2: the time range Embree's motion steps span (ray times map
++    // to 0..1 over it, clamped, as pbrt clamps to the end keys and poses).
++    Float t0 = 0, t1 = 1;
+ };
+ 
++static float EmbreeTime(const PunkRayEmbreeScene *s, Float time) {
++    if (!(s->t1 > s->t0))
++        return 0;
++    return float(Clamp((time - s->t0) / (s->t1 - s->t0), 0, 1));
++}
++
++// A moving instance's transform at a time (as its Intersect makes it).
++static Transform MovingAt(Primitive p, Float time) {
++    if (const AnimatedPrimitive *a = p.CastOrNullptr<AnimatedPrimitive>())
++        return a->PunkRayAt(time);
++    return p.Cast<MotionPrimitive>()->PunkRayAt(time);
++}
++
+ // PERFPLAN P1.1: scenes released when a world is freed (its primitives go with
+ // its memory).
+ static std::mutex worldScenesMutex;
+@@ -111,15 +133,23 @@ struct EmbreeQuery {
+ 
+ // pbrt's ray in the space of the leaf a callback tests (instance or not), as
+ // TransformedPrimitive::Intersect makes it.
+-static Ray LeafRay(const EmbreeQuery *q, unsigned inst, Float *tMax) {
++// Moving instances: their transform at the ray's time (*interp).
++static Ray LeafRay(const EmbreeQuery *q, unsigned inst, Float *tMax,
++                   Transform *interp = nullptr) {
+     if (inst == RTC_INVALID_GEOMETRY_ID)
+         return *q->ray;
+-    return q->top->geoms[inst].inst->PunkRayToLeaf(*q->ray, tMax);
++    Primitive p = q->top->geoms[inst].inst;
++    if (const TransformedPrimitive *tp = p.CastOrNullptr<TransformedPrimitive>())
++        return tp->PunkRayToLeaf(*q->ray, tMax);
++    Transform m = MovingAt(p, q->ray->time);
++    if (interp)
++        *interp = m;
++    return m.ApplyInverse(*q->ray, tMax);
+ }
+ 
+ static void UserBounds(const RTCBoundsFunctionArguments *a) {
+     const EmbreeGeom *g = (const EmbreeGeom *)a->geometryUserPtr;
+-    Bounds3f b = g->user[a->primID].Bounds();
++    const Bounds3f &b = g->bounds[a->primID];
+     a->bounds_o->lower_x = b.pMin.x;
+     a->bounds_o->lower_y = b.pMin.y;
+     a->bounds_o->lower_z = b.pMin.z;
+@@ -135,9 +165,14 @@ static void UserIntersect(const RTCIntersectFunctionNArguments *a) {
+     EmbreeQuery *q = (EmbreeQuery *)a->context;
+     const EmbreeGeom *g = (const EmbreeGeom *)a->geometryUserPtr;
+     RTCRayHit *rh = (RTCRayHit *)a->rayhit;
++    if (!g->bounds[a->primID].IntersectP(
++            Point3f(rh->ray.org_x, rh->ray.org_y, rh->ray.org_z),
++            Vector3f(rh->ray.dir_x, rh->ray.dir_y, rh->ray.dir_z), rh->ray.tfar))
++        return;
+     unsigned inst = a->context->instID[0];
+     Float tMax = rh->ray.tfar;
+     Ray r = LeafRay(q, inst, &tMax);
++    ++nEmbreeUserTests;
+     pstd::optional<ShapeIntersection> si = g->user[a->primID].Intersect(r, tMax);
+     if (!si || !(si->tHit < rh->ray.tfar))
+         return;
+@@ -159,6 +194,10 @@ static void UserOccluded(const RTCOccludedFunctionNArguments *a) {
+     EmbreeQuery *q = (EmbreeQuery *)a->context;
+     const EmbreeGeom *g = (const EmbreeGeom *)a->geometryUserPtr;
+     RTCRay *ray = (RTCRay *)a->ray;
++    if (!g->bounds[a->primID].IntersectP(Point3f(ray->org_x, ray->org_y, ray->org_z),
++                                         Vector3f(ray->dir_x, ray->dir_y, ray->dir_z),
++                                         ray->tfar))
++        return;
+     Float tMax = ray->tfar;
+     Ray r = LeafRay(q, a->context->instID[0], &tMax);
+     if (g->user[a->primID].IntersectP(r, tMax)) {
+@@ -178,6 +217,66 @@ static const GeometricPrimitive *NativeTriangle(Primitive prim, Point3f v[3]) {
+     return tri && tri->PunkRayStaticVertices(v) ? g : nullptr;
+ }
+ 
++// PERFPLAN P3.2: a deforming alpha-free Triangle (patch 5's poses).
++static const GeometricPrimitive *MotionTriangle(Primitive prim, const TriangleMesh **mesh,
++                                                int *tri) {
++    const GeometricPrimitive *g = prim.CastOrNullptr<GeometricPrimitive>();
++    if (!g || g->PunkRayHasAlpha())
++        return nullptr;
++    const Triangle *t = g->PunkRayShape().CastOrNullptr<Triangle>();
++    if (!t || t->PunkRayMesh()->nPoses < 2)
++        return nullptr;
++    *mesh = t->PunkRayMesh();
++    *tri = t->PunkRayTriIndex();
++    return g;
++}
++
++// The keys of a moving instance of a BVH (none otherwise).
++static bool MovingKeys(Primitive p, std::vector<Transform> *xf, std::vector<Float> *t) {
++    Primitive inner;
++    if (const AnimatedPrimitive *a = p.CastOrNullptr<AnimatedPrimitive>()) {
++        inner = a->PunkRayPrimitive();
++        a->PunkRayKeys(xf, t);
++    } else if (const MotionPrimitive *m = p.CastOrNullptr<MotionPrimitive>()) {
++        inner = m->PunkRayPrimitive();
++        m->PunkRayKeys(xf, t);
++    } else
++        return false;
++    return inner.CastOrNullptr<BVHAggregate>() != nullptr;
++}
++
++// A key as Embree's quaternion decomposition (translation x rotation x
++// scale), when pbrt's decomposition has no shear and the quaternion gives back
++// its rotation; *prev: the previous key's quaternion (kept on its side).
++static bool EmbreeKey(const Transform &xf, Quaternion *prev, bool first,
++                      RTCQuaternionDecomposition *qd) {
++    Vector3f T;
++    SquareMatrix<4> R, S;
++    xf.Decompose(&T, &R, &S);
++    Float diag = std::max({std::abs(S[0][0]), std::abs(S[1][1]), std::abs(S[2][2])});
++    for (int i = 0; i < 3; ++i)
++        for (int j = 0; j < 3; ++j)
++            if (i != j && std::abs(S[i][j]) > 1e-5f * diag)
++                return false;
++    Quaternion q = Quaternion(Transform(R));
++    if (!first && Dot(q, *prev) < 0)
++        q = -q;
++    *prev = q;
++    Float w = q.w, x = q.v.x, y = q.v.y, z = q.v.z;
++    Float M[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)},
++                     {2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
++                     {2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)}};
++    for (int i = 0; i < 3; ++i)
++        for (int j = 0; j < 3; ++j)
++            if (std::abs(M[i][j] - R[i][j]) > 1e-4f)
++                return false;
++    rtcInitQuaternionDecomposition(qd);
++    rtcQuaternionDecompositionSetScale(qd, S[0][0], S[1][1], S[2][2]);
++    rtcQuaternionDecompositionSetQuaternion(qd, w, x, y, z);
++    rtcQuaternionDecompositionSetTranslation(qd, T.x, T.y, T.z);
++    return true;
++}
++
+ static RTCBuildQuality Quality(const std::string &q) {
+     if (q == "low")
+         return RTC_BUILD_QUALITY_LOW;
+@@ -189,6 +288,28 @@ static RTCBuildQuality Quality(const std::string &q) {
+ struct EmbreeBuilder {
+     RTCBuildQuality quality = RTC_BUILD_QUALITY_MEDIUM;
+     bool instances = true;
++    bool motion = true;
++    // PERFPLAN P3.2: the motion range, from the first moving object seen;
++    // objects whose keys or poses aren't uniform over it stay user geometry.
++    bool haveRange = false;
++    Float t0 = 0, t1 = 1;
++
++    void SeeRange(const Float *t, int n) {
++        if (!haveRange && n >= 2 && t[n - 1] > t[0]) {
++            haveRange = true;
++            t0 = t[0];
++            t1 = t[n - 1];
++        }
++    }
++    bool Uniform(const Float *t, int n) const {
++        if (!haveRange || n < 2)
++            return false;
++        const Float eps = 1e-5f * (t1 - t0);
++        for (int k = 0; k < n; ++k)
++            if (std::abs(t[k] - (t0 + (t1 - t0) * k / (n - 1))) > eps)
++                return false;
++        return true;
++    }
+     // Prototype scenes by the BVH they stand for.
+     std::map<const void *, PunkRayEmbreeScene *> protos;
+ 
+@@ -202,19 +323,58 @@ struct EmbreeBuilder {
+         s->scene = rtcNewScene(dev);
+         rtcSetSceneBuildQuality(s->scene, quality);
+ 
+-        // Leaves: triangles, instances of BVHs, others.
++        // PERFPLAN P3.2: the motion range, before any test of it.
++        if (motion && !haveRange)
++            for (size_t i = 0; i < n && !haveRange; ++i) {
++                const TriangleMesh *mesh;
++                int tri;
++                std::vector<Transform> xf;
++                std::vector<Float> t;
++                if (MotionTriangle(prims[i], &mesh, &tri))
++                    SeeRange(mesh->poseTimes, mesh->nPoses);
++                else if (top && instances && MovingKeys(prims[i], &xf, &t))
++                    SeeRange(t.data(), int(t.size()));
++            }
++
++        // Leaves: triangles (static, or deforming by number of poses),
++        // instances of BVHs (static or moving), others.
+         std::vector<size_t> triIdx, instIdx, userIdx;
+-        std::vector<uint8_t> isTri(n);
++        std::map<int, std::vector<size_t>> moTriIdx;
++        std::vector<int> kind(n);  // 1 static triangle, 2 + poses: deforming
+         ParallelFor(0, n, [&](int64_t i) {
+             Point3f v[3];
+-            isTri[i] = NativeTriangle(prims[i], v) != nullptr;
++            const TriangleMesh *mesh;
++            int tri;
++            if (NativeTriangle(prims[i], v))
++                kind[i] = 1;
++            else if (motion && MotionTriangle(prims[i], &mesh, &tri) &&
++                     Uniform(mesh->poseTimes, mesh->nPoses))
++                kind[i] = 2 + mesh->nPoses;
+         });
++        std::vector<std::vector<RTCQuaternionDecomposition>> movingKeys;
++        std::vector<size_t> movingIdx;
+         for (size_t i = 0; i < n; ++i) {
+-            if (isTri[i])
++            std::vector<Transform> xf;
++            std::vector<Float> t;
++            if (kind[i] == 1)
+                 triIdx.push_back(i);
++            else if (kind[i] > 2)
++                moTriIdx[kind[i] - 2].push_back(i);
+             else if (top && instances && InstanceOfBvh(prims[i]))
+                 instIdx.push_back(i);
+-            else
++            else if (top && instances && motion && MovingKeys(prims[i], &xf, &t) &&
++                     Uniform(t.data(), int(t.size()))) {
++                std::vector<RTCQuaternionDecomposition> qd(xf.size());
++                Quaternion prev;
++                bool ok = true;
++                for (size_t k = 0; k < xf.size() && ok; ++k)
++                    ok = EmbreeKey(xf[k], &prev, k == 0, &qd[k]);
++                if (ok) {
++                    movingIdx.push_back(i);
++                    movingKeys.push_back(std::move(qd));
++                } else
++                    userIdx.push_back(i);
++            } else
+                 userIdx.push_back(i);
+         }
+ 
+@@ -245,6 +405,66 @@ struct EmbreeBuilder {
+             rtcReleaseGeometry(geom);
+             nEmbreeTriangles += triIdx.size();
+         }
++        for (const auto &[nPoses, idx] : moTriIdx) {
++            EmbreeGeom &g = s->geoms.emplace_back();
++            g.kind = EmbreeGeom::Triangles;
++            g.tris.resize(idx.size());
++            RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
++            rtcSetGeometryTimeStepCount(geom, unsigned(nPoses));
++            std::vector<float *> vb(nPoses);
++            for (int k = 0; k < nPoses; ++k)
++                vb[k] = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, k,
++                                                         RTC_FORMAT_FLOAT3,
++                                                         3 * sizeof(float), 3 * idx.size());
++            unsigned *ib = (unsigned *)rtcSetNewGeometryBuffer(
++                geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3, 3 * sizeof(unsigned),
++                idx.size());
++            ParallelFor(0, idx.size(), [&](int64_t t) {
++                const TriangleMesh *mesh;
++                int tri;
++                g.tris[t] = MotionTriangle(prims[idx[t]], &mesh, &tri);
++                const int *v = &mesh->vertexIndices[3 * tri];
++                for (int k = 0; k < nPoses; ++k)
++                    for (int c = 0; c < 3; ++c) {
++                        Point3f p = mesh->poseP[k][v[c]];
++                        vb[k][9 * t + 3 * c] = p.x;
++                        vb[k][9 * t + 3 * c + 1] = p.y;
++                        vb[k][9 * t + 3 * c + 2] = p.z;
++                    }
++                for (int c = 0; c < 3; ++c)
++                    ib[3 * t + c] = unsigned(3 * t + c);
++            });
++            rtcCommitGeometry(geom);
++            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
++            rtcReleaseGeometry(geom);
++            nEmbreeMotionTriangles += idx.size();
++        }
++        for (size_t m = 0; m < movingIdx.size(); ++m) {
++            Primitive p = prims[movingIdx[m]];
++            std::vector<Transform> xf;
++            std::vector<Float> t;
++            MovingKeys(p, &xf, &t);
++            Primitive inner = p.Is<AnimatedPrimitive>()
++                                  ? p.Cast<AnimatedPrimitive>()->PunkRayPrimitive()
++                                  : p.Cast<MotionPrimitive>()->PunkRayPrimitive();
++            const BVHAggregate *bvh = inner.Cast<BVHAggregate>();
++            PunkRayEmbreeScene *&proto = protos[bvh];
++            if (!proto)
++                proto = Build(bvh->PunkRayPrims(), bvh->PunkRayPrimCount(), false);
++            EmbreeGeom &g = s->geoms.emplace_back();
++            g.kind = EmbreeGeom::Instance;
++            g.inst = p;
++            g.proto = proto;
++            RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_INSTANCE);
++            rtcSetGeometryInstancedScene(geom, proto->scene);
++            rtcSetGeometryTimeStepCount(geom, unsigned(movingKeys[m].size()));
++            for (size_t k = 0; k < movingKeys[m].size(); ++k)
++                rtcSetGeometryTransformQuaternion(geom, unsigned(k), &movingKeys[m][k]);
++            rtcCommitGeometry(geom);
++            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
++            rtcReleaseGeometry(geom);
++            ++nEmbreeMovingInstances;
++        }
+         for (size_t i : instIdx) {
+             const TransformedPrimitive *tp = prims[i].CastOrNullptr<TransformedPrimitive>();
+             const BVHAggregate *bvh = tp->PunkRayPrimitive().CastOrNullptr<BVHAggregate>();
+@@ -253,7 +473,7 @@ struct EmbreeBuilder {
+                 proto = Build(bvh->PunkRayPrims(), bvh->PunkRayPrimCount(), false);
+             EmbreeGeom &g = s->geoms.emplace_back();
+             g.kind = EmbreeGeom::Instance;
+-            g.inst = tp;
++            g.inst = prims[i];
+             g.proto = proto;
+             RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_INSTANCE);
+             rtcSetGeometryInstancedScene(geom, proto->scene);
+@@ -268,11 +488,24 @@ struct EmbreeBuilder {
+             rtcReleaseGeometry(geom);
+             ++nEmbreeInstances;
+         }
+-        if (!userIdx.empty()) {
++        if (!userIdx.empty())
++            AddUser(s, prims, userIdx);
++        rtcCommitScene(s->scene);
++        return s;
++    }
++
++    void AddUser(PunkRayEmbreeScene *s, const Primitive *prims,
++                 const std::vector<size_t> &userIdx) {
++        RTCDevice dev = Device();
++        {
+             EmbreeGeom &g = s->geoms.emplace_back();
+             g.kind = EmbreeGeom::User;
+-            for (size_t i : userIdx)
+-                g.user.push_back(prims[i]);
++            g.user.resize(userIdx.size());
++            g.bounds.resize(userIdx.size());
++            ParallelFor(0, userIdx.size(), [&](int64_t k) {
++                g.user[k] = prims[userIdx[k]];
++                g.bounds[k] = g.user[k].Bounds();
++            });
+             RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_USER);
+             rtcSetGeometryUserPrimitiveCount(geom, unsigned(userIdx.size()));
+             rtcSetGeometryUserData(geom, &g);
+@@ -284,8 +517,6 @@ struct EmbreeBuilder {
+             rtcReleaseGeometry(geom);
+             nEmbreeUserLeaves += userIdx.size();
+         }
+-        rtcCommitScene(s->scene);
+-        return s;
+     }
+ 
+     // A static instance of a BVH (pbrt's instance definitions).
+@@ -300,16 +531,21 @@ EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive> prims,
+     EmbreeBuilder b;
+     b.quality = Quality(parameters.GetOneString("quality", "medium"));
+     b.instances = parameters.GetOneBool("instances", true);
++    b.motion = parameters.GetOneBool("motion", true);
+     EmbreeAggregate *a = new EmbreeAggregate;
+     for (const Primitive &p : prims)
+         a->bounds = Union(a->bounds, p.Bounds());
+     a->scene = b.Build(prims.data(), prims.size(), true);
++    if (b.haveRange) {
++        a->scene->t0 = b.t0;
++        a->scene->t1 = b.t1;
++    }
+     // The leaves are pbrt primitives in world memory: keep them alive with it.
+     // (prims' storage itself isn't needed: user geometries copied the handles.)
+     return a;
+ }
+ 
+-static void InitRay(RTCRay &r, const Ray &ray, Float tMax) {
++static void InitRay(RTCRay &r, const Ray &ray, Float tMax, const PunkRayEmbreeScene *s) {
+     r.org_x = ray.o.x;
+     r.org_y = ray.o.y;
+     r.org_z = ray.o.z;
+@@ -318,7 +554,7 @@ static void InitRay(RTCRay &r, const Ray &ray, Float tMax) {
+     r.dir_z = ray.d.z;
+     r.tnear = 0;
+     r.tfar = tMax;
+-    r.time = 0;
++    r.time = EmbreeTime(s, ray.time);
+     r.mask = ~0u;
+     r.id = 0;
+     r.flags = 0;
+@@ -331,7 +567,7 @@ pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScen
+     q.ray = &ray;
+     q.top = s;
+     RTCRayHit rh;
+-    InitRay(rh.ray, ray, tMax);
++    InitRay(rh.ray, ray, tMax, s);
+     rh.hit.geomID = RTC_INVALID_GEOMETRY_ID;
+     rh.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
+     RTCIntersectArguments args;
+@@ -348,7 +584,8 @@ pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScen
+     const EmbreeGeom &g = leafScene->geoms[rh.hit.geomID];
+     pstd::optional<ShapeIntersection> si;
+     Float leafTMax = tMax;
+-    Ray r = LeafRay(&q, inst, &leafTMax);
++    Transform interp;
++    Ray r = LeafRay(&q, inst, &leafTMax, &interp);
+     if (g.kind == EmbreeGeom::User)
+         si = std::move(q.userHit);
+     else {
+@@ -367,8 +604,15 @@ pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScen
+             si = ShapeIntersection{intr, ti.t};
+         }
+     }
+-    if (inst != RTC_INVALID_GEOMETRY_ID)
+-        s->geoms[inst].inst->PunkRayFromLeaf(&si, leafTMax);
++    if (inst != RTC_INVALID_GEOMETRY_ID) {
++        Primitive p = s->geoms[inst].inst;
++        if (const TransformedPrimitive *tp = p.CastOrNullptr<TransformedPrimitive>())
++            tp->PunkRayFromLeaf(&si, leafTMax);
++        else if (const AnimatedPrimitive *ap = p.CastOrNullptr<AnimatedPrimitive>())
++            ap->PunkRayFromLeaf(&si, interp);
++        else
++            p.Cast<MotionPrimitive>()->PunkRayFromLeaf(&si, interp);
++    }
+     return si;
+ }
+ 
+@@ -378,7 +622,7 @@ bool PunkRayEmbreeIntersectP(const PunkRayEmbreeScene *s, const Ray &ray, Float
+     q.ray = &ray;
+     q.top = s;
+     RTCRay r;
+-    InitRay(r, ray, tMax);
++    InitRay(r, ray, tMax, s);
+     RTCOccludedArguments args;
+     rtcInitOccludedArguments(&args);
+     args.context = &q.ctx;
+-- 
+2.43.0
+

@@ -558,11 +558,44 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
     renders) has 0 failures;
   - Hydra (render_settings.py): embree differs from bvh in 0.001% of pixels.
 - Next:
-  - native motion (two-key and N-key instances; deforming meshes as motion triangles);
   - per-shape geometries for in-place shape edits and refit;
   - native round curves as an option;
   - Typhoon suites with embree;
   - then Jens picks the default.
+
+**P3.2 Embree motion (2026-12-11, pbrt patch 142, local).**
+
+- Deforming meshes go native: Embree motion triangles, one geometry per pose count. This
+  needs the poses to be uniform over the motion range, i.e. the first moving object's
+  range; the delegate writes all poses over the shutter.
+- Two-key and N-key moving instances of a BVH (AnimatedPrimitive, MotionPrimitive) go
+  native as Embree motion instances with quaternion keys, flipped to the shortest arc like
+  pbrt's AnimatedTransform. This needs keys uniform over the range and a decomposition
+  with no shear.
+- Everything else stays user geometry: non-uniform times, sheared keys, and moving
+  instances of a single primitive.
+- Ray times map to 0..1 over the range, clamped, as pbrt clamps.
+- The hit is made again by pbrt with its own interpolated transform.
+- `"bool motion" false` turns this off.
+- Found on the way: Embree tests a BVH whose root is a leaf without testing its box. A
+  scene's only user leaf (curved_scene's moving sphere) was therefore tested by every ray
+  (9.8M tests instead of 0.66M). User leaves now check their own bounds first: curved_scene
+  4.1 -> 2.6 s.
+- Results at 128 spp:
+
+  | scene | bvh | embree | speed-up |
+  |---|---|---|---|
+  | gen_primvar_motion (43k deforming triangles) | 15.4 s | 2.3 s | 6.8x (was 0.86x as user geometry) |
+  | pbrt_moving2 / pbrt_movingN | | | 1.22x |
+  | motion, velocity, camera and curved scenes | | | 0.89-0.99x |
+
+  The last row's scenes have a handful of primitives, where Embree's fixed per-ray cost
+  shows.
+- Checks:
+  - all 80 scenes within 0.1% of pixels of bvh, every mean within 1e-5;
+  - showcase unchanged (shaderballs 1.35x, skin 1.36x);
+  - bvh output bit-identical (43 scenes);
+  - camera_moves (cpu, cpu-wf, gpu) and PunkRayAPI pass.
 
 ## P4. Adaptive sampling — design first
 

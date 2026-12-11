@@ -1,7 +1,7 @@
 From ddd79f73c0e4bc20df43033e9f9e7b8783bf9114 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 10 Dec 2026 14:25:48 +0100
-Subject: [PATCH 133/141] Punk Ray: path guiding with Open PGL in volpath, off
+Subject: [PATCH 133/142] Punk Ray: path guiding with Open PGL in volpath, off
  by default (PERFPLAN P5.1)
 
 volpath "bool punkrayguiding" (false), "integer punkrayguidingtraining" (128),
