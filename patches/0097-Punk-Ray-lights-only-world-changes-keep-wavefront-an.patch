@@ -1,7 +1,7 @@
 From efe7ccb6578405060447da48b5e5d6ba7eb515e8 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 10:15:15 +0100
-Subject: [PATCH 097/145] Punk Ray: lights-only world changes keep wavefront
+Subject: [PATCH 097/146] Punk Ray: lights-only world changes keep wavefront
  and GPU worlds (PERFPLAN P1.3)
 
 The lights-only commit of patch 96 for wavefront integrators (CPU

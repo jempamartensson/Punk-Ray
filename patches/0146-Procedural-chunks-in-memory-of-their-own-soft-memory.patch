@@ -1,0 +1,927 @@
+From 3f432c661014c4d3d741bd93e5ea20214bf9240a Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 12:23:53 +0100
+Subject: [PATCH 146/146] Procedural chunks in memory of their own, soft memory
+ limit (PERFPLAN P12.5)
+
+A deferred chunk cooked during an API CPU render put its geometry in the
+render's memory (freed after it, while the world and the chunk are kept)
+and its buffers in pbrt's global buffer cache. Each chunk now cooks into
+its own PunkRayArenaResource, made current for the thread by
+PunkRayThreadResourceScope; PunkRayShapeAllocator, GPUVisibleNew (CPU
+runs) and the buffer cache (skipped) follow it.
+
+PUNKRAY_PROCEDURAL_MEMORY_MB / PunkGraphSetMemoryLimit: past it, chunks no
+ray of the current render hit (PunkGraphNewRender, from
+PunkRayMarkRenderStart) are evicted, oldest render first, and cooked again
+into their mesh slot (Triangle::PunkRayCreateTrianglesAt). Soft: evicting
+the current render's chunks thrashed (fur at 60%: 90x slower), so such a
+render goes over and warns once. With a limit rays count themselves in
+and out of a chunk; only chunks with no ray inside are evicted. Embree
+chunk aggregates freed by EmbreeAggregate::PunkRayDestroy. Stats: chunks
+evicted, peak chunk memory (was summed over threads).
+
+Tests: PunkRayAPI.DeferredProceduralAcrossViews (crashes without the
+arena), DeferredProceduralEviction.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ CMakeLists.txt                 |   3 +
+ src/pbrt/cpu/punkrayembree.cpp |  23 ++++
+ src/pbrt/cpu/punkrayembree.h   |   8 ++
+ src/pbrt/cpu/punkraygraph.cpp  | 225 +++++++++++++++++++++++++++++++--
+ src/pbrt/cpu/punkraygraph.h    |  12 ++
+ src/pbrt/gpu/memory.h          |  11 ++
+ src/pbrt/punkrayapi_test.cpp   | 168 ++++++++++++++++++++++++
+ src/pbrt/punkraylimits.cpp     |   3 +
+ src/pbrt/shapes.cpp            |  21 +++
+ src/pbrt/shapes.h              |   6 +
+ src/pbrt/util/buffercache.h    |   5 +-
+ src/pbrt/util/memory.cpp       |  48 +++++++
+ src/pbrt/util/memory.h         |  49 +++++++
+ 13 files changed, 567 insertions(+), 15 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8e3c831..c7d3658 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1430,6 +1430,9 @@ add_executable (pbrt_test src/pbrt/cmd/pbrt_test.cpp ${PBRT_TEST_SOURCE})
+ target_link_libraries (pbrt_test PRIVATE ${ALL_PBRT_LIBS} pbrt_opt pbrt_warnings)
+ target_compile_definitions (pbrt_test PRIVATE ${PBRT_DEFINITIONS})
+ target_include_directories (pbrt_test PRIVATE src src/ext ${DOUBLE_CONVERSION_INCLUDE})
++if (PBRT_PUNKPOST_PATH)
++  target_compile_definitions (pbrt_test PRIVATE PBRT_HAS_PUNKGRAPH)  # PERFPLAN P12 tests
++endif ()
+ target_compile_options(pbrt_test PUBLIC ${PBRT_CXX_FLAGS})
+ 
+ add_sanitizers (pbrt_test)
+diff --git a/src/pbrt/cpu/punkrayembree.cpp b/src/pbrt/cpu/punkrayembree.cpp
+index 841ca7f..2d81c6f 100644
+--- a/src/pbrt/cpu/punkrayembree.cpp
++++ b/src/pbrt/cpu/punkrayembree.cpp
+@@ -48,6 +48,7 @@ EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive>,
+                                          const ParameterDictionary &) {
+     return nullptr;
+ }
++void EmbreeAggregate::PunkRayDestroy(EmbreeAggregate *) {}
+ pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScene *,
+                                                         const Ray &, Float) {
+     return {};
+@@ -710,11 +711,33 @@ EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive> prims,
+         a->scene->t0 = b.t0;
+         a->scene->t1 = b.t1;
+     }
++    for (const auto &kv : b.protos)
++        a->punkrayProtos.push_back(kv.second);
+     // The leaves are pbrt primitives in world memory: keep them alive with it.
+     // (prims' storage itself isn't needed: user geometries copied the handles.)
+     return a;
+ }
+ 
++void EmbreeAggregate::PunkRayDestroy(EmbreeAggregate *a) {
++    if (!a)
++        return;
++    std::vector<PunkRayEmbreeScene *> scenes = a->punkrayProtos;
++    scenes.push_back(a->scene);
++    {
++        std::lock_guard<std::mutex> lock(worldScenesMutex);
++        for (PunkRayEmbreeScene *s : scenes) {
++            auto it = std::find(worldScenes.begin(), worldScenes.end(), s);
++            if (it != worldScenes.end())
++                worldScenes.erase(it);
++        }
++    }
++    for (PunkRayEmbreeScene *s : scenes) {
++        rtcReleaseScene(s->scene);
++        delete s;
++    }
++    delete a;
++}
++
+ static std::atomic<int64_t> embreeUpdates{0};
+ int64_t PunkRayEmbreeUpdates() {
+     return embreeUpdates;
+diff --git a/src/pbrt/cpu/punkrayembree.h b/src/pbrt/cpu/punkrayembree.h
+index 4ba869e..2dfd778 100644
+--- a/src/pbrt/cpu/punkrayembree.h
++++ b/src/pbrt/cpu/punkrayembree.h
+@@ -47,6 +47,11 @@ class EmbreeAggregate {
+                               const std::vector<Primitive> &otherRoots,
+                               const std::vector<int> &changed);
+ 
++    // PERFPLAN P12: frees an aggregate from Create (its Embree scenes and
++    // itself) before its world ends: an evicted procedural chunk's. Its
++    // primitives aren't touched (the caller's).
++    static void PunkRayDestroy(EmbreeAggregate *a);
++
+     Bounds3f Bounds() const { return bounds; }
+ 
+     PBRT_CPU_GPU
+@@ -69,6 +74,9 @@ class EmbreeAggregate {
+     PunkRayEmbreeScene *scene = nullptr;
+     PunkRayEmbreeKept *kept = nullptr;
+     Bounds3f bounds;
++    // Create's prototype scenes (instances inside it), freed with it by
++    // PunkRayDestroy.
++    std::vector<PunkRayEmbreeScene *> punkrayProtos;
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/cpu/punkraygraph.cpp b/src/pbrt/cpu/punkraygraph.cpp
+index e4e3e68..6a7130f 100644
+--- a/src/pbrt/cpu/punkraygraph.cpp
++++ b/src/pbrt/cpu/punkraygraph.cpp
+@@ -46,6 +46,7 @@
+ #include <pgCore.h>
+ #endif
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstring>
+ #include <map>
+@@ -86,6 +87,17 @@ pstd::vector<Shape> PunkGraphCreateShapes(const Transform *, const Transform *,
+ bool PunkGraphDefers(const ParameterDictionary &, const FileLoc *) {
+     return false;
+ }
++void PunkGraphNewRender() {}
++void PunkGraphSetMemoryLimit(size_t) {}
++size_t PunkGraphMemoryLimit() {
++    return 0;
++}
++int64_t PunkGraphChunksCookedTotal() {
++    return 0;
++}
++int64_t PunkGraphChunksEvictedTotal() {
++    return 0;
++}
+ void PunkGraphDeferredPrimitives(const Transform *, const Transform *, bool,
+                                  const ParameterDictionary &, const FileLoc *,
+                                  PunkGraphMakePrimitives, Allocator, std::vector<Primitive> *) {}
+@@ -99,6 +111,37 @@ bool PunkGraphChunkIntersectP(PunkGraphChunk *, const Ray &, Float) {
+ 
+ #else  // PBRT_HAS_PUNKGRAPH
+ 
++// PERFPLAN P12: the memory limit. PUNKRAY_PROCEDURAL_MEMORY_MB (unset or 0:
++// none) is what cooked chunks may hold (their geometry memory, plus an
++// estimate of Embree's BVHs). Past it, the chunk that cooked evicts chunks no
++// ray of the current render has hit (least recently used renders first),
++// cooked again when a ray needs them. It is a soft limit: chunks of the
++// current render are never evicted (a ray tracer's rays cross the whole
++// working set in every pass: evicting them thrashed, fur at 60% of its
++// chunks took 90x as long), so a render whose own chunks need more goes over
++// it (one warning). Only chunks no ray is inside are evicted: with a limit,
++// rays count themselves in and out of a chunk (hits keep nothing of a
++// chunk's after Intersect: no primvars, no emitters).
++namespace {
++std::atomic<size_t> memoryLimit{[] {
++    const char *e = getenv("PUNKRAY_PROCEDURAL_MEMORY_MB");
++    return e ? size_t(std::max(0.0, atof(e)) * 1024 * 1024) : size_t(0);
++}()};
++// Changed only between renders.
++size_t MemoryLimit() {
++    return memoryLimit.load(std::memory_order_relaxed);
++}
++std::atomic<size_t> cookedBytes{0}, peakBytes{0};
++std::mutex clockMutex;  // the chunk list and hand
++std::vector<PunkGraphChunk *> clockChunks;
++std::atomic<int> renderEpoch{0};
++std::atomic<bool> overWarned{false};
++std::atomic<int64_t> chunksCookedTotal{0}, chunksEvictedTotal{0};  // for tests
++}  // namespace
++
++STAT_COUNTER("Punk Ray graphs/Chunks evicted", nChunksEvicted);
++STAT_MEMORY_COUNTER("Memory/Punk Ray graph chunks (peak)", cookedPeak);
++
+ namespace {
+ 
+ namespace pg = punkgraph;
+@@ -276,6 +319,10 @@ std::shared_ptr<Proc> GetProc(const ParameterDictionary &d, const FileLoc *loc)
+         if (!registry) {
+             registry = new std::map<uint64_t, std::shared_ptr<Proc>>;
+             PunkRayRegisterWorldCache([] {
++                {
++                    std::lock_guard<std::mutex> clock(clockMutex);
++                    clockChunks.clear();
++                }
+                 std::lock_guard<std::mutex> lock(registryMutex);
+                 registry->clear();
+             });
+@@ -397,7 +444,8 @@ CubicCurve Convert(std::vector<Point3f> p, const std::string &type, const std::s
+ // triangle mesh for all of a mesh value's parts (so a chunk adds one mesh).
+ pstd::vector<Shape> ToShapes(const pg::Value &v, const Transform *renderFromObject,
+                              const Transform *objectFromRender, bool reverseOrientation,
+-                             const std::string &label, bool rendering, Allocator alloc) {
++                             const std::string &label, bool rendering, Allocator alloc,
++                             int *meshSlot = nullptr) {
+     pstd::vector<Shape> shapes(alloc);
+     if (auto mesh = v.As<pg::MeshData>()) {
+         std::vector<int> indices;
+@@ -463,13 +511,16 @@ pstd::vector<Shape> ToShapes(const pg::Value &v, const Transform *renderFromObje
+         }
+         if (indices.empty())
+             return shapes;
+-        if (rendering && !Triangle::PunkRayTakeMeshRoom()) {
++        // A chunk cooked again after eviction has its mesh slot already.
++        if (rendering && !(meshSlot && *meshSlot >= 0) && !Triangle::PunkRayTakeMeshRoom()) {
+             Error("punkgraph %s: no room for a chunk's mesh: left out", label);
+             return shapes;
+         }
+         TriangleMesh *tm = alloc.new_object<TriangleMesh>(
+             *renderFromObject, reverseOrientation, std::move(indices), std::move(P),
+             std::vector<Vector3f>(), std::move(N), std::move(uv), std::vector<int>(), alloc);
++        if (meshSlot)
++            return Triangle::PunkRayCreateTrianglesAt(tm, alloc, meshSlot);
+         return Triangle::CreateTriangles(tm, alloc);
+     }
+     if (auto crv = v.As<pg::CurvesData>()) {
+@@ -520,6 +571,7 @@ pstd::vector<Shape> ToShapes(const pg::Value &v, const Transform *renderFromObje
+ 
+ }  // namespace
+ 
++
+ struct PunkGraphChunk {
+     std::shared_ptr<Proc> proc;
+     std::string output;
+@@ -533,17 +585,95 @@ struct PunkGraphChunk {
+     std::mutex mutex;
+     std::atomic<bool> ready{false};
+     Primitive prim = nullptr;
++    // The chunk's geometry (shapes, meshes, primitives, BVH) lives here, not
++    // in the default resource: a cook during an API render would otherwise
++    // put it in the render's memory, freed after the render while the world
++    // (and this chunk) is kept.
++    PunkRayArenaResource memory;
++    size_t bytes = 0;     // counted in cookedBytes while cooked
++    int meshSlot = -1;    // its mesh's slot in Triangle's list, kept across evictions
++    EmbreeAggregate *embree = nullptr;
++    BVHAggregate *bvh = nullptr;
++    std::atomic<int> users{0};       // rays inside (with a memory limit only)
++    std::atomic<int> epoch{-1};  // the last render that hit it
++
++    ~PunkGraphChunk() {
++        // At the world's end: Embree's scenes go with the world's (its cache).
++        if (bvh)
++            bvh->~BVHAggregate();
++        delete embree;  // the object only
++        if (bytes)
++            cookedBytes -= bytes;
++    }
++
++    // With mutex held, no ray inside: drops the geometry.
++    void Drop() {
++        EmbreeAggregate::PunkRayDestroy(embree);
++        embree = nullptr;
++        if (bvh)
++            bvh->~BVHAggregate();
++        bvh = nullptr;
++        prim = nullptr;
++        memory.Release();
++        cookedBytes -= bytes;
++        bytes = 0;
++        ++nChunksEvicted;
++        ++chunksEvictedTotal;
++    }
++
++    // Evicts it unless it is busy (cooking, or a ray inside). Dekker-style with
++    // Acquire: either the ray sees ready false (and cooks it again, waiting for
++    // the mutex), or this sees the ray.
++    bool TryEvict() {
++        std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
++        if (!lock.owns_lock() || !ready.load(std::memory_order_seq_cst))
++            return false;
++        ready.store(false, std::memory_order_seq_cst);
++        if (users.load(std::memory_order_seq_cst) != 0) {
++            ready.store(true, std::memory_order_seq_cst);
++            return false;
++        }
++        Drop();
++        return true;
++    }
++
++    // The geometry for one ray; Release(p) after the intersection.
++    Primitive Acquire() {
++        if (!MemoryLimit())
++            return Get();
++        users.fetch_add(1, std::memory_order_seq_cst);
++        if (ready.load(std::memory_order_seq_cst)) {
++            const int e = renderEpoch.load(std::memory_order_relaxed);
++            if (epoch.load(std::memory_order_relaxed) != e)
++                epoch.store(e, std::memory_order_relaxed);
++            return prim;
++        }
++        users.fetch_sub(1, std::memory_order_seq_cst);
++        return Get();  // cooks; counts the ray in before letting go of the mutex
++    }
++    void Release() {
++        if (MemoryLimit())
++            users.fetch_sub(1, std::memory_order_seq_cst);
++    }
+ 
+     // The chunk's geometry, cooked by the first ray that needs it.
++    // With a memory limit the ray is counted in (Release after it).
+     Primitive Get() {
+-        if (ready.load(std::memory_order_acquire))
++        if (!MemoryLimit() && ready.load(std::memory_order_acquire))
+             return prim;
+-        std::lock_guard<std::mutex> lock(mutex);
+-        if (ready.load(std::memory_order_relaxed))
++        std::unique_lock<std::mutex> lock(mutex);
++        if (ready.load(std::memory_order_relaxed)) {
++            if (MemoryLimit()) {
++                users.fetch_add(1, std::memory_order_seq_cst);
++                epoch.store(renderEpoch.load(std::memory_order_relaxed),
++                            std::memory_order_relaxed);
++            }
+             return prim;
++        }
+         // pbrt's ParallelFor runs serially here (see PunkRaySerialScope); the
+         // graph's nodes use threads of their own, and Embree its TBB threads.
+         PunkRaySerialScope serial;
++        PunkRayThreadResourceScope chunkMemory(&memory);
+         pg::CookResult r =
+             proc->eval->CookChunk(proc->inputs, output, *plan, index, proc->dev, 0, proc->time);
+         for (const std::string &m : r.messages)
+@@ -551,7 +681,7 @@ struct PunkGraphChunk {
+         Allocator alloc = PunkRayShapeAllocator();
+         pstd::vector<Shape> shapes =
+             ToShapes(r.outputs[output], renderFromObject, objectFromRender,
+-                     reverseOrientation, proc->label, true, alloc);
++                     reverseOrientation, proc->label, true, alloc, &meshSlot);
+         std::vector<Primitive> prims;
+         if (!shapes.empty())
+             make(shapes, &prims);
+@@ -559,16 +689,57 @@ struct PunkGraphChunk {
+         // parallel; pbrt's BVH builds serially here.
+         static const ParameterDictionary none;
+         const ParameterDictionary &ap = accelParams ? *accelParams : none;
++        const size_t nPrims = prims.size();
+         if (prims.size() == 1)
+             prim = prims[0];
+         else if (!prims.empty() && accelName == "embree" && PunkRayHasEmbree())
+-            prim = EmbreeAggregate::Create(std::move(prims), ap);
++            prim = embree = EmbreeAggregate::Create(std::move(prims), ap);
+         else if (!prims.empty())
+-            prim = BVHAggregate::Create(std::move(prims), ap);
++            prim = bvh = BVHAggregate::Create(std::move(prims), ap);
+         ++nChunksCooked;
+-        ready.store(true, std::memory_order_release);
++        ++chunksCookedTotal;
++        // Embree's BVH isn't in `memory`: about 64 bytes a primitive.
++        bytes = memory.BytesReserved() + (embree ? nPrims * 64 : 0);
++        const size_t total = cookedBytes += bytes;
++        // pbrt sums per-thread counters: each adds what it raised the peak by.
++        for (size_t peak = peakBytes.load(); total > peak;)
++            if (peakBytes.compare_exchange_weak(peak, total)) {
++                cookedPeak += int64_t(total - peak);
++                break;
++            }
++        if (MemoryLimit()) {
++            users.fetch_add(1, std::memory_order_seq_cst);
++            epoch.store(renderEpoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
++        }
++        ready.store(true, std::memory_order_seq_cst);
++        lock.unlock();
++        if (MemoryLimit() && total > MemoryLimit())
++            EvictOthers();
+         return prim;
+     }
++
++    // Evicts chunks of earlier renders, oldest first, down to the limit.
++    void EvictOthers() {
++        std::lock_guard<std::mutex> lock(clockMutex);
++        const int now = renderEpoch.load(std::memory_order_relaxed);
++        std::vector<std::pair<int, PunkGraphChunk *>> old;
++        for (PunkGraphChunk *c : clockChunks) {
++            const int e = c->epoch.load(std::memory_order_relaxed);
++            if (c != this && e != now && c->ready.load(std::memory_order_relaxed))
++                old.push_back({e, c});
++        }
++        std::sort(old.begin(), old.end(),
++                  [](const auto &a, const auto &b) { return a.first < b.first; });
++        for (const auto &o : old) {
++            if (cookedBytes <= MemoryLimit())
++                return;
++            o.second->TryEvict();
++        }
++        if (cookedBytes > MemoryLimit() && !overWarned.exchange(true))
++            Warning("punkgraph: this render's procedural chunks need more than "
++                    "PUNKRAY_PROCEDURAL_MEMORY_MB (%.0f MB): going over it",
++                    double(MemoryLimit()) / (1024 * 1024));
++    }
+ };
+ 
+ pstd::vector<Shape> PunkGraphCreateShapes(const Transform *renderFromObject,
+@@ -594,6 +765,24 @@ pstd::vector<Shape> PunkGraphCreateShapes(const Transform *renderFromObject,
+                     proc->label, false, alloc);
+ }
+ 
++void PunkGraphSetMemoryLimit(size_t bytes) {
++    memoryLimit = bytes;
++}
++size_t PunkGraphMemoryLimit() {
++    return MemoryLimit();
++}
++int64_t PunkGraphChunksCookedTotal() {
++    return chunksCookedTotal;
++}
++int64_t PunkGraphChunksEvictedTotal() {
++    return chunksEvictedTotal;
++}
++
++void PunkGraphNewRender() {
++    ++renderEpoch;
++    overWarned = false;  // a warning per render that goes over
++}
++
+ bool PunkGraphDefers(const ParameterDictionary &parameters, const FileLoc *loc) {
+     if (Options->useGPU || parameters.GetOneString("mode", "deferred") == "expanded")
+         return false;
+@@ -637,6 +826,10 @@ void PunkGraphDeferredPrimitives(const Transform *renderFromObject,
+         c->bounds = (*renderFromObject)(
+             Bounds3f(Point3f(b.lo[0], b.lo[1], b.lo[2]), Point3f(b.hi[0], b.hi[1], b.hi[2])));
+         out->push_back(alloc.new_object<PunkGraphChunkPrimitive>(c.get(), c->bounds));
++        {
++            std::lock_guard<std::mutex> clock(clockMutex);
++            clockChunks.push_back(c.get());
++        }
+         proc->chunks.push_back(std::move(c));
+     }
+ }
+@@ -645,15 +838,21 @@ pstd::optional<ShapeIntersection> PunkGraphChunkIntersect(PunkGraphChunk *c, con
+                                                           Float tMax) {
+     if (!c->bounds.IntersectP(r.o, r.d, tMax))
+         return {};
+-    Primitive p = c->Get();
+-    return p ? p.Intersect(r, tMax) : pstd::optional<ShapeIntersection>();
++    Primitive p = c->Acquire();
++    pstd::optional<ShapeIntersection> si;
++    if (p)
++        si = p.Intersect(r, tMax);
++    c->Release();
++    return si;
+ }
+ 
+ bool PunkGraphChunkIntersectP(PunkGraphChunk *c, const Ray &r, Float tMax) {
+     if (!c->bounds.IntersectP(r.o, r.d, tMax))
+         return false;
+-    Primitive p = c->Get();
+-    return p && p.IntersectP(r, tMax);
++    Primitive p = c->Acquire();
++    const bool hit = p && p.IntersectP(r, tMax);
++    c->Release();
++    return hit;
+ }
+ 
+ #endif  // PBRT_HAS_PUNKGRAPH
+diff --git a/src/pbrt/cpu/punkraygraph.h b/src/pbrt/cpu/punkraygraph.h
+index e2f02e8..f5795a7 100644
+--- a/src/pbrt/cpu/punkraygraph.h
++++ b/src/pbrt/cpu/punkraygraph.h
+@@ -30,6 +30,18 @@ struct PunkGraphChunk;
+ 
+ // The shapes of a whole output, now ("expanded"). Errors without Punk Post in
+ // the build.
++// PERFPLAN P12: a render starts (PunkRayMarkRenderStart): chunks no ray of
++// it has hit yet are the ones the memory limit may evict.
++void PunkGraphNewRender();
++// The memory limit of cooked chunks in bytes (0: none; default
++// PUNKRAY_PROCEDURAL_MEMORY_MB). Set it between renders. A soft limit:
++// chunks of the current render are never evicted.
++void PunkGraphSetMemoryLimit(size_t bytes);
++size_t PunkGraphMemoryLimit();
++// Process totals, for tests.
++int64_t PunkGraphChunksCookedTotal();
++int64_t PunkGraphChunksEvictedTotal();
++
+ pstd::vector<Shape> PunkGraphCreateShapes(const Transform *renderFromObject,
+                                           const Transform *objectFromRender,
+                                           bool reverseOrientation,
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index bc81c4c..4b0d845 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -166,6 +166,14 @@ inline bool PunkRayCacheAcrossWorlds() {
+ template <typename T, typename... Args>
+ T *GPUVisibleNew(Args &&...args) {
+     static_assert(alignof(T) <= 16, "GPUVisibleNew: over-aligned type");
++    // Punk Ray (PERFPLAN P12): a thread resource (a chunk's own memory) takes
++    // the object directly.
++    if (pstd::pmr::memory_resource *r = PunkRayThreadResource()) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++        if (!Options->useGPU)
++#endif
++            return Allocator(r).new_object<T>(std::forward<Args>(args)...);
++    }
+     pstd::pmr::memory_resource *upstream =
+ #ifdef PBRT_BUILD_GPU_RENDERER
+         Options->useGPU ? &CUDATrackedMemoryResource::singleton :
+@@ -245,6 +253,9 @@ inline Allocator PunkRayShapeAllocator() {
+         return Allocator(&resource);
+     }
+ #endif
++    // Punk Ray (PERFPLAN P12): a chunk's own memory while it is cooked.
++    if (pstd::pmr::memory_resource *r = PunkRayThreadResource())
++        return Allocator(r);
+     return {};
+ }
+ 
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 12f8fd7..b8cc82e 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -12,6 +12,7 @@
+ #include <pbrt/cpu/render.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/parser.h>
++#include <pbrt/cpu/punkraygraph.h>
+ #include <pbrt/punkrayapi.h>
+ #include <pbrt/punkraybuilder.h>
+ #include <pbrt/punkrayremote.h>
+@@ -1558,6 +1559,173 @@ Shape "trianglemesh" "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
+     std::filesystem::remove_all(dir);
+ }
+ 
++#ifdef PBRT_HAS_PUNKGRAPH
++// PERFPLAN P12: a deferred procedural's chunks are cooked during a render
++// (CPU: the render's memory is the default resource then) and must outlive
++// it: camera moves keep the world and its cooked chunks, and the image equals
++// a cold render of the same view. On GPU runs procedurals are expanded at
++// build.
++TEST(PunkRayAPI, DeferredProceduralAcrossViews) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_procedural_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    {
++        std::ofstream g(dir + "/foam.pgraph");
++        g << "punkgraph 1 foam\n"
++             "node pts toolbox.scatter_points\n"
++             "value pts count i 600\n"
++             "node load points.ensure_radius\n"
++             "connect load points output pts points\n"
++             "node spheres foam.spheres\n"
++             "connect spheres points output load points\n"
++             "value spheres chunkSize i 100\n"
++             "value spheres resolution f 6\n"
++             "node walls foam.walls\n"
++             "connect walls cells output spheres cells\n"
++             "output films spheres films\n"
++             "output walls walls walls\n";
++    }
++    auto sceneText = [&](float camX) {
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/p.pfm"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 4
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  %f 0 4 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++LightSource "infinite" "rgb L" [0.8 0.8 0.8]
++Material "diffuse" "rgb reflectance" [0.6 0.5 0.4]
++Shape "punkgraph" "string graphfile" "%s/foam.pgraph" "string output" "films"
++Shape "punkgraph" "string graphfile" "%s/foam.pgraph" "string output" "walls"
++)",
++                            dir.c_str(), camX, dir.c_str(), dir.c_str());
++    };
++    auto renderTo = [&](api::Scene &scene, const std::string &file) {
++        Options->imageFile = file;
++        ASSERT_TRUE(scene.Commit().ok);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        ASSERT_TRUE(ts.Update(sceneText(0)).ok);
++        renderTo(*scene, dir + "/warm0.pfm");
++        for (float x : {0.3f, -0.2f, 0.1f}) {
++            ASSERT_TRUE(ts.CanUpdate(sceneText(x)));
++            ASSERT_TRUE(ts.Update(sceneText(x)).ok);
++            renderTo(*scene, dir + "/warm.pfm");
++        }
++        punkrayWorldFromRender.reset();
++    }
++    {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        // The same render origin (the first commit's camera), nothing cooked.
++        ASSERT_TRUE(ts.Update(sceneText(0)).ok);
++        ASSERT_TRUE(scene->Commit().ok);
++        ASSERT_TRUE(ts.Update(sceneText(0.1f)).ok);
++        renderTo(*scene, dir + "/cold.pfm");
++        punkrayWorldFromRender.reset();
++    }
++    std::string why;
++    EXPECT_TRUE(SameImage(dir + "/warm.pfm", dir + "/cold.pfm", &why)) << why;
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++// PERFPLAN P12 memory limit: chunks no ray of the current render hit are
++// evicted when a cook goes over it, and cooked again (in their old mesh
++// slots) when a later render needs them: views A, B, A of two procedurals far
++// apart, with a limit of one byte (soft: each render keeps its own chunks).
++// The second A equals the first. The camera sits at z = -4 looking down +z,
++// lit from its side: shadow rays never reach the other foam, so each render
++// cooks only its own.
++TEST(PunkRayAPI, DeferredProceduralEviction) {
++    if (Options->useGPU)
++        return;  // procedurals are expanded on the GPU
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_evict_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    {
++        std::ofstream g(dir + "/foam.pgraph");
++        g << "punkgraph 1 foam\n"
++             "node pts toolbox.scatter_points\n"
++             "value pts count i 600\n"
++             "node load points.ensure_radius\n"
++             "connect load points output pts points\n"
++             "node spheres foam.spheres\n"
++             "connect spheres points output load points\n"
++             "value spheres chunkSize i 100\n"
++             "value spheres resolution f 6\n"
++             "output films spheres films\n";
++    }
++    auto sceneText = [&](float camX) {
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/e.pfm"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 1
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  %f 0 4 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++LightSource "distant" "point3 from" [0 5 -10] "point3 to" [0 0 0] "rgb L" [2 2 2]
++Material "diffuse" "rgb reflectance" [0.6 0.5 0.4]
++AttributeBegin
++  Translate -20 0 0
++  Shape "punkgraph" "string graphfile" "%s/foam.pgraph" "string output" "films"
++AttributeEnd
++AttributeBegin
++  Translate 20 0 0
++  Shape "punkgraph" "string graphfile" "%s/foam.pgraph" "string output" "films"
++AttributeEnd
++)",
++                            dir.c_str(), camX, dir.c_str(), dir.c_str());
++    };
++    punkrayWorldFromRender.reset();
++    const size_t limit = PunkGraphMemoryLimit();
++    PunkGraphSetMemoryLimit(1);
++    api::SceneOptions opts;
++    opts.device = "cpu";
++    api::Status st;
++    {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        auto view = [&](float camX, const std::string &file) {
++            ASSERT_TRUE(ts.Update(sceneText(camX)).ok);
++            Options->imageFile = dir + "/" + file;
++            ASSERT_TRUE(scene->Commit().ok);
++            ASSERT_TRUE(scene->Render(nullptr).ok);
++            EXPECT_TRUE(scene->Wait().ok);
++        };
++        const int64_t cooked0 = PunkGraphChunksCookedTotal();
++        const int64_t evicted0 = PunkGraphChunksEvictedTotal();
++        view(20, "a0.pfm");  // the foam at x = -20
++        const int64_t cookedA = PunkGraphChunksCookedTotal() - cooked0;
++        EXPECT_GT(cookedA, 0);
++        EXPECT_EQ(PunkGraphChunksEvictedTotal(), evicted0);
++        view(-20, "b.pfm");  // x = +20: A's chunks go
++        EXPECT_GE(PunkGraphChunksEvictedTotal() - evicted0, cookedA);
++        view(20, "a1.pfm");  // A again: cooked again, B's go
++        EXPECT_GE(PunkGraphChunksCookedTotal() - cooked0, 3 * cookedA);
++        punkrayWorldFromRender.reset();
++    }
++    PunkGraphSetMemoryLimit(limit);
++    std::string why;
++    EXPECT_TRUE(SameImage(dir + "/a0.pfm", dir + "/a1.pfm", &why)) << why;
++    EXPECT_FALSE(SameImage(dir + "/a0.pfm", dir + "/b.pfm", &why));
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++#endif  // PBRT_HAS_PUNKGRAPH
++
+ // PERFPLAN P1.3: a resent world (TextScene::Replace: Reset and every call
+ // again) that differs only in its lights keeps the built world and makes the
+ // lights again ("lights"), with the image of a cold build of the edited
+diff --git a/src/pbrt/punkraylimits.cpp b/src/pbrt/punkraylimits.cpp
+index 1ec93b9..d203592 100644
+--- a/src/pbrt/punkraylimits.cpp
++++ b/src/pbrt/punkraylimits.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include <pbrt/punkraylimits.h>
+ 
++#include <pbrt/cpu/punkraygraph.h>
++
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/print.h>
+ 
+@@ -33,6 +35,7 @@ static double ProcessCpuSeconds() {
+ }
+ 
+ void PunkRayMarkRenderStart() {
++    PunkGraphNewRender();  // PERFPLAN P12
+     punkrayStartWall = SteadySeconds();
+     punkrayStartCpu = ProcessCpuSeconds();
+ }
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 263b427..b28b07f 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -314,6 +314,27 @@ bool Triangle::PunkRayTakeMeshRoom() {
+     return true;
+ }
+ 
++pstd::vector<Shape> Triangle::PunkRayCreateTrianglesAt(const TriangleMesh *mesh,
++                                                       Allocator alloc, int *slot) {
++    if (*slot < 0) {
++        pstd::vector<Shape> tris = CreateTriangles(mesh, alloc);
++        *slot = tris.empty() ? -1 : tris[0].Cast<Triangle>()->meshIndex;
++        return tris;
++    }
++    {
++        std::lock_guard<std::mutex> lock(allMeshesLock);
++        (*allMeshes)[*slot] = mesh;
++    }
++    pstd::vector<Shape> tris(mesh->nTriangles, alloc);
++    Triangle *t = alloc.allocate_object<Triangle>(mesh->nTriangles);
++    for (int i = 0; i < mesh->nTriangles; ++i) {
++        alloc.construct(&t[i], *slot, i);
++        tris[i] = &t[i];
++    }
++    triangleBytes += mesh->nTriangles * sizeof(Triangle);
++    return tris;
++}
++
+ pstd::vector<Shape> Triangle::CreateTriangles(const TriangleMesh *mesh, Allocator alloc) {
+     allMeshesLock.lock();
+     CHECK_LT(allMeshes->size(), 1 << 31);
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index e6a08f3..384b236 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -843,6 +843,12 @@ class Triangle {
+   public:
+     // Triangle Public Methods
+     static pstd::vector<Shape> CreateTriangles(const TriangleMesh *mesh, Allocator alloc);
++    // Punk Ray (PERFPLAN P12): as CreateTriangles, in mesh slot *slot when it
++    // is >= 0 (a slot of an evicted procedural chunk, whose triangles are
++    // gone; nothing else reads it then), else a new one (from the promised
++    // room: PunkRayTakeMeshRoom first), written to *slot.
++    static pstd::vector<Shape> PunkRayCreateTrianglesAt(const TriangleMesh *mesh,
++                                                       Allocator alloc, int *slot);
+     // Punk Ray (PERFPLAN P12): meshes made while rendering (deferred
+     // procedurals) must not move the mesh list that hits read. Room for `more`
+     // such meshes is promised at build time (every mesh added keeps that much
+diff --git a/src/pbrt/util/buffercache.h b/src/pbrt/util/buffercache.h
+index 2a45d01..06391f7 100644
+--- a/src/pbrt/util/buffercache.h
++++ b/src/pbrt/util/buffercache.h
+@@ -36,8 +36,9 @@ class BufferCache {
+   public:
+     // BufferCache Public Methods
+     const T *LookupOrAdd(pstd::span<const T> buf, Allocator alloc) {
+-        // Punk Ray (PERFPLAN P1.5): not for objects in memory of their own.
+-        if (PunkRayOwnMemory()) {
++        // Punk Ray (PERFPLAN P1.5): not for objects in memory of their own
++        // (P12: nor in a thread's, a procedural chunk's, which is evicted).
++        if (PunkRayOwnMemory() || PunkRayThreadResource()) {
+             T *ptr = alloc.allocate_object<T>(buf.size());
+             std::copy(buf.begin(), buf.end(), ptr);
+             return ptr;
+diff --git a/src/pbrt/util/memory.cpp b/src/pbrt/util/memory.cpp
+index 4b40aed..9203474 100644
+--- a/src/pbrt/util/memory.cpp
++++ b/src/pbrt/util/memory.cpp
+@@ -128,4 +128,52 @@ void PunkRayClearWorldCaches() {
+     ++allocatorEpoch;
+ }
+ 
++static thread_local pstd::pmr::memory_resource *punkrayThreadResource = nullptr;
++
++pstd::pmr::memory_resource *PunkRayThreadResource() {
++    return punkrayThreadResource;
++}
++
++PunkRayThreadResourceScope::PunkRayThreadResourceScope(pstd::pmr::memory_resource *r)
++    : prev(punkrayThreadResource) {
++    punkrayThreadResource = r;
++}
++
++PunkRayThreadResourceScope::~PunkRayThreadResourceScope() {
++    punkrayThreadResource = prev;
++}
++
++void *PunkRayArenaResource::do_allocate(size_t bytes, size_t align) {
++    align = std::max<size_t>(align, 8);
++    bytes = std::max<size_t>(bytes, 1);
++    uintptr_t p = (cur + align - 1) & ~uintptr_t(align - 1);
++    if (cur && p + bytes <= end) {
++        cur = p + bytes;
++        return reinterpret_cast<void *>(p);
++    }
++    const size_t a = std::max<size_t>(align, 64);
++    if (bytes + align > block / 4) {  // its own block; the current one stays
++        void *m = ::operator new(bytes, std::align_val_t(a));
++        blocks.push_back({m, bytes, a});
++        reserved += bytes;
++        return m;
++    }
++    void *m = ::operator new(block, std::align_val_t(64));
++    blocks.push_back({m, block, 64});
++    reserved += block;
++    cur = reinterpret_cast<uintptr_t>(m);
++    end = cur + block;
++    p = (cur + align - 1) & ~uintptr_t(align - 1);
++    cur = p + bytes;
++    return reinterpret_cast<void *>(p);
++}
++
++void PunkRayArenaResource::Release() {
++    for (const Block &b : blocks)
++        ::operator delete(b.mem, std::align_val_t(b.align));
++    blocks.clear();
++    cur = end = 0;
++    reserved = 0;
++}
++
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/memory.h b/src/pbrt/util/memory.h
+index 62049d8..73b985a 100644
+--- a/src/pbrt/util/memory.h
++++ b/src/pbrt/util/memory.h
+@@ -21,6 +21,7 @@
+ #include <list>
+ #include <memory>
+ #include <mutex>
++#include <vector>
+ #include <type_traits>
+ #include <unordered_map>
+ #include <utility>
+@@ -171,6 +172,54 @@ class alignas(PBRT_L1_CACHE_LINE_SIZE) ScratchBuffer {
+ // all be freed at once (FreeAll) after a render: the persistent session's
+ // camera-only renders and the scene API's camera commits allocate camera,
+ // film, sampler and integrator objects that pbrt never destroys.
++// Punk Ray (PERFPLAN P12): a resource that PunkRayShapeAllocator and
++// GPUVisibleNew use on this thread in place of the default resource (CPU runs)
++// while a PunkRayThreadResourceScope lives. A deferred procedural's chunk is
++// cooked during a render, when the default resource is the render's memory
++// (freed after it): its geometry goes to the chunk's own memory this way,
++// without touching the process-wide default other threads use.
++pstd::pmr::memory_resource *PunkRayThreadResource();
++class PunkRayThreadResourceScope {
++  public:
++    explicit PunkRayThreadResourceScope(pstd::pmr::memory_resource *r);
++    ~PunkRayThreadResourceScope();
++    PunkRayThreadResourceScope(const PunkRayThreadResourceScope &) = delete;
++    PunkRayThreadResourceScope &operator=(const PunkRayThreadResourceScope &) = delete;
++
++  private:
++    pstd::pmr::memory_resource *prev;
++};
++
++// Punk Ray (PERFPLAN P12): a bump arena for one owner at a time (a
++// procedural chunk's geometry): blocks of `block` bytes aligned to 64, each
++// allocation aligned in memory (pstd's monotonic_buffer_resource aligns only
++// within its blocks), larger ones in blocks of their own. Freeing does
++// nothing; everything goes with Release() or the arena. Not thread-safe.
++class PunkRayArenaResource : public pstd::pmr::memory_resource {
++  public:
++    explicit PunkRayArenaResource(size_t block = 64 * 1024) : block(block) {}
++    ~PunkRayArenaResource() { Release(); }
++    void Release();
++    size_t BytesReserved() const { return reserved; }  // blocks held
++
++  protected:
++    void *do_allocate(size_t bytes, size_t align) override;
++    void do_deallocate(void *, size_t, size_t) override {}
++    bool do_is_equal(const memory_resource &other) const noexcept override {
++        return this == &other;
++    }
++
++  private:
++    struct Block {
++        void *mem;
++        size_t size, align;
++    };
++    size_t block;
++    std::vector<Block> blocks;
++    uintptr_t cur = 0, end = 0;
++    size_t reserved = 0;
++};
++
+ class PunkRayCaptureResource : public pstd::pmr::memory_resource {
+   public:
+     void *do_allocate(size_t bytes, size_t align) override {
+-- 
+2.43.0
+

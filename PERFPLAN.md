@@ -1866,7 +1866,39 @@ geometry; deferred emitters are the next step once deferred procedurals run.
     exactly as volpath's do (fur 14 pixels, foam 1, ocean 0).
   - Through the delegate, `pbrt:device gpu` renders the foam example in husk (EXR: GPU 0,
     HIP); mean within 0.002% of the CPU render.
-- **Next:** the memory limit, products, live edits, the fur pixels, Typhoon.
+- **P12.5 Chunk memory and the memory limit (patch 146):**
+  - Bug fixed on the way: a chunk cooked during a CPU API render put its geometry in the
+    render's memory, which is freed after the render. The world and the chunk are kept, so the
+    next camera move read freed memory. Its buffers also went into pbrt's global buffer cache.
+    Now every chunk cooks into an arena of its own (`PunkRayArenaResource`, made current for
+    the thread by `PunkRayThreadResourceScope`). The buffer cache is skipped while it is current.
+  - `PUNKRAY_PROCEDURAL_MEMORY_MB` (or `PunkGraphSetMemoryLimit`) sets the limit. When a cook
+    goes over it, chunks that no ray of the current render has hit are evicted, oldest render
+    first. An evicted chunk is cooked again into its old mesh slot when a ray needs it
+    (`Triangle::PunkRayCreateTrianglesAt`).
+  - It's a soft limit. A first version also evicted the current render's chunks and thrashed:
+    fur at 60% of its working set took 90 s instead of 1 s, because every pass of a ray tracer
+    crosses the whole working set. A render whose own chunks need more than the limit goes
+    over it and warns once.
+  - With a limit set, rays count themselves in and out of a chunk while they intersect it.
+    Only chunks with no ray inside are evicted. A hit keeps nothing of a chunk's after
+    `Intersect` (no primvars, no emitters). Without a limit nothing changes, and there's no
+    extra cost per ray.
+  - Embree chunk aggregates are freed with `EmbreeAggregate::PunkRayDestroy`.
+  - Stats: "Chunks evicted", "Punk Ray graph chunks (peak)". The peak was over-counted before
+    (per-thread counters summed): fur's true peak is 420 MB, foam's 69 MB, ocean's 41 MB.
+  - Tests: `PunkRayAPI.DeferredProceduralAcrossViews` (three camera moves against a cold
+    render; without the arena it crashes) and `DeferredProceduralEviction` (views A, B, A of two
+    foams with a 1-byte limit; the second A equals the first). Both pass with BVH and Embree.
+    Fur, foam and ocean are unchanged pixel for pixel with no limit and with a 50 MB limit.
+  - Regressions: the 80 delegate scenes (BVH and Embree) are pixel-identical to all7. API
+    tests pass 40/40 (BVH and Embree). Under ASan both new tests are clean. On the GPU the
+    tests pass and foam and fur are unchanged. camera_moves passes in all three modes.
+  - Open, found on the way, not P12: after `PunkRayAPI.RemoteErrors` has run, a later API
+    render in the same process gets different noise (plain spheres too; means equal). Some
+    global sampling state outlives a scene. A test comparing images across processes would
+    see it.
+- **Next:** products, live edits, the fur pixels, Typhoon.
 
 ## Estimates
 
