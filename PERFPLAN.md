@@ -1854,8 +1854,9 @@ geometry; deferred emitters are the next step once deferred procedurals run.
   - Found along the way, both for Jens:
     - Houdini's Hydra drops relationship primvars on generative procedurals. String paths
       work.
-    - A primvar named `points` never arrives, so foam's `points` input can't be bound in
-      Houdini.
+    - A primvar named `points` never arrives. Fixed (Jens, 2026-12-11): inputs also bind from
+      `primvars:pg:<input>`, which wins over the plain name. In husk, foam bound to its stage
+      points renders deferred as HdGp does, pixel for pixel.
 - **Next:** the GPU (cook at world build), the memory limit, products, live edits, the fur
   pixels, Typhoon.
 
