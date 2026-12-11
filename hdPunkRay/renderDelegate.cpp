@@ -276,6 +276,11 @@ void HdPunkRayRenderDelegate::_Init()
     add("Volume Albedo", HdPunkRaySettingsTokens->volumeAlbedo, VtValue(0.9f));
     add("Volume Temperature Scale (Kelvin per unit, 0 = no emission)",
         HdPunkRaySettingsTokens->volumeTemperatureScale, VtValue(0.f));
+    // PERFPLAN P6a.2: lossy grid quantization (opt-in; the error is printed).
+    add("Volume Quantize (off, fp16, fpn)", HdPunkRaySettingsTokens->volumeQuantize,
+        VtValue(std::string("off")));
+    add("Volume Quantize Tolerance (fpn, fraction of the grid's range)",
+        HdPunkRaySettingsTokens->volumeQuantizeTolerance, VtValue(0.005f));
     add("Export .pbrt Scene To", HdPunkRaySettingsTokens->exportPath, VtValue(std::string()));
     add("Displacement (true displacement of meshes)", HdPunkRaySettingsTokens->displacement,
         VtValue(true));
@@ -1199,8 +1204,33 @@ HdPunkRayWorkingSpace HdPunkRayRenderDelegate::GetWorkingSpace() const
         GetSetting<std::string>(HdPunkRaySettingsTokens->workingSpace, "acescg"));
 }
 
+std::string HdPunkRayRenderDelegate::GetVolumeQuantize() const
+{
+    const std::string q =
+        GetSetting<std::string>(
+            HdPunkRaySettingsTokens->volumeQuantize, "off");
+    if (q == "fp16")
+        return q;
+    if (q == "fpn") {
+        const float tol = GetSetting<float>(
+            HdPunkRaySettingsTokens->volumeQuantizeTolerance, 0.005f);
+        char b[64];
+        snprintf(b, sizeof(b), "fpn:%.6g", tol > 0 ? tol : 0.005f);
+        return b;
+    }
+    if (q != "off" && !q.empty()) {
+        static std::once_flag warned;
+        std::call_once(warned, [&] {
+            PUNKRAY_WARN("hdPunkRay: pbrt:volumeQuantize \"%s\" isn't off, fp16 or fpn: off.",
+                         q.c_str());
+        });
+    }
+    return std::string();
+}
+
 bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::string &densityGrid,
-                                      const std::string &temperatureGrid, std::string *nvdb,
+                                      const std::string &temperatureGrid,
+                                      const std::string &quantize, std::string *nvdb,
                                       GfRange3d *bbox)
 {
     struct stat st;
@@ -1209,18 +1239,38 @@ bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::stri
         return false;
     }
     const std::string key = vdb + "@" + std::to_string((long long)st.st_mtime) + "@" +
-                            densityGrid + "@" + temperatureGrid;
+                            densityGrid + "@" + temperatureGrid + "@" + quantize;
     std::lock_guard<std::mutex> l(_texMutex);
     auto it = _nanoVdbCache.find(key);
     if (it == _nanoVdbCache.end()) {
         std::string tool = _FindTool(std::filesystem::path(_PbrtExecutable()).parent_path(),
                                      "punkray_vdb2nvdb", "hdpbrt_vdb2nvdb");
         std::string out = NewTempPath("volume", ".nvdb");
-        std::vector<std::string> args = {tool, vdb, out, densityGrid};
+        std::vector<std::string> args = {tool};
+        if (!quantize.empty()) {
+            args.push_back("--quantize");
+            args.push_back(quantize);
+        }
+        args.insert(args.end(), {vdb, out, densityGrid});
         if (!temperatureGrid.empty())
             args.push_back(temperatureGrid);
         GfRange3d range;
         bool ok = _RunTool(args, NewTempPath("vdb2nvdb", ".log"));
+        // PERFPLAN P6a.2: quantization is lossy; say by how much.
+        if (ok && !quantize.empty())
+            if (FILE *f = fopen((out + ".stats").c_str(), "r")) {
+                char name[256], kind[16];
+                unsigned long long floatBytes, bytes;
+                double maxAbs, maxRel, rms;
+                while (fscanf(f, "%255s %15s %llu %llu %lf %lf %lf", name, kind, &floatBytes,
+                              &bytes, &maxAbs, &maxRel, &rms) == 7)
+                    fprintf(stderr,
+                            "hdPunkRay: %s \"%s\" as %s: %.1f -> %.1f MB, max error %.3g "
+                            "(%.3g%% of range), rms %.3g%% of range\n",
+                            vdb.c_str(), name, kind, floatBytes / 1048576.0, bytes / 1048576.0,
+                            maxAbs, 100 * maxRel, 100 * rms);
+                fclose(f);
+            }
         if (ok) {
             ok = false;
             if (FILE *f = fopen((out + ".bbox").c_str(), "r")) {

@@ -1042,6 +1042,56 @@ the first is lossless with respect to the file, the second changes nothing in th
   are.
 - **Next:** P6a.2, opt-in `Fp16`/`FpN` for float-saved grids, with the error reported.
 
+**P6a.2 results (2026-12-11, pbrt patch 150): opt-in quantized grids.**
+
+- **What it adds:**
+  - `punkray_vdb2nvdb --quantize fp16 | fpn[:tol]` converts density and temperature grids to
+    NanoVDB `Fp16` or `FpN`.
+    - `Fp16`: 16 bits between each leaf's minimum and maximum.
+    - `FpN`: 1-16 bits per leaf, the fewest that keep every voxel within tol × the grid's
+      active value range (default 0.005).
+    - With fp16, grids the lossless half path takes stay half.
+  - It compares every leaf value with the float grid and writes `out.nvdb.stats`.
+  - Delegate settings: `pbrt:volumeQuantize` (off, fp16, fpn; default off) and
+    `pbrt:volumeQuantizeTolerance` (default 0.005). The delegate prints one line per grid, for
+    example: `"density" as fpn: 22.1 -> 4.6 MB, max error 0.0169 (0.5% of range), rms 0.115% of
+    range`.
+  - pbrt's `PunkRayMediumGrid` takes Fp16 and FpN grids (NanoVDB's trilinear sampler).
+- **Pyro fire, 320x400, the original float cache.**
+  - Render error, from `errstats.py` (scratch `p6a`):
+    - Relative RMSE of luminance (eps 0.01) against a float 1024 spp reference with another
+      seed. Mean is the luminance ratio at 1024 spp.
+    - Same seed: against float at 1024 spp with the same seed (mostly decorrelated paths,
+      since a changed density changes the tracking decisions).
+
+    | grids | grid MB | 16 spp | 64 | 256 | 1024 | mean | same seed | CPU 256 spp | peak RSS |
+    |---|---|---|---|---|---|---|---|---|---|
+    | float | 47.0 | 0.0530 | 0.0271 | 0.0147 | 0.0093 | 1.0000 | - | 11.6 s | 76 MB |
+    | fp16 | 25.4 | 0.0530 | 0.0271 | 0.0147 | 0.0093 | 1.0000 | 0.0002 | 11.7 s | 53 MB |
+    | fpn 0.001 | 13.6 | 0.0526 | 0.0273 | 0.0147 | 0.0093 | 1.0000 | 0.0049 | 12.4 s | |
+    | fpn 0.005 | 10.3 | 0.0526 | 0.0273 | 0.0147 | 0.0093 | 0.9999 | 0.0056 | 12.3 s | 37 MB |
+    | fpn 0.02 | 7.4 | 0.0522 | 0.0270 | 0.0149 | 0.0098 | 0.9991 | 0.0076 | 11.8 s | |
+
+  - Quantization error by grid (`.stats`; max error and rms as % of the grid's range):
+
+    | grids | density max | density rms | temperature max | temperature rms |
+    |---|---|---|---|---|
+    | fp16 | 0.00066% | 0.00008% | 0.00077% | 0.00011% |
+    | fpn 0.001 | 0.1% | 0.021% | 0.1% | 0.020% |
+    | fpn 0.005 | 0.5% | 0.115% | 0.5% | 0.098% |
+    | fpn 0.02 | 2% | 0.54% | 2% | 0.50% |
+
+  - Fp16 is invisible.
+  - FpN at 0.5% is within the noise up to 1024 spp. At 2% it shows at 1024 spp (0.0098
+    against 0.0093, energy -0.09%).
+  - GPU, 256 spp against GPU float, same seed: fp16 0.0061, fpn 0.005 0.0130, energy within
+    0.03%; 8% and 12% slower than float on the GPU.
+- **Found on the way (not P6a):** this fire scene renders more slowly on the GPU than on the
+  CPU: 55 s against 11.6 s at 256 spp, and 13.6 s against 2.9 s at 64. That is a target for
+  the rest of P6 (majorants, tracking).
+- **Next:** P6 proper: majorant grid resolution and tracking. Start with why the GPU is 4-5x
+  slower than the CPU on fire.
+
 ## P7. Light-sampling audit
 
 Check that instanced emitters, moving emitters and textured area lights (patches 46, 47) go
@@ -2271,3 +2321,8 @@ hashes.)
   nanovdb medium. Pyro grids 49.3 -> 26.7 MB, peak RSS 74 -> 55 MB, same speed, bit-identical
   on CPU and GPU. Loading only the used grids was already the case. Table in P6a ("P6a.1
   results").
+- **2026-12-11, P6a.2 quantized grids, opt-in (pbrt patch 150).** `pbrt:volumeQuantize` fp16 or
+  fpn (tolerance a fraction of the grid's range, default 0.005); the delegate prints each grid's
+  size and error. Pyro: grids 47 -> 25 MB (fp16) or 10 MB (fpn), peak RSS 76 -> 53 or 37 MB,
+  error within noise to 1024 spp. Fire on the GPU is 4-5x slower than the CPU, found on the
+  way. Table in P6a ("P6a.2 results").

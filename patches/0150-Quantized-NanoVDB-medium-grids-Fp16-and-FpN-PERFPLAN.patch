@@ -1,0 +1,242 @@
+From 4f225f6a818c99141997039d3bb830dfd6c46895 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 16:03:18 +0100
+Subject: [PATCH 150/150] Quantized NanoVDB medium grids, Fp16 and FpN
+ (PERFPLAN P6a.2)
+
+PunkRayMediumGrid also takes NanoVDB Fp16 and FpN grids (punkray_vdb2nvdb
+--quantize, opt-in and lossy), sampled through NanoVDB's trilinear sampler.
+Float and half-bit grids render bit-identical to before.
+
+Pyro fire, CPU 256 spp: float 11.6 s / 76 MB, Fp16 11.7 s / 53 MB, FpN at
+0.5% of range 12.3 s / 37 MB; error within noise up to 1024 spp, energy
+within 0.01%. Test NanoVDBMedium.QuantizedSampleNearFloat.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/media.cpp      |  4 +-
+ src/pbrt/media.h        | 99 ++++++++++++++++++++++++++++++++---------
+ src/pbrt/media_test.cpp | 47 +++++++++++++++++++
+ 3 files changed, 126 insertions(+), 24 deletions(-)
+
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 0df9e74..3538c0b 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -531,7 +531,7 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+       temperatureScale(temperatureScale) {
+     densityFloatGrid = PunkRayMediumGrid(densityGrid);
+     if (!densityFloatGrid)
+-        ErrorExit("nanovdb: the density grid is neither float nor half bits (int16).");
++        ErrorExit("nanovdb: the density grid isn't float, half bits (int16), Fp16 or FpN.");
+ 
+     sigma_a_spec.Scale(sigmaScale);
+     sigma_s_spec.Scale(sigmaScale);
+@@ -543,7 +543,7 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+     if (temperatureGrid) {
+         temperatureFloatGrid = PunkRayMediumGrid(temperatureGrid);
+         if (!temperatureFloatGrid)
+-            ErrorExit("nanovdb: the temperature grid is neither float nor half bits (int16).");
++            ErrorExit("nanovdb: the temperature grid isn't float, half bits (int16), Fp16 or FpN.");
+         if (const nanovdb::FloatGrid *t = temperatureFloatGrid.FloatGrid()) {
+             float minTemperature, maxTemperature;
+             t->tree().extrema(minTemperature, maxTemperature);
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index fa5f078..b9ee465 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -656,36 +656,81 @@ class NanoVDBBuffer {
+     uint8_t *ptr = nullptr;
+ };
+ 
+-// Punk Ray (PERFPLAN P6a): a nanovdb medium grid stored as float, or as int16
++// Punk Ray (PERFPLAN P6a): a nanovdb medium grid stored as float; as int16
+ // holding half bits (punkray_vdb2nvdb writes grids saved as half that way when
+-// lossless). Both sample through NanoVDB's trilinear code on float values, so
+-// the same values give the same bits.
++// lossless; they sample through NanoVDB's trilinear code on float values, so
++// the same values give the same bits); or quantized as NanoVDB Fp16 or FpN
++// (opt-in, lossy: punkray_vdb2nvdb --quantize).
+ class PunkRayMediumGrid {
++  public:
++    enum class Kind : uint8_t { None, Float, HalfBits, Fp16, FpN };
++
++  private:
++    // First: Visit's return type is deduced from its body.
++    template <typename BuildT>
++    PBRT_CPU_GPU const nanovdb::NanoGrid<BuildT> *As() const {
++        return static_cast<const nanovdb::NanoGrid<BuildT> *>(grid);
++    }
++    template <typename F>
++    PBRT_CPU_GPU auto Visit(F f) const {
++        switch (kind) {
++        case Kind::HalfBits:
++            return f(As<int16_t>());
++        case Kind::Fp16:
++            return f(As<nanovdb::Fp16>());
++        case Kind::FpN:
++            return f(As<nanovdb::FpN>());
++        default:
++            return f(As<float>());
++        }
++    }
++    template <typename TreeT>
++    PBRT_CPU_GPU static Float SampleTree(const TreeT &tree, nanovdb::Vec3<float> pIndex) {
++        return nanovdb::SampleFromVoxels<TreeT, 1, false>(tree)(pIndex);
++    }
++
+   public:
+     PunkRayMediumGrid() = default;
+-    explicit PunkRayMediumGrid(const nanovdb::GridHandle<NanoVDBBuffer> &h)
+-        : f(h.grid<float>()), b(f ? nullptr : h.grid<int16_t>()) {}
++    explicit PunkRayMediumGrid(const nanovdb::GridHandle<NanoVDBBuffer> &h) {
++        if ((grid = h.grid<float>()))
++            kind = Kind::Float;
++        else if ((grid = h.grid<int16_t>()))
++            kind = Kind::HalfBits;
++        else if ((grid = h.grid<nanovdb::Fp16>()))
++            kind = Kind::Fp16;
++        else if ((grid = h.grid<nanovdb::FpN>()))
++            kind = Kind::FpN;
++    }
+ 
+-    PBRT_CPU_GPU explicit operator bool() const { return f || b; }
+-    PBRT_CPU_GPU bool IsHalf() const { return b != nullptr; }
++    PBRT_CPU_GPU explicit operator bool() const { return kind != Kind::None; }
++    PBRT_CPU_GPU Kind GetKind() const { return kind; }
++    PBRT_CPU_GPU bool IsHalf() const { return kind == Kind::HalfBits; }
+ 
+     template <typename Vec>
+     PBRT_CPU_GPU Vec worldToIndexF(const Vec &p) const {
+-        return f ? f->worldToIndexF(p) : b->worldToIndexF(p);
++        return Visit([&](const auto *g) { return g->worldToIndexF(p); });
++    }
++    nanovdb::BBox<nanovdb::Vec3R> worldBBox() const {
++        return Visit([](const auto *g) { return g->worldBBox(); });
+     }
+-    const nanovdb::BBox<nanovdb::Vec3R> &worldBBox() const {
+-        return f ? f->worldBBox() : b->worldBBox();
++    nanovdb::CoordBBox indexBBox() const {
++        return Visit([](const auto *g) { return g->indexBBox(); });
+     }
+-    const nanovdb::CoordBBox &indexBBox() const { return f ? f->indexBBox() : b->indexBBox(); }
+ 
+     // Trilinear, in index space.
+     PBRT_CPU_GPU Float Sample(nanovdb::Vec3<float> pIndex) const {
+-        if (f) {
+-            using Sampler = nanovdb::SampleFromVoxels<nanovdb::FloatGrid::TreeType, 1, false>;
+-            return Sampler(f->tree())(pIndex);
++        switch (kind) {
++        case Kind::HalfBits: {
++            const HalfBits t{&As<int16_t>()->tree()};
++            return nanovdb::SampleFromVoxels<HalfBits, 1, false>(t)(pIndex);
++        }
++        case Kind::Fp16:
++            return SampleTree(As<nanovdb::Fp16>()->tree(), pIndex);
++        case Kind::FpN:
++            return SampleTree(As<nanovdb::FpN>()->tree(), pIndex);
++        default:
++            return SampleTree(As<float>()->tree(), pIndex);
+         }
+-        const HalfBits t{&b->tree()};
+-        return nanovdb::SampleFromVoxels<HalfBits, 1, false>(t)(pIndex);
+     }
+ 
+     // The largest voxel value in [lo, hi] (inclusive) and init.
+@@ -698,12 +743,22 @@ class PunkRayMediumGrid {
+                         m = std::max(m, value(acc.getValue({x, y, z})));
+             return m;
+         };
+-        if (f)
+-            return scan(f->getAccessor(), [](float v) { return v; });
+-        return scan(b->getAccessor(), [](int16_t v) { return ToFloat(v); });
++        auto id = [](float v) { return v; };
++        switch (kind) {
++        case Kind::HalfBits:
++            return scan(As<int16_t>()->getAccessor(), [](int16_t v) { return ToFloat(v); });
++        case Kind::Fp16:
++            return scan(As<nanovdb::Fp16>()->getAccessor(), id);
++        case Kind::FpN:
++            return scan(As<nanovdb::FpN>()->getAccessor(), id);
++        default:
++            return scan(As<float>()->getAccessor(), id);
++        }
+     }
+ 
+-    const nanovdb::FloatGrid *FloatGrid() const { return f; }
++    const nanovdb::FloatGrid *FloatGrid() const {
++        return kind == Kind::Float ? As<float>() : nullptr;
++    }
+ 
+     PBRT_CPU_GPU static float ToFloat(int16_t v) {
+ #if defined(__F16C__) && !defined(PBRT_BUILD_GPU_RENDERER)
+@@ -726,8 +781,8 @@ class PunkRayMediumGrid {
+         }
+     };
+ 
+-    const nanovdb::FloatGrid *f = nullptr;
+-    const nanovdb::NanoGrid<int16_t> *b = nullptr;
++    const void *grid = nullptr;
++    Kind kind = Kind::None;
+ };
+ 
+ class NanoVDBMedium {
+diff --git a/src/pbrt/media_test.cpp b/src/pbrt/media_test.cpp
+index f758e99..53180a4 100644
+--- a/src/pbrt/media_test.cpp
++++ b/src/pbrt/media_test.cpp
+@@ -159,3 +159,50 @@ TEST(NanoVDBMedium, HalfBitsSampleAsFloat) {
+         EXPECT_EQ(f.Max(lo, hi, -Infinity), h.Max(lo, hi, -Infinity));
+     }
+ }
++
++// Punk Ray (PERFPLAN P6a.2): quantized grids (opt-in) sample within their
++// codec's error of the float grid.
++TEST(NanoVDBMedium, QuantizedSampleNearFloat) {
++    RNG rng;
++    nanovdb::GridBuilder<float> fb(0.f);
++    nanovdb::GridBuilder<float, nanovdb::Fp16> qb(0.f);
++    nanovdb::GridBuilder<float, nanovdb::FpN> nb(0.f);
++    auto fa = fb.getAccessor();
++    auto qa = qb.getAccessor();
++    auto na = nb.getAccessor();
++    for (int z = 0; z < 24; ++z)
++        for (int y = 0; y < 24; ++y)
++            for (int x = 0; x < 24; ++x) {
++                const nanovdb::Coord c(x, y, z);
++                const float v = 3 * rng.Uniform<Float>();
++                fa.setValue(c, v);
++                qa.setValue(c, v);
++                na.setValue(c, v);
++            }
++    NanoVDBBuffer buf{Allocator()};
++    const float tol = 0.01f;
++    auto fh = fb.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
++        0.1, nanovdb::Vec3d(0), "density", nanovdb::AbsDiff(), buf);
++    auto qh = qb.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
++        0.1, nanovdb::Vec3d(0), "density", nanovdb::AbsDiff(), buf);
++    auto nh = nb.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
++        0.1, nanovdb::Vec3d(0), "density", nanovdb::AbsDiff(tol), buf);
++    PunkRayMediumGrid f(fh), q(qh), n(nh);
++    EXPECT_EQ(PunkRayMediumGrid::Kind::Fp16, q.GetKind());
++    EXPECT_EQ(PunkRayMediumGrid::Kind::FpN, n.GetKind());
++    EXPECT_LT(nh.size(), qh.size());
++    EXPECT_LT(qh.size(), fh.size());
++    const float fp16Step = 3.f / 65535;
++    for (int i = 0; i < 100000; ++i) {
++        const nanovdb::Vec3<float> p(0.05f + 2.2f * rng.Uniform<Float>(),
++                                     0.05f + 2.2f * rng.Uniform<Float>(),
++                                     0.05f + 2.2f * rng.Uniform<Float>());
++        const nanovdb::Vec3<float> pi = f.worldToIndexF(p);
++        const Float a = f.Sample(pi);
++        ASSERT_NEAR(a, q.Sample(pi), fp16Step);
++        ASSERT_NEAR(a, n.Sample(pi), tol * 1.001f);
++    }
++    const nanovdb::Coord lo(2, 3, 4), hi(9, 9, 9);
++    EXPECT_NEAR(f.Max(lo, hi, 0), q.Max(lo, hi, 0), fp16Step);
++    EXPECT_NEAR(f.Max(lo, hi, 0), n.Max(lo, hi, 0), tol);
++}
+-- 
+2.43.0
+

@@ -145,8 +145,9 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
             densityGrid = grid;
         }
     }
+    const std::string quantize = _delegate->GetVolumeQuantize();
     std::string key = densityFile + '\n' + densityGrid + '\n' + temperatureFile + '\n' +
-                      temperatureGrid;
+                      temperatureGrid + '\n' + quantize;
     if (key == _fieldKey)
         return;
     _fieldKey = std::move(key);
@@ -162,7 +163,7 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         const bool sameFile = !temperatureFile.empty() && temperatureFile == densityFile;
         hasTemperature = sameFile;
         if (!_delegate->GetNanoVDB(densityFile, densityGrid, sameFile ? temperatureGrid : "",
-                                   &nvdb, &bbox))
+                                   quantize, &nvdb, &bbox))
             nvdb.clear();
     }
     _nvdb = nvdb;

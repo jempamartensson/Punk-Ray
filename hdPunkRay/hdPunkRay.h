@@ -77,6 +77,8 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((volumeDensity, "pbrt:volumeDensity"))     \
     ((volumeAlbedo, "pbrt:volumeAlbedo"))       \
     ((volumeTemperatureScale, "pbrt:volumeTemperatureScale")) \
+    ((volumeQuantize, "pbrt:volumeQuantize"))   \
+    ((volumeQuantizeTolerance, "pbrt:volumeQuantizeTolerance")) \
     ((exportPath, "pbrt:exportPath"))           \
     ((materialPreview, "pbrt:materialPreview")) \
     ((displacement, "pbrt:displacement"))       \
@@ -1064,8 +1066,14 @@ public:
     // cached per file, mtime, grid and attributes. Empty on failure (warns).
     std::string GetPointGrid(const std::string &vdb, const std::string &grid,
                              const std::string &attrib, const std::string &radattrib);
+    // quantize: "" (float, or lossless half for grids saved as half), "fp16" or
+    // "fpn:<tolerance>" (PERFPLAN P6a.2, punkray_vdb2nvdb --quantize; the error
+    // is printed per grid).
     bool GetNanoVDB(const std::string &vdb, const std::string &densityGrid,
-                    const std::string &temperatureGrid, std::string *nvdb, GfRange3d *bbox);
+                    const std::string &temperatureGrid, const std::string &quantize,
+                    std::string *nvdb, GfRange3d *bbox);
+    // pbrt:volumeQuantize (+ tolerance) as GetNanoVDB's quantize argument.
+    std::string GetVolumeQuantize() const;
 
     // Write the full pbrt scene to a file and start rendering it.
     bool StartRender(HdRenderIndex *index, const GfMatrix4d &view,

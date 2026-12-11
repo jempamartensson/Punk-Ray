@@ -17,6 +17,14 @@
 // same floats (half the memory, the same image). Otherwise, or with --float
 // before the arguments, it stays a float grid.
 //
+// --quantize fp16 | fpn[:tolerance] (PERFPLAN P6a.2, opt-in, lossy): density
+// and temperature grids as NanoVDB Fp16 (16 bits per voxel between each leaf's
+// minimum and maximum) or FpN (1-16 bits per leaf, the fewest that keep every
+// voxel within tolerance x the grid's value range; default 0.005). With fp16,
+// grids the lossless half path takes stay half. The error against the file's
+// values is measured on every voxel and written to out.nvdb.stats, one line per
+// grid: name kind floatBytes bytes maxAbsError maxError/range rmsError/range.
+//
 // --grid (GPUPLAN L12.1, volume sampling in shaders): one grid, float (or
 // double, written as float) or vector (Vec3s/Vec3d, as Vec3f), written as
 // "value"; the grid's class (fog volume, level set) doesn't matter.
@@ -35,10 +43,12 @@
 #include <openvdb/points/PointAttribute.h>
 #include <openvdb/points/PointDataGrid.h>
 #include <openvdb/points/PointGroup.h>
+#include <openvdb/tools/Count.h>
 #include <nanovdb/util/IO.h>
 #include <nanovdb/util/OpenToNanoVDB.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -101,14 +111,79 @@ static HalfBitsGrid::Ptr halfBitsGrid(const openvdb::FloatGrid &g)
 
 static bool useHalf = true;
 
+// --quantize: 0 off, 1 Fp16, 2 FpN.
+static int quantize = 0;
+static float quantizeTolerance = 0.005f;
+static std::string statsText;
+
+static void activeRange(const openvdb::FloatGrid &g, float *lo, float *hi)
+{
+    const openvdb::math::MinMax<float> mm = openvdb::tools::minMax(g.tree());
+    *lo = mm.min();
+    *hi = mm.max();
+}
+
+// The error of a quantized grid against the float grid, over every leaf value
+// (tiles are stored exactly).
+template <typename BuildT>
+static void measure(const openvdb::FloatGrid &g, const nanovdb::GridHandle<nanovdb::HostBuffer> &q,
+                    const char *kind, size_t floatBytes)
+{
+    const nanovdb::NanoGrid<BuildT> *ng = q.grid<BuildT>();
+    float lo = 0, hi = 0;
+    activeRange(g, &lo, &hi);
+    const double range = std::max(double(hi) - lo, 1e-30);
+    double maxErr = 0, sum2 = 0;
+    size_t n = 0;
+    auto acc = ng->getAccessor();
+    for (auto l = g.tree().cbeginLeaf(); l; ++l)
+        for (openvdb::Index i = 0; i < openvdb::FloatTree::LeafNodeType::SIZE; ++i) {
+            const openvdb::Coord c = l->offsetToGlobalCoord(i);
+            const double e = std::abs(double(acc.getValue(nanovdb::Coord(c.x(), c.y(), c.z()))) -
+                                      double(l->getValue(i)));
+            maxErr = std::max(maxErr, e);
+            sum2 += e * e;
+            ++n;
+        }
+    char line[256];
+    snprintf(line, sizeof(line), "%s %s %zu %zu %.6g %.6g %.6g\n", g.getName().c_str(), kind,
+             floatBytes, size_t(q.size()), maxErr, maxErr / range,
+             n ? std::sqrt(sum2 / n) / range : 0.0);
+    statsText += line;
+}
+
 // A density or temperature grid for the medium: int16 half bits when
 // lossless (see above), float otherwise.
 static nanovdb::GridHandle<nanovdb::HostBuffer> mediumGrid(const openvdb::FloatGrid &g)
 {
-    if (useHalf)
-        if (HalfBitsGrid::Ptr h = halfBitsGrid(g))
-            return nanovdb::openToNanoVDB<nanovdb::HostBuffer, HalfBitsTree, int16_t>(*h);
-    return nanovdb::openToNanoVDB(g);
+    auto stat = [&](const char *kind, size_t bytes, size_t floatBytes) {
+        char line[256];
+        snprintf(line, sizeof(line), "%s %s %zu %zu 0 0 0\n", g.getName().c_str(), kind,
+                 floatBytes, bytes);
+        statsText += line;
+    };
+    if (useHalf && quantize != 2)
+        if (HalfBitsGrid::Ptr h = halfBitsGrid(g)) {
+            auto handle = nanovdb::openToNanoVDB<nanovdb::HostBuffer, HalfBitsTree, int16_t>(*h);
+            if (quantize)
+                stat("half", handle.size(), nanovdb::openToNanoVDB(g).size());
+            return handle;
+        }
+    if (quantize == 0)
+        return nanovdb::openToNanoVDB(g);
+    const size_t floatBytes = nanovdb::openToNanoVDB(g).size();
+    if (quantize == 1) {
+        auto q = nanovdb::openToNanoVDB<nanovdb::HostBuffer, openvdb::FloatTree, nanovdb::Fp16>(g);
+        measure<nanovdb::Fp16>(g, q, "fp16", floatBytes);
+        return q;
+    }
+    float lo = 0, hi = 0;
+    activeRange(g, &lo, &hi);
+    nanovdb::OpenToNanoVDB<float, nanovdb::FpN, nanovdb::AbsDiff, nanovdb::HostBuffer> conv;
+    conv.oracle() = nanovdb::AbsDiff(std::max(quantizeTolerance * (hi - lo), 1e-30f));
+    auto q = conv(g);
+    measure<nanovdb::FpN>(g, q, "fpn", floatBytes);
+    return q;
 }
 
 static openvdb::FloatGrid::Ptr readFloatGrid(openvdb::io::File &file, const std::string &name)
@@ -305,13 +380,33 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    if (argc > 1 && std::string(argv[1]) == "--float") {
-        useHalf = false;
-        --argc;
-        ++argv;
+    for (;;) {
+        if (argc > 1 && std::string(argv[1]) == "--float") {
+            useHalf = false;
+            --argc;
+            ++argv;
+        } else if (argc > 2 && std::string(argv[1]) == "--quantize") {
+            const std::string m = argv[2];
+            if (m == "fp16")
+                quantize = 1;
+            else if (m.compare(0, 3, "fpn") == 0) {
+                quantize = 2;
+                if (m.size() > 4 && m[3] == ':')
+                    quantizeTolerance = std::stof(m.substr(4));
+            } else if (m != "off") {
+                fprintf(stderr, "punkray_vdb2nvdb: --quantize %s: fp16, fpn[:tol] or off\n",
+                        m.c_str());
+                return 2;
+            }
+            argc -= 2;
+            argv += 2;
+        } else
+            break;
     }
     if (argc < 4) {
-        fprintf(stderr, "usage: %s [--float] in.vdb out.nvdb densityGrid [temperatureGrid]\n",
+        fprintf(stderr,
+                "usage: %s [--float] [--quantize fp16|fpn[:tol]] in.vdb out.nvdb densityGrid "
+                "[temperatureGrid]\n",
                 argv[0]);
         return 2;
     }
@@ -355,6 +450,13 @@ int main(int argc, char **argv)
                                  (c & 4) ? hi.z() : lo.z());
                 wb.expand(g->transform().indexToWorld(p));
             }
+        }
+        if (quantize) {
+            FILE *sf = fopen((out + ".stats").c_str(), "w");
+            if (!sf)
+                return 1;
+            fputs(statsText.c_str(), sf);
+            fclose(sf);
         }
         FILE *f = fopen((out + ".bbox").c_str(), "w");
         if (!f)
