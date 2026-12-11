@@ -1,7 +1,7 @@
 From 485dfa824abbe09a0ff862e9a7d5d99363c397c3 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 17:18:29 +0100
-Subject: [PATCH 154/154] Punk Ray (PERFPLAN P6.2): "bool punkrayfirelight" per
+Subject: [PATCH 154/155] Punk Ray (PERFPLAN P6.2): "bool punkrayfirelight" per
  pyro medium
 
 Default true; false: no fire light for that medium (the delegate's

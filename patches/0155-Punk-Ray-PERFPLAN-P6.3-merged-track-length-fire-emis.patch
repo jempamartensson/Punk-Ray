@@ -1,0 +1,257 @@
+From 0d33e1e0b1178e2682bfe4d18d5f1ab16364750b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 19:13:31 +0100
+Subject: [PATCH 155/155] Punk Ray (PERFPLAN P6.3): merged track-length fire
+ emission
+
+SampleT_maj evaluated fire emission once per traversed majorant cell
+piece. Pieces between two collisions now form a run: a reservoir keeps
+one point picked uniformly over the run's length and Le is evaluated
+there once, the run ending at a collision, at the ray's end, or once it
+is pyro.trackMergeCells majorant cell lengths long (default 4;
+PUNKRAY_FIRE_MERGE=k, 0 for one sample per piece). Unbiased: the point is
+uniform over the run, and the path and MIS weights don't change within
+it.
+
+The evaluation now has two call sites in SampleT_maj (it had three),
+which makes the per-piece mode 9% faster on the GPU, bit-identical.
+
+Fire scenes at 256 spp, equal-noise efficiency with k=4: CPU 1.13-1.28x,
+GPU 1.10-1.15x; means unchanged. The track-emission test now uses a
+temperature ramp against quadrature, per piece and merged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/media.cpp      |   4 ++
+ src/pbrt/media.h        | 100 +++++++++++++++++++++++++++++-----------
+ src/pbrt/media_test.cpp |  23 +++++++--
+ 3 files changed, 96 insertions(+), 31 deletions(-)
+
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index ebe6337..e6a3543 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -733,7 +733,11 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+     {
+         const char *e = getenv("PUNKRAY_PYRO_TRACK");
+         pyro.trackEmission = !(e && std::string(e) == "0");
++        const char *m = getenv("PUNKRAY_FIRE_MERGE");
++        if (m)
++            pyro.trackMergeCells = std::max<Float>(0, std::atof(m));
+     }
++    PunkRaySetFireCellVolume();  // fireLength, for trackMergeCells
+     // Majorants: the density remap is monotone, so remapping each cell's
+     // maximum stays conservative. Cells where the temperature can reach the
+     // fire's intensity range are emissive (PERFPLAN P6): SampleT_maj samples
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index a1e649a..813ee03 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -118,6 +118,12 @@ struct PunkRayPyro {
+     // callback, one sample per traversed piece of an emissive majorant cell)
+     // instead of collisions forced by nullSigma. PUNKRAY_PYRO_TRACK=0: the old way.
+     bool trackEmission = true;
++    // PERFPLAN P6.3: one emission sample per run of emissive pieces (picked
++    // uniformly over the run's length by a reservoir), a run ending at a
++    // collision or once it is this many majorant cell lengths long; 0: one
++    // sample per piece. PUNKRAY_FIRE_MERGE=k. 4: 1.1-1.3x at equal noise on
++    // fire, CPU and GPU (PERFPLAN P6.3).
++    Float trackMergeCells = 4;
+     // PERFPLAN P6.2: the fire is also a light (PunkRayFireLight; "bool
+     // punkrayfirelight", default true; PUNKRAY_FIRE_NEE=0 turns all off).
+     bool fireLight = true;
+@@ -877,6 +883,10 @@ class NanoVDBMedium {
+         return DDAMajorantIterator(ray, tMin, tMax, &majorantGrid, sigma_t);
+     }
+ 
++    // PERFPLAN P6.3: the render-space length at which a run of emissive
++    // pieces ends (see PunkRayTrackRun).
++    PBRT_CPU_GPU
++    Float PunkRayTrackMergeLength() const { return pyro.trackMergeCells * fireLength; }
+     // PERFPLAN P6: fire emission per unit length at a render-space point, for
+     // SampleT_maj's track-length emission in emissive segments.
+     PBRT_CPU_GPU
+@@ -1123,29 +1133,58 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+ 
+ // Punk Ray (PERFPLAN P6): track-length emission. For each traversed piece
+ // [a, b) of an emissive segment (up to the next collision, or the segment's
+-// end), emission(p, Le, b - a, T_maj) gets Le per unit length at a uniform
+-// point p in the piece and T_maj from the last collision (or the ray's
+-// start) to p. Summed over pieces, len x Le x (path weight) estimates the
+-// integral of transmittance x Le along the ray for any majorant, so emissive
+-// cells need no extra collisions. It's called before the collision's callback
+-// (which may change the path weight).
++// end), emission(p, Le, len, T_maj) gets Le per unit length at a uniform
++// point p and T_maj from the last collision (or the ray's start) to p.
++// Summed, len x Le x (path weight) estimates the integral of transmittance x
++// Le along the ray for any majorant, so emissive cells need no extra
++// collisions.
++//
++// PERFPLAN P6.3: the pieces between two collisions are one run: a reservoir
++// keeps one point picked uniformly over the run's total length (a piece of
++// length dt replaces it with probability dt / len so far), and Flush
++// evaluates Le there once, with len the run's length. The point is uniform
++// over the run, so the estimate stays unbiased; the path weight and the MIS
++// weights don't change within a run. A run ends before a collision's
++// callback (which may change the path weight), at the ray's end, and between
++// segments once it is PunkRayTrackMergeLength() long (0: one sample per
++// piece, as before P6.3).
+ template <typename ConcreteMedium, typename E>
+-PBRT_CPU_GPU inline void PunkRayTrackEmission(const ConcreteMedium *medium, const Ray &ray,
+-                                              Float a, Float b, const SampledSpectrum &T_a,
+-                                              const SampledSpectrum &sigma_maj, RNG &rng,
+-                                              const SampledWavelengths &lambda, E &emission) {
+-    if constexpr (std::is_same_v<ConcreteMedium, NanoVDBMedium> &&
+-                  !std::is_same_v<E, PunkRayNoTrackEmission>) {
+-        const Float dt = b - a;
+-        if (!(dt > 0) || IsInf(dt))
+-            return;
+-        const Float t = a + rng.Uniform<Float>() * dt;
+-        const Point3f p = ray(t);
+-        const SampledSpectrum Le = medium->PunkRayTrackLe(p, lambda);
+-        if (Le)
+-            emission(p, Le, dt, T_a * FastExp(-(t - a) * sigma_maj));
++struct PunkRayTrackRun {
++    static constexpr bool active = std::is_same_v<ConcreteMedium, NanoVDBMedium> &&
++                                   !std::is_same_v<E, PunkRayNoTrackEmission>;
++    Float len = 0, t = 0;
++    SampledSpectrum T;
++
++    PBRT_CPU_GPU void Add(Float a, Float b, const SampledSpectrum &T_a,
++                          const SampledSpectrum &sigma_maj, RNG &rng) {
++        if constexpr (active) {
++            const Float dt = b - a;
++            if (!(dt > 0) || IsInf(dt))
++                return;
++            len += dt;
++            // One uniform: below dt / len it picks this piece, and rescaled
++            // it is uniform within it.
++            const Float u = rng.Uniform<Float>() * len;
++            if (u < dt) {
++                t = a + std::min(u, OneMinusEpsilon * dt);
++                T = T_a * FastExp(-(t - a) * sigma_maj);
++            }
++        }
+     }
+-}
++
++    PBRT_CPU_GPU void Flush(const ConcreteMedium *medium, const Ray &ray,
++                            const SampledWavelengths &lambda, E &emission) {
++        if constexpr (active) {
++            if (len > 0) {
++                const Point3f p = ray(t);
++                const SampledSpectrum Le = medium->PunkRayTrackLe(p, lambda);
++                if (Le)
++                    emission(p, Le, len, T);
++                len = 0;
++            }
++        }
++    }
++};
+ 
+ template <typename ConcreteMedium, typename F, typename E = PunkRayNoTrackEmission>
+ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+@@ -1161,17 +1200,25 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+ 
+     // Generate ray majorant samples until termination
+     SampledSpectrum T_maj(1.f);
++    PunkRayTrackRun<ConcreteMedium, E> run;
++    Float runLength = 0;
++    if constexpr (PunkRayTrackRun<ConcreteMedium, E>::active)
++        runLength = medium->PunkRayTrackMergeLength();
+     bool done = false;
+     while (!done) {
+         // Get next majorant segment from iterator and sample it
+         pstd::optional<RayMajorantSegment> seg = iter.Next();
++        // A run ends at the ray's end or once it's long enough (between
++        // segments; a collision ends it below). One call site each: the
++        // evaluation is large on the GPU.
++        if (!seg || run.len >= runLength)
++            run.Flush(medium, ray, lambda, emission);
+         if (!seg)
+             return T_maj;
+         // Handle zero-valued majorant for current segment
+         if (seg->sigma_maj[0] == 0) {
+             if (seg->emissive)
+-                PunkRayTrackEmission(medium, ray, seg->tMin, seg->tMax, T_maj, seg->sigma_maj,
+-                                     rng, lambda, emission);
++                run.Add(seg->tMin, seg->tMax, T_maj, seg->sigma_maj, rng);
+             Float dt = seg->tMax - seg->tMin;
+             // Handle infinite _dt_ for ray majorant segment
+             if (IsInf(dt))
+@@ -1193,8 +1240,8 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+                 // Call callback function for sample within segment
+                 PBRT_DBG("t < seg->tMax\n");
+                 if (seg->emissive)
+-                    PunkRayTrackEmission(medium, ray, tMin, t, T_maj, seg->sigma_maj, rng,
+-                                         lambda, emission);
++                    run.Add(tMin, t, T_maj, seg->sigma_maj, rng);
++                run.Flush(medium, ray, lambda, emission);
+                 T_maj *= FastExp(-(t - tMin) * seg->sigma_maj);
+                 MediumProperties mp = medium->SamplePoint(ray(t), lambda);
+                 if (!callback(ray(t), mp, seg->sigma_maj, T_maj)) {
+@@ -1209,8 +1256,7 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+             } else {
+                 // Handle sample past end of majorant segment
+                 if (seg->emissive)
+-                    PunkRayTrackEmission(medium, ray, tMin, seg->tMax, T_maj, seg->sigma_maj,
+-                                         rng, lambda, emission);
++                    run.Add(tMin, seg->tMax, T_maj, seg->sigma_maj, rng);
+                 Float dt = seg->tMax - tMin;
+                 // Handle infinite _dt_ for ray majorant segment
+                 if (IsInf(dt))
+diff --git a/src/pbrt/media_test.cpp b/src/pbrt/media_test.cpp
+index 4621a8e..6e3f567 100644
+--- a/src/pbrt/media_test.cpp
++++ b/src/pbrt/media_test.cpp
+@@ -221,7 +221,8 @@ TEST(NanoVDBMedium, PyroTrackEmissionUnbiased) {
+         for (int y = 0; y < 40; ++y)
+             for (int x = 0; x < 40; ++x) {
+                 da.setValue(nanovdb::Coord(x, y, z), density);
+-                ta.setValue(nanovdb::Coord(x, y, z), temperature);
++                // A ramp along the ray (P6.3: a merged run's point matters).
++                ta.setValue(nanovdb::Coord(x, y, z), temperature * (0.25f + x / 26.f));
+             }
+     NanoVDBBuffer buf{Allocator()};
+     auto dh = db.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(0.1, nanovdb::Vec3d(0), "density",
+@@ -243,10 +244,24 @@ TEST(NanoVDBMedium, PyroTrackEmissionUnbiased) {
+     const Point3f o(0.5f, 2.f, 2.f);
+     const Vector3f d(1, 0, 0);
+     const Float len = 2.8f, s = 3 * density;
+-    for (bool track : {true, false}) {
++    unsetenv("PUNKRAY_FIRE_MERGE");
++    unsetenv("PUNKRAY_PYRO_TRACK");
++    medium.SetPyro(pyro);
++    // The integral of Le(t) e^(-s t) over [0, len], by the midpoint rule.
++    double expected = 0;
++    const int nq = 20000;
++    for (int i = 0; i < nq; ++i) {
++        const Float t = (i + 0.5f) * len / nq;
++        expected += medium.PunkRayTrackLe(o + t * d, lambda)[0] * std::exp(-s * t) * len / nq;
++    }
++    // Collisions (PUNKRAY_PYRO_TRACK=0); track length one sample per piece,
++    // and runs merged up to 4 cells or without a cap (PERFPLAN P6.3).
++    for (Float merge : {-1.f, 0.f, 4.f, 1e9f}) {
++        const bool track = merge >= 0;
+         unsetenv("PUNKRAY_PYRO_TRACK");
+         if (!track)
+             setenv("PUNKRAY_PYRO_TRACK", "0", 1);
++        pyro.trackMergeCells = std::max<Float>(merge, 0);
+         medium.SetPyro(pyro);
+         unsetenv("PUNKRAY_PYRO_TRACK");
+         const SampledSpectrum Le = medium.PunkRayTrackLe(o + 1.f * d, lambda);
+@@ -270,8 +285,8 @@ TEST(NanoVDBMedium, PyroTrackEmissionUnbiased) {
+                 });
+             sum += est;
+         }
+-        const double expected = Le[0] * (1 - std::exp(-s * len)) / s;
+-        EXPECT_NEAR(sum / n, expected, 0.01 * expected) << (track ? "track" : "collisions");
++        EXPECT_NEAR(sum / n, expected, 0.01 * expected)
++            << (track ? "track, merge " : "collisions") << merge;
+     }
+ }
+ 
+-- 
+2.43.0
+

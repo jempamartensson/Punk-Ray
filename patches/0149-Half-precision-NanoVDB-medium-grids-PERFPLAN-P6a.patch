@@ -1,7 +1,7 @@
 From 5d05ab64312c8d66e13dce735841ed699fbe47f1 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 15:34:21 +0100
-Subject: [PATCH 149/154] Half-precision NanoVDB medium grids (PERFPLAN P6a)
+Subject: [PATCH 149/155] Half-precision NanoVDB medium grids (PERFPLAN P6a)
 
 A nanovdb medium's density and temperature grids may be int16 grids holding
 half bits (punkray_vdb2nvdb writes grids the file saved as half that way when

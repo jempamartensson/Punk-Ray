@@ -1,7 +1,7 @@
 From 1fa7df7c625c9e575e4d653a5626bfbc2d94c285 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 1 Dec 2026 13:18:52 +0100
-Subject: [PATCH 073/154] Punk Ray: diagnostic AOVs (pathDepth, nan, variance,
+Subject: [PATCH 073/155] Punk Ray: diagnostic AOVs (pathDepth, nan, variance,
  sampleCount, time)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

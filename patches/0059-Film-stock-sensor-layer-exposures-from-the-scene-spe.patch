@@ -1,7 +1,7 @@
 From 222ac3f2db88432c879ade1286d67da1cc0221b7 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 29 Nov 2026 18:07:53 +0100
-Subject: [PATCH 059/154] Film-stock sensor: layer exposures from the scene
+Subject: [PATCH 059/155] Film-stock sensor: layer exposures from the scene
  spectrum (for hdPbrt, GPUPLAN L7)
 
 "string sensor" "hdpbrtfilm" with "float hdpbrtfilmsensitivity" [lambda r g b]

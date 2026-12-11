@@ -1081,6 +1081,54 @@ Goal: faster fire, smoke and clouds.
   `"bool punkrayfirelight" false` on pyro media, patch 154). Husk, the Karma pyro example (CPU,
   64 spp): 5.26 s off, 5.79 s on, same mean.
 
+**P6.3 results (2026-12-11, pbrt patch 155): merged track-length emission; the rest of P6.**
+
+- **Where the GPU's fire time goes (fire scene, 64 spp):** medium sampling 1.07 of 1.67 s.
+  With Le replaced by a constant: 0.47 s. So fire emission evaluation was 36% of the render:
+  the temperature lookup about 370 ms, the RGB-to-spectrum step about 230 ms. It ran once per
+  traversed majorant cell piece.
+- **Change:**
+  - The pieces between two collisions form a run. A reservoir keeps one point picked uniformly
+    over the run's length, and Le is evaluated there once, times the run's length.
+  - A run ends at a collision (before its callback), at the ray's end, or between segments once
+    it is k majorant cell lengths long. Default k = 4; `PUNKRAY_FIRE_MERGE=k` (0: one sample
+    per piece, as before).
+  - Unbiased: the point is uniform over the run, and the path and MIS weights don't change
+    within it. The track-emission test now uses a temperature ramp against quadrature, per
+    piece, k = 4 and no cap (a reservoir that always keeps the last piece fails it).
+  - The evaluation has two call sites in `SampleT_maj` (it had three). On the GPU that alone
+    makes k = 0 9% faster (1.67 -> 1.52 s at 64 spp), bit-identical. Extra call sites cost
+    11% (register pressure, not executed work).
+- **Sweep (256 spp, rel RMSE against 4096 spp; efficiency = 1 / (RMSE² × time), k = 0 = 1):**
+
+  | scene | device | k=0 | k=2 | k=4 | k=8 |
+  |---|---|---|---|---|---|
+  | fire | CPU | 3.30 s, 0.0153 | 1.25 | **1.28** | 1.23 |
+  | fire | GPU | 6.14 s, 0.0153 | 1.12 | **1.15** | 1.15 |
+  | fire, 20× denser smoke | CPU | 4.12 s, 0.0247 | 1.13 | **1.13** | 1.12 |
+  | fire, 20× denser smoke | GPU | 12.10 s, 0.0242 | 1.10 | **1.12** | 1.13 |
+  | night, fire only, ground | CPU | 5.44 s, 0.0419 | 1.14 | **1.14** | 1.06 |
+  | night, fire only, ground | GPU | 11.84 s, 0.0584 | 1.09 | **1.10** | 1.09 |
+  | thin smoke | CPU | 4.95 s, 0.0481 | 1.16 | **1.17** | 1.08 |
+  | thin smoke | GPU | 9.50 s, 0.0691 | 1.11 | **1.14** | 1.12 |
+
+  - All means within the reference's noise.
+  - No cap (one sample per collision-free run): fire CPU 1.09 only; the run's sample is too
+    coarse for camera rays looking into the fire. Per piece on camera rays and merged after a
+    bounce: 1.07.
+  - With k = 4 and the two call sites, the GPU fire scene at 64 spp is 1.67 -> 1.26 s
+    against before P6.3.
+  - Husk, the Karma pyro example (CPU, 64 spp, wall time): 5.75 -> 4.91 s, mean within
+    0.003%.
+- **Rest of P6, checked:**
+  - Ratio tracking for shadow rays: pbrt already does it (with Russian roulette below 0.05).
+  - Majorant resolution: measured in P6.1, stays 64³.
+  - Decomposition tracking for dense smoke: not started. A pyro grid's minimum density per
+    majorant cell is near zero almost everywhere, so a control density would remove little
+    work; it pays on clouds with dense cores. Left for a cloud scene to measure on.
+- **Still open:** the GPU stays slower than the CPU on volumes (fire 5.06 against 2.45 s at
+  256 spp): medium sampling is still about half of GPU time (DDA steps, density lookups).
+
 ### P6a. Half-precision grids and loading only the grids used (from RenderMan 28, Jens 2026-12-09)
 
 RenderMan 28 keeps OpenVDB float grids at half precision in memory when the file flags them
@@ -2444,3 +2492,8 @@ hashes.)
   Direct fire light on surfaces: about 5× the efficiency. Full paths in dense smoke: about even
   (the noise there is light scattered by the smoke). Default on (Jens); `pbrt:fireLights` turns
   it off (patch 154). Table in P6 ("P6.2 results").
+- **2026-12-11, P6.3 merged track-length emission (pbrt patch 155).** Fire emission is
+  evaluated once per run of up to 4 majorant cells (reservoir, unbiased) instead of once per
+  cell; one fewer evaluation call site in `SampleT_maj`. 1.10-1.28x at equal noise on four fire
+  scenes, CPU and GPU; GPU fire 64 spp 1.67 -> 1.26 s. Ratio tracking for shadow rays was
+  already there; decomposition tracking waits for a cloud scene. Table in P6 ("P6.3 results").
