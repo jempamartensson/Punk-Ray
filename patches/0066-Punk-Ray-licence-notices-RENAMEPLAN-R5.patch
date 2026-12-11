@@ -1,7 +1,7 @@
 From 4e42c8be179243fc92290b0520d0031aa2142dfa Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 30 Nov 2026 13:48:51 +0100
-Subject: [PATCH 066/142] Punk Ray: licence notices (RENAMEPLAN R5)
+Subject: [PATCH 066/143] Punk Ray: licence notices (RENAMEPLAN R5)
 
 Apache-2.0 4(b): each of the 95 modified pbrt-v4 files says below pbrt's header
 that it was modified for Punk Ray and for which features. The 10 files new in

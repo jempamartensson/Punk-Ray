@@ -1,0 +1,782 @@
+From c87b4f274529d34cb7335c807435ed9bb209343c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 08:17:11 +0100
+Subject: [PATCH 143/143] Punk Ray: Embree kept across shape edits (PERFPLAN
+ P3.3)
+
+Scene-API worlds with Accelerator "embree" keep their shapes too
+(punkrayKeepShapes): PunkRayCreateTopLevel makes a kept EmbreeAggregate
+(CreateKept) and PunkRayReplaceTopLevel updates it in place
+(PunkRayReplaceShapes) where the BVH top level is made again. Shapes never
+edited and the other roots share one group of geometries, one level, as fast
+as a flat scene; a shape's first edit takes it out of the group (rebuilt once)
+into geometries of its own and makes the scene two-level and dynamic (without
+RTC_SCENE_FLAG_DYNAMIC Embree rebuilds every structure at each commit), so
+later edits of it rebuild only its own. Prototype scenes are kept while a
+geometry uses them (a moved instance keeps its prototype's).
+
+Shaderballs, moving one ball: first move 0.16 s, later moves 0.1 ms in Embree
+(BVH top level 0.2 ms); renders after the edits 1.42x faster than bvh.
+A geometry per shape from the start was measured and dropped (hair's 3000
+overlapping curves 1.66x slower to render).
+
+Also: PUNKRAY_ACCELERATOR overrides the accelerator of API worlds (tests,
+comparisons), PUNKRAY_EMBREE_CONFIG is Embree's device configuration,
+punkray-textclient takes several scenes (edits of one Scene), and test
+PunkRayAPI.EmbreeEdits runs the edit tests with Embree.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cmd/punkray_textclient.cpp |  70 ++++++-
+ src/pbrt/cpu/punkrayembree.cpp      | 271 +++++++++++++++++++++++++---
+ src/pbrt/cpu/punkrayembree.h        |  14 ++
+ src/pbrt/cpu/render.cpp             |   9 +-
+ src/pbrt/punkrayapi.cpp             |   7 +-
+ src/pbrt/punkrayapi_test.cpp        |  31 ++++
+ src/pbrt/scene.cpp                  |  25 ++-
+ src/pbrt/scene.h                    |   9 +-
+ src/pbrt/wavefront/aggregate.cpp    |   9 +-
+ 9 files changed, 399 insertions(+), 46 deletions(-)
+
+diff --git a/src/pbrt/cmd/punkray_textclient.cpp b/src/pbrt/cmd/punkray_textclient.cpp
+index bf06daa..49d8496 100644
+--- a/src/pbrt/cmd/punkray_textclient.cpp
++++ b/src/pbrt/cmd/punkray_textclient.cpp
+@@ -14,12 +14,17 @@
+ #include <iostream>
+ #include <sstream>
+ #include <string>
++#include <vector>
+ 
+ static int Usage() {
+     fprintf(stderr,
+-            "usage: punkray-textclient [--device cpu|gpu] [--trace] scene.pbrt out.prapi\n"
++            "usage: punkray-textclient [--device cpu|gpu] [--trace] scene.pbrt\n"
++            "                          [edited.pbrt ...] out.prapi\n"
+             "  Reads scene.pbrt with SceneBuilder and writes its API calls, a Commit\n"
+             "  and a Render to out.prapi (punkray --replay out.prapi renders it).\n"
++            "  Each further scene follows as an edit of the same Scene (TextScene:\n"
++            "  its view alone when only that changed, else Reset and all of it), a\n"
++            "  Commit and a Render: what a kept world makes of edits.\n"
+             "  --trace also prints the calls.\n");
+     return 2;
+ }
+@@ -40,8 +45,56 @@ static std::string FirstColorSpace(const std::string &text) {
+     return "srgb";
+ }
+ 
++static bool ReadText(const std::string &file, std::string *text) {
++    std::ifstream f(file, std::ios::binary);
++    if (!f)
++        return false;
++    std::stringstream ss;
++    ss << f.rdbuf();
++    *text = ss.str();
++    return true;
++}
++
++static int Edits(const std::string &device, bool trace, const std::vector<std::string> &ins,
++                 const std::string &out) {
++    std::vector<std::string> texts(ins.size());
++    for (size_t i = 0; i < ins.size(); ++i)
++        if (!ReadText(ins[i], &texts[i])) {
++            fprintf(stderr, "%s: cannot read\n", ins[i].c_str());
++            return 1;
++        }
++    punkray::SceneOptions so;
++    so.device = device;
++    so.colorSpace = FirstColorSpace(texts[0]);
++    punkray::Status s;
++    std::unique_ptr<punkray::RemoteScene> file = punkray::RemoteScene::ToFile(out, so, &s);
++    if (!file) {
++        fprintf(stderr, "%s: %s\n", out.c_str(), s.message.c_str());
++        return 1;
++    }
++    std::unique_ptr<punkray::SceneInterface> traced;
++    punkray::SceneInterface *scene = file.get();
++    if (trace) {
++        traced = punkray::MakeTraceScene(std::cout, file.get());
++        scene = traced.get();
++    }
++    punkray::TextScene ts(*scene, so.colorSpace);
++    for (size_t i = 0; i < texts.size(); ++i) {
++        if (i == 0 || ts.CanUpdate(texts[i]))
++            s = ts.Update(texts[i]);
++        else
++            s = ts.Replace(texts[i]);
++        if (!s || !(s = scene->Commit()) || !(s = scene->Render(nullptr))) {
++            fprintf(stderr, "%s: %s\n", ins[i].c_str(), s.message.c_str());
++            return 1;
++        }
++    }
++    return 0;
++}
++
+ int main(int argc, char **argv) {
+-    std::string device = "cpu", in, out;
++    std::string device = "cpu";
++    std::vector<std::string> files;
+     bool trace = false;
+     for (int i = 1; i < argc; ++i) {
+         if (!strcmp(argv[i], "--device") && i + 1 < argc)
+@@ -50,15 +103,16 @@ int main(int argc, char **argv) {
+             trace = true;
+         else if (argv[i][0] == '-')
+             return Usage();
+-        else if (in.empty())
+-            in = argv[i];
+-        else if (out.empty())
+-            out = argv[i];
+         else
+-            return Usage();
++            files.push_back(argv[i]);
+     }
+-    if (in.empty() || out.empty())
++    if (files.size() < 2)
+         return Usage();
++    const std::string out = files.back();
++    files.pop_back();
++    if (files.size() > 1)
++        return Edits(device, trace, files, out);
++    const std::string in = files[0];
+ 
+     std::ifstream f(in, std::ios::binary);
+     if (!f) {
+diff --git a/src/pbrt/cpu/punkrayembree.cpp b/src/pbrt/cpu/punkrayembree.cpp
+index 3696b92..74e49d8 100644
+--- a/src/pbrt/cpu/punkrayembree.cpp
++++ b/src/pbrt/cpu/punkrayembree.cpp
+@@ -12,23 +12,38 @@
+ #include <pbrt/util/memory.h>
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/stats.h>
++#include <pbrt/util/log.h>
++#include <pbrt/util/progressreporter.h>
+ 
+ #ifdef PBRT_HAS_EMBREE
+ #include <embree4/rtcore.h>
+ #endif
+ 
++#include <atomic>
+ #include <deque>
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <set>
+ 
+ namespace pbrt {
+ 
+ #ifndef PBRT_HAS_EMBREE
+ 
++int64_t PunkRayEmbreeUpdates() {
++    return 0;
++}
+ bool PunkRayHasEmbree() {
+     return false;
+ }
++EmbreeAggregate *EmbreeAggregate::CreateKept(const std::vector<Primitive> &,
++                                             const std::vector<Primitive> &,
++                                             const ParameterDictionary &) {
++    return nullptr;
++}
++void EmbreeAggregate::PunkRayReplaceShapes(const std::vector<Primitive> &,
++                                           const std::vector<Primitive> &,
++                                           const std::vector<int> &) {}
+ EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive>,
+                                          const ParameterDictionary &) {
+     return nullptr;
+@@ -61,7 +76,8 @@ static void DeviceError(void *, RTCError code, const char *str) {
+ 
+ static RTCDevice Device() {
+     static RTCDevice device = [] {
+-        RTCDevice d = rtcNewDevice(nullptr);
++        // PUNKRAY_EMBREE_CONFIG: Embree's device configuration ("verbose=2"...).
++        RTCDevice d = rtcNewDevice(getenv("PUNKRAY_EMBREE_CONFIG"));
+         if (!d)
+             ErrorExit("Embree: no device (error %d).", int(rtcGetDeviceError(nullptr)));
+         rtcSetDeviceErrorFunction(d, DeviceError, nullptr);
+@@ -89,11 +105,25 @@ struct PunkRayEmbreeScene {
+     RTCScene scene = nullptr;
+     // By geomID (stable addresses: Embree's user data points at them).
+     std::deque<EmbreeGeom> geoms;
++    // PERFPLAN P3.3: detached geomIDs, reused.
++    std::vector<unsigned> freeIds;
+     // PERFPLAN P3.2: the time range Embree's motion steps span (ray times map
+     // to 0..1 over it, clamped, as pbrt clamps to the end keys and poses).
+     Float t0 = 0, t1 = 1;
+ };
+ 
++// A geometry slot: a detached one again, or a new one.
++static unsigned NewSlot(PunkRayEmbreeScene *s) {
++    if (!s->freeIds.empty()) {
++        unsigned id = s->freeIds.back();
++        s->freeIds.pop_back();
++        s->geoms[id] = EmbreeGeom();
++        return id;
++    }
++    s->geoms.emplace_back();
++    return unsigned(s->geoms.size() - 1);
++}
++
+ static float EmbreeTime(const PunkRayEmbreeScene *s, Float time) {
+     if (!(s->t1 > s->t0))
+         return 0;
+@@ -312,16 +342,46 @@ struct EmbreeBuilder {
+     }
+     // Prototype scenes by the BVH they stand for.
+     std::map<const void *, PunkRayEmbreeScene *> protos;
++    // PERFPLAN P3.3: the build quality of each geometry of a kept scene (whose
++    // own quality is low: Embree's two-level build, one BVH per geometry,
++    // rebuilt only when it changes); default: the scene's.
++    bool perGeometry = false;
++
++    void Attach(PunkRayEmbreeScene *s, RTCGeometry geom, unsigned id,
++                std::vector<unsigned> *ids) {
++        if (perGeometry)
++            rtcSetGeometryBuildQuality(geom, quality);
++        rtcCommitGeometry(geom);
++        rtcAttachGeometryByID(s->scene, geom, id);
++        rtcReleaseGeometry(geom);
++        if (ids)
++            ids->push_back(id);
++    }
+ 
+-    PunkRayEmbreeScene *Build(const Primitive *prims, size_t n, bool top) {
++    PunkRayEmbreeScene *NewScene(RTCBuildQuality q) {
+         PunkRayEmbreeScene *s = new PunkRayEmbreeScene;
+         {
+             std::lock_guard<std::mutex> lock(worldScenesMutex);
+             worldScenes.push_back(s);
+         }
++        s->scene = rtcNewScene(Device());
++        rtcSetSceneBuildQuality(s->scene, q);
++        return s;
++    }
++
++    PunkRayEmbreeScene *Build(const Primitive *prims, size_t n, bool top) {
++        PunkRayEmbreeScene *s = NewScene(quality);
++        const bool pg = std::exchange(perGeometry, false);
++        AddLeaves(s, prims, n, top, nullptr);
++        perGeometry = pg;
++        rtcCommitScene(s->scene);
++        return s;
++    }
++
++    // The leaves' geometries, added to s (their geomIDs to *ids).
++    void AddLeaves(PunkRayEmbreeScene *s, const Primitive *prims, size_t n, bool top,
++                   std::vector<unsigned> *ids) {
+         RTCDevice dev = Device();
+-        s->scene = rtcNewScene(dev);
+-        rtcSetSceneBuildQuality(s->scene, quality);
+ 
+         // PERFPLAN P3.2: the motion range, before any test of it.
+         if (motion && !haveRange)
+@@ -379,7 +439,8 @@ struct EmbreeBuilder {
+         }
+ 
+         if (!triIdx.empty()) {
+-            EmbreeGeom &g = s->geoms.emplace_back();
++            const unsigned id = NewSlot(s);
++            EmbreeGeom &g = s->geoms[id];
+             g.kind = EmbreeGeom::Triangles;
+             g.tris.resize(triIdx.size());
+             RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
+@@ -400,13 +461,12 @@ struct EmbreeBuilder {
+                     ib[3 * t + k] = unsigned(3 * t + k);
+                 }
+             });
+-            rtcCommitGeometry(geom);
+-            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
+-            rtcReleaseGeometry(geom);
++            Attach(s, geom, id, ids);
+             nEmbreeTriangles += triIdx.size();
+         }
+         for (const auto &[nPoses, idx] : moTriIdx) {
+-            EmbreeGeom &g = s->geoms.emplace_back();
++            const unsigned id = NewSlot(s);
++            EmbreeGeom &g = s->geoms[id];
+             g.kind = EmbreeGeom::Triangles;
+             g.tris.resize(idx.size());
+             RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
+@@ -434,9 +494,7 @@ struct EmbreeBuilder {
+                 for (int c = 0; c < 3; ++c)
+                     ib[3 * t + c] = unsigned(3 * t + c);
+             });
+-            rtcCommitGeometry(geom);
+-            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
+-            rtcReleaseGeometry(geom);
++            Attach(s, geom, id, ids);
+             nEmbreeMotionTriangles += idx.size();
+         }
+         for (size_t m = 0; m < movingIdx.size(); ++m) {
+@@ -451,7 +509,8 @@ struct EmbreeBuilder {
+             PunkRayEmbreeScene *&proto = protos[bvh];
+             if (!proto)
+                 proto = Build(bvh->PunkRayPrims(), bvh->PunkRayPrimCount(), false);
+-            EmbreeGeom &g = s->geoms.emplace_back();
++            const unsigned id = NewSlot(s);
++            EmbreeGeom &g = s->geoms[id];
+             g.kind = EmbreeGeom::Instance;
+             g.inst = p;
+             g.proto = proto;
+@@ -460,9 +519,7 @@ struct EmbreeBuilder {
+             rtcSetGeometryTimeStepCount(geom, unsigned(movingKeys[m].size()));
+             for (size_t k = 0; k < movingKeys[m].size(); ++k)
+                 rtcSetGeometryTransformQuaternion(geom, unsigned(k), &movingKeys[m][k]);
+-            rtcCommitGeometry(geom);
+-            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
+-            rtcReleaseGeometry(geom);
++            Attach(s, geom, id, ids);
+             ++nEmbreeMovingInstances;
+         }
+         for (size_t i : instIdx) {
+@@ -471,7 +528,8 @@ struct EmbreeBuilder {
+             PunkRayEmbreeScene *&proto = protos[bvh];
+             if (!proto)
+                 proto = Build(bvh->PunkRayPrims(), bvh->PunkRayPrimCount(), false);
+-            EmbreeGeom &g = s->geoms.emplace_back();
++            const unsigned id = NewSlot(s);
++            EmbreeGeom &g = s->geoms[id];
+             g.kind = EmbreeGeom::Instance;
+             g.inst = prims[i];
+             g.proto = proto;
+@@ -483,22 +541,19 @@ struct EmbreeBuilder {
+                 for (int c = 0; c < 4; ++c)
+                     xfm[4 * r + c] = m[r][c];
+             rtcSetGeometryTransform(geom, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, xfm);
+-            rtcCommitGeometry(geom);
+-            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
+-            rtcReleaseGeometry(geom);
++            Attach(s, geom, id, ids);
+             ++nEmbreeInstances;
+         }
+         if (!userIdx.empty())
+-            AddUser(s, prims, userIdx);
+-        rtcCommitScene(s->scene);
+-        return s;
++            AddUser(s, prims, userIdx, ids);
+     }
+ 
+     void AddUser(PunkRayEmbreeScene *s, const Primitive *prims,
+-                 const std::vector<size_t> &userIdx) {
++                 const std::vector<size_t> &userIdx, std::vector<unsigned> *ids) {
+         RTCDevice dev = Device();
+         {
+-            EmbreeGeom &g = s->geoms.emplace_back();
++            const unsigned id = NewSlot(s);
++            EmbreeGeom &g = s->geoms[id];
+             g.kind = EmbreeGeom::User;
+             g.user.resize(userIdx.size());
+             g.bounds.resize(userIdx.size());
+@@ -512,9 +567,7 @@ struct EmbreeBuilder {
+             rtcSetGeometryBoundsFunction(geom, UserBounds, nullptr);
+             rtcSetGeometryIntersectFunction(geom, UserIntersect);
+             rtcSetGeometryOccludedFunction(geom, UserOccluded);
+-            rtcCommitGeometry(geom);
+-            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
+-            rtcReleaseGeometry(geom);
++            Attach(s, geom, id, ids);
+             nEmbreeUserLeaves += userIdx.size();
+         }
+     }
+@@ -545,6 +598,168 @@ EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive> prims,
+     return a;
+ }
+ 
++static std::atomic<int64_t> embreeUpdates{0};
++int64_t PunkRayEmbreeUpdates() {
++    return embreeUpdates;
++}
++
++// PERFPLAN P3.3: a scene kept across shape edits. From the first edit on a
++// two-level Embree scene (one BVH per geometry, rebuilt only when it changes;
++// before it, one level, as Create's): the shapes never
++// edited and the other roots share one group of geometries (as one flat
++// scene: one BVH each for their triangles, their user leaves...); a shape's
++// first edit takes it out of the group (rebuilt then, once) into geometries of
++// its own, which its later edits alone rebuild. (A geometry per shape from
++// the start made hair's 3000 overlapping curves 1.66x slower to render.)
++struct PunkRayEmbreeKept {
++    EmbreeBuilder b;
++    std::vector<char> alone;
++    std::vector<std::vector<unsigned>> shapeGeoms;  // alone ones
++    std::vector<unsigned> groupGeoms;
++    bool twoLevel = false;
++};
++
++static std::mutex keptMutex;
++static std::vector<PunkRayEmbreeKept *> keptList;
++static const bool keptRegistered = (PunkRayRegisterWorldCache([] {
++                                        std::lock_guard<std::mutex> lock(keptMutex);
++                                        for (PunkRayEmbreeKept *k : keptList)
++                                            delete k;
++                                        keptList.clear();
++                                    }),
++                                    true);
++
++static void RootLeaves(Primitive root, std::vector<Primitive> *leaves) {
++    if (!root)
++        return;
++    if (const BVHAggregate *bvh = root.CastOrNullptr<BVHAggregate>())
++        leaves->insert(leaves->end(), bvh->PunkRayPrims(),
++                       bvh->PunkRayPrims() + bvh->PunkRayPrimCount());
++    else
++        leaves->push_back(root);
++}
++
++static void Detach(PunkRayEmbreeScene *s, std::vector<unsigned> *ids,
++                   std::set<const PunkRayEmbreeScene *> *dropped) {
++    for (unsigned id : *ids) {
++        rtcDetachGeometry(s->scene, id);
++        if (s->geoms[id].proto)
++            dropped->insert(s->geoms[id].proto);
++        s->geoms[id] = EmbreeGeom();
++        s->freeIds.push_back(id);
++    }
++    ids->clear();
++}
++
++static void AddGroup(PunkRayEmbreeKept *k, PunkRayEmbreeScene *s,
++                     const std::vector<Primitive> &shapeRoots,
++                     const std::vector<Primitive> &otherRoots) {
++    std::vector<Primitive> leaves;
++    for (size_t i = 0; i < shapeRoots.size(); ++i)
++        if (!k->alone[i])
++            RootLeaves(shapeRoots[i], &leaves);
++    leaves.insert(leaves.end(), otherRoots.begin(), otherRoots.end());
++    if (!leaves.empty())
++        k->b.AddLeaves(s, leaves.data(), leaves.size(), true, &k->groupGeoms);
++}
++
++static Bounds3f AllBounds(const std::vector<Primitive> &shapeRoots,
++                          const std::vector<Primitive> &otherRoots) {
++    Bounds3f b;
++    for (const Primitive &p : shapeRoots)
++        if (p)
++            b = Union(b, p.Bounds());
++    for (const Primitive &p : otherRoots)
++        b = Union(b, p.Bounds());
++    return b;
++}
++
++EmbreeAggregate *EmbreeAggregate::CreateKept(const std::vector<Primitive> &shapeRoots,
++                                             const std::vector<Primitive> &otherRoots,
++                                             const ParameterDictionary &parameters) {
++    PunkRayEmbreeKept *k = new PunkRayEmbreeKept;
++    {
++        std::lock_guard<std::mutex> lock(keptMutex);
++        keptList.push_back(k);
++    }
++    EmbreeBuilder &b = k->b;
++    b.quality = Quality(parameters.GetOneString("quality", "medium"));
++    b.instances = parameters.GetOneBool("instances", true);
++    b.motion = parameters.GetOneBool("motion", true);
++    EmbreeAggregate *a = new EmbreeAggregate;
++    a->kept = k;
++    // One level until the first edit (as fast as a flat scene: the two-level
++    // one over the group alone renders hair 6% slower).
++    a->scene = b.NewScene(b.quality);
++    b.perGeometry = true;
++    k->alone.assign(shapeRoots.size(), 0);
++    k->shapeGeoms.resize(shapeRoots.size());
++    AddGroup(k, a->scene, shapeRoots, otherRoots);
++    rtcCommitScene(a->scene->scene);
++    if (b.haveRange) {
++        a->scene->t0 = b.t0;
++        a->scene->t1 = b.t1;
++    }
++    a->bounds = AllBounds(shapeRoots, otherRoots);
++    return a;
++}
++
++void EmbreeAggregate::PunkRayReplaceShapes(const std::vector<Primitive> &shapeRoots,
++                                           const std::vector<Primitive> &otherRoots,
++                                           const std::vector<int> &changed) {
++    Timer timer;
++    PunkRayEmbreeKept *k = kept;
++    CHECK(k);
++    PunkRayEmbreeScene *s = scene;
++    std::set<const PunkRayEmbreeScene *> dropped;
++    bool regroup = false;
++    for (int index : changed) {
++        if (!k->alone.at(index)) {
++            k->alone[index] = 1;
++            regroup = true;
++        }
++        Detach(s, &k->shapeGeoms[index], &dropped);
++    }
++    if (regroup)
++        Detach(s, &k->groupGeoms, &dropped);
++    if (!k->twoLevel) {
++        k->twoLevel = true;
++        // (Without the dynamic flag Embree makes static structures immutable
++        // and builds them all again at every commit.)
++        rtcSetSceneBuildQuality(s->scene, RTC_BUILD_QUALITY_LOW);
++        rtcSetSceneFlags(s->scene, RTC_SCENE_FLAG_DYNAMIC);
++    }
++    if (regroup)
++        AddGroup(k, s, shapeRoots, otherRoots);
++    for (int index : changed) {
++        std::vector<Primitive> leaves;
++        RootLeaves(shapeRoots[index], &leaves);
++        if (!leaves.empty())
++            k->b.AddLeaves(s, leaves.data(), leaves.size(), true, &k->shapeGeoms[index]);
++    }
++    // Prototype scenes no geometry uses any more, after the new geometries took
++    // theirs (a moved instance keeps its prototype's): their BVH's memory may
++    // be freed after this, and its address used again.
++    for (const EmbreeGeom &g : s->geoms)
++        dropped.erase(g.proto);
++    for (auto it = k->b.protos.begin(); it != k->b.protos.end();)
++        if (dropped.count(it->second)) {
++            PunkRayEmbreeScene *p = it->second;
++            it = k->b.protos.erase(it);
++            std::lock_guard<std::mutex> lock(worldScenesMutex);
++            worldScenes.erase(std::find(worldScenes.begin(), worldScenes.end(), p));
++            rtcReleaseScene(p->scene);
++            delete p;
++        } else
++            ++it;
++    rtcCommitScene(s->scene);
++    ++embreeUpdates;
++    LOG_VERBOSE("Punk Ray timing: shapes: Embree update %.4f s (%d shapes%s)",
++                timer.ElapsedSeconds(), int(changed.size()),
++                regroup ? ", group rebuilt" : "");
++    bounds = AllBounds(shapeRoots, otherRoots);
++}
++
+ static void InitRay(RTCRay &r, const Ray &ray, Float tMax, const PunkRayEmbreeScene *s) {
+     r.org_x = ray.o.x;
+     r.org_y = ray.o.y;
+diff --git a/src/pbrt/cpu/punkrayembree.h b/src/pbrt/cpu/punkrayembree.h
+index aa37853..4ba869e 100644
+--- a/src/pbrt/cpu/punkrayembree.h
++++ b/src/pbrt/cpu/punkrayembree.h
+@@ -22,11 +22,14 @@
+ namespace pbrt {
+ 
+ struct PunkRayEmbreeScene;
++struct PunkRayEmbreeKept;
+ pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScene *s,
+                                                         const Ray &ray, Float tMax);
+ bool PunkRayEmbreeIntersectP(const PunkRayEmbreeScene *s, const Ray &ray, Float tMax);
+ // Whether this build has Embree (PBRT_EMBREE_PATH).
+ bool PunkRayHasEmbree();
++// PERFPLAN P3.3: kept Embree scenes updated in place so far (tests).
++int64_t PunkRayEmbreeUpdates();
+ 
+ class EmbreeAggregate {
+   public:
+@@ -34,6 +37,16 @@ class EmbreeAggregate {
+     static EmbreeAggregate *Create(std::vector<Primitive> prims,
+                                    const ParameterDictionary &parameters);
+ 
++    // PERFPLAN P3.3: over per-shape roots (BasicScene::punkrayKeepShapes): each
++    // shape's geometries can be made again alone (PunkRayReplaceShapes: the
++    // roots now, and which shape indices changed).
++    static EmbreeAggregate *CreateKept(const std::vector<Primitive> &shapeRoots,
++                                       const std::vector<Primitive> &otherRoots,
++                                       const ParameterDictionary &parameters);
++    void PunkRayReplaceShapes(const std::vector<Primitive> &shapeRoots,
++                              const std::vector<Primitive> &otherRoots,
++                              const std::vector<int> &changed);
++
+     Bounds3f Bounds() const { return bounds; }
+ 
+     PBRT_CPU_GPU
+@@ -54,6 +67,7 @@ class EmbreeAggregate {
+     }
+ 
+     PunkRayEmbreeScene *scene = nullptr;
++    PunkRayEmbreeKept *kept = nullptr;
+     Bounds3f bounds;
+ };
+ 
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 2e94e58..a3fa819 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -408,10 +408,13 @@ void PunkRayInstallCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+ void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
+                              const std::vector<std::pair<int, Primitive>> &roots) {
+     CHECK(world->accelParams);
+-    for (const auto &[index, root] : roots)
++    std::vector<int> changed;
++    for (const auto &[index, root] : roots) {
+         world->shapeRoots.at(index) = root;
+-    world->accel =
+-        PunkRayCreateTopLevel(world->shapeRoots, world->otherRoots, *world->accelParams);
++        changed.push_back(index);
++    }
++    world->accel = PunkRayReplaceTopLevel(world->accel, world->shapeRoots, world->otherRoots,
++                                          changed, *world->accelParams);
+ }
+ 
+ Primitive PunkRayCPUShapeRoot(const PunkRayCPUWorld *world, int index) {
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index afd047a..a7d07f8 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -2242,7 +2242,12 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+     // PERFPLAN P1.5: a root per shape (one BVH each under the top level, and
+     // on GPU runs HIPRT geometries each under HIPRT scenes), so a changed
+     // shape is made again alone.
+-    scene.punkrayKeepShapes = scene.accelerator.name == "bvh";
++    // PERFPLAN P3.3: PUNKRAY_ACCELERATOR (tests, comparisons) overrides the
++    // scene's accelerator name.
++    if (const char *acc = getenv("PUNKRAY_ACCELERATOR"); acc && *acc)
++        scene.accelerator.name = pbrt::SceneEntity::internedStrings.Lookup(acc);
++    scene.punkrayKeepShapes =
++        scene.accelerator.name == "bvh" || scene.accelerator.name == "embree";
+     if (pbrt::Options->useGPU || pbrt::Options->wavefront)
+         w.wavefront = pbrt::PunkRayCreateWavefront(scene);
+     else
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 778ef3f..12f8fd7 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <pbrt/bxdfs.h>
+ #include <pbrt/cameras.h>
++#include <pbrt/cpu/punkrayembree.h>
+ #include <pbrt/cpu/render.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/parser.h>
+@@ -4356,3 +4357,33 @@ TEST(PunkRayAPI, WorldDicing) {
+     Options->imageFile.clear();
+     std::filesystem::remove_all(dir);
+ }
++
++// PERFPLAN P3.3: the edit tests with Embree (PUNKRAY_ACCELERATOR): its kept
++// scene updated in place, the images as a cold build's (CPU only: GPU runs
++// use HIPRT).
++TEST(PunkRayAPI, EmbreeEdits) {
++    if (!PunkRayCacheAcrossWorlds() || !PunkRayHasEmbree() || Options->useGPU)
++        return;
++    setenv("PUNKRAY_ACCELERATOR", "embree", 1);
++    const int64_t before = PunkRayEmbreeUpdates();
++    for (bool wavefront : {false, true}) {
++        SCOPED_TRACE(wavefront ? "wavefront" : "volpath");
++        Options->wavefront = wavefront;
++        RunShapeEdits();
++        RunDeform(nullptr);
++        RunDeform("1");
++        RunPromotedMoves();
++        for (bool whole : {true, false})
++            RunCurveEdits(whole);
++        for (bool promote : {false, true}) {
++            RunMediumEdits(promote);
++            RunManyShapeMoves(promote);
++        }
++        setenv("PUNKRAY_PROMOTE", "0", 1);
++        RunChunkEdits();
++        unsetenv("PUNKRAY_PROMOTE");
++    }
++    Options->wavefront = false;
++    unsetenv("PUNKRAY_ACCELERATOR");
++    EXPECT_GT(PunkRayEmbreeUpdates(), before);
++}
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 936954c..7a4e6c9 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -10,6 +10,7 @@
+ #include <pbrt/util/punkrayudim.h>
+ 
+ #include <pbrt/cpu/aggregates.h>
++#include <pbrt/cpu/punkrayembree.h>
+ #include <pbrt/cpu/integrators.h>
+ #include <pbrt/gpu/memory.h>  // (GPUVisibleNew: all builds)
+ #include <optional>
+@@ -2021,7 +2022,16 @@ bool PunkRayDeformShapeRoot(Primitive root, ShapeSceneEntity &sh,
+ 
+ Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
+                                 const std::vector<Primitive> &otherRoots,
+-                                const ParameterDictionary &accelParams) {
++                                const ParameterDictionary &accelParams,
++                                const std::string &accelName) {
++    if (accelName == "embree" && !Options->useGPU && PunkRayHasEmbree()) {
++        bool any = !otherRoots.empty();
++        for (Primitive p : shapeRoots)
++            any |= bool(p);
++        if (!any)
++            return nullptr;
++        return EmbreeAggregate::CreateKept(shapeRoots, otherRoots, accelParams);
++    }
+     std::vector<Primitive> prims;
+     for (Primitive p : shapeRoots)
+         if (p)
+@@ -2032,6 +2042,17 @@ Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
+     return BVHAggregate::Create(std::move(prims), accelParams);
+ }
+ 
++Primitive PunkRayReplaceTopLevel(Primitive top, const std::vector<Primitive> &shapeRoots,
++                                 const std::vector<Primitive> &otherRoots,
++                                 const std::vector<int> &changed,
++                                 const ParameterDictionary &accelParams) {
++    if (EmbreeAggregate *e = top.CastOrNullptr<EmbreeAggregate>(); e && e->kept) {
++        e->PunkRayReplaceShapes(shapeRoots, otherRoots, changed);
++        return top;
++    }
++    return PunkRayCreateTopLevel(shapeRoots, otherRoots, accelParams);
++}
++
+ Primitive BasicScene::CreateAggregate(
+     const NamedTextures &textures,
+     const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
+@@ -2351,7 +2372,7 @@ Primitive BasicScene::CreateAggregate(
+     if (punkrayKeepShapes) {
+         punkrayOtherRoots = std::move(primitives);
+         aggregate = PunkRayCreateTopLevel(punkrayShapeRoots, punkrayOtherRoots,
+-                                          accelerator.parameters);
++                                          accelerator.parameters, accelerator.name);
+     } else if (!primitives.empty())
+         aggregate = CreateAccelerator(accelerator.name, std::move(primitives),
+                                       accelerator.parameters);
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index 75eeaa9..3c8124c 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -311,7 +311,14 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+                                  bool prototype = false);
+ Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
+                                 const std::vector<Primitive> &otherRoots,
+-                                const ParameterDictionary &accelParams);
++                                const ParameterDictionary &accelParams,
++                                const std::string &accelName = "bvh");
++// The top level after shape roots changed (indices `changed`): an Embree one
++// (PERFPLAN P3.3) updated in place and returned, else a new BVH.
++Primitive PunkRayReplaceTopLevel(Primitive top, const std::vector<Primitive> &shapeRoots,
++                                 const std::vector<Primitive> &otherRoots,
++                                 const std::vector<int> &changed,
++                                 const ParameterDictionary &accelParams);
+ // PERFPLAN P1.6: a deformed mesh (sh: the shape with new vertex positions and
+ // normals, the same topology) written into root's mesh and root refit, root
+ // being a BVH over the triangles of one mesh whose arrays are its own (made
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 936e914..5b53ffc 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -71,11 +71,14 @@ void CPUAggregate::PunkRayBuildHiprt(const std::vector<int> &refit) {
+ void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots,
+                                         const std::vector<int> &refit) {
+     CHECK(punkrayAccelParams);
+-    for (const auto &[index, root] : roots)
++    std::vector<int> changed;
++    for (const auto &[index, root] : roots) {
+         punkrayShapeRoots.at(index) = root;
++        changed.push_back(index);
++    }
+     Timer timer;
+-    aggregate =
+-        PunkRayCreateTopLevel(punkrayShapeRoots, punkrayOtherRoots, *punkrayAccelParams);
++    aggregate = PunkRayReplaceTopLevel(aggregate, punkrayShapeRoots, punkrayOtherRoots,
++                                       changed, *punkrayAccelParams);
+     LOG_VERBOSE("Punk Ray timing: shapes: top-level BVH %.4f s", timer.ElapsedSeconds());
+     PunkRayBuildHiprt(refit);
+ }
+-- 
+2.43.0
+

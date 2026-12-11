@@ -1,7 +1,7 @@
 From 576ba060e1e1d347e3dd8e50c4a1cd58c584a61b Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 10 Dec 2026 20:18:44 +0100
-Subject: [PATCH 138/142] Punk Ray: --tiled-textures and a size cap for tile
+Subject: [PATCH 138/143] Punk Ray: --tiled-textures and a size cap for tile
  files (PERFPLAN P2.3)
 
 --tiled-textures <dir|1|0> (CPU runs; default PUNKRAY_TILED_TEXTURES, else

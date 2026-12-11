@@ -557,8 +557,7 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
   - the soak test with `pbrt:accelerator=embree` (150 edits, checked every 25 against cold
     renders) has 0 failures;
   - Hydra (render_settings.py): embree differs from bvh in 0.001% of pixels.
-- Next:
-  - per-shape geometries for in-place shape edits and refit;
+- Next (P3.2 and P3.3 below are done):
   - native round curves as an option;
   - Typhoon suites with embree;
   - then Jens picks the default.
@@ -596,6 +595,48 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
   - showcase unchanged (shaderballs 1.35x, skin 1.36x);
   - bvh output bit-identical (43 scenes);
   - camera_moves (cpu, cpu-wf, gpu) and PunkRayAPI pass.
+
+**P3.3 Embree kept across shape edits (2026-12-11, pbrt patch 143, local).**
+
+- Scene-API worlds with `embree` now keep their shapes, as `bvh` worlds do (P1.5). Before
+  this, a shape edit rebuilt the whole world.
+- Layout:
+  - Shapes never edited and the other roots (instances, moving objects) share one group of
+    Embree geometries. Until the first edit the scene has one level, so it renders as fast
+    as the flat scene.
+  - A shape's first edit takes it out of the group into geometries of its own. The group is
+    rebuilt once, and the scene becomes two-level and dynamic. Later edits of that shape
+    rebuild only its own geometries.
+  - Without `RTC_SCENE_FLAG_DYNAMIC`, Embree rebuilds every structure at each commit: a move
+    cost 0.05 s instead of 0.1 ms.
+  - Prototype scenes stay while any geometry uses them (a moved instance keeps its
+    prototype's).
+- Measured and dropped: one geometry per shape from the start. Hair's 3000 overlapping curves
+  rendered 1.66x slower (two-level traversal). The group alone under two levels was still 6%
+  slower than one level, hence one level until the first edit.
+- Shaderballs, moving one ball (`punkray-textclient` with several scenes, then `--replay`):
+
+  | | bvh | embree |
+  |---|---|---|
+  | full build | 0.14 s | 0.28 s |
+  | first move (promoted to an instance) | 0.005 s | 0.16 s (group rebuilt) |
+  | later moves | 0.0002 s | 0.0001 s |
+  | render after the edits, 16 spp | 8.9-9.2 s | 6.2-6.5 s (1.42x) |
+- Also added:
+  - `PUNKRAY_ACCELERATOR` overrides an API world's accelerator (tests, comparisons);
+  - `PUNKRAY_EMBREE_CONFIG` is passed to Embree's device (`verbose=2` prints its build times);
+  - `punkray-textclient a.pbrt b.pbrt ... out.prapi` writes a scene and its edits.
+- Checks:
+  - `PunkRayAPI.EmbreeEdits` (new) passes: the shape, deform, curve, medium, chunk and
+    promoted-move edit tests with Embree, against cold renders;
+  - all 37 API tests pass with `PUNKRAY_ACCELERATOR=embree`;
+  - soak with embree: 150 edits, 0 failures, one pbrt process;
+  - 80 scenes unchanged (within 0.1% of pixels of bvh);
+  - bvh bit-identical (43 scenes);
+  - camera_moves passes (cpu, cpu-wf, gpu);
+  - API tests pass on the GPU.
+- Open: a shape's first edit rebuilds the group (0.16 s on shaderballs, once per shape). A
+  deformed mesh is made again as Embree geometry, not refit (refit quality is possible).
 
 ## P4. Adaptive sampling — design first
 

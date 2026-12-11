@@ -1,7 +1,7 @@
 From 5faeb43fbfc6e8f205513b5ffd5c18d40feda4a7 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 19:57:24 +0100
-Subject: [PATCH 108/142] Punk Ray: chunks carry buffers; UpdateBuffer
+Subject: [PATCH 108/143] Punk Ray: chunks carry buffers; UpdateBuffer
  re-describes its users (SCENEAPI step 14)
 
 A ChunkScene chunk carries buffers (name, type, count, shared data) made

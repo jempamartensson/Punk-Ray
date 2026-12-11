@@ -1,7 +1,7 @@
 From b37b522067259df93d24ae253165a04972267426 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 30 Nov 2026 12:37:20 +0100
-Subject: [PATCH 065/142] Punk Ray: scene-format names hdpbrt* -> punkray*
+Subject: [PATCH 065/143] Punk Ray: scene-format names hdpbrt* -> punkray*
  (RENAMEPLAN R4)
 
 The 77 scene-format extensions (Material "punkraylayered", "bool punkrayalpha",
