@@ -1,7 +1,7 @@
 From caa0824e750e7032d243b08974cd040f3d99dee1 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 1 Dec 2026 12:04:53 +0100
-Subject: [PATCH 072/155] Punk Ray: first-hit AOVs on RGBFilm (punkrayaovs)
+Subject: [PATCH 072/156] Punk Ray: first-hit AOVs on RGBFilm (punkrayaovs)
 
 "string punkrayaovs" [P N Ng albedo uv]: filter-weighted means of the
 first hit (world space), streamed to the display as aov:<name>.<i> by

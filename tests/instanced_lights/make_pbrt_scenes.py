@@ -8,6 +8,11 @@
 #                         static renders at evenly spaced times
 #   movingN / n00..n15    the same with hdPunkRay's N-key "punkraymotionxforms"
 #   pvplain / pvinst      a primvar-textured emitter (patch 46) / instanced
+#   stripplain / stripinst  a mesh of 12 small quads (mixed facing; the
+#                         prototype's light BVH, PERFPLAN P7) under rotation and
+#                         non-uniform scale, pre-transformed / two instances
+#   stripmoving / sm00..sm15  the strip moving within the shutter / the average
+#                         of 16 static renders
 # A floor and a glossy sphere catch the light (light sampling and MIS).
 import os, struct, sys
 import numpy as np
@@ -113,4 +118,46 @@ LAMP = ('AreaLightSource "diffuse" "rgb L" [1 1 1] "string punkrayltexture" "em"
 write('pvplain', TEX + 'AttributeBegin\nTranslate 0.5 0.3 0\n' + LAMP + 'AttributeEnd\n')
 write('pvinst', TEX + 'ObjectBegin "plamp"\n' + LAMP + 'ObjectEnd\n'
       'AttributeBegin\nTranslate 0.5 0.3 0\nObjectInstance "plamp"\nAttributeEnd\n')
+
+# PERFPLAN P7: a prototype with several spread-out emitters (its light BVH).
+STRIP = []
+for i in range(12):
+    x = -1.65 + 0.3 * i
+    q = np.array([[x - 0.1, 1.2, -0.1], [x + 0.1, 1.2, -0.1], [x + 0.1, 1.2, 0.1], [x - 0.1, 1.2, 0.1]])
+    if i % 3 == 1:  # facing up
+        q = q[[0, 3, 2, 1]]
+    elif i % 3 == 2:  # tilted
+        q[:, 1] += (q[:, 0] - x) * 0.8
+    STRIP.append(q)
+MS = [T([-0.8, 0.1, -0.5]) @ S([1.4, 1.0, 0.6]),
+      T([0.4, 0.5, 0.9]) @ R('x', 20) @ R('z', -10) @ S([0.6, 1.0, 1.5]) @ T([0, -1.2, 0])]
+
+
+def mesh(qs):  # one triangle mesh of quads
+    P = np.concatenate(qs)
+    idx = ' '.join('%d %d %d %d %d %d' % (4 * i, 4 * i + 1, 4 * i + 2, 4 * i, 4 * i + 2, 4 * i + 3)
+                   for i in range(len(qs)))
+    return ('Shape "trianglemesh" "point3 P" [%s] "integer indices" [%s]\n'
+            % (' '.join('%.9g' % v for v in P.flatten()), idx))
+
+
+body = ''
+for m in MS:
+    body += 'AttributeBegin\n' + EMIT + mesh([(m @ np.c_[q, np.ones(4)].T).T[:, :3]
+                                             for q in STRIP]) + 'AttributeEnd\n'
+write('stripplain', body)
+write('stripinst', 'ObjectBegin "strip"\n' + EMIT + mesh(STRIP) + 'ObjectEnd\n' +
+      ''.join('AttributeBegin\nTransform %s\nObjectInstance "strip"\nAttributeEnd\n' % mat(m) for m in MS))
+# The strip moving within the shutter (the delegate writes a moving emitter as
+# a one-instance object) / the average of 16 static renders.
+SM0, SM1 = T([-0.6, 0, 0]) @ R('z', -8), T([0.6, 0.2, 0]) @ R('z', 8)
+write('stripmoving', 'ObjectBegin "strip"\n' + EMIT + mesh(STRIP) + 'ObjectEnd\n'
+      'AttributeBegin\nActiveTransform StartTime Transform %s ActiveTransform EndTime Transform %s '
+      'ActiveTransform All\nObjectInstance "strip"\nAttributeEnd\n' % (mat(SM0), mat(SM1)), 512)
+for k in range(K):
+    t = (k + 0.5) / K
+    # pbrt interpolates the decomposed transforms: translation, rotation angle
+    m = T([-0.6 + 1.2 * t, 0.2 * t, 0]) @ R('z', -8 + 16 * t)
+    write('sm%02d' % k, 'AttributeBegin\nTransform %s\n' % mat(m) + EMIT + mesh(STRIP) +
+          'AttributeEnd\n', 32)
 print('wrote', out)

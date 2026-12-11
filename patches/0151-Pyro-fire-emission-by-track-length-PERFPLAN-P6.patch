@@ -1,7 +1,7 @@
 From 9bc0d2d939506b7900838d868672c140c7111f24 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 16:32:15 +0100
-Subject: [PATCH 151/155] Pyro fire emission by track length (PERFPLAN P6)
+Subject: [PATCH 151/156] Pyro fire emission by track length (PERFPLAN P6)
 
 Fire cells used to get a majorant floor of 4 null collisions per majorant
 cell (nullSigma) so emission without smoke was sampled at collisions; every

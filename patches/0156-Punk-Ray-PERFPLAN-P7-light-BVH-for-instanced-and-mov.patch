@@ -1,0 +1,268 @@
+From f4068385f908f587b58ca46d061a78c2a1fbf436 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 20:22:46 +0100
+Subject: [PATCH 156/156] Punk Ray (PERFPLAN P7): light BVH for instanced and
+ moving emitters
+
+A mesh-mode light (an instance of an emissive prototype shape, patch 47;
+the delegate also writes moving emitters this way) picked its triangle by
+power alone, wherever the shading point was. Each prototype emitter now
+also gets a BVHLightSampler over its triangle lights in prototype space,
+shared by its instances; SampleLi and PunkRayMeshPDF take the shading
+point and normals into prototype space (the instance's inverse transform
+at the sample's time) and use it there. Sampling and PMF see the same
+context, so the pmf is exact under any affine transform or motion. The
+alias table stays the fallback (no power, or PUNKRAY_MESH_LIGHT_BVH=0).
+BVHLightSampler::Sample can return its remapped u (for the point on the
+triangle); PunkRayInBVH says whether a light has a bit trail.
+
+A corridor of 100 lamps in one mesh, as an instance (128 spp): rel RMSE
+0.308 -> 0.074 (the plain mesh: 0.074); moving: 0.310 -> 0.071. Time CPU
++27%, GPU +3%: 14x (CPU) and 17x (GPU) at equal noise.
+
+Fixes an upstream bug this exposed: monotonic_buffer_resource aligned
+offsets within a block whose memory started right after the 24-byte
+header, so its addresses were only 8-byte aligned and alignas(32)
+LightBVHNodes faulted. A block's memory now starts 64 bytes in, on a
+64-byte boundary; larger alignments go to the upstream resource.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/lights.cpp      | 44 +++++++++++++++++++++++++++++++++++-----
+ src/pbrt/lights.h        |  7 +++++++
+ src/pbrt/lightsamplers.h | 16 +++++++++++++--
+ src/pbrt/scene.cpp       |  9 ++++++++
+ src/pbrt/util/pstd.cpp   |  3 ++-
+ src/pbrt/util/pstd.h     | 13 ++++++++----
+ 6 files changed, 80 insertions(+), 12 deletions(-)
+
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 007e1e1..417a434 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -11,6 +11,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include <pbrt/lights.h>
++#include <pbrt/lightsamplers.h>
+ 
+ #include <pbrt/cameras.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+@@ -866,15 +867,41 @@ DiffuseAreaLight::DiffuseAreaLight(const Transform &renderFromLight,
+                 "Proceed at your own risk; your image may have errors.");
+ }
+ 
++// Punk Ray (PERFPLAN P7): a mesh-mode light's shading context in prototype
++// space (the instance's inverse transform at the sample's time), for its
++// light BVH. Distances and angles there differ from render space under a
++// non-uniform scale; sampling and PMF use the same context, so the pmf stays
++// exact.
++PBRT_CPU_GPU static LightSampleContext PunkRayProtoContext(const LightSampleContext &ctx,
++                                                           const Transform &t) {
++    const Transform inv = Inverse(t);
++    LightSampleContext c(Point3fi(inv(ctx.p())),
++                         ctx.n != Normal3f(0, 0, 0) ? Normalize(inv(ctx.n)) : ctx.n,
++                         ctx.ns != Normal3f(0, 0, 0) ? Normalize(inv(ctx.ns)) : ctx.ns);
++    c.time = ctx.time;
++    return c;
++}
++
+ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampleContext ctx,
+                                                          Point2f u,
+                                                          SampledWavelengths lambda,
+                                                          bool allowIncompletePDF) const {
+     if (punkrayMesh) {
+-        // Punk Ray mesh mode: a triangle by power, a point on it by area (in
+-        // prototype space; uniform after the affine instance transform too).
++        // Punk Ray mesh mode: a triangle by the prototype's light BVH (or by
++        // power), a point on it by area (in prototype space; uniform after
++        // the affine instance transform too).
++        const Transform t = punkrayXform->At(ctx.time);
+         Float pmf, ur;
+-        const int k = punkrayMesh->alias.Sample(u[0], &pmf, &ur);
++        int k;
++        if (punkrayMesh->bvh) {
++            pstd::optional<SampledLight> sl =
++                punkrayMesh->bvh->Sample(PunkRayProtoContext(ctx, t), u[0], &ur);
++            if (!sl)
++                return {};
++            pmf = sl->p;
++            k = sl->light.Cast<DiffuseAreaLight>()->punkrayTri;
++        } else
++            k = punkrayMesh->alias.Sample(u[0], &pmf, &ur);
+         const DiffuseAreaLight *tl = punkrayMesh->lights[k];
+         pstd::optional<ShapeSample> ss =
+             tl->shape.Sample(Point2f(std::min<Float>(ur, OneMinusEpsilon), u[1]));
+@@ -882,7 +909,6 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+             return {};
+         ss->punkrayPrimvars.inst = punkrayInstPv;
+         ss->punkrayPrimvars.instCount = punkrayInstPvCount;
+-        const Transform t = punkrayXform->At(ctx.time);
+         const Point3fi pi = t(ss->intr.pi);
+         const Normal3f nt = t(ss->intr.n);
+         const Float s = PunkRayLightXform::AreaScale(t, ss->intr.n);
+@@ -944,7 +970,15 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PunkRayMeshPDF(const LightSampleContext &ct
+     const Float cosL = AbsDot(n, wi);
+     if (s == 0 || cosL == 0)
+         return 0;
+-    return punkrayMesh->alias.PMF(k) / (punkrayMesh->area[k] * s) * d2 / cosL;
++    Float pmf;
++    if (punkrayMesh->bvh) {
++        const Light l(const_cast<DiffuseAreaLight *>(punkrayMesh->lights[k]));
++        if (!punkrayMesh->bvh->PunkRayInBVH(l))
++            return 0;
++        pmf = punkrayMesh->bvh->PMF(PunkRayProtoContext(ctx, t), l);
++    } else
++        pmf = punkrayMesh->alias.PMF(k);
++    return pmf / (punkrayMesh->area[k] * s) * d2 / cosL;
+ }
+ 
+ void DiffuseAreaLight::SetPunkRayTexture(SpectrumTexture tex) {
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index a36ae4d..30cf275 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -575,6 +575,8 @@ struct PunkRayLightXform {
+     }
+ };
+ 
++class BVHLightSampler;
++
+ struct PunkRayMeshEmitter {
+     // Per triangle (prototype space): its own light (emission parameters,
+     // shape), area, unit geometric normal and bounds power. In the scene
+@@ -585,6 +587,11 @@ struct PunkRayMeshEmitter {
+     pstd::vector<Float> area, phi;
+     pstd::vector<Normal3f> normal;
+     AliasTable alias;  // by power
++    // PERFPLAN P7: a light BVH over the triangle lights in prototype space,
++    // shared by the instances, which query it at the shading point taken
++    // into prototype space. Null: the alias table (no power, or
++    // PUNKRAY_MESH_LIGHT_BVH=0).
++    const BVHLightSampler *bvh = nullptr;
+     Bounds3f bounds;
+     DirectionCone cone;
+     bool twoSided = false;
+diff --git a/src/pbrt/lightsamplers.h b/src/pbrt/lightsamplers.h
+index d572de4..861a551 100644
+--- a/src/pbrt/lightsamplers.h
++++ b/src/pbrt/lightsamplers.h
+@@ -263,7 +263,8 @@ class BVHLightSampler {
+     BVHLightSampler(pstd::span<const Light> lights, Allocator alloc);
+ 
+     PBRT_CPU_GPU
+-    pstd::optional<SampledLight> Sample(const LightSampleContext &ctx, Float u) const {
++    pstd::optional<SampledLight> Sample(const LightSampleContext &ctx, Float u,
++                                        Float *uRemapped = nullptr) const {
+         // Compute infinite light sampling probability _pInfinite_
+         Float pInfinite = Float(infiniteLights.size()) /
+                           Float(infiniteLights.size() + (nodes.empty() ? 0 : 1));
+@@ -311,14 +312,25 @@ class BVHLightSampler {
+                     if (nodeIndex > 0)
+                         DCHECK_GT(node.lightBounds.Importance(p, n, allLightBounds), 0);
+                     if (nodeIndex > 0 ||
+-                        node.lightBounds.Importance(p, n, allLightBounds) > 0)
++                        node.lightBounds.Importance(p, n, allLightBounds) > 0) {
++                        // Punk Ray (PERFPLAN P7): u, remapped by the
++                        // traversal, is uniform again (mesh-mode lights use
++                        // it for the point on the triangle).
++                        if (uRemapped)
++                            *uRemapped = u;
+                         return SampledLight{lights[node.childOrLightIndex], pmf};
++                    }
+                     return {};
+                 }
+             }
+         }
+     }
+ 
++    // Punk Ray (PERFPLAN P7): whether the light is in the BVH (lights with
++    // zero power aren't; PMF would treat them as infinite lights).
++    PBRT_CPU_GPU
++    bool PunkRayInBVH(Light light) const { return lightToBitTrail.HasKey(light); }
++
+     PBRT_CPU_GPU
+     Float PMF(const LightSampleContext &ctx, Light light) const {
+         // Handle infinite _light_ PMF computation
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 05efb98..5827a25 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -15,6 +15,7 @@
+ #include <pbrt/cpu/integrators.h>
+ #include <pbrt/gpu/memory.h>  // (GPUVisibleNew: all builds)
+ #include <optional>
++#include <pbrt/lightsamplers.h>  // (PERFPLAN P7: mesh-light BVHs)
+ #include <pbrt/materials.h>
+ #include <pbrt/options.h>
+ #include <pbrt/paramdict.h>
+@@ -1739,6 +1740,14 @@ std::vector<Light> BasicScene::CreateLights(
+                     for (size_t k = 0; k < w.size(); ++k)
+                         w[k] = m->area[k];
+                 m->alias = AliasTable(w, alloc);
++                // PERFPLAN P7: and a light BVH, so an instance picks the
++                // triangles near and facing the shading point.
++                static const bool meshBVH = [] {
++                    const char *e = getenv("PUNKRAY_MESH_LIGHT_BVH");
++                    return !(e && std::string(e) == "0");
++                }();
++                if (meshBVH && sum > 0)
++                    m->bvh = alloc.new_object<BVHLightSampler>(*tl, alloc);
+                 punkrayDefinitionLights[def.first][int(i)] = tl;
+                 slots.push_back(m);
+             }
+diff --git a/src/pbrt/util/pstd.cpp b/src/pbrt/util/pstd.cpp
+index df8d0b0..31ded32 100644
+--- a/src/pbrt/util/pstd.cpp
++++ b/src/pbrt/util/pstd.cpp
+@@ -85,9 +85,10 @@ void *monotonic_buffer_resource::do_allocate(size_t bytes, size_t align) {
+     //CHECK(constructTID == std::this_thread::get_id());
+ #endif
+ 
+-    if (bytes > block_size)
++    if (bytes > block_size || align > blockAlign)
+         // We've got a big allocation; let the current block be so that
+         // smaller allocations have a chance at using up more of it.
++        // (Punk Ray: or one aligned beyond a block's 64 bytes.)
+         return upstream->allocate(bytes, align);
+ 
+     if ((current_pos % align) != 0)
+diff --git a/src/pbrt/util/pstd.h b/src/pbrt/util/pstd.h
+index 80e626e..52682e8 100644
+--- a/src/pbrt/util/pstd.h
++++ b/src/pbrt/util/pstd.h
+@@ -594,21 +594,26 @@ class alignas(64) monotonic_buffer_resource : public memory_resource {
+         size_t size;
+         block *next;
+     };
++    // Punk Ray (PERFPLAN P7): the block's memory starts 64 bytes in, on a
++    // 64-byte boundary, so aligning an offset aligns the address (up to 64).
++    // Right after the header it was only 8-byte aligned: alignas(32) types
++    // (LightBVHNode) faulted.
++    static constexpr size_t blockHeader = 64, blockAlign = 64;
++    static_assert(sizeof(block) <= blockHeader);
+     block *allocate_block(size_t size) {
+         // Single allocation for both the block and its memory. This means
+         // that strictly speaking MemoryBlock::ptr is redundant, but let's not get too
+         // fancy here...
+-        block *b = static_cast<block *>(
+-            upstream->allocate(sizeof(block) + size, alignof(block)));
++        block *b = static_cast<block *>(upstream->allocate(blockHeader + size, blockAlign));
+ 
+-        b->ptr = reinterpret_cast<char *>(b) + sizeof(block);
++        b->ptr = reinterpret_cast<char *>(b) + blockHeader;
+         b->size = size;
+         b->next = block_list;
+         block_list = b;
+ 
+         return b;
+     }
+-    void free_block(block *b) { upstream->deallocate(b, sizeof(block) + b->size); }
++    void free_block(block *b) { upstream->deallocate(b, blockHeader + b->size, blockAlign); }
+ 
+ #ifndef NDEBUG
+     std::thread::id constructTID;
+-- 
+2.43.0
+

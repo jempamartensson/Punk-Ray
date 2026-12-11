@@ -1,7 +1,7 @@
 From 92232d43df399a86d108c5ce06f16c270b0c5f6f Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 16:39:54 +0100
-Subject: [PATCH 152/155] NanoVDB medium samples through a ReadAccessor
+Subject: [PATCH 152/156] NanoVDB medium samples through a ReadAccessor
  (PERFPLAN P6)
 
 The trilinear stencil's 8 lookups went through the tree from the root each

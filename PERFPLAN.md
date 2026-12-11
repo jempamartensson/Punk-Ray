@@ -1268,6 +1268,44 @@ Added 2026-12-09 (from RenderMan 28):
   Karma in Solaris, and document any difference. Fix only where Punk Ray disagrees with the
   spec, not to match a renderer.
 
+**P7 results (2026-12-11, pbrt patch 156): a light BVH inside instanced and moving emitters.**
+
+- **Found:** the BVH light sampler sees an instanced emitter (patch 47) as one light per
+  instance and emissive shape. Inside it, a triangle was picked by power alone, wherever the
+  shading point was. The delegate writes moving emitters (transform motion in the shutter) the
+  same way, as one-instance objects. Emitters moved in the viewport are not affected: P1.5b
+  doesn't promote emitters to instances, so they are remade with a light per triangle.
+- **Change:**
+  - Each prototype emitter also gets a `BVHLightSampler` over its triangle lights in prototype
+    space, shared by its instances.
+  - SampleLi and `PunkRayMeshPDF` take the shading point and normals into prototype space (the
+    instance's inverse transform at the sample's time) and use it there. Both see the same
+    context, so the pmf is exact under non-uniform scale and motion.
+  - The power alias table stays the fallback (no power, or `PUNKRAY_MESH_LIGHT_BVH=0`).
+  - Upstream bug fixed on the way: `monotonic_buffer_resource` (the scene's per-thread
+    allocators) aligned offsets within a block whose memory started right after a 24-byte
+    header, so its addresses were only 8-byte aligned; `alignas(32)` light BVH nodes faulted.
+    Block memory now starts on a 64-byte boundary.
+- **Corridor of 100 lamps in one mesh over a floor (128 spp, rel RMSE against 1024 spp):**
+
+  | | CPU | GPU | rel RMSE | mean |
+  |---|---|---|---|---|
+  | plain mesh (a light per triangle) | 1.25 s | 1.42 s | 0.0735 | 0.9999 |
+  | instance, by power (before) | 0.98 s | 1.43 s | 0.3078 | 0.9985 |
+  | instance, prototype BVH | 1.24 s | 1.47 s | 0.0737 | 0.9996 |
+  | moving instance, by power (before) | 1.13 s | 1.45 s | 0.3095 | 1.0000 |
+  | moving instance, prototype BVH | 1.39 s | 1.49 s | 0.0714 | 0.9999 |
+
+  - At equal noise: instance 14× (CPU) and 17× (GPU); moving 15× and 18×.
+- **Checks (`tests/instanced_lights`):** all pairs within noise, plus two new ones: a mesh of
+  12 quads (mixed facing) instanced under rotation and non-uniform scale against the same quads
+  pre-transformed (1.0000), and the same mesh moving in the shutter, BVH against the alias
+  table (1.0002). The hdPunkRay PointInstancer of 100 emissive quads against separate meshes:
+  mean 1.0000.
+- **Still open in P7:** textured area lights' bounds use the texture's maximum as their power
+  (an overestimate, which only shifts samples between lights); particles as emitters; the
+  UsdLux conformance check.
+
 ## P8. Memory
 
 - Quantized normals (oct-encoded) and UVs (half floats) where precision allows.
@@ -2497,3 +2535,8 @@ hashes.)
   cell; one fewer evaluation call site in `SampleT_maj`. 1.10-1.28x at equal noise on four fire
   scenes, CPU and GPU; GPU fire 64 spp 1.67 -> 1.26 s. Ratio tracking for shadow rays was
   already there; decomposition tracking waits for a cloud scene. Table in P6 ("P6.3 results").
+- **2026-12-11, P7 light BVH inside instanced and moving emitters (pbrt patch 156).** An
+  instanced or moving emissive mesh picked its triangle by power alone; each prototype emitter
+  now has its own light BVH, queried in prototype space. Corridor of 100 lamps as an instance:
+  rel RMSE 0.308 -> 0.074 (the plain mesh's), 14-18x at equal noise. Fixed an upstream
+  allocator alignment bug on the way. Table in P7 ("P7 results").

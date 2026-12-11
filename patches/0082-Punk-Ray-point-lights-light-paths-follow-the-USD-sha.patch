@@ -1,7 +1,7 @@
 From 7a014af9c59936054b789f4b123152de8b450b02 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Wed, 2 Dec 2026 09:53:55 +0100
-Subject: [PATCH 082/155] Punk Ray: point lights' light paths follow the USD
+Subject: [PATCH 082/156] Punk Ray: point lights' light paths follow the USD
  shaping cone
 
 PointLight::SampleLe sampled the whole sphere and ignored the shaping,

@@ -18,6 +18,9 @@ HYTHON=${HYTHON:-"rez env houdini-22 hdpbrt -- hython"}
 mkdir -p "$OUT/pbrt" "$OUT/hdpbrt"
 python3 "$here/make_pbrt_scenes.py" "$OUT/pbrt" > /dev/null
 ( cd "$OUT/pbrt" && for f in *.pbrt; do "$PBRT" --quiet "$f"; done )
+# PERFPLAN P7: the moving strip again with the prototype light BVH off (the
+# power alias table); both are unbiased, so they must agree.
+( cd "$OUT/pbrt" && PUNKRAY_MESH_LIGHT_BVH=0 "$PBRT" --quiet --outfile stripmoving_alias.pfm stripmoving.pbrt )
 python3 - "$OUT/pbrt" <<'PY'
 import glob, os, sys, numpy as np
 d = sys.argv[1]
@@ -37,6 +40,10 @@ regions(rd('plain2'), rd('inst2'), 'transformed / plain')
 regions(np.mean([rd('s%02d' % k) for k in range(16)], 0), rd('moving2'), 'ActiveTransform / avg')
 regions(np.mean([rd('n%02d' % k) for k in range(16)], 0), rd('movingN'), 'N keys / avg')
 regions(rd('pvplain'), rd('pvinst'), 'primvar instance')
+regions(rd('stripplain'), rd('stripinst'), 'strip instances')
+# (16 static times are coarse for small lamps sweeping over the floor: ~0.5%.)
+regions(np.mean([rd('sm%02d' % k) for k in range(16)], 0), rd('stripmoving'), 'moving strip / avg')
+regions(rd('stripmoving_alias'), rd('stripmoving'), 'moving strip BVH/alias')
 PY
 cd "$OUT"
 for args in "100" "100 flat" "100000"; do
