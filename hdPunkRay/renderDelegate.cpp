@@ -252,9 +252,9 @@ void HdPunkRayRenderDelegate::_Init()
         HdPunkRaySettingsTokens->sampler, VtValue(std::string("zsobol")));
     add("Threads (0 = all but two)", HdPunkRaySettingsTokens->threads, VtValue(0));
     add("Regularize BSDFs", HdPunkRaySettingsTokens->regularize, VtValue(false));
-    // PERFPLAN P3: Embree on the CPU (opt-in; GPU runs keep HIPRT).
-    add("Accelerator (bvh, embree)", HdPunkRaySettingsTokens->accelerator,
-        VtValue(std::string("bvh")));
+    // PERFPLAN P3: Embree on the CPU (the default since 2026-12-11; GPU runs keep HIPRT).
+    add("Accelerator (embree, bvh)", HdPunkRaySettingsTokens->accelerator,
+        VtValue(std::string("embree")));
     // PERFPLAN P3.4: curves as round tubes in Embree (opt-in; embree only).
     add("Round Curves (Embree)", HdPunkRaySettingsTokens->roundCurves, VtValue(false));
     // PERFPLAN P5: path guiding (Open PGL; CPU volpath only).
@@ -1596,20 +1596,22 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     }
     os << "\n";
 
-    // PERFPLAN P3: Embree as the CPU aggregate (pbrt ignores it on the GPU). The
-    // default writes nothing, so bvh scenes keep their text.
+    // PERFPLAN P3: Embree as the CPU aggregate (pbrt ignores it on the GPU), the
+    // default. bvh writes nothing (pbrt's own default).
     {
         const std::string accel =
-            GetSetting<std::string>(HdPunkRaySettingsTokens->accelerator, "bvh");
+            GetSetting<std::string>(HdPunkRaySettingsTokens->accelerator, "embree");
         const bool round = GetSetting<bool>(HdPunkRaySettingsTokens->roundCurves, false);
         if (accel == "embree")
             os << "Accelerator \"embree\"" << (round ? " \"string curves\" \"round\"" : "")
                << "\n";
         else if (round)
             PUNKRAY_WARN("hdPunkRay: pbrt:roundCurves needs pbrt:accelerator embree.");
-        if (accel != "bvh" && accel != "embree")
-            PUNKRAY_WARN("hdPunkRay: pbrt:accelerator \"%s\" isn't bvh or embree: using bvh.",
+        if (accel != "bvh" && accel != "embree") {
+            PUNKRAY_WARN("hdPunkRay: pbrt:accelerator \"%s\" isn't embree or bvh: using embree.",
                          accel.c_str());
+            os << "Accelerator \"embree\"\n";
+        }
     }
 
     // Camera. USD camera space looks down -Z (right-handed); pbrt's looks

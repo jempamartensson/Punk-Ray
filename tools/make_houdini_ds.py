@@ -57,9 +57,9 @@ SETTINGS = [
      'Integrator', "pbrt's integrator. volpath handles media, light linking and all hdPunkRay features."),
     ('pbrt:regularize', 'Regularize BSDFs', 'bool', False, None, 'Integrator',
      'Roughen near-specular BSDFs after the first diffuse bounce (fewer caustic fireflies, biased).'),
-    ('pbrt:accelerator', 'Accelerator', 'menu', 'bvh', ['bvh', 'embree'], 'Integrator',
-     "How the CPU finds what rays hit: pbrt's BVH, or Intel Embree (faster on large scenes; "
-     'the same hits within rounding). The GPU always uses HIPRT.'),
+    ('pbrt:accelerator', 'Accelerator', 'menu', 'embree', ['embree', 'bvh'], 'Integrator',
+     "How the CPU finds what rays hit: Intel Embree (the default; faster on large scenes) or "
+     "pbrt's BVH (the same hits within rounding). The GPU always uses HIPRT."),
     ('pbrt:roundCurves', 'Round Curves (Embree)', 'bool', False, None, 'Integrator',
      'With the embree accelerator: curves are round tubes (their real shape) instead of pbrt\'s '
      'ribbons that face each ray. Shading is unchanged; shadows and occlusion between strands '

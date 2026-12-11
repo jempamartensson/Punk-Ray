@@ -75,7 +75,7 @@ against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the gene
   the Blender build) and choose **Hydra pbrt** as the render engine.
 
 Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:integrator`, `pbrt:sampler`,
-`pbrt:threads`, `pbrt:regularize`, `pbrt:accelerator` (`bvh`, default, or `embree`: Intel Embree finds the CPU's ray hits, 1.3-1.4x faster on large meshes, the same hits within rounding; the GPU always uses HIPRT), `pbrt:roundCurves` (with `embree`: curves are round tubes instead of pbrt's ribbons facing each ray; the same shading, shadows and occlusion between strands follow the tubes; slower to trace), `pbrt:guiding` (path guiding with Open PGL: `off` (default),
+`pbrt:threads`, `pbrt:regularize`, `pbrt:accelerator` (`embree`, default: Intel Embree finds the CPU's ray hits, 1.3-1.4x faster on large meshes; or `bvh`: pbrt's own, the same hits within rounding; the GPU always uses HIPRT), `pbrt:roundCurves` (with `embree`: curves are round tubes instead of pbrt's ribbons facing each ray; the same shading, shadows and occlusion between strands follow the tubes; slower to trace), `pbrt:guiding` (path guiding with Open PGL: `off` (default),
 `surface`, `volume` or `both`; CPU volpath only, the GPU renders unguided; less noise where light
 arrives through small openings or into fog, ~1.5x the time per sample; the field is kept across
 camera moves and edits, and in checkpoints), `pbrt:guidingTrainingSamples` (128),

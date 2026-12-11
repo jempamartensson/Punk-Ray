@@ -673,8 +673,9 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
 | usdlux | 326/328 | the same |
 | linking | 2 match, 2 close, 1 differs | the same |
 
-No fixture changed category, and no mean ratio moved by more than 0.01. P3 is ready for Jens to
-pick the default accelerator.
+No fixture changed category, and no mean ratio moved by more than 0.01. Jens made Embree the
+delegate's default (2026-12-11): `pbrt:accelerator` defaults to `embree`; `bvh` stays a choice,
+and pbrt's own default (plain pbrt files) stays `bvh`. Round curves stay off.
 
 ## P4. Adaptive sampling — design first
 

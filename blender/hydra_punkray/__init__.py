@@ -136,10 +136,10 @@ class PunkRaySceneProperties(bpy.types.PropertyGroup):
         default=False)
     accelerator: bpy.props.EnumProperty(
         name="Accelerator",
-        description="How the CPU finds what rays hit: pbrt's BVH, or Intel Embree (faster on "
-                    "large scenes; the same hits within rounding). The GPU always uses HIPRT",
-        items=[('bvh', "BVH", ""), ('embree', "Embree", "")],
-        default='bvh')
+        description="How the CPU finds what rays hit: Intel Embree (faster on large scenes) or "
+                    "pbrt's BVH (the same hits within rounding). The GPU always uses HIPRT",
+        items=[('embree', "Embree", ""), ('bvh', "BVH", "")],
+        default='embree')
     round_curves: bpy.props.BoolProperty(
         name="Round Curves",
         description="With Embree: curves are round tubes instead of ribbons facing each ray "
