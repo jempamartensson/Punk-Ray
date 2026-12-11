@@ -1898,7 +1898,33 @@ geometry; deferred emitters are the next step once deferred procedurals run.
     render in the same process gets different noise (plain spheres too; means equal). Some
     global sampling state outlives a scene. A test comparing images across processes would
     see it.
-- **Next:** products, live edits, the fur pixels, Typhoon.
+- **P12.6 Live edits (patch 147):**
+  - Knob, move and bound-input edits already took P1.5's in-place shape path ("shapes"; a
+    first move promotes the procedural to an instance, as P1.5b does). Each edited image
+    equals a cold render of the edited scene.
+  - Two lifetime bugs fixed:
+    - A chunk's `shared_ptr` to its graph was a cycle, so no procedural was ever freed, not
+      even with its world. Chunks now hold a raw pointer to the graph that owns them.
+    - A remade shape's old chunks stayed in the registry until the world ended. Now each
+      top-level punkgraph shape of the API gets an owner token (`PunkGraphNewOwner`, carried
+      by `ShapeSceneEntity::punkrayOwner`). Once its new version is installed, the old token's
+      chunks are deleted (`PunkGraphReleaseOwner`: geometry, Embree scenes, the eviction
+      list), and graphs left without chunks go with them.
+  - Not done: a move after the first doesn't recook. The first move (promotion) recooks once,
+    because the prototype is made in object space.
+  - Tests: `PunkRayAPI.DeferredProceduralEdits` and `...EditsWavefront` (CPU wavefront).
+    - The edits are knob x3, move x2, binding points, and moving some of them.
+    - Each step's image must equal a cold render.
+    - Each step's live chunk count must equal the cold build's.
+    - Nothing may be left when the world is freed.
+    - They pass with BVH, Embree, the CPU wavefront and the GPU (expanded there), and are
+      clean under ASan. LeakSanitizer finds nothing of the procedural code.
+  - Regressions: the 80 scenes are pixel-identical to all7. The API suite passes 42/42 with
+    BVH and with Embree. camera_moves passes in all three modes.
+  - Two load-sensitive memory tests failed once each and pass on re-runs: `MemoryFlat`
+    (while the 80 scenes rendered alongside) and `MemoryFlatDenoise` (Embree; usually tens
+    of KB against a 512 KB bound). Neither touches procedurals.
+- **Next:** products, the fur pixels, Typhoon.
 
 ## Estimates
 

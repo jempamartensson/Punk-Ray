@@ -1,7 +1,7 @@
 From f245b7d1befb46d31ee94514aa5961ad5e66acf6 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 28 Nov 2026 22:25:00 +0100
-Subject: [PATCH 052/146] HIPRT traversal for GPU runs (for hdPbrt, GPUPLAN
+Subject: [PATCH 052/147] HIPRT traversal for GPU runs (for hdPbrt, GPUPLAN
  H3b)
 
 PBRT_HIPRT_PATH (default ../hiprt) adds HIPRT to the HIP build: its device

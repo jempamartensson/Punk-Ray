@@ -1,7 +1,7 @@
 From 575838e25ddb74ebe372481353b90d946b3c1c61 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 1 Dec 2026 10:44:59 +0100
-Subject: [PATCH 071/146] Punk Ray: send pbrt's statistics to the delegate on
+Subject: [PATCH 071/147] Punk Ray: send pbrt's statistics to the delegate on
  disconnect
 
 With --display-stats, a disconnect hook sends PrintStats as the

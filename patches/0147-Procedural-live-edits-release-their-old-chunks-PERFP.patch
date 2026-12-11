@@ -1,0 +1,497 @@
+From 89c8c00553a9e57e2c2137d9323738df6d090765 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 13:34:29 +0100
+Subject: [PATCH 147/147] Procedural live edits release their old chunks
+ (PERFPLAN P12.6)
+
+A chunk held a shared_ptr to the graph that owns it: a cycle, so no
+procedural was freed, not even with its world. Chunks hold a raw Proc *.
+
+Top-level punkgraph shapes of the scene API get owner tokens
+(PunkGraphNewOwner, ShapeSceneEntity::punkrayOwner, World::shapeOwner).
+After a shape is made again (a knob, a bound input) or promoted to an
+instance (its first move), PunkGraphReleaseOwner deletes the previous
+version's chunks (geometry, Embree scenes, eviction list) and graphs left
+without chunks.
+
+Tests: PunkRayAPI.DeferredProceduralEdits(Wavefront): knob, move, bound
+points and moved points; each image equals a cold render, live chunks
+equal the cold build's, nothing outlives the world.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/cpu/punkraygraph.cpp |  93 ++++++++++++++++++++--
+ src/pbrt/cpu/punkraygraph.h   |  10 ++-
+ src/pbrt/punkrayapi.cpp       |  21 +++++
+ src/pbrt/punkrayapi_test.cpp  | 145 ++++++++++++++++++++++++++++++++++
+ src/pbrt/scene.cpp            |   2 +-
+ src/pbrt/scene.h              |   4 +
+ 6 files changed, 266 insertions(+), 9 deletions(-)
+
+diff --git a/src/pbrt/cpu/punkraygraph.cpp b/src/pbrt/cpu/punkraygraph.cpp
+index 6a7130f..25a96dd 100644
+--- a/src/pbrt/cpu/punkraygraph.cpp
++++ b/src/pbrt/cpu/punkraygraph.cpp
+@@ -50,6 +50,7 @@
+ #include <atomic>
+ #include <cstring>
+ #include <map>
++#include <set>
+ #include <memory>
+ #include <mutex>
+ #include <unordered_map>
+@@ -88,6 +89,11 @@ bool PunkGraphDefers(const ParameterDictionary &, const FileLoc *) {
+     return false;
+ }
+ void PunkGraphNewRender() {}
++void PunkGraphReleaseOwner(uint64_t) {}
++uint64_t PunkGraphNewOwner() {
++    static std::atomic<uint64_t> next{0};
++    return ++next;
++}
+ void PunkGraphSetMemoryLimit(size_t) {}
+ size_t PunkGraphMemoryLimit() {
+     return 0;
+@@ -98,9 +104,16 @@ int64_t PunkGraphChunksCookedTotal() {
+ int64_t PunkGraphChunksEvictedTotal() {
+     return 0;
+ }
++int64_t PunkGraphLiveChunks() {
++    return 0;
++}
++int64_t PunkGraphCookedBytes() {
++    return 0;
++}
+ void PunkGraphDeferredPrimitives(const Transform *, const Transform *, bool,
+                                  const ParameterDictionary &, const FileLoc *,
+-                                 PunkGraphMakePrimitives, Allocator, std::vector<Primitive> *) {}
++                                 PunkGraphMakePrimitives, Allocator, std::vector<Primitive> *,
++                                 uint64_t) {}
+ pstd::optional<ShapeIntersection> PunkGraphChunkIntersect(PunkGraphChunk *, const Ray &,
+                                                           Float) {
+     return {};
+@@ -140,6 +153,7 @@ std::atomic<int64_t> chunksCookedTotal{0}, chunksEvictedTotal{0};  // for tests
+ }  // namespace
+ 
+ STAT_COUNTER("Punk Ray graphs/Chunks evicted", nChunksEvicted);
++STAT_COUNTER("Punk Ray graphs/Chunks released", nChunksReleased);
+ STAT_MEMORY_COUNTER("Memory/Punk Ray graph chunks (peak)", cookedPeak);
+ 
+ namespace {
+@@ -573,8 +587,10 @@ pstd::vector<Shape> ToShapes(const pg::Value &v, const Transform *renderFromObje
+ 
+ 
+ struct PunkGraphChunk {
+-    std::shared_ptr<Proc> proc;
++    Proc *proc = nullptr;  // owns this chunk (a shared_ptr here was a cycle: never freed)
+     std::string output;
++    // Its shape's owner token: PunkGraphReleaseOwner(owner) deletes it.
++    uint64_t owner = 0;
+     std::shared_ptr<const pg::ChunkPlan> plan;
+     size_t index = 0;
+     const Transform *renderFromObject = nullptr, *objectFromRender = nullptr;
+@@ -607,7 +623,7 @@ struct PunkGraphChunk {
+     }
+ 
+     // With mutex held, no ray inside: drops the geometry.
+-    void Drop() {
++    void Drop(bool evicted = true) {
+         EmbreeAggregate::PunkRayDestroy(embree);
+         embree = nullptr;
+         if (bvh)
+@@ -617,8 +633,10 @@ struct PunkGraphChunk {
+         memory.Release();
+         cookedBytes -= bytes;
+         bytes = 0;
+-        ++nChunksEvicted;
+-        ++chunksEvictedTotal;
++        if (evicted) {
++            ++nChunksEvicted;
++            ++chunksEvictedTotal;
++        }
+     }
+ 
+     // Evicts it unless it is busy (cooking, or a ray inside). Dekker-style with
+@@ -777,6 +795,66 @@ int64_t PunkGraphChunksCookedTotal() {
+ int64_t PunkGraphChunksEvictedTotal() {
+     return chunksEvictedTotal;
+ }
++int64_t PunkGraphLiveChunks() {
++    std::lock_guard<std::mutex> lock(clockMutex);
++    return int64_t(clockChunks.size());
++}
++int64_t PunkGraphCookedBytes() {
++    return int64_t(cookedBytes.load());
++}
++
++uint64_t PunkGraphNewOwner() {
++    static std::atomic<uint64_t> next{0};
++    return ++next;
++}
++
++void PunkGraphReleaseOwner(uint64_t owner) {
++    if (!owner)
++        return;
++    std::lock_guard<std::mutex> lock(registryMutex);
++    if (!registry)
++        return;
++    std::vector<PunkGraphChunk *> gone;
++    for (auto &kv : *registry) {
++        std::lock_guard<std::mutex> chunksLock(kv.second->chunksMutex);
++        for (std::unique_ptr<PunkGraphChunk> &c : kv.second->chunks)
++            if (c->owner == owner)
++                gone.push_back(c.get());
++    }
++    if (gone.empty())
++        return;
++    {
++        std::lock_guard<std::mutex> clock(clockMutex);
++        std::set<PunkGraphChunk *> g(gone.begin(), gone.end());
++        clockChunks.erase(std::remove_if(clockChunks.begin(), clockChunks.end(),
++                                         [&](PunkGraphChunk *c) { return g.count(c) != 0; }),
++                          clockChunks.end());
++    }
++    for (auto it = registry->begin(); it != registry->end();) {
++        Proc &p = *it->second;
++        bool emptied = false;
++        {
++            std::lock_guard<std::mutex> chunksLock(p.chunksMutex);
++            const size_t before = p.chunks.size();
++            for (std::unique_ptr<PunkGraphChunk> &c : p.chunks)
++                if (c->owner == owner) {
++                    std::lock_guard<std::mutex> cl(c->mutex);
++                    if (c->ready.load())
++                        c->Drop(false);
++                    c->ready = false;
++                }
++            p.chunks.erase(std::remove_if(p.chunks.begin(), p.chunks.end(),
++                                          [&](const std::unique_ptr<PunkGraphChunk> &c) {
++                                              return c->owner == owner;
++                                          }),
++                           p.chunks.end());
++            emptied = before && p.chunks.empty();
++        }
++        // A graph whose last chunks went: made again by a shape that wants it.
++        it = emptied ? registry->erase(it) : std::next(it);
++    }
++    nChunksReleased += int64_t(gone.size());
++}
+ 
+ void PunkGraphNewRender() {
+     ++renderEpoch;
+@@ -795,7 +873,7 @@ void PunkGraphDeferredPrimitives(const Transform *renderFromObject,
+                                  bool reverseOrientation,
+                                  const ParameterDictionary &parameters, const FileLoc *loc,
+                                  PunkGraphMakePrimitives make, Allocator alloc,
+-                                 std::vector<Primitive> *out) {
++                                 std::vector<Primitive> *out, uint64_t owner) {
+     std::shared_ptr<Proc> proc = GetProc(parameters, loc);
+     const std::string output = parameters.GetOneString("output", "");
+     if (!proc)
+@@ -815,7 +893,8 @@ void PunkGraphDeferredPrimitives(const Transform *renderFromObject,
+         if (b.Empty())
+             continue;
+         auto c = std::make_unique<PunkGraphChunk>();
+-        c->proc = proc;
++        c->proc = proc.get();
++        c->owner = owner;
+         c->output = output;
+         c->plan = po.plan;
+         c->index = k;
+diff --git a/src/pbrt/cpu/punkraygraph.h b/src/pbrt/cpu/punkraygraph.h
+index f5795a7..8ed7bcc 100644
+--- a/src/pbrt/cpu/punkraygraph.h
++++ b/src/pbrt/cpu/punkraygraph.h
+@@ -33,6 +33,12 @@ struct PunkGraphChunk;
+ // PERFPLAN P12: a render starts (PunkRayMarkRenderStart): chunks no ray of
+ // it has hit yet are the ones the memory limit may evict.
+ void PunkGraphNewRender();
++// PERFPLAN P12 live edits: deletes the deferred chunks made for shape entities
++// with this owner token (ShapeSceneEntity::punkrayOwner): a shape made again
++// releases its previous version's, once that is out of the world (no render
++// running). Graphs left without chunks go too. Owner 0: with the world.
++void PunkGraphReleaseOwner(uint64_t owner);
++uint64_t PunkGraphNewOwner();  // a process-unique owner token (never 0)
+ // The memory limit of cooked chunks in bytes (0: none; default
+ // PUNKRAY_PROCEDURAL_MEMORY_MB). Set it between renders. A soft limit:
+ // chunks of the current render are never evicted.
+@@ -41,6 +47,8 @@ size_t PunkGraphMemoryLimit();
+ // Process totals, for tests.
+ int64_t PunkGraphChunksCookedTotal();
+ int64_t PunkGraphChunksEvictedTotal();
++int64_t PunkGraphLiveChunks();   // planned chunks of live graphs
++int64_t PunkGraphCookedBytes();  // what cooked chunks hold
+ 
+ pstd::vector<Shape> PunkGraphCreateShapes(const Transform *renderFromObject,
+                                           const Transform *objectFromRender,
+@@ -67,7 +75,7 @@ void PunkGraphDeferredPrimitives(const Transform *renderFromObject,
+                                  bool reverseOrientation,
+                                  const ParameterDictionary &parameters, const FileLoc *loc,
+                                  PunkGraphMakePrimitives make, Allocator alloc,
+-                                 std::vector<Primitive> *out);
++                                 std::vector<Primitive> *out, uint64_t owner = 0);
+ 
+ pstd::optional<ShapeIntersection> PunkGraphChunkIntersect(PunkGraphChunk *c, const Ray &r,
+                                                           Float tMax);
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index a7d07f8..954e2af 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <pbrt/punkrayapi.h>
+ 
++#include <pbrt/cpu/punkraygraph.h>
++
+ #include <filesystem>
+ #include <fstream>
+ #include <mutex>
+@@ -391,6 +393,9 @@ struct Scene::Impl {
+         std::map<int64_t, std::string> shapeBytes;
+         std::map<int64_t, int> shapeIndex;
+         std::map<int64_t, std::shared_ptr<LightMemory>> shapeMem;
++        // PERFPLAN P12: each top-level shape's owner token (its deferred
++        // procedural chunks), released when the shape is made again.
++        std::map<int64_t, uint64_t> shapeOwner;
+         LightMemory topMem;
+         // PERFPLAN P1.5b: where each shape's bytes end before its transform
+         // (WorldDesc::shapeXformAt), and the shapes promoted to an instance on
+@@ -1891,6 +1896,7 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     std::vector<pbrt::ShapeSceneEntity> protoEntities;
+     std::vector<int64_t> protoOrds;
+     std::vector<std::pair<int64_t, const ShapeObj *>> moves;
++    std::map<int64_t, uint64_t> newOwner;  // P12: shapes' new owner tokens
+     {
+         int64_t o = 0;
+         for (const auto &[id, sh] : shapes) {
+@@ -1902,6 +1908,9 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+                     std::vector<pbrt::AnimatedShapeSceneEntity> animated;
+                     AddShape(*world, proto, &protoEntities, &animated, /*remake=*/true);
+                     CHECK(animated.empty());
++                    if (sh.type == "punkgraph")
++                        newOwner[o] = protoEntities.back().punkrayOwner =
++                            pbrt::PunkGraphNewOwner();
+                     protoOrds.push_back(o);
+                 }
+             }
+@@ -2021,6 +2030,8 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+             const size_t before = entities.size();
+             AddShape(*world, sh, &entities, &animated, /*remake=*/true);
+             CHECK(entities.size() == before + 1 && animated.empty());
++            if (sh.type == "punkgraph")
++                newOwner[ord] = entities.back().punkrayOwner = pbrt::PunkGraphNewOwner();
+             ords.push_back(ord);
+             if (sh.binding.areaLight)
+                 areaEntities.emplace_back(pbrt::SceneEntity(
+@@ -2111,6 +2122,12 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     }
+     if (!moves.empty())
+         pbrt::PunkRayLap("shapes: moved instances", &lap);
++    // PERFPLAN P12: the previous versions' deferred chunks, out of the world now.
++    for (const auto &[o, t] : newOwner) {
++        uint64_t &cur = world->shapeOwner[o];
++        pbrt::PunkGraphReleaseOwner(cur);
++        cur = t;
++    }
+     return true;
+ }
+ 
+@@ -2208,6 +2225,10 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+         if (sh.binding.xform.worldFromObject.size() <= 2) {
+             const size_t before = topShapes.size();
+             AddShape(w, sh, &topShapes, &topAnimated);
++            if (topShapes.size() == before + 1 && sh.type == "punkgraph") {
++                topShapes.back().punkrayOwner = pbrt::PunkGraphNewOwner();
++                w.shapeOwner[shapeOrd] = topShapes.back().punkrayOwner;
++            }
+             if (w.area.count(shapeOrd) && topShapes.size() == before + 1)
+                 w.areaShapeIndex[shapeOrd] = int(before);
+             if (w.shapeBytes.count(shapeOrd) && topShapes.size() == before + 1)
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index b8cc82e..7a115a0 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1724,6 +1724,151 @@ AttributeEnd
+     Options->imageFile.clear();
+     std::filesystem::remove_all(dir);
+ }
++
++// PERFPLAN P12 live edits: a knob (an input), a move, binding points and
++// moving some of them, as the delegate sends them (inputs as parameters,
++// punkrayprimid per output). Each edited image equals a cold render of the
++// edited scene; a shape made again releases its old chunks.
++static void RunProceduralEdits(bool wavefront) {
++    Options->wavefront = wavefront;
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_procedit_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    const std::string graph =
++        "punkgraph 1 foam\\n"
++        "input resolution Float f 6\\n"
++        "input points Points\\n"
++        "node pts toolbox.scatter_points\\n"
++        "value pts count i 600\\n"
++        "dev points pts points\\n"
++        "node load points.ensure_radius\\n"
++        "connect load points input points\\n"
++        "node spheres foam.spheres\\n"
++        "connect spheres points output load points\\n"
++        "connect spheres resolution input resolution\\n"
++        "value spheres chunkSize i 100\\n"
++        "node walls foam.walls\\n"
++        "connect walls cells output spheres cells\\n"
++        "output films spheres films\\n"
++        "output walls walls walls\\n";
++    // Bound points (P12's third edit): none (the toolbox's), or a grid of
++    // 4 x 4 x 3 moved by `shift` along y in its middle layer.
++    auto points = [](float shift) {
++        std::string p = " \"point3 input:points:P\" [";
++        for (int z = 0; z < 3; ++z)
++            for (int y = 0; y < 4; ++y)
++                for (int x = 0; x < 4; ++x)
++                    p += StringPrintf(" %f %f %f", -0.9f + 0.6f * x,
++                                      -0.9f + 0.6f * y + (z == 1 ? shift : 0.f),
++                                      -0.6f + 0.6f * z);
++        return p + " ]";
++    };
++    auto sceneText = [&](float resolution, float tx, float shift = -1) {
++        std::string s = StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/e.pfm"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 3
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  0 0 5 1]
++Camera "perspective" "float fov" 50
++WorldBegin
++LightSource "infinite" "rgb L" [0.8 0.8 0.8]
++Material "diffuse" "rgb reflectance" [0.6 0.5 0.4]
++)",
++                                     dir.c_str());
++        for (const char *out : {"films", "walls"})
++            s += StringPrintf(R"(AttributeBegin
++  Translate %f 0 0
++  Shape "punkgraph" "string graph" "%s" "string output" "%s" "float input:resolution" %f
++    "integer punkrayprimid" %d %s
++AttributeEnd
++)",
++                              tx, graph.c_str(), out, resolution,
++                              std::string(out) == "films" ? 1 : 2,
++                              shift < 0 ? "" : points(shift).c_str());
++        return s;
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    auto render = [&](api::Scene &scene, const std::string &file,
++                      api::SceneInterface::CommitReport *rep) {
++        Options->imageFile = dir + "/" + file;
++        ASSERT_TRUE(scene.Commit(rep).ok);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++    };
++    struct Step {
++        float resolution, tx;
++        const char *name;
++        float shift = -1;
++    };
++    const Step steps[] = {{6, 0, "first"},          {5, 0, "knob"},
++                          {5, 0.4f, "move"},        {4, 0.4f, "knob2"},
++                          {6, 0.4f, "knob3"},       {6, -0.2f, "move2"},
++                          {6, -0.2f, "bind", 0},    {6, -0.2f, "input", 0.25f}};
++    std::map<std::string, int64_t> warmChunks;
++    {
++        punkrayWorldFromRender.reset();
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        for (const Step &s : steps) {
++            api::Status up = &s == steps ? ts.Update(sceneText(s.resolution, s.tx, s.shift))
++                                         : ts.Replace(sceneText(s.resolution, s.tx, s.shift));
++            ASSERT_TRUE(up.ok) << s.name << ": " << up.message;
++            api::SceneInterface::CommitReport rep;
++            render(*scene, std::string("warm_") + s.name + ".pfm", &rep);
++            std::string kinds;
++            for (const std::string &k : rep.rebuilt)
++                kinds += k + " ";
++            if (getenv("PUNKRAY_TEST_VERBOSE"))
++                printf("  %s: %s%s, %lld chunks, %lld bytes cooked\n", s.name,
++                       rep.fullRebuild ? "full rebuild " : "", kinds.c_str(),
++                       (long long)PunkGraphLiveChunks(), (long long)PunkGraphCookedBytes());
++            // A shape made again releases its old chunks (checked against
++            // a cold build below).
++            warmChunks[s.name] = PunkGraphLiveChunks();
++            if (&s != steps)
++                EXPECT_FALSE(rep.fullRebuild) << s.name;
++        }
++        punkrayWorldFromRender.reset();
++    }
++    // The world freed: no chunk outlives it (a chunk-to-graph cycle did).
++    EXPECT_EQ(0, PunkGraphLiveChunks());
++    EXPECT_EQ(0, PunkGraphCookedBytes());
++    for (const Step &s : steps) {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        ASSERT_TRUE(ts.Update(sceneText(s.resolution, s.tx, s.shift)).ok);
++        render(*scene, std::string("cold_") + s.name + ".pfm", nullptr);
++        EXPECT_EQ(PunkGraphLiveChunks(), warmChunks[s.name]) << s.name;
++        punkrayWorldFromRender.reset();
++        std::string why;
++        EXPECT_TRUE(SameImage(dir + "/warm_" + s.name + ".pfm",
++                              dir + "/cold_" + s.name + ".pfm", &why))
++            << s.name << ": " << why;
++    }
++    std::string why;
++    EXPECT_FALSE(SameImage(dir + "/cold_first.pfm", dir + "/cold_knob.pfm", &why));
++    EXPECT_FALSE(SameImage(dir + "/cold_knob.pfm", dir + "/cold_move.pfm", &why));
++    EXPECT_FALSE(SameImage(dir + "/cold_move2.pfm", dir + "/cold_bind.pfm", &why));
++    EXPECT_FALSE(SameImage(dir + "/cold_bind.pfm", dir + "/cold_input.pfm", &why));
++    Options->imageFile.clear();
++    Options->wavefront = false;
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, DeferredProceduralEdits) {
++    RunProceduralEdits(false);
++}
++
++// The CPU wavefront integrator (GPU runs: wavefront on the GPU, procedurals
++// expanded at build).
++TEST(PunkRayAPI, DeferredProceduralEditsWavefront) {
++    RunProceduralEdits(true);
++}
+ #endif  // PBRT_HAS_PUNKGRAPH
+ 
+ // PERFPLAN P1.3: a resent world (TextScene::Replace: Reset and every call
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 71ec8c1..05efb98 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1892,7 +1892,7 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+         };
+         PunkGraphDeferredPrimitives(sh.renderFromObject, sh.objectFromRender,
+                                     sh.reverseOrientation, sh.parameters, &sh.loc, make,
+-                                    alloc, primitives);
++                                    alloc, primitives, sh.punkrayOwner);
+     }
+ 
+     for (size_t j = 0; j < shapes.size(); ++j) {
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index 3c8124c..adcb612 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -120,6 +120,10 @@ struct ShapeSceneEntity : public SceneEntity {
+           insideMedium(insideMedium),
+           outsideMedium(outsideMedium) {}
+ 
++    // PERFPLAN P12: deferred procedural chunks made for this shape carry it
++    // (PunkGraphReleaseOwner); 0: they go with the world.
++    uint64_t punkrayOwner = 0;
++
+     std::string ToString() const {
+         return StringPrintf(
+             "[ ShapeSeneEntity name: %s parameters: %s loc: %s "
+-- 
+2.43.0
+
