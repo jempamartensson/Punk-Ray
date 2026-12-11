@@ -63,5 +63,7 @@ Data
 Optional runtime components
 ------------------------------------------------------------------------------
 When built with them, the executables link HIPRT (MIT, Copyright Advanced Micro
-Devices, Inc.) and Open Image Denoise (Apache License 2.0, Copyright Intel
-Corporation). Include their licence texts when distributing such binaries.
+Devices, Inc.), Open Image Denoise, Open PGL, Embree (each Apache License 2.0,
+Copyright Intel Corporation) and oneTBB (Apache License 2.0, Copyright Intel
+Corporation; now a UXL Foundation project). Include their licence texts when
+distributing such binaries.

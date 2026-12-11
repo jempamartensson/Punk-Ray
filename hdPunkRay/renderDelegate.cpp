@@ -252,6 +252,9 @@ void HdPunkRayRenderDelegate::_Init()
         HdPunkRaySettingsTokens->sampler, VtValue(std::string("zsobol")));
     add("Threads (0 = all but two)", HdPunkRaySettingsTokens->threads, VtValue(0));
     add("Regularize BSDFs", HdPunkRaySettingsTokens->regularize, VtValue(false));
+    // PERFPLAN P3: Embree on the CPU (opt-in; GPU runs keep HIPRT).
+    add("Accelerator (bvh, embree)", HdPunkRaySettingsTokens->accelerator,
+        VtValue(std::string("bvh")));
     // PERFPLAN P5: path guiding (Open PGL; CPU volpath only).
     add("Path Guiding (off, surface, volume, both)", HdPunkRaySettingsTokens->guiding,
         VtValue(std::string("off")));
@@ -1590,6 +1593,18 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
         }
     }
     os << "\n";
+
+    // PERFPLAN P3: Embree as the CPU aggregate (pbrt ignores it on the GPU). The
+    // default writes nothing, so bvh scenes keep their text.
+    {
+        const std::string accel =
+            GetSetting<std::string>(HdPunkRaySettingsTokens->accelerator, "bvh");
+        if (accel == "embree")
+            os << "Accelerator \"embree\"\n";
+        else if (accel != "bvh")
+            PUNKRAY_WARN("hdPunkRay: pbrt:accelerator \"%s\" isn't bvh or embree: using bvh.",
+                         accel.c_str());
+    }
 
     // Camera. USD camera space looks down -Z (right-handed); pbrt's looks
     // down +Z, so flip Z. The projection matrix (which already includes

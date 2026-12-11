@@ -75,6 +75,7 @@ class PunkRayHydraRenderEngine(bpy.types.HydraRenderEngine):
             'pbrt:threads': s.threads,
             'pbrt:regularize': s.regularize,
             'pbrt:denoise': s.denoise,
+            'pbrt:accelerator': s.accelerator,
             'pbrt:guiding': s.guiding,
             'pbrt:guidingTrainingSamples': s.guiding_training_samples,
             'pbrt:guidingProbability': s.guiding_probability,
@@ -132,6 +133,12 @@ class PunkRaySceneProperties(bpy.types.PropertyGroup):
     regularize: bpy.props.BoolProperty(
         name="Regularize", description="Roughen near-specular paths to reduce fireflies",
         default=False)
+    accelerator: bpy.props.EnumProperty(
+        name="Accelerator",
+        description="How the CPU finds what rays hit: pbrt's BVH, or Intel Embree (faster on "
+                    "large scenes; the same hits within rounding). The GPU always uses HIPRT",
+        items=[('bvh', "BVH", ""), ('embree', "Embree", "")],
+        default='bvh')
     guiding: bpy.props.EnumProperty(
         name="Path Guiding",
         description="Learn where light comes from while rendering and send rays there "
@@ -178,6 +185,9 @@ class PUNKRAY_RENDER_PT_settings(bpy.types.Panel):
         layout.prop(s, "sampler")
         layout.prop(s, "threads")
         layout.prop(s, "regularize")
+        row = layout.row()
+        row.enabled = s.device == 'cpu'
+        row.prop(s, "accelerator")
         col = layout.column()
         col.enabled = s.device == 'cpu' and s.integrator == 'volpath'
         col.prop(s, "guiding")

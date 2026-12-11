@@ -40,31 +40,57 @@ if [ "${OIDN:-1}" = 1 ]; then
   fi
 fi
 
-# 0b. Open PGL 0.7.1 over oneTBB 2022.3.0 (both Apache-2.0), built from source as
-# static libraries with hidden symbols, for path guiding (volpath "punkrayguiding")
-PGL_DIR=""
-if [ "${GUIDING:-1}" = 1 ]; then
-  PGL_DIR="$WORK/openpgl-static"
-  if [ ! -f "$PGL_DIR/lib/libopenpgl.a" ]; then
-    fetch() {  # url file sha256
-      [ -f "$WORK/$2" ] || curl -fsSL -o "$WORK/$2" "$1"
-      echo "$3  $WORK/$2" | sha256sum -c -
-      tar xzf "$WORK/$2" -C "$WORK"
-    }
+# 0b. oneTBB 2022.3.0 and Open PGL 0.7.1 (both Apache-2.0), built from source as
+# static libraries with hidden symbols, for path guiding (volpath "punkrayguiding");
+# 0c. Embree 4.5.0 (Apache-2.0), CPU-only and static, for Accelerator "embree"
+# (PERFPLAN P3). Open PGL carries a copy of Embree's system code, so Embree's own
+# namespace is renamed (-Dembree=punkray_embree). GUIDING=0 / EMBREE=0 skip them.
+fetch() {  # url file sha256
+  [ -f "$WORK/$2" ] || curl -fsSL -o "$WORK/$2" "$1"
+  echo "$3  $WORK/$2" | sha256sum -c -
+  tar xzf "$WORK/$2" -C "$WORK"
+}
+TBB_PREFIX="$WORK/openpgl-static"
+if [ "${GUIDING:-1}" = 1 ] || [ "${EMBREE:-1}" = 1 ]; then
+  if [ ! -f "$TBB_PREFIX/lib/libtbb.a" ]; then
     fetch https://github.com/uxlfoundation/oneTBB/archive/refs/tags/v2022.3.0.tar.gz \
           oneTBB-2022.3.0.tar.gz 01598a46c1162c27253a0de0236f520fd8ee8166e9ebb84a4243574f88e6e50a
-    fetch https://github.com/RenderKit/openpgl/archive/refs/tags/v0.7.1.tar.gz \
-          openpgl-0.7.1.tar.gz d62d24241232a526491328f341df9add274fc84ae9818470d3edb5ae6141ac63
     cmake -G Ninja -S "$WORK/oneTBB-2022.3.0" -B "$WORK/build/tbb-static" -DCMAKE_BUILD_TYPE=Release \
           -DBUILD_SHARED_LIBS=OFF -DTBB_TEST=OFF -DTBB_EXAMPLES=OFF -DTBBMALLOC_BUILD=OFF \
           -DTBB_STRICT=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_VISIBILITY_PRESET=hidden \
-          -DCMAKE_INSTALL_PREFIX="$PGL_DIR"
+          -DCMAKE_INSTALL_PREFIX="$TBB_PREFIX"
     ninja -C "$WORK/build/tbb-static" -j$J install
+  fi
+fi
+PGL_DIR=""
+if [ "${GUIDING:-1}" = 1 ]; then
+  PGL_DIR="$TBB_PREFIX"
+  if [ ! -f "$PGL_DIR/lib/libopenpgl.a" ]; then
+    fetch https://github.com/RenderKit/openpgl/archive/refs/tags/v0.7.1.tar.gz \
+          openpgl-0.7.1.tar.gz d62d24241232a526491328f341df9add274fc84ae9818470d3edb5ae6141ac63
     cmake -G Ninja -S "$WORK/openpgl-0.7.1" -B "$WORK/build/openpgl-static" -DCMAKE_BUILD_TYPE=Release \
           -DOPENPGL_BUILD_STATIC=ON -DOPENPGL_BUILD_TOOLS=OFF -DTBB_DIR="$PGL_DIR/lib/cmake/TBB" \
           -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_VISIBILITY_PRESET=hidden \
           -DCMAKE_INSTALL_PREFIX="$PGL_DIR"
     ninja -C "$WORK/build/openpgl-static" -j$J install
+  fi
+fi
+EMBREE_DIR=""
+if [ "${EMBREE:-1}" = 1 ]; then
+  EMBREE_DIR="$WORK/embree-cpu"
+  if [ ! -f "$EMBREE_DIR/lib/libembree4.a" ]; then
+    fetch https://github.com/RenderKit/embree/archive/refs/tags/v4.5.0.tar.gz \
+          embree-4.5.0.tar.gz 6692fdf2b55831ac58732459443336d709974051d7ec642b3e1fcf06271b5eea
+    cmake -G Ninja -S "$WORK/embree-4.5.0" -B "$WORK/build/embree" -DCMAKE_BUILD_TYPE=Release \
+          -DEMBREE_STATIC_LIB=ON -DEMBREE_ISPC_SUPPORT=OFF -DEMBREE_TUTORIALS=OFF \
+          -DEMBREE_SYCL_SUPPORT=OFF -DEMBREE_TASKING_SYSTEM=TBB -DEMBREE_TBB_ROOT="$TBB_PREFIX" \
+          -DTBB_DIR="$TBB_PREFIX/lib/cmake/TBB" -DEMBREE_MAX_ISA=AVX512 \
+          -DEMBREE_GEOMETRY_SUBDIVISION=OFF -DEMBREE_GEOMETRY_GRID=OFF -DEMBREE_RAY_MASK=ON \
+          -DEMBREE_FILTER_FUNCTION=ON -DEMBREE_BACKFACE_CULLING=OFF \
+          -DEMBREE_IGNORE_CMAKE_CXX_FLAGS=OFF -DCMAKE_CXX_FLAGS="-Dembree=punkray_embree" \
+          -DCMAKE_C_FLAGS="-Dembree=punkray_embree" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+          -DCMAKE_INSTALL_PREFIX="$EMBREE_DIR"
+    ninja -C "$WORK/build/embree" -j$J install
   fi
 fi
 
@@ -77,7 +103,8 @@ if [ ! -d "$WORK/pbrt-v4/.git" ]; then
 fi
 cmake -G Ninja -S "$WORK/pbrt-v4" -B "$WORK/build/pbrt" -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPBRT_BUILD_NATIVE_EXECUTABLE=ON \
-      -DPBRT_OIDN_PATH="$OIDN_DIR" -DPBRT_OPENPGL_PATH="$PGL_DIR"
+      -DPBRT_OIDN_PATH="$OIDN_DIR" -DPBRT_OPENPGL_PATH="$PGL_DIR" \
+      -DPBRT_EMBREE_PATH="$EMBREE_DIR"
 ninja -C "$WORK/build/pbrt" -j$J pbrt_exe imgtool punkray_inproc
 
 # 2. hdPunkRay for Houdini 22

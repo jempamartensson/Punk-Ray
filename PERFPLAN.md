@@ -504,6 +504,65 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
   - camera_moves;
   - the soak test.
 - **Estimate:** 4-6 days, as planned.
+- **Decided (Jens, 2026-12-11):** build it, opt-in. `pbrt:accelerator` defaults to `bvh`
+  until every comparison passes; then Jens picks the default. Curves first go through pbrt's
+  own curve code as user geometry (same look); native round curves can come later as an
+  explicit option.
+
+**P3.1 Embree aggregate (2026-12-11, pbrt patch 141, local).**
+
+- Embree 4.5.0 is built from source: CPU-only, static, TBB tasking over our oneTBB,
+  AVX-512. Open PGL carries a copy of Embree's system code (68 symbols defined twice),
+  so Embree's internal namespace is renamed with `-Dembree=punkray_embree`. Both
+  `scripts/build.sh` (`EMBREE=0` skips it) and the local build do this. Added to NOTICE,
+  together with Open PGL and oneTBB, which were missing.
+- `EmbreeAggregate` (`cpu/punkrayembree.h/.cpp`) is an eighth Primitive type, laid out
+  like the HIPRT traversal:
+  - static alpha-free triangles are one Embree triangle geometry;
+  - static instances of a BVH (pbrt's object instances) are Embree instances of their
+    prototype's leaves;
+  - everything else is user geometry calling the pbrt primitive's own `Intersect` and
+    `IntersectP`: curves, quadrics, bilinear patches, splats, alpha, moving and N-key
+    instances.
+- The hit Embree finds is made again by pbrt's own code for that one primitive
+  (`PunkRayFromLeaf` for instances). So shading, primvars, ids, nesting, emitters and the
+  terminator lift all see pbrt's SurfaceInteraction.
+  - When pbrt's watertight test misses a triangle Embree hit (an edge: 5-540 per showcase
+    render), Embree's barycentrics are used (`PunkRayFinishOpaque`).
+  - Shadow rays trust Embree's triangle test.
+- `Accelerator "embree"` (`"string quality"` low|medium|high, `"bool instances"`). It falls
+  back to `bvh` on GPU runs and in builds without Embree (with a warning).
+  - Scene API worlds with Embree don't keep per-shape roots, so shape edits rebuild the
+    world. Light, material and texture edits stay in place.
+  - Delegate setting `pbrt:accelerator` = bvh (default) | embree, in Houdini's .ds files
+    and the Blender panel.
+- Results, 32 spp, wall time:
+
+  | scene | bvh | embree | speed-up |
+  |---|---|---|---|
+  | skin | 7.77 s | 5.65 s | 1.38x |
+  | shaderballs | 16.67 s | 12.61 s | 1.32x |
+  | hair | 14.74 s | 13.51 s | 1.09x |
+  | transmission | 5.35 s | 5.20 s | 1.03x |
+  | volumes | 1.81 s | 1.80 s | 1.0x |
+
+  - On the 80 delegate scenes (16 spp), at most 0.10% of pixels differ from bvh (the rest
+    are bit-identical), and every image mean agrees to 1e-5.
+  - The CPU wavefront integrator gives the same results.
+  - Tiny scenes are up to 0.02 s slower (Embree's build).
+- Checks:
+  - bvh output is bit-identical to before (43 texture scenes);
+  - PunkRayAPI tests and camera_moves (cpu, cpu-wf, gpu) pass;
+  - the HIP build still compiles (device code: stubs);
+  - the soak test with `pbrt:accelerator=embree` (150 edits, checked every 25 against cold
+    renders) has 0 failures;
+  - Hydra (render_settings.py): embree differs from bvh in 0.001% of pixels.
+- Next:
+  - native motion (two-key and N-key instances; deforming meshes as motion triangles);
+  - per-shape geometries for in-place shape edits and refit;
+  - native round curves as an option;
+  - Typhoon suites with embree;
+  - then Jens picks the default.
 
 ## P4. Adaptive sampling — design first
 

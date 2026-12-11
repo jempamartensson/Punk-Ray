@@ -340,6 +340,35 @@
     }
 
     parm {
+        name    "xn__pbrtaccelerator_control_heb"
+        label   "Accelerator"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtaccelerator_g0a"
+        label   "Accelerator"
+        type    string
+        size    1
+        default { "bvh" }
+        menu {
+            "bvh" "bvh"
+            "embree" "embree"
+        }
+        help    "How the CPU finds what rays hit: pbrt's BVH, or Intel Embree (faster on large scenes; the same hits within rounding). The GPU always uses HIPRT."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "token" }
+        disablewhen "{ xn__pbrtaccelerator_control_heb == block } { xn__pbrtaccelerator_control_heb == none }"
+    }
+
+    parm {
         name    "xn__pbrtguiding_control_y6a"
         label   "Path Guiding"
         type    string

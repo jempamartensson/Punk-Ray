@@ -58,6 +58,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((integrator, "pbrt:integrator"))           \
     ((integratorMode, "pbrt:integratorMode"))   \
     ((device, "pbrt:device"))                   \
+    ((accelerator, "pbrt:accelerator"))         \
     ((gpuDevice, "pbrt:gpuDevice"))             \
     ((sampler, "pbrt:sampler"))                 \
     ((threads, "pbrt:threads"))                 \

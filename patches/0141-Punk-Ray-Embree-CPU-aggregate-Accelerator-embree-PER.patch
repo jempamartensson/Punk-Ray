@@ -1,0 +1,651 @@
+From b67a880dc6b29f6963e33d7498a0a0217cf64a17 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 07:17:38 +0100
+Subject: [PATCH 141/141] Punk Ray: Embree CPU aggregate, Accelerator "embree"
+ (PERFPLAN P3.1)
+
+EmbreeAggregate (cpu/punkrayembree.h/.cpp), an eighth Primitive type, built
+when PBRT_EMBREE_PATH names a static CPU-only Embree 4 install. As the HIPRT
+traversal does it: static alpha-free triangles are an Embree triangle
+geometry, static instances of a BVH are Embree instances of its leaves, and
+every other leaf is user geometry whose test is the pbrt primitive's own
+Intersect/IntersectP. The hit Embree finds is made again by pbrt's code for
+that primitive (PunkRayFromLeaf for instances), so shading sees pbrt's
+interaction; where pbrt's watertight test misses an Embree triangle hit,
+Embree's barycentrics (GeometricPrimitive::PunkRayFinishOpaque). Parameters
+"string quality" low|medium|high, "bool instances". GPU runs and builds
+without Embree use the BVH. Scenes are released with the world.
+
+32 spp wall time: skin 1.38x, shaderballs 1.32x, hair 1.09x, transmission
+1.03x faster; 80 delegate scenes within 0.1% of pixels of bvh, means to 1e-5.
+bvh output unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ CMakeLists.txt                 |  14 ++
+ src/pbrt/cpu/aggregates.cpp    |  12 +
+ src/pbrt/cpu/primitive.cpp     |  25 +++
+ src/pbrt/cpu/primitive.h       |   7 +-
+ src/pbrt/cpu/punkrayembree.cpp | 391 +++++++++++++++++++++++++++++++++
+ src/pbrt/cpu/punkrayembree.h   |  62 ++++++
+ src/pbrt/shapes.h              |   1 +
+ 7 files changed, 511 insertions(+), 1 deletion(-)
+ create mode 100644 src/pbrt/cpu/punkrayembree.cpp
+ create mode 100644 src/pbrt/cpu/punkrayembree.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9118fc2..d92b38d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -693,6 +693,7 @@ SET (PBRT_CPU_SOURCE
+   src/pbrt/cpu/aggregates.cpp
+   src/pbrt/cpu/integrators.cpp
+   src/pbrt/cpu/primitive.cpp
++  src/pbrt/cpu/punkrayembree.cpp
+   src/pbrt/cpu/punkrayguiding.cpp
+   src/pbrt/cpu/render.cpp
+ )
+@@ -1092,6 +1093,19 @@ if (PBRT_OPENPGL_PATH)
+   target_compile_definitions (pbrt_lib PRIVATE PBRT_HAS_OPENPGL)
+ endif ()
+ 
++# Punk Ray (PERFPLAN P3): optional Embree 4 CPU aggregate (Accelerator "embree").
++# PBRT_EMBREE_PATH is an install prefix of a static, CPU-only Embree built with
++# TBB tasking (scripts/build.sh builds it from source); its oneTBB comes from
++# PBRT_OPENPGL_PATH or PBRT_EMBREE_PATH. Empty: "embree" warns and uses the BVH.
++set (PBRT_EMBREE_PATH "" CACHE PATH "Embree 4 install (empty: no Embree aggregate)")
++if (PBRT_EMBREE_PATH)
++  find_package (TBB CONFIG REQUIRED PATHS "${PBRT_OPENPGL_PATH}" "${PBRT_EMBREE_PATH}" NO_DEFAULT_PATH)
++  find_package (embree 4 CONFIG REQUIRED PATHS "${PBRT_EMBREE_PATH}" NO_DEFAULT_PATH)
++  message (STATUS "Embree ${embree_VERSION}: ${PBRT_EMBREE_PATH}")
++  target_link_libraries (pbrt_lib PRIVATE embree)
++  target_compile_definitions (pbrt_lib PRIVATE PBRT_HAS_EMBREE)
++endif ()
++
+ add_sanitizers (pbrt_lib)
+ 
+ if (WIN32)
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index cb3ed36..521e111 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -6,6 +6,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/aggregates.h>
++#include <pbrt/cpu/punkrayembree.h>
+ 
+ #include <pbrt/gpu/memory.h>
+ #include <pbrt/options.h>
+@@ -1357,6 +1358,17 @@ Primitive CreateAccelerator(const std::string &name, std::vector<Primitive> prim
+         accel = BVHAggregate::Create(std::move(prims), parameters);
+     else if (name == "kdtree")
+         accel = KdTreeAggregate::Create(std::move(prims), parameters);
++    else if (name == "embree") {
++        // Punk Ray (PERFPLAN P3): host only; GPU runs and builds without Embree
++        // keep the BVH.
++        if (!Options->useGPU && PunkRayHasEmbree())
++            accel = EmbreeAggregate::Create(std::move(prims), parameters);
++        else {
++            if (!PunkRayHasEmbree())
++                Warning("Accelerator \"embree\": not in this build; using \"bvh\".");
++            accel = BVHAggregate::Create(std::move(prims), parameters);
++        }
++    }
+     else
+         ErrorExit("%s: accelerator type unknown.", name);
+ 
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index dcc0e2d..ffdf0a7 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -8,6 +8,7 @@
+ #include <pbrt/cpu/primitive.h>
+ 
+ #include <pbrt/cpu/aggregates.h>
++#include <pbrt/cpu/punkrayembree.h>
+ #include <pbrt/gpu/memory.h>
+ #include <pbrt/options.h>
+ #include <pbrt/interaction.h>
+@@ -104,6 +105,30 @@ PBRT_CPU_GPU pstd::optional<ShapeIntersection> GeometricPrimitive::Intersect(con
+     return si;
+ }
+ 
++void GeometricPrimitive::PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const {
++    if (nPunkRayShapePv > 0 && intr.punkrayPrimvars.count == 0) {
++        PunkRayPrimvarHit &h = intr.punkrayPrimvars;
++        int k = 0;
++        Float f = 0;
++        if (punkrayShapePvCount > 1) {
++            k = Clamp(h.v[0], 0, punkrayShapePvCount - 2);
++            f = Clamp(h.b[0], 0, 1);
++        }
++        h.primvars = punkrayShapePv;
++        h.count = nPunkRayShapePv;
++        h.v[0] = k;
++        h.v[1] = std::min(k + 1, punkrayShapePvCount - 1);
++        h.v[2] = k;
++        h.b[0] = 1 - f;
++        h.b[1] = f;
++        h.b[2] = 0;
++    }
++    intr.SetIntersectionProperties(material, areaLight, &mediumInterface, r.medium);
++    intr.punkrayPrimId = punkrayPrimId;
++    intr.punkrayNest = punkrayNest;
++    intr.punkrayLinkMask = punkrayLinkMask;
++}
++
+ PBRT_CPU_GPU bool GeometricPrimitive::IntersectP(const Ray &r, Float tMax) const {
+     if (alpha)
+         return Intersect(r, tMax).has_value();
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index 661729b..e7f8a6b 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -33,12 +33,13 @@ class AnimatedPrimitive;
+ class MotionPrimitive;
+ class BVHAggregate;
+ class KdTreeAggregate;
++class EmbreeAggregate;  // Punk Ray (PERFPLAN P3)
+ 
+ // Primitive Definition
+ class Primitive
+     : public TaggedPointer<SimplePrimitive, GeometricPrimitive, TransformedPrimitive,
+                            AnimatedPrimitive, MotionPrimitive, BVHAggregate,
+-                           KdTreeAggregate> {
++                           KdTreeAggregate, EmbreeAggregate> {
+   public:
+     // Primitive Interface
+     using TaggedPointer::TaggedPointer;
+@@ -63,6 +64,10 @@ class GeometricPrimitive {
+     // Punk Ray (GPUPLAN H5): for hardware triangle traversal.
+     Shape PunkRayShape() const { return shape; }
+     bool PunkRayHasAlpha() const { return bool(alpha); }
++    // Punk Ray (PERFPLAN P3): what Intersect adds to an alpha-free shape hit
++    // (host only; the Embree aggregate's fallback when pbrt's own triangle test
++    // misses a triangle Embree hit).
++    void PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const;
+     Bounds3f Bounds() const;
+     PBRT_CPU_GPU
+     pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const;
+diff --git a/src/pbrt/cpu/punkrayembree.cpp b/src/pbrt/cpu/punkrayembree.cpp
+new file mode 100644
+index 0000000..19b1f19
+--- /dev/null
++++ b/src/pbrt/cpu/punkrayembree.cpp
+@@ -0,0 +1,391 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (PERFPLAN P3): see punkrayembree.h.
++
++#include <pbrt/cpu/punkrayembree.h>
++
++#include <pbrt/cpu/aggregates.h>
++#include <pbrt/paramdict.h>
++#include <pbrt/shapes.h>
++#include <pbrt/util/error.h>
++#include <pbrt/util/memory.h>
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/stats.h>
++
++#ifdef PBRT_HAS_EMBREE
++#include <embree4/rtcore.h>
++#endif
++
++#include <deque>
++#include <map>
++#include <memory>
++#include <mutex>
++
++namespace pbrt {
++
++#ifndef PBRT_HAS_EMBREE
++
++bool PunkRayHasEmbree() {
++    return false;
++}
++EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive>,
++                                         const ParameterDictionary &) {
++    return nullptr;
++}
++pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScene *,
++                                                        const Ray &, Float) {
++    return {};
++}
++bool PunkRayEmbreeIntersectP(const PunkRayEmbreeScene *, const Ray &, Float) {
++    return false;
++}
++
++#else
++
++bool PunkRayHasEmbree() {
++    return true;
++}
++
++STAT_COUNTER("Punk Ray Embree/Triangle leaves", nEmbreeTriangles);
++STAT_COUNTER("Punk Ray Embree/Other leaves", nEmbreeUserLeaves);
++STAT_COUNTER("Punk Ray Embree/Instances", nEmbreeInstances);
++STAT_COUNTER("Punk Ray Embree/pbrt misses on Embree triangle hits", nEmbreeFallbacks);
++
++static void DeviceError(void *, RTCError code, const char *str) {
++    Error("Embree error %d: %s", int(code), str ? str : "");
++}
++
++static RTCDevice Device() {
++    static RTCDevice device = [] {
++        RTCDevice d = rtcNewDevice(nullptr);
++        if (!d)
++            ErrorExit("Embree: no device (error %d).", int(rtcGetDeviceError(nullptr)));
++        rtcSetDeviceErrorFunction(d, DeviceError, nullptr);
++        return d;
++    }();
++    return device;
++}
++
++// One Embree geometry's leaves.
++struct EmbreeGeom {
++    enum Kind { Triangles, User, Instance } kind;
++    // Triangles: by primID.
++    std::vector<const GeometricPrimitive *> tris;
++    // User: by primID.
++    std::vector<Primitive> user;
++    // Instance: the pbrt instance and its prototype's scene.
++    const TransformedPrimitive *inst = nullptr;
++    const PunkRayEmbreeScene *proto = nullptr;
++};
++
++struct PunkRayEmbreeScene {
++    RTCScene scene = nullptr;
++    // By geomID (stable addresses: Embree's user data points at them).
++    std::deque<EmbreeGeom> geoms;
++};
++
++// PERFPLAN P1.1: scenes released when a world is freed (its primitives go with
++// its memory).
++static std::mutex worldScenesMutex;
++static std::vector<PunkRayEmbreeScene *> worldScenes;
++static const bool worldScenesRegistered = (PunkRayRegisterWorldCache([] {
++                                               std::lock_guard<std::mutex> lock(
++                                                   worldScenesMutex);
++                                               for (PunkRayEmbreeScene *s : worldScenes) {
++                                                   rtcReleaseScene(s->scene);
++                                                   delete s;
++                                               }
++                                               worldScenes.clear();
++                                           }),
++                                           true);
++
++// The query: pbrt's ray (in render space) and the closest user-leaf hit so far
++// (in its leaf's space), which a user hit can't hand back through Embree.
++struct EmbreeQuery {
++    RTCRayQueryContext ctx;  // first: Embree's callbacks get its address
++    const Ray *ray;
++    const PunkRayEmbreeScene *top;
++    pstd::optional<ShapeIntersection> userHit;
++};
++
++// pbrt's ray in the space of the leaf a callback tests (instance or not), as
++// TransformedPrimitive::Intersect makes it.
++static Ray LeafRay(const EmbreeQuery *q, unsigned inst, Float *tMax) {
++    if (inst == RTC_INVALID_GEOMETRY_ID)
++        return *q->ray;
++    return q->top->geoms[inst].inst->PunkRayToLeaf(*q->ray, tMax);
++}
++
++static void UserBounds(const RTCBoundsFunctionArguments *a) {
++    const EmbreeGeom *g = (const EmbreeGeom *)a->geometryUserPtr;
++    Bounds3f b = g->user[a->primID].Bounds();
++    a->bounds_o->lower_x = b.pMin.x;
++    a->bounds_o->lower_y = b.pMin.y;
++    a->bounds_o->lower_z = b.pMin.z;
++    a->bounds_o->upper_x = b.pMax.x;
++    a->bounds_o->upper_y = b.pMax.y;
++    a->bounds_o->upper_z = b.pMax.z;
++}
++
++static void UserIntersect(const RTCIntersectFunctionNArguments *a) {
++    if (!a->valid[0])
++        return;
++    a->valid[0] = 0;
++    EmbreeQuery *q = (EmbreeQuery *)a->context;
++    const EmbreeGeom *g = (const EmbreeGeom *)a->geometryUserPtr;
++    RTCRayHit *rh = (RTCRayHit *)a->rayhit;
++    unsigned inst = a->context->instID[0];
++    Float tMax = rh->ray.tfar;
++    Ray r = LeafRay(q, inst, &tMax);
++    pstd::optional<ShapeIntersection> si = g->user[a->primID].Intersect(r, tMax);
++    if (!si || !(si->tHit < rh->ray.tfar))
++        return;
++    rh->ray.tfar = si->tHit;
++    rh->hit.u = rh->hit.v = 0;
++    rh->hit.Ng_x = rh->hit.Ng_y = 0;
++    rh->hit.Ng_z = 1;
++    rh->hit.geomID = a->geomID;
++    rh->hit.primID = a->primID;
++    rh->hit.instID[0] = inst;
++    q->userHit = std::move(si);
++    a->valid[0] = -1;
++}
++
++static void UserOccluded(const RTCOccludedFunctionNArguments *a) {
++    if (!a->valid[0])
++        return;
++    a->valid[0] = 0;
++    EmbreeQuery *q = (EmbreeQuery *)a->context;
++    const EmbreeGeom *g = (const EmbreeGeom *)a->geometryUserPtr;
++    RTCRay *ray = (RTCRay *)a->ray;
++    Float tMax = ray->tfar;
++    Ray r = LeafRay(q, a->context->instID[0], &tMax);
++    if (g->user[a->primID].IntersectP(r, tMax)) {
++        ray->tfar = -Infinity;
++        a->valid[0] = -1;
++    }
++}
++
++// A leaf Embree intersects as a triangle: a static, alpha-free Triangle of a
++// GeometricPrimitive (gpu/hiprt.cpp's HardwareTriangle, without
++// SimplePrimitive, which only "interface"-free tests make).
++static const GeometricPrimitive *NativeTriangle(Primitive prim, Point3f v[3]) {
++    const GeometricPrimitive *g = prim.CastOrNullptr<GeometricPrimitive>();
++    if (!g || g->PunkRayHasAlpha())
++        return nullptr;
++    const Triangle *tri = g->PunkRayShape().CastOrNullptr<Triangle>();
++    return tri && tri->PunkRayStaticVertices(v) ? g : nullptr;
++}
++
++static RTCBuildQuality Quality(const std::string &q) {
++    if (q == "low")
++        return RTC_BUILD_QUALITY_LOW;
++    if (q == "high")
++        return RTC_BUILD_QUALITY_HIGH;
++    return RTC_BUILD_QUALITY_MEDIUM;
++}
++
++struct EmbreeBuilder {
++    RTCBuildQuality quality = RTC_BUILD_QUALITY_MEDIUM;
++    bool instances = true;
++    // Prototype scenes by the BVH they stand for.
++    std::map<const void *, PunkRayEmbreeScene *> protos;
++
++    PunkRayEmbreeScene *Build(const Primitive *prims, size_t n, bool top) {
++        PunkRayEmbreeScene *s = new PunkRayEmbreeScene;
++        {
++            std::lock_guard<std::mutex> lock(worldScenesMutex);
++            worldScenes.push_back(s);
++        }
++        RTCDevice dev = Device();
++        s->scene = rtcNewScene(dev);
++        rtcSetSceneBuildQuality(s->scene, quality);
++
++        // Leaves: triangles, instances of BVHs, others.
++        std::vector<size_t> triIdx, instIdx, userIdx;
++        std::vector<uint8_t> isTri(n);
++        ParallelFor(0, n, [&](int64_t i) {
++            Point3f v[3];
++            isTri[i] = NativeTriangle(prims[i], v) != nullptr;
++        });
++        for (size_t i = 0; i < n; ++i) {
++            if (isTri[i])
++                triIdx.push_back(i);
++            else if (top && instances && InstanceOfBvh(prims[i]))
++                instIdx.push_back(i);
++            else
++                userIdx.push_back(i);
++        }
++
++        if (!triIdx.empty()) {
++            EmbreeGeom &g = s->geoms.emplace_back();
++            g.kind = EmbreeGeom::Triangles;
++            g.tris.resize(triIdx.size());
++            RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
++            float *vb = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 0,
++                                                         RTC_FORMAT_FLOAT3,
++                                                         3 * sizeof(float),
++                                                         3 * triIdx.size());
++            unsigned *ib = (unsigned *)rtcSetNewGeometryBuffer(
++                geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3, 3 * sizeof(unsigned),
++                triIdx.size());
++            ParallelFor(0, triIdx.size(), [&](int64_t t) {
++                Point3f v[3];
++                g.tris[t] = NativeTriangle(prims[triIdx[t]], v);
++                for (int k = 0; k < 3; ++k) {
++                    vb[9 * t + 3 * k] = v[k].x;
++                    vb[9 * t + 3 * k + 1] = v[k].y;
++                    vb[9 * t + 3 * k + 2] = v[k].z;
++                    ib[3 * t + k] = unsigned(3 * t + k);
++                }
++            });
++            rtcCommitGeometry(geom);
++            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
++            rtcReleaseGeometry(geom);
++            nEmbreeTriangles += triIdx.size();
++        }
++        for (size_t i : instIdx) {
++            const TransformedPrimitive *tp = prims[i].CastOrNullptr<TransformedPrimitive>();
++            const BVHAggregate *bvh = tp->PunkRayPrimitive().CastOrNullptr<BVHAggregate>();
++            PunkRayEmbreeScene *&proto = protos[bvh];
++            if (!proto)
++                proto = Build(bvh->PunkRayPrims(), bvh->PunkRayPrimCount(), false);
++            EmbreeGeom &g = s->geoms.emplace_back();
++            g.kind = EmbreeGeom::Instance;
++            g.inst = tp;
++            g.proto = proto;
++            RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_INSTANCE);
++            rtcSetGeometryInstancedScene(geom, proto->scene);
++            const SquareMatrix<4> &m = tp->PunkRayRenderFromPrimitive()->GetMatrix();
++            float xfm[12];  // RTC_FORMAT_FLOAT3X4_ROW_MAJOR
++            for (int r = 0; r < 3; ++r)
++                for (int c = 0; c < 4; ++c)
++                    xfm[4 * r + c] = m[r][c];
++            rtcSetGeometryTransform(geom, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, xfm);
++            rtcCommitGeometry(geom);
++            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
++            rtcReleaseGeometry(geom);
++            ++nEmbreeInstances;
++        }
++        if (!userIdx.empty()) {
++            EmbreeGeom &g = s->geoms.emplace_back();
++            g.kind = EmbreeGeom::User;
++            for (size_t i : userIdx)
++                g.user.push_back(prims[i]);
++            RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_USER);
++            rtcSetGeometryUserPrimitiveCount(geom, unsigned(userIdx.size()));
++            rtcSetGeometryUserData(geom, &g);
++            rtcSetGeometryBoundsFunction(geom, UserBounds, nullptr);
++            rtcSetGeometryIntersectFunction(geom, UserIntersect);
++            rtcSetGeometryOccludedFunction(geom, UserOccluded);
++            rtcCommitGeometry(geom);
++            rtcAttachGeometryByID(s->scene, geom, unsigned(s->geoms.size() - 1));
++            rtcReleaseGeometry(geom);
++            nEmbreeUserLeaves += userIdx.size();
++        }
++        rtcCommitScene(s->scene);
++        return s;
++    }
++
++    // A static instance of a BVH (pbrt's instance definitions).
++    static bool InstanceOfBvh(Primitive p) {
++        const TransformedPrimitive *tp = p.CastOrNullptr<TransformedPrimitive>();
++        return tp && tp->PunkRayPrimitive().CastOrNullptr<BVHAggregate>();
++    }
++};
++
++EmbreeAggregate *EmbreeAggregate::Create(std::vector<Primitive> prims,
++                                         const ParameterDictionary &parameters) {
++    EmbreeBuilder b;
++    b.quality = Quality(parameters.GetOneString("quality", "medium"));
++    b.instances = parameters.GetOneBool("instances", true);
++    EmbreeAggregate *a = new EmbreeAggregate;
++    for (const Primitive &p : prims)
++        a->bounds = Union(a->bounds, p.Bounds());
++    a->scene = b.Build(prims.data(), prims.size(), true);
++    // The leaves are pbrt primitives in world memory: keep them alive with it.
++    // (prims' storage itself isn't needed: user geometries copied the handles.)
++    return a;
++}
++
++static void InitRay(RTCRay &r, const Ray &ray, Float tMax) {
++    r.org_x = ray.o.x;
++    r.org_y = ray.o.y;
++    r.org_z = ray.o.z;
++    r.dir_x = ray.d.x;
++    r.dir_y = ray.d.y;
++    r.dir_z = ray.d.z;
++    r.tnear = 0;
++    r.tfar = tMax;
++    r.time = 0;
++    r.mask = ~0u;
++    r.id = 0;
++    r.flags = 0;
++}
++
++pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScene *s,
++                                                        const Ray &ray, Float tMax) {
++    EmbreeQuery q;
++    rtcInitRayQueryContext(&q.ctx);
++    q.ray = &ray;
++    q.top = s;
++    RTCRayHit rh;
++    InitRay(rh.ray, ray, tMax);
++    rh.hit.geomID = RTC_INVALID_GEOMETRY_ID;
++    rh.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
++    RTCIntersectArguments args;
++    rtcInitIntersectArguments(&args);
++    args.context = &q.ctx;
++    rtcIntersect1(s->scene, &rh, &args);
++    if (rh.hit.geomID == RTC_INVALID_GEOMETRY_ID)
++        return {};
++
++    unsigned inst = rh.hit.instID[0];
++    const PunkRayEmbreeScene *leafScene = inst == RTC_INVALID_GEOMETRY_ID
++                                              ? s
++                                              : s->geoms[inst].proto;
++    const EmbreeGeom &g = leafScene->geoms[rh.hit.geomID];
++    pstd::optional<ShapeIntersection> si;
++    Float leafTMax = tMax;
++    Ray r = LeafRay(&q, inst, &leafTMax);
++    if (g.kind == EmbreeGeom::User)
++        si = std::move(q.userHit);
++    else {
++        // pbrt's own test of the triangle Embree found: pbrt's interaction.
++        const GeometricPrimitive *gp = g.tris[rh.hit.primID];
++        si = gp->Intersect(r, leafTMax);
++        if (!si) {
++            // pbrt's watertight test missed it (an edge): Embree's barycentrics.
++            ++nEmbreeFallbacks;
++            const Triangle *tri = gp->PunkRayShape().CastOrNullptr<Triangle>();
++            Float b1 = rh.hit.u, b2 = rh.hit.v;
++            TriangleIntersection ti{std::max<Float>(0, 1 - b1 - b2), b1, b2, rh.ray.tfar};
++            SurfaceInteraction intr = Triangle::InteractionFromIntersection(
++                tri->PunkRayMesh(), tri->PunkRayTriIndex(), ti, r.time, -r.d);
++            gp->PunkRayFinishOpaque(intr, r);
++            si = ShapeIntersection{intr, ti.t};
++        }
++    }
++    if (inst != RTC_INVALID_GEOMETRY_ID)
++        s->geoms[inst].inst->PunkRayFromLeaf(&si, leafTMax);
++    return si;
++}
++
++bool PunkRayEmbreeIntersectP(const PunkRayEmbreeScene *s, const Ray &ray, Float tMax) {
++    EmbreeQuery q;
++    rtcInitRayQueryContext(&q.ctx);
++    q.ray = &ray;
++    q.top = s;
++    RTCRay r;
++    InitRay(r, ray, tMax);
++    RTCOccludedArguments args;
++    rtcInitOccludedArguments(&args);
++    args.context = &q.ctx;
++    rtcOccluded1(s->scene, &r, &args);
++    return r.tfar < 0;
++}
++
++#endif  // PBRT_HAS_EMBREE
++
++}  // namespace pbrt
+diff --git a/src/pbrt/cpu/punkrayembree.h b/src/pbrt/cpu/punkrayembree.h
+new file mode 100644
+index 0000000..aa37853
+--- /dev/null
++++ b/src/pbrt/cpu/punkrayembree.h
+@@ -0,0 +1,62 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#ifndef PBRT_CPU_PUNKRAYEMBREE_H
++#define PBRT_CPU_PUNKRAYEMBREE_H
++
++// Punk Ray (PERFPLAN P3): Embree 4 as the CPU aggregate (Accelerator
++// "embree"), as the HIPRT traversal (gpu/hiprt.h) does it on the GPU:
++// static alpha-free triangles are Embree triangles, every other leaf is an
++// Embree user primitive whose test is the pbrt primitive's own Intersect,
++// and TransformedPrimitive instances of a BVH are Embree instances of that
++// BVH's leaves. The hit Embree finds is then made again by pbrt's own code
++// for that one primitive (and PunkRayFromLeaf for an instance), so shading
++// sees pbrt's SurfaceInteraction. Host only; GPU runs keep the BVH.
++
++#include <pbrt/pbrt.h>
++#include <pbrt/cpu/primitive.h>
++#include <pbrt/shapes.h>
++
++#include <vector>
++
++namespace pbrt {
++
++struct PunkRayEmbreeScene;
++pstd::optional<ShapeIntersection> PunkRayEmbreeIntersect(const PunkRayEmbreeScene *s,
++                                                        const Ray &ray, Float tMax);
++bool PunkRayEmbreeIntersectP(const PunkRayEmbreeScene *s, const Ray &ray, Float tMax);
++// Whether this build has Embree (PBRT_EMBREE_PATH).
++bool PunkRayHasEmbree();
++
++class EmbreeAggregate {
++  public:
++    // Null without Embree in the build.
++    static EmbreeAggregate *Create(std::vector<Primitive> prims,
++                                   const ParameterDictionary &parameters);
++
++    Bounds3f Bounds() const { return bounds; }
++
++    PBRT_CPU_GPU
++    pstd::optional<ShapeIntersection> Intersect(const Ray &ray, Float tMax) const {
++#ifdef PBRT_IS_GPU_CODE
++        return {};
++#else
++        return PunkRayEmbreeIntersect(scene, ray, tMax);
++#endif
++    }
++    PBRT_CPU_GPU
++    bool IntersectP(const Ray &ray, Float tMax) const {
++#ifdef PBRT_IS_GPU_CODE
++        return false;
++#else
++        return PunkRayEmbreeIntersectP(scene, ray, tMax);
++#endif
++    }
++
++    PunkRayEmbreeScene *scene = nullptr;
++    Bounds3f bounds;
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_CPU_PUNKRAYEMBREE_H
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 174c7b7..80995f6 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1250,6 +1250,7 @@ class Triangle {
+     }
+     // Punk Ray (PERFPLAN P1.6): its mesh (host only), for a deformation.
+     const TriangleMesh *PunkRayMesh() const { return (*allMeshes)[meshIndex]; }
++    int PunkRayTriIndex() const { return triIndex; }  // PERFPLAN P3 (Embree)
+ 
+   private:
+     // Triangle Private Methods
+-- 
+2.43.0
+

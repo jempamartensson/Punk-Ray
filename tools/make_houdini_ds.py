@@ -57,6 +57,9 @@ SETTINGS = [
      'Integrator', "pbrt's integrator. volpath handles media, light linking and all hdPunkRay features."),
     ('pbrt:regularize', 'Regularize BSDFs', 'bool', False, None, 'Integrator',
      'Roughen near-specular BSDFs after the first diffuse bounce (fewer caustic fireflies, biased).'),
+    ('pbrt:accelerator', 'Accelerator', 'menu', 'bvh', ['bvh', 'embree'], 'Integrator',
+     "How the CPU finds what rays hit: pbrt's BVH, or Intel Embree (faster on large scenes; "
+     'the same hits within rounding). The GPU always uses HIPRT.'),
     ('pbrt:guiding', 'Path Guiding', 'menu', 'off', ['off', 'surface', 'volume', 'both'],
      'Integrator', 'Learn where light comes from while rendering (Open PGL) and send rays there: '
      'less noise where light arrives through small openings or into fog. CPU volpath only; '

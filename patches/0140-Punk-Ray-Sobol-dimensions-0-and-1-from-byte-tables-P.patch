@@ -1,7 +1,7 @@
 From 7391b76868127a0cb9a0d899c5d081815f70e88a Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 10 Dec 2026 21:14:35 +0100
-Subject: [PATCH 140/140] Punk Ray: Sobol dimensions 0 and 1 from byte tables
+Subject: [PATCH 140/141] Punk Ray: Sobol dimensions 0 and 1 from byte tables
  (PERFPLAN P3.0)
 
 ZSobolSampler (the delegate's sampler) only asks SobolSample for dimensions
