@@ -1,0 +1,72 @@
+From 92232d43df399a86d108c5ce06f16c270b0c5f6f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 16:39:54 +0100
+Subject: [PATCH 152/152] NanoVDB medium samples through a ReadAccessor
+ (PERFPLAN P6)
+
+The trilinear stencil's 8 lookups went through the tree from the root each
+time; a ReadAccessor caches the leaf they mostly share. Same values, images
+bit-identical. Pyro fire 256 spp: GPU 8.04 -> 6.83 s, CPU 3.08 -> 3.03 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/media.h | 22 +++++++++++++---------
+ 1 file changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 965edd8..df5da31 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -692,9 +692,13 @@ class PunkRayMediumGrid {
+             return f(As<float>());
+         }
+     }
+-    template <typename TreeT>
+-    PBRT_CPU_GPU static Float SampleTree(const TreeT &tree, nanovdb::Vec3<float> pIndex) {
+-        return nanovdb::SampleFromVoxels<TreeT, 1, false>(tree)(pIndex);
++    // Through a ReadAccessor (P6): the stencil's 8 lookups mostly share a leaf,
++    // which the accessor caches; the same values as the tree's.
++    template <typename GridT>
++    PBRT_CPU_GPU static Float SampleGrid(const GridT *grid, nanovdb::Vec3<float> pIndex) {
++        const auto acc = grid->getAccessor();
++        return nanovdb::SampleFromVoxels<std::remove_const_t<decltype(acc)>, 1, false>(acc)(
++            pIndex);
+     }
+ 
+   public:
+@@ -729,15 +733,15 @@ class PunkRayMediumGrid {
+     PBRT_CPU_GPU Float Sample(nanovdb::Vec3<float> pIndex) const {
+         switch (kind) {
+         case Kind::HalfBits: {
+-            const HalfBits t{&As<int16_t>()->tree()};
++            const HalfBits t{As<int16_t>()->getAccessor()};
+             return nanovdb::SampleFromVoxels<HalfBits, 1, false>(t)(pIndex);
+         }
+         case Kind::Fp16:
+-            return SampleTree(As<nanovdb::Fp16>()->tree(), pIndex);
++            return SampleGrid(As<nanovdb::Fp16>(), pIndex);
+         case Kind::FpN:
+-            return SampleTree(As<nanovdb::FpN>()->tree(), pIndex);
++            return SampleGrid(As<nanovdb::FpN>(), pIndex);
+         default:
+-            return SampleTree(As<float>()->tree(), pIndex);
++            return SampleGrid(As<float>(), pIndex);
+         }
+     }
+ 
+@@ -783,9 +787,9 @@ class PunkRayMediumGrid {
+     struct HalfBits {
+         using ValueType = float;
+         using CoordType = nanovdb::Coord;
+-        const nanovdb::NanoTree<int16_t> *tree;
++        nanovdb::DefaultReadAccessor<int16_t> acc;
+         PBRT_CPU_GPU float getValue(const nanovdb::Coord &c) const {
+-            return ToFloat(tree->getValue(c));
++            return ToFloat(acc.getValue(c));
+         }
+     };
+ 
+-- 
+2.43.0
+

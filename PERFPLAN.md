@@ -973,6 +973,63 @@ Goal: faster fire, smoke and clouds.
   paths to hit it.
 - Check: pyro scene equal-time error vs today, and bias against a converged reference.
 
+**P6.1 results (2026-12-11, pbrt patches 151-152): fire emission by track length.**
+
+- **Cause of slow fire:**
+  - Patch 35's pyro emission was sampled at collisions. Fire cells (temperature able to reach
+    the intensity range; with Karma's default range (0, 1) that is every warm cell) got a
+    majorant floor `nullSigma` = 4 / (smallest majorant cell), about 100 on the pyro example
+    against about 5 for the smoke.
+  - Every ray paid: 172M volume interactions for 8.2M camera paths, against 2.7M for the same
+    smoke without fire.
+  - Shadow rays paid too: they carry no emission, but they were 52% of GPU time.
+- **Change:**
+  - The medium flags fire cells (`emissiveGrid`) and keeps the smoke's majorants.
+  - `SampleT_maj` takes an emission callback. For each traversed piece of an emissive segment
+    (to the next collision or the segment's end) it evaluates Le per unit length at a uniform
+    point in the piece. volpath and the wavefront integrator (CPU and GPU) add length × Le,
+    weighted like a collision's emission with the survival probability in place of the
+    collision density.
+  - This track-length estimator of ∫T·Le is unbiased for any majorant. Collisions carry no pyro
+    emission.
+  - `PUNKRAY_PYRO_TRACK=0` restores the old way.
+  - Shadow rays now see the smoke's majorant, which also keeps light MIS consistent: both
+    strategies see the same majorants.
+- **Second change (patch 152):** NanoVDB samples go through a ReadAccessor. Same values, so
+  images are bit-identical.
+- **Pyro fire 320x400 (`p6a` scratch scenes):**
+
+  | | CPU 256 spp | GPU 256 spp | rel RMSE 256 spp | mean at 1024 spp |
+  |---|---|---|---|---|
+  | before (collisions) | 11.65 s | 54.7 s | 0.0147 | 0.99995 |
+  | track length | 3.08 s | 8.04 s | 0.0152 | 0.99995 |
+  | + ReadAccessor | 3.03 s | 6.83 s | 0.0152 | |
+
+  - Equal time: 64 spp new (0.81 s) has 0.0281 against 0.0530 for 16 spp old (0.80 s).
+  - Brightest 5% of pixels: old 0.9990 and new 0.9993 of the reference.
+  - Husk, the Karma pyro example (CPU, 64 spp): 12.86 -> 5.72 s, mean 0.9998.
+  - Smoke without fire, plain nanovdb media, and the old mode: bit-identical to before.
+  - Test `NanoVDBMedium.PyroTrackEmissionUnbiased`: both estimators against the analytic
+    Le·(1 − e^(−σL))/σ.
+- **Majorant grid resolution (measured, not changed):**
+  - pbrt's 64³ gives elongated cells on a tall plume (3 × 8 × 3 voxels here). About 40³
+    cubic cells:
+    - fire: CPU 3.10 -> 2.48 s, GPU 6.88 -> 5.82 s;
+    - thin smoke: 0.51 -> 0.45 s;
+    - 20× denser smoke: CPU 0.73 -> 0.71 s, GPU 2.16 -> 2.28 s.
+  - Error is unchanged at every resolution, since lighting dominates the noise. Too mixed, and
+    it would change every VDB render's noise, so it stays 64³.
+- **Still open:**
+  - The GPU (gfx1151 iGPU) is slower than the CPU (32 threads) on volumes: 29 ms against
+    12 ms per spp on fire. Medium sampling is 63% of GPU time: about half emission evaluation
+    (temperature lookup, color, RGB illuminant spectrum), the rest DDA steps and density
+    lookups.
+  - The CPU wavefront integrator is 2.2× slower than volpath on fire (6.28 against 2.91 s at
+    64 spp, before this change).
+  - Emission as a light (fire lighting its own smoke by NEE) is still to do.
+- **Found on the way:** `punkray-imgtool convert` to PFM aborts on a multi-channel EXR
+  (Printf in WritePFM); `--channels R,G,B` works.
+
 ### P6a. Half-precision grids and loading only the grids used (from RenderMan 28, Jens 2026-12-09)
 
 RenderMan 28 keeps OpenVDB float grids at half precision in memory when the file flags them
@@ -2326,3 +2383,8 @@ hashes.)
   size and error. Pyro: grids 47 -> 25 MB (fp16) or 10 MB (fpn), peak RSS 76 -> 53 or 37 MB,
   error within noise to 1024 spp. Fire on the GPU is 4-5x slower than the CPU, found on the
   way. Table in P6a ("P6a.2 results").
+- **2026-12-11, P6.1 fire emission by track length (pbrt patches 151-152).** Fire cells no
+  longer force null collisions (majorant floor about 20x the smoke's). Emission is sampled once
+  per traversed piece of a fire cell, and NanoVDB lookups go through a ReadAccessor. Pyro fire
+  256 spp: CPU 11.65 -> 3.03 s, GPU 54.7 -> 6.83 s, unbiased (mean 0.99995 at 1024 spp). Husk
+  example 12.86 -> 5.72 s. Table in P6 ("P6.1 results").
