@@ -1675,6 +1675,128 @@ fully expanded by HdGp before the renderer sees them (ARCHITECTURE.md 3.7).
 - **Check:** the deferred foam/fur render equals the HdGp-expanded render (CPU, same seeds), with
   lower peak memory and less build time when much of the procedural is off screen or hidden.
 
+**P12.0 design (2026-12-11, proposed: Jens to confirm).**
+
+What is there today:
+- Punk Post's graph runtime (`punkgraph`, `graph/pgCore.h`) and its nodes are USD-free
+  (C++17 and the standard library). Only `pgUsd.cpp` (reading graph assets) and
+  `pgProcedural.cpp` (the HdGp plugin) use USD.
+- A graph cooks all at once. `Graph::Cook(inputs, devMode, threads, time)` returns whole
+  outputs; Mesh and Curves outputs come in parts (foam: `chunkSize` bubbles per part; fur:
+  parts from the scatter), and the HdGp plugin turns each part into a child prim
+  `<output>_NNNN`.
+- Houdini 22's USD (26.05) has `HdGpGenerativeProceduralFilteringSceneIndex`. It can retype
+  chosen procedural types so HdGp's resolving scene index leaves them alone.
+
+The design, in four parts:
+
+1. **Hydra: let PunkGraph through to Punk Ray only.**
+   - HdPunkRay adds a scene index plugin, registered for HdPunkRay alone, that runs before HdGp's
+     resolving scene index.
+   - It is a filtering scene index with `PunkGraph` listed as the type to skip and
+     `punkRayProcedural` as the skipped prim type. HdGp then leaves those prims alone, and every
+     other delegate still gets the HdGp expansion.
+   - `pbrt:procedurals` = `deferred` (default) | `expanded` switches the plugin off, so HdGp
+     expands as today. That gives the reference for every check.
+   - The delegate takes `punkRayProcedural` as an Sprim and reads it as the HdGp plugin does:
+     - the graph asset;
+     - the left-rail inputs (scalar knobs, plus the Points, Mesh and Curves prims bound by
+       relationship);
+     - the time;
+     - the output materials.
+   - The reading code moves from `pgProcedural.cpp` into a small shared `pgHydra` library, so
+     both paths bind inputs the same way.
+
+2. **Scene API: a procedural object.**
+   - `Scene::SetProcedural(id, graphText, inputs, time, outputs → materials, transform)`.
+   - The graph travels as text: `pgUsd` turns the asset into the runtime's own description on
+     the delegate side, so the server needs no USD. Input geometry travels as buffers, the way
+     meshes do now (P1.5).
+   - Edits replace the object. A changed knob drops its cooked chunks; a changed transform only
+     moves it (P1.5b).
+
+3. **Punk Post: plan, then cook one chunk.** This is the core change, and it lives in Punk Post.
+   - A graph gets a cheap **plan** pass: how many chunks, and a conservative bound for each,
+     without making geometry. Examples:
+     - foam: the bounds of each group of `chunkSize` points, grown by its largest radius;
+     - fur: the bounds of the skin faces in each root group, grown by the longest guide times
+       the length knobs;
+     - ocean: each tile's box, grown by the spectrum's largest height and choppy offset.
+   - Then **cook chunk k** makes exactly part k of the full cook. Seeds and ids come from the
+     prim path and the element index, as now, so it is the same geometry, byte for byte.
+   - Each node declares whether it can plan. A graph with a node that can't falls back to one
+     chunk with the bounds of a full cook, done once at world build: correct, just not deferred.
+   - Shared upstream work (fur's guide weights, the ocean FFT) is cooked once at the first chunk
+     request and cached by the runtime's per-node hash, as today.
+
+4. **pbrt: one lazy leaf per chunk.**
+   - Each chunk is a leaf in the top level with the plan's bounds: a user geometry in Embree, a
+     primitive in the BVH.
+   - On the first ray inside its bounds:
+     - the leaf cooks its chunk through the linked `punkgraph`;
+     - it makes pbrt shapes from the result (meshes as `TriangleMesh`, curves as `Curve`);
+     - it builds the chunk's own aggregate, then traces into it.
+   - The top level is never rebuilt during a render, because Embree's scene can't be committed
+     while rays run.
+   - **Threads:** one `std::call_once`-style gate per chunk. Other threads that reach it wait
+     for the cook. A cook runs on the TBB/pbrt pool (nested parallelism), so the waiting
+     threads help.
+   - **Ids:** a chunk's shapes get the `punkrayprimid` and AOV object names of the HdGp child
+     prims (`<procedural>/<output>_NNNN`). Object id, cryptomatte and light linking then match
+     the expanded path.
+   - **Memory:** `pbrt:procedurals:memoryGB` (default 0 = no limit).
+     - Over the limit, the chunks hit longest ago are freed. A freed chunk cooks again
+       identically when hit, so the image doesn't change.
+     - A chunk is freed only after the render's current pass, through a reference count per
+       chunk, never under a running ray.
+   - **GPU (HIPRT) and wavefront GPU:** there is no on-demand callback, so every chunk is
+     cooked at world build, in parallel, inside pbrt. That is still faster than today because
+     it skips HdGp and Hydra, and still the same picture. On-demand cooking on the GPU stays a
+     later design, as already planned.
+   - **CPU wavefront:** uses the CPU aggregate, so it is lazy like the tile integrator.
+   - **Camera LOD:** the plan and the cook get the render camera (position, field of view,
+     resolution) as an optional input `camera`. The P1.6 dicing camera is used when set, so
+     tumbling with a frozen dicing camera keeps the geometry.
+   - **Snapshot and product cache (P10):** cooked chunks become products keyed by graph hash,
+     inputs, time, chunk and camera when the graph uses it. A second render cooks nothing.
+
+What v1 leaves out (proposed):
+- **Emissive procedural output.** The light sampler needs emitters before the render starts.
+  A procedural whose output material emits is cooked eagerly at world build, like on the GPU,
+  and a log line says so.
+- **Motion blur from cooks at several times.** v1 cooks at `primvars:time` only, as the HdGp
+  plugin does now; transform blur works through the object's transform.
+- **Deferred volumes** (Punk Post has none yet).
+
+How to check it:
+- the deferred image equals the `expanded` image on the CPU, bit for bit at the same seeds, for
+  the foam, fur and ocean examples (tile and wavefront), and within noise on the GPU;
+- with a camera that sees only part of the procedural (a fur close-up, an ocean to the
+  horizon): peak memory, time to first pixel, total time, and chunks cooked against chunks
+  planned;
+- the memory limit: a render with a limit below the full size gives the same image as no
+  limit, and peak RSS stays near the limit;
+- live edits: changing a knob, moving the procedural, and changing a bound input mesh;
+- Typhoon suites unchanged (they have no PunkGraph prims, so nothing should change).
+
+Estimate: about 2.5 weeks.
+
+| part | days |
+|---|---|
+| Punk Post plan and chunk cooks for foam, fur and ocean nodes, with tests | 4–5 |
+| delegate filtering plugin, Sprim and the shared reader | 2–3 |
+| scene API object and serialisation | 2 |
+| pbrt lazy leaves, gate, ids, memory limit | 3–4 |
+| products, checks and measurements | 2 |
+
+Questions for Jens:
+1. **Punk Post isn't a git repository** (`~/dev/punk-post` has no `.git`). P12 changes it a lot.
+   Can I run `git init` and commit its current state first, local only?
+2. Is v1 without deferred emitters (emissive procedurals cooked eagerly) acceptable?
+3. Does the plan/chunk API belong in Punk Post's runtime as proposed? The alternative is pbrt
+   calling a per-procedural entry point, as the standalone `PunkFoam` has, which is simpler but
+   is foam-only and not graphs.
+
 ## Estimates
 
 Measured in working days of focused sessions, at this project's pace so far (L4 A and B took
