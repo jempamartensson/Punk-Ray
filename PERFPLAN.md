@@ -664,6 +664,18 @@ Goal: faster CPU traversal and builds, native round curves and motion-blur BVHs.
   - Hydra `curves_points.usda`: the same picture.
 - No Typhoon or Karma reference for dense hair yet. Karma and Cycles trace round curves.
 
+**P3.5 Typhoon suites with Embree (2026-12-11).** All three suites ran through the delegate with
+`PUNKRAY_ACCELERATOR=embree`, with 0 "hdpbrt failed" lines:
+
+| suite | result | p131 baseline (bvh) |
+|---|---|---|
+| materials | 34 match, 8 close, 0 differ | the same |
+| usdlux | 326/328 | the same |
+| linking | 2 match, 2 close, 1 differs | the same |
+
+No fixture changed category, and no mean ratio moved by more than 0.01. P3 is ready for Jens to
+pick the default accelerator.
+
 ## P4. Adaptive sampling — design first
 
 Goal: stop sampling pixels that have converged.
