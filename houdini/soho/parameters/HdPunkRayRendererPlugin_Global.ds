@@ -887,6 +887,31 @@
     }
 
     parm {
+        name    "xn__pbrtfireLights_control_ucb"
+        label   "Fire Lights"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtfireLights_tya"
+        label   "Fire Lights"
+        type    toggle
+        size    1
+        default { 1 }
+        help    "Pyro fire also lights surfaces and smoke by direct sampling (fire as a light). Off: fire is found only by rays passing through it, which is noisier on surfaces it lights."
+        parmtag { "spare_category" "Volumes" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__pbrtfireLights_control_ucb == block } { xn__pbrtfireLights_control_ucb == none }"
+    }
+
+    parm {
         name    "xn__pbrtmaterialPreview_control_zkb"
         label   "Material Preview"
         type    string

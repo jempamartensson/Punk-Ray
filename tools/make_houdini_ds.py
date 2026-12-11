@@ -114,6 +114,9 @@ SETTINGS = [
      'Single-scattering albedo for volumes without a pyro shader.'),
     ('pbrt:volumeTemperatureScale', 'Volume Temperature Scale', 'float', 0.0, (0, 5000), 'Volumes',
      'Kelvin per unit of a temperature field (0 = no emission) for volumes without a pyro shader.'),
+    ('pbrt:fireLights', 'Fire Lights', 'bool', True, None, 'Volumes',
+     'Pyro fire also lights surfaces and smoke by direct sampling (fire as a light). Off: fire '
+     'is found only by rays passing through it, which is noisier on surfaces it lights.'),
     ('pbrt:materialPreview', 'Material Preview', 'bool', False, None, 'Materials',
      "Render materials' UsdPreviewSurface (e.g. the preview a Karma Material Builder writes) "
      'instead of their MaterialX / Karma graph, to compare.'),

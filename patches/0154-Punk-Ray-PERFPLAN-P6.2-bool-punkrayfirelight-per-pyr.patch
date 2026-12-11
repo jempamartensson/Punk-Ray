@@ -1,0 +1,54 @@
+From 485dfa824abbe09a0ff862e9a7d5d99363c397c3 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 11 Dec 2026 17:18:29 +0100
+Subject: [PATCH 154/154] Punk Ray (PERFPLAN P6.2): "bool punkrayfirelight" per
+ pyro medium
+
+Default true; false: no fire light for that medium (the delegate's
+pbrt:fireLights). PUNKRAY_FIRE_NEE=0 still turns all off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8aRvB1YnerRmmCuXwi
+---
+ src/pbrt/media.cpp | 3 ++-
+ src/pbrt/media.h   | 3 +++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 532dcbf..ebe6337 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -698,6 +698,7 @@ NanoVDBMedium *NanoVDBMedium::Create(const ParameterDictionary &parameters,
+         };
+         range("punkraydensityrange", &p.densityLo, &p.densityHi);
+         p.fire = parameters.GetOneBool("punkrayfire", false);
++        p.fireLight = parameters.GetOneBool("punkrayfirelight", true);
+         range("punkrayfireintrange", &p.intLo, &p.intHi);
+         p.intScale = parameters.GetOneFloat("punkrayfireintscale", 1.f);
+         p.colorMode = parameters.GetOneInt("punkrayfirecolormode", 0);
+@@ -789,7 +790,7 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+     });
+ 
+     // P6.2: the fire cells' distribution (for PunkRayFireLight).
+-    if (pyro.fire && pyro.trackEmission) {
++    if (pyro.fire && pyro.trackEmission && pyro.fireLight) {
+         Allocator alloc = majorantGrid.voxels.get_allocator();
+         std::vector<Float> weights;
+         std::vector<int> cells;
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 7c1d2f0..a1e649a 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -118,6 +118,9 @@ struct PunkRayPyro {
+     // callback, one sample per traversed piece of an emissive majorant cell)
+     // instead of collisions forced by nullSigma. PUNKRAY_PYRO_TRACK=0: the old way.
+     bool trackEmission = true;
++    // PERFPLAN P6.2: the fire is also a light (PunkRayFireLight; "bool
++    // punkrayfirelight", default true; PUNKRAY_FIRE_NEE=0 turns all off).
++    bool fireLight = true;
+     const RGBColorSpace *colorSpace = nullptr;
+     Float illuminantScale = 1;  // 1 / photometric of the color space's illuminant
+     // Blackbody colors by temperature (K), linear in between (Karma's ND_blackbody,
+-- 
+2.43.0
+

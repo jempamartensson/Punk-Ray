@@ -1,7 +1,7 @@
 From 8e89dffd48355271a286ee3a47b1d686b8db227d Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 19:01:52 +0100
-Subject: [PATCH 106/153] Punk Ray: ChunkScene, a world kept as per-prim chunks
+Subject: [PATCH 106/154] Punk Ray: ChunkScene, a world kept as per-prim chunks
  (SCENEAPI step 13a)
 
 A host's world as keyed chunks of .pbrt text (one per prim). Update

@@ -457,6 +457,18 @@
     }
 
     parm {
+        name    "xn__pbrtfireLights_tya"
+        label   "Fire Lights"
+        type    toggle
+        size    1
+        default { 1 }
+        help    "Pyro fire also lights surfaces and smoke by direct sampling (fire as a light). Off: fire is found only by rays passing through it, which is noisier on surfaces it lights."
+        parmtag { "spare_category" "Volumes" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+    }
+
+    parm {
         name    "xn__pbrtmaterialPreview_y6a"
         label   "Material Preview"
         type    toggle

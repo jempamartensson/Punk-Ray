@@ -85,6 +85,7 @@ camera moves and edits, and in checkpoints), `pbrt:guidingTrainingSamples` (128)
 `pbrt:subdivLevel` (uniform subdivision of catmullClark/loop meshes, default 2, 0 = off),
 `enableExposureCompensation` (apply the camera's exposure, default on),
 `pbrt:volumeDensity` (1), `pbrt:volumeAlbedo` (0.9), `pbrt:volumeTemperatureScale` (0: no emission),
+`pbrt:fireLights` (pyro fire sampled as a light, default on),
 `pbrt:displacement` (true displacement, default on), `pbrt:dicingRate` (displaced triangle edge
 length in pixels, default 2), `pbrt:dicingMaxTriangles` (per displaced mesh, default 20M),
 `pbrt:dicingCameraTolerance` (how far the camera moves before displaced meshes are diced again,

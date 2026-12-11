@@ -276,6 +276,9 @@ void HdPunkRayRenderDelegate::_Init()
     add("Volume Albedo", HdPunkRaySettingsTokens->volumeAlbedo, VtValue(0.9f));
     add("Volume Temperature Scale (Kelvin per unit, 0 = no emission)",
         HdPunkRaySettingsTokens->volumeTemperatureScale, VtValue(0.f));
+    // PERFPLAN P6.2: pyro fire as a light (NEE with MIS).
+    add("Fire Lights (pyro fire sampled as a light)", HdPunkRaySettingsTokens->fireLights,
+        VtValue(true));
     // PERFPLAN P6a.2: lossy grid quantization (opt-in; the error is printed).
     add("Volume Quantize (off, fp16, fpn)", HdPunkRaySettingsTokens->volumeQuantize,
         VtValue(std::string("off")));

@@ -1077,8 +1077,9 @@ Goal: faster fire, smoke and clouds.
   - Cell weights: max temperature 0.0697, mean emission 0.0687, × escaping share 0.0683.
   - Bricks (a light per 16³/8³/4³ cells, so the BVH light sampler prefers near fire): 0.0671,
     0.0670, 0.0668, for 20-45% more time (PMF lookups for every emissive piece). Not worth it.
-- **Open:** default on or off (Jens). On: surfaces lit directly by fire get about 5× the
-  efficiency. Full paths through dense smoke break even (CPU 1.0-1.15×, GPU about 0.95×).
+- **Default on (Jens, 2026-12-11).** Delegate setting `pbrt:fireLights` (default on; off writes
+  `"bool punkrayfirelight" false` on pyro media, patch 154). Husk, the Karma pyro example (CPU,
+  64 spp): 5.26 s off, 5.79 s on, same mean.
 
 ### P6a. Half-precision grids and loading only the grids used (from RenderMan 28, Jens 2026-12-09)
 
@@ -2441,5 +2442,5 @@ hashes.)
 - **2026-12-11, P6.2 fire as a light (pbrt patch 153).** `PunkRayFireLight`: NEE to fire cells
   sampled by escaping power, with MIS against the track-length side; unbiased (test and renders).
   Direct fire light on surfaces: about 5× the efficiency. Full paths in dense smoke: about even
-  (the noise there is light scattered by the smoke). Default on; on or off is for Jens. Table in
-  P6 ("P6.2 results").
+  (the noise there is light scattered by the smoke). Default on (Jens); `pbrt:fireLights` turns
+  it off (patch 154). Table in P6 ("P6.2 results").

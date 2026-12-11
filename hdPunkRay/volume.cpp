@@ -225,6 +225,9 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
         // Karma pyro material (HdPunkRay_PyroVolume). Fire needs the
         // temperature grid; without it pbrt renders smoke only.
         os << volumeParams;
+        // PERFPLAN P6.2: pbrt:fireLights off: the fire isn't a light.
+        if (!_delegate->GetSetting<bool>(HdPunkRaySettingsTokens->fireLights, true))
+            os << " \"bool punkrayfirelight\" false";
     } else {
         os << " \"rgb sigma_a\" " << HdPunkRay_Rgb(sigmaA) << " \"rgb sigma_s\" "
            << HdPunkRay_Rgb(sigmaS) << " \"float scale\" " << density;

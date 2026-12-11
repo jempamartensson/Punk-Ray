@@ -77,6 +77,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((volumeDensity, "pbrt:volumeDensity"))     \
     ((volumeAlbedo, "pbrt:volumeAlbedo"))       \
     ((volumeTemperatureScale, "pbrt:volumeTemperatureScale")) \
+    ((fireLights, "pbrt:fireLights"))                         \
     ((volumeQuantize, "pbrt:volumeQuantize"))   \
     ((volumeQuantizeTolerance, "pbrt:volumeQuantizeTolerance")) \
     ((exportPath, "pbrt:exportPath"))           \

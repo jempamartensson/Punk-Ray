@@ -1,7 +1,7 @@
 From cb8c62bca6b4515ed795638ab99c63fc48c9eeb2 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 4 Dec 2026 10:13:12 +0100
-Subject: [PATCH 087/153] Punk Ray: scene API, step 2 (converter,
+Subject: [PATCH 087/154] Punk Ray: scene API, step 2 (converter,
  --to-api-trace, --replay, WriteText)
 
 A recording mode in BasicScene stores parsed entities with the builder's
