@@ -1,7 +1,7 @@
 From 32b3c3568ced8e43e398892bc00e0fdf2c9ad2be Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 10 Dec 2026 20:56:34 +0100
-Subject: [PATCH 139/148] Punk Ray: UDIM and UVTILE image textures (PERFPLAN
+Subject: [PATCH 139/149] Punk Ray: UDIM and UVTILE image textures (PERFPLAN
  P2)
 
 An imagemap filename with <UDIM> (1001 + u + 10 v), Houdini's %(UDIM)d or

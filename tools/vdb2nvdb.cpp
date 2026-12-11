@@ -10,6 +10,13 @@
 // grid's world-space bounding box goes to out.nvdb.bbox as six numbers
 // (min x y z, max x y z). Exit status 0 on success.
 //
+// Half grids (PERFPLAN P6a): a density or temperature grid the file flags
+// is_saved_as_half_float holds no more than 16 bits per voxel. When every value
+// (voxels, tiles, background) is exactly a half, it is written as a NanoVDB
+// int16 grid holding the half bits, which pbrt's nanovdb medium decodes to the
+// same floats (half the memory, the same image). Otherwise, or with --float
+// before the arguments, it stays a float grid.
+//
 // --grid (GPUPLAN L12.1, volume sampling in shaders): one grid, float (or
 // double, written as float) or vector (Vec3s/Vec3d, as Vec3f), written as
 // "value"; the grid's class (fog volume, level set) doesn't matter.
@@ -33,8 +40,76 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
+
+// The half path: an OpenVDB tree of int16 (half bits), same topology.
+using HalfBitsTree = openvdb::tree::Tree4<int16_t, 5, 4, 3>::Type;
+using HalfBitsGrid = openvdb::Grid<HalfBitsTree>;
+
+static bool exactHalf(float v, int16_t *bits)
+{
+    const openvdb::math::half h(v);
+    const float back = float(h);
+    if (std::memcmp(&back, &v, sizeof(float)) != 0)
+        return false;
+    *bits = int16_t(h.bits());
+    return true;
+}
+
+// A float grid flagged as saved at half precision whose values are all
+// halves, as an int16 grid of half bits; nullptr otherwise.
+static HalfBitsGrid::Ptr halfBitsGrid(const openvdb::FloatGrid &g)
+{
+    openvdb::BoolMetadata::ConstPtr flag =
+        g.getMetadata<openvdb::BoolMetadata>("is_saved_as_half_float");
+    if (!g.saveFloatAsHalf() && !(flag && flag->value()))
+        return nullptr;
+    int16_t bg;
+    if (!exactHalf(g.background(), &bg))
+        return nullptr;
+    HalfBitsTree::Ptr t(new HalfBitsTree(g.tree(), bg, openvdb::TopologyCopy()));
+    // Leaves: every value, active or not (the sampler reads inactive ones too).
+    for (auto l = t->beginLeaf(); l; ++l) {
+        const openvdb::FloatTree::LeafNodeType *src = g.tree().probeConstLeaf(l->origin());
+        if (!src)
+            return nullptr;
+        for (openvdb::Index i = 0; i < HalfBitsTree::LeafNodeType::SIZE; ++i) {
+            int16_t b;
+            if (!exactHalf(src->getValue(i), &b))
+                return nullptr;
+            l->setValueOnly(i, b);
+        }
+    }
+    // Tiles above the leaves.
+    openvdb::FloatGrid::ConstAccessor acc = g.getConstAccessor();
+    HalfBitsTree::ValueAllIter it = t->beginValueAll();
+    it.setMaxDepth(HalfBitsTree::ValueAllIter::LEAF_DEPTH - 1);
+    for (; it; ++it) {
+        int16_t b;
+        if (!exactHalf(acc.getValue(it.getCoord()), &b))
+            return nullptr;
+        it.setValue(b);
+    }
+    HalfBitsGrid::Ptr h = HalfBitsGrid::create(t);
+    h->setTransform(g.transform().copy());
+    h->setGridClass(openvdb::GRID_UNKNOWN);  // NanoVDB: fog volumes are float only
+    h->setName(g.getName());
+    return h;
+}
+
+static bool useHalf = true;
+
+// A density or temperature grid for the medium: int16 half bits when
+// lossless (see above), float otherwise.
+static nanovdb::GridHandle<nanovdb::HostBuffer> mediumGrid(const openvdb::FloatGrid &g)
+{
+    if (useHalf)
+        if (HalfBitsGrid::Ptr h = halfBitsGrid(g))
+            return nanovdb::openToNanoVDB<nanovdb::HostBuffer, HalfBitsTree, int16_t>(*h);
+    return nanovdb::openToNanoVDB(g);
+}
 
 static openvdb::FloatGrid::Ptr readFloatGrid(openvdb::io::File &file, const std::string &name)
 {
@@ -230,8 +305,14 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    if (argc > 1 && std::string(argv[1]) == "--float") {
+        useHalf = false;
+        --argc;
+        ++argv;
+    }
     if (argc < 4) {
-        fprintf(stderr, "usage: %s in.vdb out.nvdb densityGrid [temperatureGrid]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--float] in.vdb out.nvdb densityGrid [temperatureGrid]\n",
+                argv[0]);
         return 2;
     }
     const std::string in = argv[1], out = argv[2], dname = argv[3],
@@ -251,10 +332,10 @@ int main(int argc, char **argv)
 
         std::vector<nanovdb::GridHandle<nanovdb::HostBuffer>> handles;
         density->setName("density");
-        handles.push_back(nanovdb::openToNanoVDB(*density));
+        handles.push_back(mediumGrid(*density));
         if (temperature) {
             temperature->setName("temperature");
-            handles.push_back(nanovdb::openToNanoVDB(*temperature));
+            handles.push_back(mediumGrid(*temperature));
         }
         nanovdb::io::writeGrids(out, handles);
 

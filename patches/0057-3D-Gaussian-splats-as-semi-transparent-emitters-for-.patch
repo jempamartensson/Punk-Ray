@@ -1,7 +1,7 @@
 From 7986baebfc3653fd6c0e220ccad08ed2049913d9 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 29 Nov 2026 14:15:40 +0100
-Subject: [PATCH 057/148] 3D Gaussian splats as semi-transparent emitters (for
+Subject: [PATCH 057/149] 3D Gaussian splats as semi-transparent emitters (for
  hdPbrt, GPUPLAN L5)
 
 Shape "hdpbrtgaussians" reads a binary splat file (positions, quaternions,

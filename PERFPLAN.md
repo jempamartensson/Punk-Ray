@@ -999,6 +999,49 @@ the first is lossless with respect to the file, the second changes nothing in th
   pattern network at the VDB's native resolution (or the shading rate, whichever is coarser) and
   skips the shader where it can. Only relevant once Punk Ray has shaded density; noted here.
 
+**P6a.1 results (2026-12-11, pbrt patch 149): lossless half grids.**
+
+- **NanoVDB has no half leaf in this version** (32.3: `GridType::Half` is only an enum value).
+  Its `Fp16` is a per-leaf 16-bit quantization between the leaf's min and max. That is not a
+  half, so it isn't lossless with respect to the file: a small density next to a large one
+  loses precision. Kept for the opt-in step.
+- **What it does instead:**
+  - `punkray_vdb2nvdb` checks each density or temperature grid the file flags
+    `is_saved_as_half_float`. If every value is exactly a half (voxels, inactive voxels in
+    leaves, tiles, background), it writes an int16 NanoVDB grid of the half bits, grid class
+    unknown (NanoVDB allows fog volumes only for float).
+  - Otherwise, or with `--float`, the grid stays float.
+  - pbrt's nanovdb medium takes either (`PunkRayMediumGrid`). A half-bit tree is wrapped as a
+    float tree for NanoVDB's own trilinear sampler, so the same values give the same bits.
+  - Decode on CPU-only builds uses F16C (`_cvtsh_ss`): the software conversion was 8% slower
+    on fire. GPU builds use Half's conversion everywhere, since the HIP compiler can't take
+    immintrin.h and every unit must see the same inline definition.
+- **Results:** pyro (density 3.1M + temperature 4.3M voxels) rewritten with the half flag:
+
+  | | float grids | half grids |
+  |---|---|---|
+  | .nvdb (grids in memory) | 49.3 MB | 26.7 MB |
+  | peak RSS, CPU render | 74 MB | 55 MB |
+  | fire, CPU 64 spp 320x400 | 2.89-2.93 s | 2.90-2.98 s |
+  | fire, GPU | 13.98 s | 13.63 s |
+  | conversion | 0.14 s | 0.19 s |
+
+  - Half against float grids holding the same values: bit-identical on CPU and GPU, smoke and
+    fire modes.
+  - Float grids render bit-identically to before (old media code rebuilt for the check).
+  - Tests `NanoVDBMedium.HalfBitsDecodeExactly` (all 65,536 bit patterns, F16C against Half)
+    and `HalfBitsSampleAsFloat` (random grids with denormals and negatives: 100k trilinear
+    samples and 200 majorant boxes equal).
+- **Loading only the grids used was already the case:**
+  - The delegate converts only the density and temperature grids.
+  - `openvdb::io::File::readGrid` reads one grid.
+  - pbrt reads the named grids from the .nvdb.
+  - With vel, pressure, divergence and flame added to the pyro cache (43.7 MB half, 70.9 MB
+    float on disk), conversion stays at 0.15 s and 0.19 s.
+- **Not covered:** shader-bound grids (`--grid`, VDB Sample) stay float. Points stay as they
+  are.
+- **Next:** P6a.2, opt-in `Fp16`/`FpN` for float-saved grids, with the error reported.
+
 ## P7. Light-sampling audit
 
 Check that instanced emitters, moving emitters and textured area lights (patches 46, 47) go
@@ -2223,3 +2266,8 @@ hashes.)
 - **2026-12-09, P4.0 adaptive sampling estimate (no renderer change).** On the showcase scenes
   at 256-1024 spp, stopping converged pixels saves 0-15% of the time: the cheap pixels converge,
   the expensive ones don't. Pays as a noise target and at 4096 spp. Table in P4 ("P4.0 estimate").
+- **2026-12-11, P6a.1 lossless half grids (pbrt patch 149).** Grids the VDB file saved as half
+  become NanoVDB int16 grids of half bits (`punkray_vdb2nvdb`), sampled as floats by pbrt's
+  nanovdb medium. Pyro grids 49.3 -> 26.7 MB, peak RSS 74 -> 55 MB, same speed, bit-identical
+  on CPU and GPU. Loading only the used grids was already the case. Table in P6a ("P6a.1
+  results").

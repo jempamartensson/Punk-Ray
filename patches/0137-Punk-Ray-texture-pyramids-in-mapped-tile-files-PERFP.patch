@@ -1,7 +1,7 @@
 From e037ce414019c9e1e2954126778010d3be289d8e Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 10 Dec 2026 20:07:35 +0100
-Subject: [PATCH 137/148] Punk Ray: texture pyramids in mapped tile files
+Subject: [PATCH 137/149] Punk Ray: texture pyramids in mapped tile files
  (PERFPLAN P2.1-P2.2)
 
 With PUNKRAY_TILED_TEXTURES (1: ~/.cache/punkray/tiles, or a directory),

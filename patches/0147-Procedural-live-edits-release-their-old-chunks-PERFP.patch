@@ -1,7 +1,7 @@
 From 89c8c00553a9e57e2c2137d9323738df6d090765 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 13:34:29 +0100
-Subject: [PATCH 147/148] Procedural live edits release their old chunks
+Subject: [PATCH 147/149] Procedural live edits release their old chunks
  (PERFPLAN P12.6)
 
 A chunk held a shared_ptr to the graph that owns it: a cycle, so no
