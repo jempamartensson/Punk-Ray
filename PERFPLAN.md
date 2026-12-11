@@ -1957,7 +1957,19 @@ geometry; deferred emitters are the next step once deferred procedurals run.
     - Now they count arena chunks plus mmapped bytes, and accept growth within the bound of
       zero or of exactly one block.
     - The API suite passes 43/43 five times in a row (Embree x3, BVH x2).
-- **Next:** the fur pixels, Typhoon.
+- **The fur's 14 pixels (explained, no change):**
+  - Distant and infinite lights aim shadow rays at a point twice the scene radius away.
+  - Deferred mode's scene bounds are the planned chunk boxes (nothing is cooked yet), larger
+    than the cooked hair: fur [-3.49 -5.55 -9.51]-[3.42 -2.45 -2.65] against
+    [-2.00 -4.00 -8.01]-[2.52 -2.80 -3.98] expanded.
+  - The shadow rays then have other lengths, and float rounding in the curve test flips a
+    few grazing hits. The first divergence in a traced pixel: the same origin and direction,
+    with lengths 1.654x apart; it hits a hair at 0.22 units deferred and misses expanded.
+  - With the lights given the same bounds (a temporary override), deferred and expanded fur
+    are identical in all 172,800 pixels.
+  - The converged image is the same. Making them bit-identical would need cooked bounds, which
+    is what deferral avoids. The fur close-up's 135 pixels are the same effect.
+- **Next:** Typhoon.
 
 ## Estimates
 
