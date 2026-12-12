@@ -2414,6 +2414,134 @@ scenes set them.
     comparison does);
   - CPU/GPU parity.
 
+### P13 design (2026-12-12): for Jens to agree before any code
+
+**What Karma does** (measured with Karma CPU 22.0.508; help text where it says "help"):
+
+| Test | Karma limit 0, 1, 2, 3 | Punk Ray `maxDepth` 1, 2, 3, 4 |
+|---|---|---|
+| Closed sphere, diffuse 0.5, light inside (exact series 1, 1.5, 1.75, 1.875) | 0.1252, 0.1877, 0.2190, 0.2347 | 0.1251, 0.1876, 0.2188, 0.2344 |
+| The same, metal, roughness 0.5 (relative to the first) | 1, 1.21, 1.29, 1.33 | 1, 1.19, 1.26, 1.29 |
+
+- **A limit of N means N bounces of that type; after the last one a path still picks up light
+  directly.** That is `maxDepth` N + 1 when only one type is present. Types don't affect each
+  other (diffuse 1 with reflection 9 = diffuse 1). Refraction counts the same way: five sheets
+  stop the path at limit 4, not at 5.
+- **Limits are floats:** 1.5 gave 0.2034, the mean of 1 and 2.
+- **They belong to objects.** `karma:object:{diffuse,reflect,refract,volume,sss}limit` on the render
+  settings are defaults; an object's primvar (`primvars:karma:object:...`) overrides them, unless
+  `karma:global:overrideobject` names the property (help).
+- **Defaults: diffuse 1, reflection 4, refraction 4, volume 0, SSS 1.** There is no total limit
+  among them. So Karma does less diffuse GI than Punk Ray's default (`maxDepth` 5), and allows longer
+  mixed paths (4 reflections + 4 refractions).
+- **Past a limit** Karma can add a `limitcolor` (default black; reflection and refraction only) and
+  treat glass as a thin wall (`thinwallatrefractlimit`, on by default).
+- Not measured: how volume and SSS count, and diffuse transmission. First thing in P13.3.
+
+**Corrections to the card above.** Karma's limits are object properties, not plain render settings.
+No "+1" is needed when the new limits count bounces. And `limitLoss` as throughput x albedo can't
+add up with the beauty: it has no light in it. See "The loss AOV".
+
+**1. Where a path stops: on arrival, not by excluding lobes.** This settles the card's open question.
+
+- When a bounce goes over its type's limit, the path is marked `over` and its ray is still traced.
+  At the next scattering vertex the path stops, after adding emission found on the way.
+- That is what `maxDepth` already does: `atMaxDepth` becomes `depth > maxDepth || over` in volpath,
+  the wavefront material kernel and the medium kernel.
+- No lobe is removed, so nothing has to be renormalised, and direct light stays complete: it is
+  split by MIS between light sampling at the vertex and the next ray, and excluding a lobe would
+  lose the second half.
+- A thin wall passed straight isn't a bounce and isn't counted, as today.
+
+**2. What type a bounce is.**
+
+| Bounce | Counts as |
+|---|---|
+| Diffuse reflection, sheen, diffuse transmission (leaves, paper) | diffuse |
+| Glossy or specular reflection | reflection |
+| Glossy or specular transmission | refraction |
+| Real scattering in a medium | volume |
+| Leaving a subsurface walk | SSS |
+
+- **The walk's entry isn't counted:** SSS 0 then means subsurface lit by direct light only, as the
+  other limits. The light-path AOVs treat a walk the same way (patch 74).
+- **Layered materials:** a sampled direction carries several lobes at once. The bounce is called
+  diffuse with the probability of the diffuse lobes' share of `f` (`PunkRayLpeDiffuseShare`, averaged
+  over the path's wavelengths). The random number is a hash of pixel, sample and depth, so no
+  sampler dimension moves.
+- **Cost of that choice:** where a coloured base and a white coat mix, the cut uses the average
+  share, not one per wavelength. Reweighting per wavelength would fix it, with more colour noise
+  and without the exact sum test below. Proposed: the average.
+
+**3. Parameters.** Film/integrator: `punkraymaxdiffuse`, `...reflection`, `...refraction`,
+`...volume`, `...sss`, floats, **in bounces as Karma counts them**, -1 = unlimited (default). A
+fractional limit is rounded up or down once per camera sample. `maxdepth` stays the total limit, in
+vertices, as today. Delegate: `pbrt:maxDiffuse` and so on.
+
+**4. Following Karma: `pbrt:useKarmaLimits`, off by default.**
+
+- On: the limits come from `karma:object:*limit` on the render settings, Karma's defaults where
+  one isn't set. An authored `pbrt:max*` wins.
+- `pbrt:maxDepth` is raised to fit all five limits unless it is authored; the default 5 would
+  otherwise cut paths Karma keeps.
+- **The change goes both ways.** Diffuse interiors get darker (with Karma's default, the closed
+  sphere above goes from 1.94 to 1.5); glass behind glass can get brighter.
+- Off, with limits authored in the scene: one line in the log says they are ignored.
+- `limitcolor` and `thinwallatrefractlimit` aren't followed: they add light that isn't there. An
+  authored non-black `limitcolor` gets a warning.
+
+**5. Limits per object.** P13 proper has one set for the scene. An object with its own gets a
+warning naming it. Per object (P13.5) would put a small index to a table of limit sets on each
+shape, as link masks have; only if scenes need it.
+
+**6. The loss AOV, `punkray:limitLoss`.** When it is requested, paths go on past the limit and what
+they find goes to this AOV instead of the beauty. It is the light the limits removed, measured:
+
+- beauty + `limitLoss` = the unlimited render, sample by sample (same random numbers), which is
+  also the strongest test of the whole phase;
+- it costs as much as rendering without limits, so it is for checking a setup, not for production;
+- per type on request (`punkray:limitLoss:diffuse`): the type that stopped the path first.
+
+**7. State and speed.** One 32-bit word per pixel sample (five 5-bit counters, `over`, the type
+that stopped it), allocated only with a limit set, as the light-path state is. Limits above 31
+count as unlimited. The material kernels get the share evaluation even when it is unused: GPU times
+without limits must stay within 1%, otherwise it goes into its own kernel variant.
+
+**8. The rest.**
+
+- Other integrators (path, bdpt, ...) ignore the limits, with a warning.
+- The path recorder applies them too (its loop mirrors volpath's). `limitLoss` isn't available there.
+- Guiding trains on what reaches the beauty, so not on `limitLoss` light.
+
+**Checks**
+
+- No limits: all 80 comparison scenes byte-identical on volpath, wavefront and GPU; Typhoon classes
+  unchanged.
+- One type present: limit N byte-identical to `maxDepth` N + 1 (the two spheres above).
+- The diffuse sphere against Karma, limits 0-3 and 1.5, within 0.5%.
+- beauty + `limitLoss` = the unlimited render on a layered, a glass, a smoke and a skin scene, to
+  float rounding.
+- Wavefront CPU = GPU; volpath = wavefront within noise.
+- A Solaris scene with Karma's settings and `pbrt:useKarmaLimits`: frame means within 5% of Karma.
+
+**Steps**
+
+| Step | Content | Days |
+|---|---|---|
+| P13.1 | Parameters, volpath, labels, tests | 0.5-1 |
+| P13.2 | Wavefront and GPU, path recorder, timing | 1 |
+| P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping | 0.5-1 |
+| P13.4 | `punkray:limitLoss` | 0.5-1 |
+| P13.5 | Per object, only if wanted | 1-1.5 |
+
+**Questions for Jens**
+
+1. Following Karma is off by default, with one setting to turn it on: agreed?
+2. Are limits for the whole scene enough to start with, or do your scenes set them per object
+   (more refraction for one glass, say)?
+3. Is `limitLoss` worth it at the price of an unlimited render, as a checking tool? Without it
+   P13 is about half a day to a day shorter, but loses its best test.
+
 ## P14. Path recorder (for neural render proxies, Punk-Manager A7)
 
 Jens, 2026-12-12. A recording mode for camera paths, for Punk-Manager's neural render proxies
@@ -2517,7 +2645,7 @@ about a day; L16 a day). Calendar time depends on how much else is running.
 | P10 runtime format | 1–2 weeks | Offset fix-ups for every pbrt type; HIPRT rebuild time on big scenes |
 | P11 light groups | 2–3 days | Every emitter type tagged correctly (infinite, mesh, instanced) |
 | P12 deferred procedurals | 1–2 weeks | Thread-safe on-demand expansion during traversal; memory limits |
-| P13 per-type ray limits | 2–3 days | Unbiased lobe exclusion at a capped vertex; GPU path-state size |
+| P13 per-type ray limits | 2.5–4 days (+1–1.5 per object) | Material kernels slower on the GPU with the limits off |
 | P14 path recorder | 2–3 days | Cache size (GB per frame); GPU recording without stalling the wavefront |
 
 **P1 for lighting work** (P1.0–P1.3, P1.8, hardening) is about 3–4 weeks. That's what
