@@ -2436,7 +2436,15 @@ scenes set them.
   mixed paths (4 reflections + 4 refractions).
 - **Past a limit** Karma can add a `limitcolor` (default black; reflection and refraction only) and
   treat glass as a thin wall (`thinwallatrefractlimit`, on by default).
-- Not measured: how volume and SSS count, and diffuse transmission. First thing in P13.3.
+- **Volume, SSS and translucent sheets** (measured 2026-12-12, the same Karma):
+  - smoke, volume limit 0, 1, 2, 4, 8: 0.0131, 0.0168, 0.0180, 0.0185, 0.0186. The diffuse and SSS
+    limits do nothing to it;
+  - two facing slabs of skin with a light between, SSS limit 0, 1, 2, 4, 9: 0.1941, 0.2199, 0.2268,
+    0.2289, 0.2288. Only the SSS limit matters, and at 0 the skin is still lit directly. So a walk
+    counts once, when it leaves;
+  - three thin-walled `subsurface` sheets (0.8) under a dome: black until SSS limit 2, then 0.512 =
+    0.8^3. **Light through a translucent sheet counts as SSS**; the diffuse and refraction limits do
+    nothing.
 
 **Corrections to the card above.** Karma's limits are object properties, not plain render settings.
 No "+1" is needed when the new limits count bounces. And `limitLoss` as throughput x albedo can't
@@ -2457,11 +2465,13 @@ add up with the beauty: it has no light in it. See "The loss AOV".
 
 | Bounce | Counts as |
 |---|---|
-| Diffuse reflection, sheen, diffuse transmission (leaves, paper) | diffuse |
+| Diffuse reflection, sheen | diffuse |
 | Glossy or specular reflection | reflection |
 | Glossy or specular transmission | refraction |
 | Real scattering in a medium | volume |
-| Leaving a subsurface walk | SSS |
+| Leaving a subsurface walk; diffuse transmission (leaves, paper) | SSS |
+
+Diffuse transmission counted as diffuse until Karma was measured (P13.2).
 
 - **The walk's entry isn't counted:** SSS 0 then means subsurface lit by direct light only, as the
   other limits. The light-path AOVs treat a walk the same way (patch 74).
@@ -2484,8 +2494,9 @@ vertices, as today. Delegate: `pbrt:maxDiffuse` and so on.
 
 - On: the limits come from `karma:object:*limit` on the render settings, Karma's defaults where
   one isn't set. An authored `pbrt:max*` wins.
-- `pbrt:maxDepth` is raised to fit all five limits unless it is authored; the default 5 would
-  otherwise cut paths Karma keeps.
+- `pbrt:maxDepth` is raised to fit all five limits while it is at its default, 5, which would
+  otherwise cut paths Karma keeps. (By value: Houdini's viewport sends every setting, so an
+  authored 5 can't be told from the default.)
 - **The change goes both ways.** Diffuse interiors get darker (with Karma's default, the closed
   sphere above goes from 1.94 to 1.5); glass behind glass can get brighter.
 - Off, with limits authored in the scene: one line in the log says they are ignored.
@@ -2532,10 +2543,16 @@ without limits must stay within 1%, otherwise it goes into its own kernel varian
 | Step | Content | Days |
 |---|---|---|
 | P13.1 | Parameters, volpath, labels, tests: **built 2026-12-12**, `tests/bounces/` | 0.5-1 |
-| P13.2 | Wavefront and GPU, path recorder, timing | 1 |
+| P13.2 | Wavefront and GPU, path recorder, timing: **built 2026-12-12** | 1 |
 | P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping | 0.5-1 |
 | P13.4 | `punkray:limitLoss` | 0.5-1 |
 | P13.5 | Per object, only if wanted | 1-1.5 |
+
+**P13.2 results** (2026-12-12). Limits off, 80 scenes at full float: volpath and GPU byte-identical,
+CPU wavefront 60 of 80. The other 20 are rounding (the compiler fuses multiply-adds differently):
+under 1e-5 of the image mean, except 29 pixels of `translucent_bsdf` at up to 0.5% of it, with the mean
+unchanged to 2e-7. In the shared kernels the GPU was 4% slower on `cycles_scene` with the limits
+off, so limits have surface kernels of their own: -0.02% +- 0.48% (14 pairs).
 
 **Questions for Jens (all three agreed, 2026-12-12)**
 
