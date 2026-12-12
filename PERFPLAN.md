@@ -2475,8 +2475,10 @@ Jens, 2026-12-12. A recording mode for camera paths, for Punk-Manager's neural r
   with their link bits (`cache.link('/World/key')`). `tests/paths/husk.sh` gathers two linked lights
   by name; with the names swapped it fails. Regression against patch 162: images byte-identical
   except `gen_splats_only` on the GPU, which went back to patch 159's bytes (the alternation above).
-- **Open:** recording from Houdini's own interface hasn't been tried (husk has); a fast gather
-  (Punk-Manager's tool).
+- **From Houdini (2026-12-12):** the Render Settings LOP's "Record Paths To" with `$F4`, rendered by
+  a USD Render ROP from hython, one husk per frame and all frames in one husk, CPU and GPU: all 12
+  gathers equal the normal render within noise.
+- **Open:** a fast gather (Punk-Manager's tool).
 - **Found, older than P14:** the normal wavefront reads 0.12-0.14% low in red against volpath when a
   scene has both a thin wall and a subsurface ball (z -5 at 8192 spp); either alone agrees. Not the
   loop's limit on iterations (tested). Cause unknown.
