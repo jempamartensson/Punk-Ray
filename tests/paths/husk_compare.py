@@ -35,9 +35,10 @@ for mode in sys.argv[2:]:
         c = prpaths.Cache(name + '.prpaths')
         hidden = dict(camera=False)  # (USD: visibleInPrimaryRay is off)
         rig = [prpaths.Sphere((-1.2, 2.4, -0.5) if frame == 1 else (-0.4, 2.6, 0.5), 0.5,
-                              c.white(12 if frame == 1 else 18), link=0, **hidden),
-               prpaths.Quad((0.6, 2.8, -1), (1.6, 0, 0), (0, 0, 2), c.white(6), **hidden),
-               prpaths.Dome(c.white(0.4))]
+                              c.white(12 if frame == 1 else 18), link=c.link('/World/sphere'), **hidden),
+               prpaths.Quad((0.6, 2.8, -1), (1.6, 0, 0), (0, 0, 2), c.white(6),
+                             link=c.link('/World/rect'), **hidden),
+               prpaths.Dome(c.white(0.4), link=c.link('/World/dome'))]
         g = prpaths.gather(c, rig) @ TO_709.T
         ref, zref, _ = read('ref.%04d.exr' % frame)
         black, z, note = read(name + '.exr')
@@ -48,6 +49,10 @@ for mode in sys.argv[2:]:
         dz = np.median(np.abs(z - zref)[hit] / zref[hit])
         ok = (np.abs(score) < 4).all() and (np.abs(ratio - 1) < 0.03).all() and \
             np.abs(black).max() == 0 and dz < 5e-3 and (name + '.prpaths') in (note or '')
+        # Two linked lights, each with a bit of its own; the dome lights everything.
+        ok &= list(c.lights) == ['/World/dome', '/World/rect', '/World/sphere'] and \
+            c.link('/World/dome') is None and \
+            {c.link('/World/rect'), c.link('/World/sphere')} == {0, 1}
         bad += not ok
         print('%s  %s: rgb %s  z %s  depth %.1e  "%s"' % (
             'PASS' if ok else 'FAIL', name, ' '.join('%.4f' % x for x in ratio),

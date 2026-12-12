@@ -262,6 +262,7 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
                     sd->GetLightParamValue(id, HdTokens->shadowLink).GetTypeName().c_str());
         const int lb = _delegate->LinkBit(collection(HdTokens->lightLink));
         const int sb = _delegate->LinkBit(collection(HdTokens->shadowLink));
+        _lightLink = lb;
         if (lb >= 0)
             lk << " \"integer punkraylightlink\" " << lb;
         if (sb >= 0)

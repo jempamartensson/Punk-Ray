@@ -2471,8 +2471,12 @@ Jens, 2026-12-12. A recording mode for camera paths, for Punk-Manager's neural r
   4e-5 of the mean, all modes). An edited shape, texture, material or medium rebuilds the world of
   a wavefront or GPU recording (the CPU edits it in place). Regression against patch
   161: every comparison image byte-identical, Typhoon classes unchanged, unit tests pass.
-- **Open:** the names of the light collections behind the link bits aren't in the cache; recording
-  from Houdini's own interface hasn't been tried (husk has); a fast gather (Punk-Manager's tool).
+- **Light names (2026-12-12, patch 163):** the header lists the render's visible lights by USD path
+  with their link bits (`cache.link('/World/key')`). `tests/paths/husk.sh` gathers two linked lights
+  by name; with the names swapped it fails. Regression against patch 162: images byte-identical
+  except `gen_splats_only` on the GPU, which went back to patch 159's bytes (the alternation above).
+- **Open:** recording from Houdini's own interface hasn't been tried (husk has); a fast gather
+  (Punk-Manager's tool).
 - **Found, older than P14:** the normal wavefront reads 0.12-0.14% low in red against volpath when a
   scene has both a thin wall and a subsurface ball (z -5 at 8192 spp); either alone agrees. Not the
   loop's limit on iterations (tested). Cause unknown.
@@ -2774,3 +2778,4 @@ hashes.)
   in P14 ("P14 results").
 - **2026-12-12, path caches from husk (pbrt patch 162).** `pbrt:recordPaths` writes one cache per
   frame from batch renders; a kept world takes a new cache name without a rebuild. Results in P14.
+- **2026-12-12, light names in path caches (pbrt patch 163).** Results in P14.

@@ -21,9 +21,12 @@ bad = 0
 for name in sys.argv[2:] or ('sphere', 'quad', 'dome', 'rig', 'fog', 'grid', 'link', 'disperse', 'walk'):
     c = prpaths.Cache(name + '.prpaths')
     linked = name == 'link'
-    sphere = prpaths.Sphere((-1.2, 2.4, -0.5), 0.5, c.white(12), link=0 if linked else None)
+    # (the names make_scenes.py gives; without them a cache says so)
+    named = c.lights == ({'/rig/key "a"': 0, '/rig/rect': 1, '/rig/dome': None} if linked else None)
+    sphere = prpaths.Sphere((-1.2, 2.4, -0.5), 0.5, c.white(12),
+                            link=c.link('/rig/key "a"') if linked else None)
     quad = prpaths.Quad((0.6, 2.8, -1), (1.6, 0, 0), (0, 0, 2), c.blackbody(3000, 6),
-                        link=1 if linked else None)
+                        link=c.link('/rig/rect') if linked else None)
     dome = prpaths.Dome(c.white(0.5))
     rig = {'sphere': [sphere], 'quad': [quad], 'dome': [dome], 'link': [sphere, quad],
            'disperse': [dome, sphere]}.get(name, [dome, sphere, quad])
@@ -32,7 +35,7 @@ for name in sys.argv[2:] or ('sphere', 'quad', 'dome', 'rig', 'fog', 'grid', 'li
     d = (g - r)[m]
     z = d.mean(0) / (d.std(0) / np.sqrt(len(d)))
     ratio = g[m].mean(0) / r[m].mean(0)
-    ok = (np.abs(z) < 4).all() and (np.abs(ratio - 1) < 0.03).all()
+    ok = named and (np.abs(z) < 4).all() and (np.abs(ratio - 1) < 0.03).all()
     bad += not ok
     f = c.footer
     print('%-9s rgb %s  z %s  median |d|/mean %.3f  %s vertices/path, %.1f bytes/path  %s' % (

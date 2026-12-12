@@ -951,12 +951,15 @@ public:
     // Append this light's pbrt description to the scene.
     void Write(std::ostream &os) const;
     bool IsDome() const { return _type == HdPrimTypeTokens->domeLight; }
+    // Its light-link bit (-1: it lights everything).
+    int LightLink() const { return _lightLink; }
 
 private:
     HdPunkRayRenderDelegate *_delegate;
     TfToken _type;
     mutable std::mutex _mutex;
     std::string _text;
+    std::atomic<int> _lightLink{-1};
 };
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 From dccc8c509e2771f12d9991552274051da5600779 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 12 Dec 2026 11:07:45 +0100
-Subject: [PATCH 158/162] Punk Ray: particles as emitters (PERFPLAN P7, patch
+Subject: [PATCH 158/163] Punk Ray: particles as emitters (PERFPLAN P7, patch
  158)
 
 Shape "punkrayparticles": a cloud of spheres with per-particle radius, primvars

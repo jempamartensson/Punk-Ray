@@ -27,9 +27,10 @@ are the render's. Denoising, checkpoints and other integrators don't apply to a 
   white light. Lights without `visibleInPrimaryRay` are hidden from the camera (`camera=False`).
   The camera's exposure is in the cache's `outputResponse`. husk writes colour vars as Rec.709;
   a gather is in the working space. `tests/paths/husk_compare.py` is an example.
-- **Link bits** are numbered in the order the render meets its light-link collections; a light that
-  lights everything has none. The cache doesn't name them: with several collections, read a light's
-  bit (`punkraylightlink`) from the same render's `pbrt:exportPath` scene.
+- **Light linking:** the cache names the render's visible lights by USD path, each with its link
+  bit: `prpaths.Sphere(..., link=cache.link('/World/key'))`; `cache.lights` has them all. Always
+  look the bit up: its number can differ between renders of the same scene. Only names and bits are
+  stored, not the lights' shapes or colours.
 
 ## What a gather does
 
@@ -72,6 +73,10 @@ The file is written as `<name>.partial` and renamed when complete.
 whose origin is at the camera), and tables at every nanometer of the range: `outputResponse`
 (the film's RGB per unit radiance), `illuminant` (the working space's white at luminance 1: pbrt's
 `"rgb L" [1 1 1]`), `photopic` (CIE Y; pbrt scales a light's spectrum by 1 / sum(L Y)).
+Optional: `lights`, a list of `{"name": "/World/key", "link": 3}` (`null`: it lights everything),
+from the integrator's `"string punkrayrecordlights"` and `"integer punkrayrecordlightlinks"` (-1:
+everything), which the render delegate writes. Without it the cache doesn't know its lights' bits
+(caches from before patch 163, and .pbrt files without those parameters).
 
 **Footer:** `samplesPerPixel` (recorded), `paths`, `vertices`, `truncated` (paths cut at 65535
 vertices), `subsurfaceDropped` (paths ended at pbrt's own `subsurface` material), `chunkCount`,

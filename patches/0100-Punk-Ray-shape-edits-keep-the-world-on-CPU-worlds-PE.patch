@@ -1,7 +1,7 @@
 From 33d0a51ca382c20a8fc25f542a65bb28799db9a9 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 12:59:22 +0100
-Subject: [PATCH 100/162] Punk Ray: shape edits keep the world on CPU worlds
+Subject: [PATCH 100/163] Punk Ray: shape edits keep the world on CPU worlds
  (PERFPLAN P1.5)
 
 CPU worlds built through the scene API give each top-level static shape its

@@ -1,7 +1,7 @@
 From 12812626ade841e4fba79be33b102ea851dbde70 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 12 Dec 2026 13:05:34 +0100
-Subject: [PATCH 160/162] Punk Ray: path recorder (patch 160)
+Subject: [PATCH 160/163] Punk Ray: path recorder (patch 160)
 
 Integrator "volpath" "bool punkrayrecordpaths" true "string punkrayrecordfile"
 writes the camera paths to a cache file instead of an image (PERFPLAN P14):

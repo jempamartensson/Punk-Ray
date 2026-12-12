@@ -1512,6 +1512,7 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     std::vector<std::pair<std::string, std::string>> lightChunks;  // key, text
     std::string lightText;
     bool hasEnvironment = false;
+    std::ostringstream recordLights, recordLinks;  // PERFPLAN P14: names, link bits
     {
         std::lock_guard<std::mutex> l(_registryMutex);
         std::ostringstream ls;
@@ -1529,6 +1530,8 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
                 ++numLights;
                 if (light->IsDome())
                     hasEnvironment = true;
+                recordLights << " " << HdPunkRay_Quote(light->GetId().GetString());
+                recordLinks << " " << light->LightLink();
             }
             ls << one.str();
             if (chunked && !one.str().empty())
@@ -1670,9 +1673,13 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     os << "Integrator " << HdPunkRay_Quote(integrator)
        << " \"integer maxdepth\" "
        << std::max(1, GetSetting<int>(HdPunkRaySettingsTokens->maxDepth, 5));
-    if (!recordPaths.empty())
+    if (!recordPaths.empty()) {
         os << " \"bool punkrayrecordpaths\" true \"string punkrayrecordfile\" "
            << HdPunkRay_Quote(recordPaths);
+        if (!recordLights.str().empty())
+            os << " \"string punkrayrecordlights\" [" << recordLights.str()
+               << " ] \"integer punkrayrecordlightlinks\" [" << recordLinks.str() << " ]";
+    }
     if (GetSetting<bool>(HdPunkRaySettingsTokens->regularize, false))
         os << " \"bool regularize\" true";
     // PERFPLAN P5.3: path guiding. Only pbrt's CPU volpath guides; the GPU and

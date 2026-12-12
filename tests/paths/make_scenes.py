@@ -126,6 +126,9 @@ for name, (lights, world) in SCENES.items():
     with open('%s/%s.pbrt' % (out, name), 'w') as f:
         f.write(HEAD % (spp, 1, name, 8, '') + lights + world)
     rec = '\n  "bool punkrayrecordpaths" true "string punkrayrecordfile" "%s.prpaths"' % name
+    if name == 'link':  # (the other caches don't name their lights)
+        rec += (' "string punkrayrecordlights" ["/rig/key \\"a\\"" "/rig/rect" "/rig/dome"]'
+                ' "integer punkrayrecordlightlinks" [0 1 -1]')
     with open('%s/%s_rec.pbrt' % (out, name), 'w') as f:
         f.write(HEAD % (spp, 2, name + '_rec', 8, rec) + (lights if name in ('rig', 'fog') else '')
                 + world)

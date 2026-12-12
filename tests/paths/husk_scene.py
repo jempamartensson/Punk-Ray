@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stages for husk.sh: ref.usda (the normal render), rec-<mode>.usda (the
 recordings) and odd.usda. Frame 2 moves the camera and a light, frame 3 an
-object too. The sphere light doesn't light the cube (light linking)."""
+object too. Light linking: the sphere light doesn't light the cube, the rect
+light not the ball."""
 import sys
 
 out, spp = sys.argv[1], int(sys.argv[2])
@@ -67,8 +68,10 @@ def "World"
         uniform bool collection:lightLink:includeRoot = 1
         rel collection:lightLink:excludes = </World/cube>
     }
-    def RectLight "rect"
+    def RectLight "rect" (prepend apiSchemas = ["CollectionAPI:lightLink"])
     {
+        uniform bool collection:lightLink:includeRoot = 1
+        rel collection:lightLink:excludes = </World/ball>
         float inputs:width = 1.6
         float inputs:height = 2
         float inputs:intensity = 6

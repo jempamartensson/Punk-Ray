@@ -51,6 +51,16 @@ class Cache:
         self.photopic = np.array(self.header['photopic'])
         x0, y0, x1, y1 = self.header['pixelBounds']
         self.origin, self.shape = (x0, y0), (y1 - y0, x1 - x0)
+        # The render's lights: name -> link bit (None: lights everything).
+        # None as a whole when the cache doesn't name them.
+        named = self.header.get('lights')
+        self.lights = None if named is None else {l['name']: l['link'] for l in named}
+
+    def link(self, name):
+        """A light's link bit by its name (a USD path), for Light(link=...)."""
+        if self.lights is None:
+            raise ValueError("this path cache doesn't name its lights")
+        return self.lights[name]
 
     # Light spectra: values per nanometer over self.lambdas.
     def white(self, scale=1):

@@ -1,7 +1,7 @@
 From 3ff2b74c57fa089c9fb10b87131f1eb4587c3fe6 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 12 Dec 2026 11:25:15 +0100
-Subject: [PATCH 159/162] Punk Ray: deforming mesh lights are sampled at the
+Subject: [PATCH 159/163] Punk Ray: deforming mesh lights are sampled at the
  ray's time (patch 159)
 
 Triangle's area sampling (small or very large solid angles), its choice between

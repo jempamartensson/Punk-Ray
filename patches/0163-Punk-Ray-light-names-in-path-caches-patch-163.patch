@@ -1,0 +1,238 @@
+From 365e7f75b8267161d1af7d9ed1b7edd1d160cac0 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 18:08:17 +0100
+Subject: [PATCH 163/163] Punk Ray: light names in path caches (patch 163)
+
+"string punkrayrecordlights" and "integer punkrayrecordlightlinks" (-1: lights everything) name
+the render's lights and their light-link bits in a path cache's header, so a gather can look a
+light's bit up by name. Optional: without them the header is as before. Not part of the world's
+key. Normal renders are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YAMjfxE4zvfSrBLSB
+---
+ src/pbrt/cpu/integrators.cpp         |  2 ++
+ src/pbrt/cpu/punkrayrecord.cpp       |  9 ++++--
+ src/pbrt/cpu/punkrayrecord.h         |  2 +-
+ src/pbrt/punkrayapi.cpp              |  5 ++--
+ src/pbrt/punkraypaths.cpp            | 42 ++++++++++++++++++++++++++--
+ src/pbrt/punkraypaths.h              |  8 +++++-
+ src/pbrt/wavefront/integrator.cpp    |  7 ++++-
+ src/pbrt/wavefront/punkrayrecord.cpp |  5 +++-
+ src/pbrt/wavefront/punkrayrecord.h   |  2 +-
+ 9 files changed, 70 insertions(+), 12 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 1d381e2..dfaa497 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -4402,6 +4402,8 @@ std::unique_ptr<Integrator> Integrator::Create(
+                                                  lights, loc);  // Punk Ray (PERFPLAN P14)
+     else if (name == "volpath") {
+         (void)parameters.GetOneString("punkrayrecordfile", "");
++        (void)parameters.GetStringArray("punkrayrecordlights");
++        (void)parameters.GetIntArray("punkrayrecordlightlinks");
+         integrator = VolPathIntegrator::Create(parameters, camera, sampler, aggregate,
+                                                lights, loc);
+     } else if (name == "bdpt")
+diff --git a/src/pbrt/cpu/punkrayrecord.cpp b/src/pbrt/cpu/punkrayrecord.cpp
+index 6b75a63..985cc29 100644
+--- a/src/pbrt/cpu/punkrayrecord.cpp
++++ b/src/pbrt/cpu/punkrayrecord.cpp
+@@ -55,8 +55,10 @@ std::unique_ptr<PunkRayPathRecorder> PunkRayPathRecorder::Create(
+     (void)parameters.GetOneInt("punkrayguidingtraining", 128);
+     (void)parameters.GetOneFloat("punkrayguidingprobability", 0.5f);
+     (void)parameters.GetOneString("punkrayguidingvertices", "both");
+-    return std::make_unique<PunkRayPathRecorder>(maxDepth, file, camera, sampler, aggregate,
+-                                                 lights);
++    auto recorder = std::make_unique<PunkRayPathRecorder>(maxDepth, file, camera, sampler,
++                                                          aggregate, lights);
++    recorder->lightNames = PunkRayPathLights(parameters, loc);
++    return recorder;
+ }
+ 
+ std::string PunkRayPathRecorder::ToString() const {
+@@ -65,7 +67,8 @@ std::string PunkRayPathRecorder::ToString() const {
+ 
+ void PunkRayPathRecorder::Render() {
+     writer = std::make_unique<PunkRayPathWriter>(
+-        filename, PunkRayPathHeader(camera, samplerPrototype.SamplesPerPixel(), maxDepth));
++        filename, PunkRayPathHeader(camera, samplerPrototype.SamplesPerPixel(), maxDepth,
++                                    lightNames));
+     recordedSamples = 0;
+     ImageTileIntegrator::Render();
+     if (PunkRayRenderCancelled()) {
+diff --git a/src/pbrt/cpu/punkrayrecord.h b/src/pbrt/cpu/punkrayrecord.h
+index 746d73f..7bd9085 100644
+--- a/src/pbrt/cpu/punkrayrecord.h
++++ b/src/pbrt/cpu/punkrayrecord.h
+@@ -53,7 +53,7 @@ class PunkRayPathRecorder : public ImageTileIntegrator {
+ 
+   private:
+     int maxDepth;
+-    std::string filename;
++    std::string filename, lightNames;
+     int recordedSamples = 0;  // per pixel
+     std::unique_ptr<PunkRayPathWriter> writer;
+ };
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 205ca8c..c74e230 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1302,8 +1302,9 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             k.Str(e.type);
+             k.Str(e.name);
+             // PERFPLAN P14: where a path recording goes isn't the world (a
+-            // sequence writes one file per frame).
+-            if (e.name == "punkrayrecordfile")
++            // sequence writes one file per frame), nor are its lights' names.
++            if (e.name == "punkrayrecordfile" || e.name == "punkrayrecordlights" ||
++                e.name == "punkrayrecordlightlinks")
+                 continue;
+             k.Vec(e.floats);
+             k.Vec(e.ints);
+diff --git a/src/pbrt/punkraypaths.cpp b/src/pbrt/punkraypaths.cpp
+index 6d940db..5f800fe 100644
+--- a/src/pbrt/punkraypaths.cpp
++++ b/src/pbrt/punkraypaths.cpp
+@@ -12,7 +12,8 @@ namespace pbrt {
+ 
+ // The file's description of the render: what a gather needs to turn spectral
+ // radiance into this film's RGB, and the frame the positions are in.
+-std::string PunkRayPathHeader(const Camera &camera, int spp, int maxDepth) {
++std::string PunkRayPathHeader(const Camera &camera, int spp, int maxDepth,
++                              const std::string &lights) {
+     const Film film = camera.GetFilm();
+     const RGBFilm *rgb = film.CastOrNullptr<RGBFilm>();
+     const Bounds2i pb = film.PixelBounds();
+@@ -47,7 +48,44 @@ std::string PunkRayPathHeader(const Camera &camera, int spp, int maxDepth) {
+     for (int l = int(kLambdaLo); l <= int(kLambdaHi); ++l)
+         s += StringPrintf("%s%.9g", l > int(kLambdaLo) ? ", " : "",
+                           double(Spectra::Y()(Float(l))));
+-    return s + "]}";
++    s += "]";
++    if (!lights.empty())
++        s += ", \"lights\": " + lights;
++    return s + "}";
++}
++
++static std::string JsonString(const std::string &s) {
++    std::string r = "\"";
++    for (char c : s) {
++        if (c == '"' || c == '\\')
++            (r += '\\') += c;
++        else if ((unsigned char)c < 0x20) {
++            char u[8];
++            std::snprintf(u, sizeof(u), "\\u%04x", unsigned(c));
++            r += u;
++        } else
++            r += c;
++    }
++    return r + '"';
++}
++
++std::string PunkRayPathLights(const ParameterDictionary &parameters, const FileLoc *loc) {
++    const std::vector<std::string> names = parameters.GetStringArray("punkrayrecordlights");
++    const std::vector<int> links = parameters.GetIntArray("punkrayrecordlightlinks");
++    if (names.empty() && links.empty())
++        return {};
++    if (names.size() != links.size())
++        ErrorExit(loc, "\"punkrayrecordlights\" has %d names, \"punkrayrecordlightlinks\" %d "
++                  "bits: one per light is needed.", int(names.size()), int(links.size()));
++    std::string s = "[";
++    for (size_t i = 0; i < names.size(); ++i) {
++        if (links[i] < -1 || links[i] > 63)
++            ErrorExit(loc, "\"punkrayrecordlightlinks\": %d isn't -1 or a bit from 0 to 63.",
++                      links[i]);
++        s += std::string(i ? ", " : "") + "{\"name\": " + JsonString(names[i]) +
++             ", \"link\": " + (links[i] < 0 ? "null" : std::to_string(links[i])) + "}";
++    }
++    return s + "]";
+ }
+ 
+ std::string PunkRayPathFileName(const ParameterDictionary &parameters, const Camera &camera,
+diff --git a/src/pbrt/punkraypaths.h b/src/pbrt/punkraypaths.h
+index c66b11d..a20a48c 100644
+--- a/src/pbrt/punkraypaths.h
++++ b/src/pbrt/punkraypaths.h
+@@ -333,7 +333,13 @@ class PunkRayPathWriter {
+ };
+ 
+ // The file's description of the render.
+-std::string PunkRayPathHeader(const Camera &camera, int spp, int maxDepth);
++// (lights: PunkRayPathLights)
++std::string PunkRayPathHeader(const Camera &camera, int spp, int maxDepth,
++                              const std::string &lights);
++// The render's lights for the header, as JSON: "string punkrayrecordlights"
++// (names) and "integer punkrayrecordlightlinks" (each one's light-link bit, or
++// -1: it lights everything). Empty without names.
++std::string PunkRayPathLights(const ParameterDictionary &parameters, const FileLoc *loc);
+ // "string punkrayrecordfile", or the film's name with .prpaths; stops on films
+ // and cameras the recorders don't support.
+ std::string PunkRayPathFileName(const ParameterDictionary &parameters, const Camera &camera,
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 6484e98..c3cb0df 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -125,6 +125,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     const bool recordPaths =
+         scene.integrator.parameters.GetOneBool("punkrayrecordpaths", false);
+     (void)scene.integrator.parameters.GetOneString("punkrayrecordfile", "");
++    (void)scene.integrator.parameters.GetStringArray("punkrayrecordlights");
++    (void)scene.integrator.parameters.GetIntArray("punkrayrecordlightlinks");
+     if (recordPaths) {
+         for (auto &shape : scene.shapes)
+             shape.lightIndex = -1;
+@@ -438,9 +440,12 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     filter = film.GetFilter();
+     sampler = newSampler;
+     samplesPerPixel = sampler.SamplesPerPixel();
+-    if (punkrayRecorder)  // PERFPLAN P14: this render's cache file
++    if (punkrayRecorder) {  // PERFPLAN P14: this render's cache file and lights
+         punkrayRecorder->filename = PunkRayPathFileName(scene.integrator.parameters, camera,
+                                                         &scene.integrator.loc);
++        punkrayRecorder->lights =
++            PunkRayPathLights(scene.integrator.parameters, &scene.integrator.loc);
++    }
+     return true;
+ }
+ 
+diff --git a/src/pbrt/wavefront/punkrayrecord.cpp b/src/pbrt/wavefront/punkrayrecord.cpp
+index bf7b11b..ebf3a49 100644
+--- a/src/pbrt/wavefront/punkrayrecord.cpp
++++ b/src/pbrt/wavefront/punkrayrecord.cpp
+@@ -25,6 +25,8 @@ void WavefrontPathIntegrator::PunkRayRecordInit(BasicScene &scene, Allocator all
+     punkrayRecorder = new PunkRayWavefrontRecorder;
+     punkrayRecorder->filename =
+         PunkRayPathFileName(scene.integrator.parameters, camera, &scene.integrator.loc);
++    punkrayRecorder->lights =
++        PunkRayPathLights(scene.integrator.parameters, &scene.integrator.loc);
+     if (punkraySceneHasSplats.load())
+         ErrorExit("The wavefront and GPU path recorder doesn't support Gaussian splats; record "
+                   "on the CPU with volpath.");
+@@ -49,7 +51,8 @@ void WavefrontPathIntegrator::PunkRayRecordStart(int firstSample) {
+         ErrorExit("The path recorder can't resume from a checkpoint: the cache would miss the "
+                   "first %d samples per pixel.", firstSample);
+     punkrayRecorder->writer = std::make_unique<PunkRayPathWriter>(
+-        punkrayRecorder->filename, PunkRayPathHeader(camera, samplesPerPixel, maxDepth));
++        punkrayRecorder->filename,
++        PunkRayPathHeader(camera, samplesPerPixel, maxDepth, punkrayRecorder->lights));
+     if (haveSubsurface)
+         punkrayRecorder->writer->bssrdfEnds = -1;  // (not counted)
+     punkrayRecorder->hostSeconds = 0;
+diff --git a/src/pbrt/wavefront/punkrayrecord.h b/src/pbrt/wavefront/punkrayrecord.h
+index 2f3600a..de8512b 100644
+--- a/src/pbrt/wavefront/punkrayrecord.h
++++ b/src/pbrt/wavefront/punkrayrecord.h
+@@ -115,7 +115,7 @@ PBRT_CPU_GPU inline bool PunkRayInWalk(Medium m, Point3f p, const SampledWavelen
+ 
+ // The host side: the file, and vertices taken out of the log during a pass.
+ struct PunkRayWavefrontRecorder {
+-    std::string filename;
++    std::string filename, lights;
+     std::unique_ptr<PunkRayPathWriter> writer;
+     std::vector<PunkRayPathLogVertex> spill;
+     double hostSeconds = 0;
+-- 
+2.43.0
+
