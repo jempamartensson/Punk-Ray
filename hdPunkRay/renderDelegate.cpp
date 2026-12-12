@@ -249,6 +249,13 @@ void HdPunkRayRenderDelegate::_Init()
     add("Record Paths To ($F: frame)", HdPunkRaySettingsTokens->recordPaths,
         VtValue(std::string()));
     add("Max Depth", HdPunkRaySettingsTokens->maxDepth, VtValue(5));
+    // PERFPLAN P13: limits per bounce type, in bounces as Karma counts them.
+    add("Max Diffuse Bounces (-1 = no limit)", HdPunkRaySettingsTokens->maxDiffuse, VtValue(-1.f));
+    add("Max Reflections (-1 = no limit)", HdPunkRaySettingsTokens->maxReflection, VtValue(-1.f));
+    add("Max Refractions (-1 = no limit)", HdPunkRaySettingsTokens->maxRefraction, VtValue(-1.f));
+    add("Max Volume Bounces (-1 = no limit)", HdPunkRaySettingsTokens->maxVolume, VtValue(-1.f));
+    add("Max SSS Bounces (-1 = no limit)", HdPunkRaySettingsTokens->maxSSS, VtValue(-1.f));
+    add("Use Karma's Limits", HdPunkRaySettingsTokens->useKarmaLimits, VtValue(false));
     add("Integrator (volpath, path, bdpt, simplepath, ambientocclusion, ...)",
         HdPunkRaySettingsTokens->integrator, VtValue(std::string("volpath")));
     add("Sampler (zsobol, sobol, halton, pmj02bn, independent, ...)",
@@ -367,6 +374,82 @@ HdResourceRegistrySharedPtr HdPunkRayRenderDelegate::GetResourceRegistry() const
 {
     static HdResourceRegistrySharedPtr registry = std::make_shared<HdResourceRegistry>();
     return registry;
+}
+
+std::string HdPunkRayRenderDelegate::_DepthParameters()
+{
+    // Karma's property, its default, the vertices one such bounce takes (a
+    // subsurface walk: its entry and its exit), our setting and pbrt's name.
+    struct Limit {
+        TfToken karma;
+        float karmaDefault;
+        int vertices;
+        TfToken setting;
+        const char *pbrt;
+    };
+    static const Limit types[] = {
+        {TfToken("karma:object:diffuselimit"), 1, 1, HdPunkRaySettingsTokens->maxDiffuse, "diffuse"},
+        {TfToken("karma:object:reflectlimit"), 4, 1, HdPunkRaySettingsTokens->maxReflection,
+         "reflection"},
+        {TfToken("karma:object:refractlimit"), 4, 1, HdPunkRaySettingsTokens->maxRefraction,
+         "refraction"},
+        {TfToken("karma:object:volumelimit"), 0, 1, HdPunkRaySettingsTokens->maxVolume, "volume"},
+        {TfToken("karma:object:ssslimit"), 1, 2, HdPunkRaySettingsTokens->maxSSS, "sss"}};
+    const bool karma = GetSetting<bool>(HdPunkRaySettingsTokens->useKarmaLimits, false);
+    int depth = std::max(1, GetSetting<int>(HdPunkRaySettingsTokens->maxDepth, 5));
+    // The longest path the limits allow, with direct light where it ends (on
+    // skin that takes the walk's two vertices).
+    float longest = 2;
+    bool authored = false;
+    std::string limits;
+    std::map<std::string, int> objects;  // "property" -> objects with another value
+    std::string firstObject;
+    for (const Limit &t : types) {
+        authored |= !GetRenderSetting(t.karma).IsEmpty();
+        float limit = GetSetting<float>(t.setting, -1.f);
+        if (karma && limit < 0) {
+            limit = std::max(0.f, GetSetting<float>(t.karma, t.karmaDefault));
+            std::lock_guard<std::mutex> lock(_registryMutex);
+            for (HdPunkRayGeom *g : _geoms)
+                if (const float own = g->KarmaLimit(t.karma); own >= 0 && own != limit) {
+                    if (firstObject.empty())
+                        firstObject = g->GeomId().GetString();
+                    ++objects[t.karma.GetString()];
+                }
+        }
+        if (limit >= 0) {
+            char s[64];
+            snprintf(s, sizeof(s), " \"float punkraymax%s\" %.9g", t.pbrt, limit);
+            limits += s;
+        }
+        longest += t.vertices * std::ceil(std::max(0.f, limit));
+    }
+    if (!karma) {
+        if (authored && !_notedKarmaLimits) {
+            _notedKarmaLimits = true;
+            fprintf(stderr, "hdPunkRay: the scene's Karma ray limits (karma:object:*limit) are "
+                            "ignored; pbrt:useKarmaLimits follows them.\n");
+        }
+    } else {
+        // The default depth would cut paths that Karma keeps. (By value:
+        // Houdini's viewport sends every setting, authored or not.)
+        if (depth == 5)
+            depth = std::max(depth, (int)std::min(longest, 256.f));
+        if (!objects.empty()) {
+            std::string what;
+            for (auto const &kv : objects)
+                what += (what.empty() ? "" : ", ") + kv.first + " on " + std::to_string(kv.second);
+            PUNKRAY_WARN("hdPunkRay: objects with ray limits of their own use the scene's instead "
+                         "(%s; first %s).", what.c_str(), firstObject.c_str());
+        }
+        static const TfToken colorTok("karma:object:limitcolor");
+        const VtValue color = GetRenderSetting(colorTok);
+        if ((color.IsHolding<GfVec3f>() && color.UncheckedGet<GfVec3f>() != GfVec3f(0)) ||
+            (color.IsHolding<GfVec3d>() && color.UncheckedGet<GfVec3d>() != GfVec3d(0)))
+            PUNKRAY_WARN("hdPunkRay: karma:object:limitcolor isn't followed: paths over a limit "
+                         "stay black.");
+    }
+    return " \"integer maxdepth\" " + std::to_string(depth) + limits;
 }
 
 HdRenderSettingDescriptorList HdPunkRayRenderDelegate::GetRenderSettingDescriptors() const
@@ -1671,8 +1754,7 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
         integrator = "volpath";
     }
     os << "Integrator " << HdPunkRay_Quote(integrator)
-       << " \"integer maxdepth\" "
-       << std::max(1, GetSetting<int>(HdPunkRaySettingsTokens->maxDepth, 5));
+       << _DepthParameters();
     if (!recordPaths.empty()) {
         os << " \"bool punkrayrecordpaths\" true \"string punkrayrecordfile\" "
            << HdPunkRay_Quote(recordPaths);

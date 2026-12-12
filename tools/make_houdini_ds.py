@@ -57,6 +57,24 @@ SETTINGS = [
      'Which GPU (index as punkray-hip lists it); -1 picks automatically.'),
     ('pbrt:maxDepth', 'Max Depth', 'int', 5, (1, 64), 'Integrator',
      'Maximum path length (1 = direct lighting only).'),
+    ('pbrt:maxDiffuse', 'Max Diffuse Bounces', 'float', -1.0, (-1, 16), 'Integrator',
+     'Diffuse bounces a path may make, counted as Karma does: after the last one it still picks up '
+     'light directly, so 0 = direct lighting only. Fractions mix: 1.5 = half the paths 1, half 2. '
+     '-1 = no limit of its own (Max Depth still holds). volpath and the GPU.'),
+    ('pbrt:maxReflection', 'Max Reflections', 'float', -1.0, (-1, 16), 'Integrator',
+     'As Max Diffuse Bounces, for glossy and mirror reflections. -1 = no limit.'),
+    ('pbrt:maxRefraction', 'Max Refractions', 'float', -1.0, (-1, 16), 'Integrator',
+     'As Max Diffuse Bounces, for refractions: one glass object takes two. -1 = no limit.'),
+    ('pbrt:maxVolume', 'Max Volume Bounces', 'float', -1.0, (-1, 16), 'Integrator',
+     'As Max Diffuse Bounces, for scattering in smoke and fog. -1 = no limit.'),
+    ('pbrt:maxSSS', 'Max SSS Bounces', 'float', -1.0, (-1, 16), 'Integrator',
+     'As Max Diffuse Bounces, for subsurface scattering and light through translucent sheets '
+     '(leaves, paper). -1 = no limit.'),
+    ('pbrt:useKarmaLimits', "Use Karma's Limits", 'bool', False, None, 'Integrator',
+     "Take the limits from the scene's Karma settings (karma:object:diffuselimit and so on; Karma's "
+     'defaults where unset: diffuse 1, reflection 4, refraction 4, volume 0, SSS 1), to match a '
+     'Karma render. A limit set above wins, and Max Depth grows to fit while it is at its default, 5. Limits on '
+     'single objects are not followed.'),
     ('pbrt:integrator', 'Integrator', 'menu', 'volpath',
      ['volpath', 'path', 'bdpt', 'mlt', 'sppm', 'simplepath', 'simplevolpath', 'lightpath',
       'ambientocclusion', 'randomwalk'],

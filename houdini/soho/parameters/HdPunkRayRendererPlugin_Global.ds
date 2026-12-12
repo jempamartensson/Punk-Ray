@@ -303,6 +303,161 @@
     }
 
     parm {
+        name    "xn__pbrtmaxDiffuse_control_ucb"
+        label   "Max Diffuse Bounces"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtmaxDiffuse_tya"
+        label   "Max Diffuse Bounces"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "Diffuse bounces a path may make, counted as Karma does: after the last one it still picks up light directly, so 0 = direct lighting only. Fractions mix: 1.5 = half the paths 1, half 2. -1 = no limit of its own (Max Depth still holds). volpath and the GPU."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtmaxDiffuse_control_ucb == block } { xn__pbrtmaxDiffuse_control_ucb == none }"
+    }
+
+    parm {
+        name    "xn__pbrtmaxReflection_control_qhb"
+        label   "Max Reflections"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtmaxReflection_p3a"
+        label   "Max Reflections"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for glossy and mirror reflections. -1 = no limit."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtmaxReflection_control_qhb == block } { xn__pbrtmaxReflection_control_qhb == none }"
+    }
+
+    parm {
+        name    "xn__pbrtmaxRefraction_control_qhb"
+        label   "Max Refractions"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtmaxRefraction_p3a"
+        label   "Max Refractions"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for refractions: one glass object takes two. -1 = no limit."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtmaxRefraction_control_qhb == block } { xn__pbrtmaxRefraction_control_qhb == none }"
+    }
+
+    parm {
+        name    "xn__pbrtmaxVolume_control_79a"
+        label   "Max Volume Bounces"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtmaxVolume_6wa"
+        label   "Max Volume Bounces"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for scattering in smoke and fog. -1 = no limit."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtmaxVolume_control_79a == block } { xn__pbrtmaxVolume_control_79a == none }"
+    }
+
+    parm {
+        name    "xn__pbrtmaxSSS_control_c5a"
+        label   "Max SSS Bounces"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtmaxSSS_bsa"
+        label   "Max SSS Bounces"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for subsurface scattering and light through translucent sheets (leaves, paper). -1 = no limit."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtmaxSSS_control_c5a == block } { xn__pbrtmaxSSS_control_c5a == none }"
+    }
+
+    parm {
+        name    "xn__pbrtuseKarmaLimits_control_djb"
+        label   "Use Karma's Limits"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtuseKarmaLimits_c5a"
+        label   "Use Karma's Limits"
+        type    toggle
+        size    1
+        default { 0 }
+        help    "Take the limits from the scene's Karma settings (karma:object:diffuselimit and so on; Karma's defaults where unset: diffuse 1, reflection 4, refraction 4, volume 0, SSS 1), to match a Karma render. A limit set above wins, and Max Depth grows to fit while it is at its default, 5. Limits on single objects are not followed."
+        parmtag { "spare_category" "Integrator" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__pbrtuseKarmaLimits_control_djb == block } { xn__pbrtuseKarmaLimits_control_djb == none }"
+    }
+
+    parm {
         name    "xn__pbrtintegrator_control_ucb"
         label   "Integrator"
         type    string

@@ -56,6 +56,12 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((checkpointInterval, "pbrt:checkpointInterval")) \
     ((recordPaths, "pbrt:recordPaths"))         \
     ((maxDepth, "pbrt:maxDepth"))               \
+    ((maxDiffuse, "pbrt:maxDiffuse"))           \
+    ((maxReflection, "pbrt:maxReflection"))     \
+    ((maxRefraction, "pbrt:maxRefraction"))     \
+    ((maxVolume, "pbrt:maxVolume"))             \
+    ((maxSSS, "pbrt:maxSSS"))                   \
+    ((useKarmaLimits, "pbrt:useKarmaLimits"))   \
     ((integrator, "pbrt:integrator"))           \
     ((integratorMode, "pbrt:integratorMode"))   \
     ((device, "pbrt:device"))                   \
@@ -564,6 +570,12 @@ protected:
     // The shape primvar parameters of pbrt Shape line i (for _Shapes).
     std::string const &_ShapePv(size_t i) const;
 
+public:
+    // PERFPLAN P13: the object's own Karma limit (primvars:karma:object:*limit),
+    // negative without one. Read when the scene is written.
+    float KarmaLimit(TfToken const &name) const;
+    SdfPath const &GeomId() const { return _Prim().GetId(); }
+protected:
     void _SyncTransform(HdSceneDelegate *sd);
     void _SyncInstancing(HdSceneDelegate *sd);  // after the instancer synced
     void _SyncDisplayColor(HdSceneDelegate *sd);
@@ -1117,6 +1129,9 @@ public:
 
 private:
     std::string _BakeCamera(HdRenderIndex *index) const;  // GPUPLAN L10
+    // PERFPLAN P13: the integrator's maxdepth and limits per bounce type.
+    std::string _DepthParameters();
+    bool _notedKarmaLimits = false;
     void _Init();
     std::string _PbrtExecutable() const;
 

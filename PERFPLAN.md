@@ -2544,7 +2544,7 @@ without limits must stay within 1%, otherwise it goes into its own kernel varian
 |---|---|---|
 | P13.1 | Parameters, volpath, labels, tests: **built 2026-12-12**, `tests/bounces/` | 0.5-1 |
 | P13.2 | Wavefront and GPU, path recorder, timing: **built 2026-12-12** | 1 |
-| P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping | 0.5-1 |
+| P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping: **built 2026-12-12** | 0.5-1 |
 | P13.4 | `punkray:limitLoss` | 0.5-1 |
 | P13.5 | Per object, only if wanted | 1-1.5 |
 
@@ -2553,6 +2553,13 @@ CPU wavefront 60 of 80. The other 20 are rounding (the compiler fuses multiply-a
 under 1e-5 of the image mean, except 29 pixels of `translucent_bsdf` at up to 0.5% of it, with the mean
 unchanged to 2e-7. In the shared kernels the GPU was 4% slower on `cycles_scene` with the limits
 off, so limits have surface kernels of their own: -0.02% +- 0.48% (14 pairs).
+
+**P13.3 results** (2026-12-12, `tests/bounces/karma.sh`, husk, both renderers on the CPU, the same stage
+with `pbrt:useKarmaLimits`). Diffuse sphere, limits 0, 1, 1.5, 2 and Karma's defaults: within 0.1%. The
+light the limit adds: skin within 0.8%; metal 2.5% less, as with `maxDepth` in the table above.
+Smoke (`typhoon/pyro_work`), limits 0, 1, 2, 4, 8: Punk Ray 1, 1.26, 1.33, 1.36, 1.36 and Karma 1, 1.28,
+1.37, 1.41, 1.42, relative to limit 0. **Open:** at limit 0 that smoke is already 10% darker than
+Karma's. That isn't the limits but the smoke shader's translation; cause not looked for.
 
 **Questions for Jens (all three agreed, 2026-12-12)**
 

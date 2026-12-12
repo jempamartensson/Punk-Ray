@@ -74,7 +74,12 @@ against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the gene
 - **Blender 5.3:** install `blender/hydra_punkray` as an add-on (its `plugin` folder points at
   the Blender build) and choose **Hydra pbrt** as the render engine.
 
-Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:integrator`, `pbrt:sampler`,
+Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:maxDiffuse`, `pbrt:maxReflection`,
+`pbrt:maxRefraction`, `pbrt:maxVolume`, `pbrt:maxSSS` (limits per bounce type, counted as Karma does:
+0 = direct light only, 1.5 = half the paths 1 and half 2, -1 = no limit, the default; light through
+translucent sheets counts as SSS), `pbrt:useKarmaLimits` (take them from the scene's
+`karma:object:*limit` settings, or Karma's defaults; off by default; a `pbrt:max*` wins, `pbrt:maxDepth`
+grows to fit while it is at its default, 5, limits on single objects aren't followed), `pbrt:integrator`, `pbrt:sampler`,
 `pbrt:threads`, `pbrt:regularize`, `pbrt:accelerator` (`embree`, default: Intel Embree finds the CPU's ray hits, 1.3-1.4x faster on large meshes; or `bvh`: pbrt's own, the same hits within rounding; the GPU always uses HIPRT), `pbrt:roundCurves` (with `embree`: curves are round tubes instead of pbrt's ribbons facing each ray; the same shading, shadows and occlusion between strands follow the tubes; slower to trace), `pbrt:guiding` (path guiding with Open PGL: `off` (default),
 `surface`, `volume` or `both`; CPU volpath only, the GPU renders unguided; less noise where light
 arrives through small openings or into fog, ~1.5x the time per sample; the field is kept across

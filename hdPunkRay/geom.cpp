@@ -384,6 +384,15 @@ void HdPunkRayGeom::_SyncCategories(HdSceneDelegate *sd)
     _categories = c;
 }
 
+float HdPunkRayGeom::KarmaLimit(TfToken const &name) const
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_sd)
+        return -1.f;
+    HdPunkRayPrimvar pv = HdPunkRay_FindPrimvar(_sd, _Prim().GetId(), {name});
+    return pv.valid ? _Scalar(pv.value, -1.f) : -1.f;
+}
+
 void HdPunkRayGeom::_SyncDisplayColor(HdSceneDelegate *sd)
 {
     SdfPath const &id = _Prim().GetId();
