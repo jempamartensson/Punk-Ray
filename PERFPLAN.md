@@ -2567,6 +2567,14 @@ mixed scene, a cloud, skin) on volpath, the wavefront and the GPU: beauty + `lim
 without limits, to the rounding of the exported image (the mean to 3e-6). The limits took 3.6%, 5.6%,
 10.3% and 17.3% of the light.
 
+Regression set for P13 (patch 167 against 163): section 4 and the unit tests pass on the CPU and GPU,
+Typhoon's three comparisons keep their classes, volpath is byte-identical (780 files). The wavefront
+and GPU change where there are thin walls (patch 166), towards volpath: the soap bubble and the
+thin-walled material were 0.3% too dark with albedo 1.4-1.6% too low, now the beauty is
+within 0.1% and the albedo within 0.02% (two seeds; the bubble's beauty is still 0.08-0.09% low, about
+2 standard errors). The wavefront's other differences are rounding and a few pixels of `translucent_bsdf`. GPU time
+of patch 167 without the AOV: `cycles_scene` +1.0% +- 0.3% (20 pairs), `volume_scene` about -1%.
+
 **Questions for Jens (all three agreed, 2026-12-12)**
 
 1. Following Karma is off by default, with one setting to turn it on: agreed?
