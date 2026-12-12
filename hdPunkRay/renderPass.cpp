@@ -95,7 +95,8 @@ static const char *const _lpeAovs[] = {
     "punkray:diffuseTransmission", "punkray:diffuseTransmissionDirect",
     "punkray:diffuseTransmissionIndirect",
     "punkray:transmission", "punkray:transmissionDirect", "punkray:transmissionIndirect",
-    "punkray:volume", "punkray:volumeDirect", "punkray:volumeIndirect"};
+    "punkray:volume", "punkray:volumeDirect", "punkray:volumeIndirect",
+    "punkray:limitLoss"};  // PERFPLAN P13.4: no LPE means it
 
 // The pbrt light-path AOV for an LPE (spaces removed), or nullptr. Punk Ray
 // splits paths by their first scattering event only, so these are the

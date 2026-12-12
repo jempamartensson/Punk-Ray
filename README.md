@@ -189,6 +189,9 @@ on, every color AOV (light-path and light-group) is denoised too, with the beaut
 normal guides, so an edge only an AOV shows (an emitter's rim in a glow AOV) comes out softer;
 denoised groups sum to the denoised beauty only approximately. Data AOVs (P, N, albedo, uv,
 depth, ids) stay raw.
+The render var `punkray:limitLoss` (raw) is the light that the limits per bounce type (`pbrt:maxDiffuse`
+and so on) removed: the beauty plus it is the render without limits. Asking for it costs what that
+render costs, so it is for checking a setup, not for production. Not in path caches.
 Without a dome light the background is transparent, so the host's viewport background shows.
 The working color space is ACEScg: material and light colors are read as ACEScg and the image
 is ACEScg, so use an ACEScg OCIO config in Houdini (Houdini 22's default config is linear

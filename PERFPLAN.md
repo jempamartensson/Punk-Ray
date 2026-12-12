@@ -2514,7 +2514,8 @@ they find goes to this AOV instead of the beauty. It is the light the limits rem
   also the strongest test of the whole phase. The path keeps its unlimited throughput and the scale
   above apart: each contribution c gives scale x c to the beauty and the rest to the loss;
 - it costs as much as rendering without limits, so it is for checking a setup, not for production;
-- per type on request (`punkray:limitLoss:diffuse`): the type that stopped the path first.
+- not built: per type (`punkray:limitLoss:diffuse`). On a layered material one bounce is partly
+  diffuse and partly reflection, so it needs a rule for which limit its lost light belongs to.
 
 **7. State and speed.** One 32-bit word per pixel sample (five 5-bit counters, `over`, the type
 that stopped it), allocated only with a limit set, as the light-path state is. Limits above 31
@@ -2525,7 +2526,7 @@ without limits must stay within 1%, otherwise it goes into its own kernel varian
 
 - Other integrators (path, bdpt, ...) ignore the limits, with a warning.
 - The path recorder applies them too (its loop mirrors volpath's). `limitLoss` isn't available there.
-- Guiding trains on what reaches the beauty, so not on `limitLoss` light.
+- With `limitLoss` guiding trains on all the light, also what goes to the loss (only noise depends on it).
 
 **Checks**
 
@@ -2545,7 +2546,7 @@ without limits must stay within 1%, otherwise it goes into its own kernel varian
 | P13.1 | Parameters, volpath, labels, tests: **built 2026-12-12**, `tests/bounces/` | 0.5-1 |
 | P13.2 | Wavefront and GPU, path recorder, timing: **built 2026-12-12** | 1 |
 | P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping: **built 2026-12-12** | 0.5-1 |
-| P13.4 | `punkray:limitLoss` | 0.5-1 |
+| P13.4 | `punkray:limitLoss`: **built 2026-12-12** (the total) | 0.5-1 |
 | P13.5 | Per object, only if wanted | 1-1.5 |
 
 **P13.2 results** (2026-12-12). Limits off, 80 scenes at full float: volpath and GPU byte-identical,
@@ -2560,6 +2561,11 @@ light the limit adds: skin within 0.8%; metal 2.5% less, as with `maxDepth` in t
 Smoke (`typhoon/pyro_work`), limits 0, 1, 2, 4, 8: Punk Ray 1, 1.26, 1.33, 1.36, 1.36 and Karma 1, 1.28,
 1.37, 1.41, 1.42, relative to limit 0. **Open:** at limit 0 that smoke is already 10% darker than
 Karma's. That isn't the limits but the smoke shader's translation; cause not looked for.
+
+**P13.4 results** (2026-12-12, `tests/bounces/loss.sh`, husk). Four scenes (layered and glass balls, a
+mixed scene, a cloud, skin) on volpath, the wavefront and the GPU: beauty + `limitLoss` is the render
+without limits, to the rounding of the exported image (the mean to 3e-6). The limits took 3.6%, 5.6%,
+10.3% and 17.3% of the light.
 
 **Questions for Jens (all three agreed, 2026-12-12)**
 
