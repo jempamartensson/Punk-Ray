@@ -1302,9 +1302,76 @@ Added 2026-12-09 (from RenderMan 28):
   pre-transformed (1.0000), and the same mesh moving in the shutter, BVH against the alias
   table (1.0002). The hdPunkRay PointInstancer of 100 emissive quads against separate meshes:
   mean 1.0000.
-- **Still open in P7:** textured area lights' bounds use the texture's maximum as their power
-  (an overestimate, which only shifts samples between lights); particles as emitters; the
-  UsdLux conformance check.
+- **Still open in P7:** ~~textured area lights' bounds~~ (done, below); particles as emitters;
+  ~~the UsdLux conformance check~~ (done, below).
+
+**P7 results (2026-12-12, pbrt patch 157): importance sampling inside textured emitters.**
+
+- **Found:** the open item (bounds from the texture's largest point value) was the small part.
+  Fixing it alone changed nothing measurable (a ramp-textured quad: rel RMSE 0.161 -> 0.162).
+  The noise came from inside the light: a textured triangle (an emission texture, or a USD rect
+  light's image, both written as two triangles) sampled its points uniformly by area, so a sign
+  with a few bright spots on black was sampled mostly where it is black.
+- **Change:**
+  - Each textured triangle light gets a table over its sample space (`Triangle::Sample(u)`,
+    uniform by area): about a cell per texel it covers (2..32 a side; 4 x 4 for textures
+    without a known resolution, e.g. primvars). A cell's value is the largest of a lattice of
+    lookups, its edges included (about one per texel; image textures read the MIP level of the
+    lattice spacing, `TextureEvalContext::punkrayAreaMean`), so a feature anywhere in a cell is
+    never under-valued; every cell gets 2% of the mean on top (unbiased where the lookups saw
+    black). Not made where the table is nearly flat (max <= 1.25 x mean): those keep pbrt's
+    spherical triangle sampling, so untextured scenes are unchanged.
+  - `SampleLi` samples the table, then the point by area; `PDF_Li` inverts the hit's
+    barycentrics (`Triangle::PunkRayHitBarycentrics`, `InvertUniformTriangleSample`). Instanced
+    and moving emitters (patch 47's mesh mode) use the prototype triangle's table (`PunkRayMeshPDF`
+    from the hit in prototype space).
+  - Power for the light BVH: the texture's mean over the shape (8 area-mean points) instead of
+    the largest point value; image lights use their own triangle's part of the image (pbrt took
+    the whole image's mean for every triangle).
+  - A first version took each cell's value at its centre only: a cell partly covering a spot
+    was valued at the floor, 4000x too low, and direct light got 1.5x noisier. Hence the lattice
+    maximum.
+  - `PUNKRAY_EMIT_DIST=0` turns the table off.
+- **Measured (`tests/textured_lights/run.sh`; 64 spp, mean pixel variance over 8 seeds, CPU
+  volpath; 16384-spp references made without the table):**
+
+  | Scene | mean / ref (off, on) | variance off -> on |
+  |---|---|---|
+  | ramp u^8 texture | 1.0006, 0.9999 | 7.7x lower |
+  | sparse spots (emission texture) | 1.0002, 0.9996 | 49x lower |
+  | the same, instanced (mesh mode) | 1.0000, 0.9996 | 54x lower |
+  | the same image as the light's own `filename` (rect light) | 1.0018, 0.9998 | 47x lower |
+
+  - At 4096 spp with the table against the 16384-spp reference: 10 x 10-pixel blocks within
+    0.994-1.005 (ramp 0.999-1.001). Wavefront equals volpath (same noise).
+  - Render time on these small scenes +10-20% (0.12 -> 0.13 s, 0.14 -> 0.17 s).
+  - GPU (`GPU=1`): the same variances and means as the CPU. Section 4 80/80 + 80/80 (untextured
+    scenes unchanged); Typhoon materials 34/8/0 (ratios identical), usdlux 326/328, linking
+    2/2/1, no fixture changed class, 0 "hdpbrt failed".
+
+**P7 UsdLux conformance check (2026-12-12): nothing to fix.**
+
+- **Against the spec** (OpenUSD 26.08 `usdLux/schema.usda`): Punk Ray's shaping (focus
+  |cos|^focus, focus tint lerp, cone cut-off, cone softness as 1 - smoothstep over the off-axis
+  angle from lerp(softness, cutoff, 0) to the cutoff, IES angleScale in all three cases) and the
+  distant light's `normalize` (pi sin^2 theta_max, (2 - sin^2 theta_max) pi past a hemisphere,
+  angle clipped to [0, 360)) are the spec's formulas, as in Typhoon's code. Unauthored shaping
+  inputs come from Hydra with the schema's fallbacks (cone 90), as in Typhoon. One spec
+  ambiguity: `shaping:ies:normalize` says the sample is multiplied by the profile's power while
+  the text says the power is kept; Punk Ray divides (as Typhoon).
+- **Against Karma** (`tests/usdlux_karma/run.sh`: husk for both, 256 spp, grey floor; spot =
+  sphere light r 0.05 at 3 m):
+
+  | Scene | Punk Ray / Karma | Who follows the spec |
+  |---|---|---|
+  | spot, cone 30 hard | 1.004 every ring | both |
+  | spot, focus 4 | 1.004 | both |
+  | spot, focus 4 + tint | 1.003, same edge colour | both |
+  | spot, cone 30 softness 0.5 | 0.93 (edge rings 0.83, 0.66) | Punk Ray: soft/hard 0.974, 0.476 against the spec's 0.978, 0.478 (1-1.5 m); Karma 0.985, 0.572 = a smoothstep over the cosine (0.988, 0.575) |
+  | distant, angle 0 and 10, normalize | 1.004 (analytic 0.1378, Punk Ray 0.1378) | both |
+  | distant, angle 200, normalize | 1.018 | Punk Ray (analytic 0.1508, Punk Ray 0.1508, Karma 0.1480) |
+
+- Left in P7: particles as emitters.
 
 ## P8. Memory
 
@@ -2263,6 +2330,43 @@ geometry; deferred emitters are the next step once deferred procedurals run.
 - **Next:** push (waiting for Jens). Later: deferred emitters, a viewport switch for deferred
   mode.
 
+## P13. Ray limits per type (opt-in) — design first
+
+Jens, 2026-12-11. Today there is one total limit, `pbrt:maxDepth` (delegate default 5 = Karma's
+4 bounces), Russian roulette, and a separate 256-step budget per medium walk. Karma and
+RenderMan have limits per ray type (diffuse, reflection, refraction, volume, SSS); Solaris
+scenes set them.
+
+- **Principle:** any depth limit removes light (bias). Per-type limits are opt-in; their cost
+  is measured and shown, never hidden.
+- **Parameters:** `pbrt:maxDiffuse`, `pbrt:maxReflection`, `pbrt:maxRefraction`,
+  `pbrt:maxVolume`, `pbrt:maxSSS` (integer; default unlimited, -1). The total `pbrt:maxDepth`
+  stays as today. Film/integrator parameters `punkraymax{diffuse,reflection,refraction,volume,sss}`.
+- **Counting:** per path, by the sampled lobe's label (the same labels the LPE work uses,
+  CLOSUREPLAN 2c.2): diffuse and glossy-diffuse → diffuse; glossy/specular reflection →
+  reflection; transmission → refraction; real medium scatters → volume; an SSS walk counts as
+  one SSS event (patch 74's convention). Null-scattering steps don't count.
+- **When a limit is hit:** the path stops before sampling that lobe type; NEE at the vertex
+  still runs (the direct light is kept), as Karma does. Other lobe types at the vertex stay
+  available only if the closure sampler can renormalise without bias (excluded lobe removed
+  from the selection weights and the estimate) — otherwise the path stops. Decide in design.
+- **GPU:** five small counters in the wavefront path state (one byte each); check VGPRs and
+  SOA size as in C0a.
+- **Cost made visible:** a diagnostic AOV `punkray:limitLoss` (energy the path would still
+  have carried, estimated as the throughput at the cut times the vertex's albedo), split per
+  type on request. It is its own bucket in the AOV accounting identity, so the sum test still
+  holds.
+- **Karma mapping (delegate):** read Karma's diffuse/reflect/refract/volume/SSS limit render
+  settings when the scene sets them and `pbrt:*` doesn't (Karma's counts are bounces; pbrt's
+  are depths: +1 where needed, as `ty:maxBounces` vs `pbrt:maxDepth`).
+- **Checks:**
+  - all limits unlimited: bit-identical to today (CPU volpath, wavefront, GPU);
+  - glass test (12 refractions, diffuse 2): converges to the unlimited reference where
+    the limits are not reached, and `limitLoss` + beauty = unlimited beauty within noise;
+  - a Karma scene with limits set matches Karma's frame means within 5% (as the Typhoon
+    comparison does);
+  - CPU/GPU parity.
+
 ## Estimates
 
 Measured in working days of focused sessions, at this project's pace so far (L4 A and B took
@@ -2540,3 +2644,9 @@ hashes.)
   now has its own light BVH, queried in prototype space. Corridor of 100 lamps as an instance:
   rel RMSE 0.308 -> 0.074 (the plain mesh's), 14-18x at equal noise. Fixed an upstream
   allocator alignment bug on the way. Table in P7 ("P7 results").
+- **2026-12-12, P7 textured emitters (pbrt patch 157) and the UsdLux check.** Textured
+  triangle lights (emission textures, rect-light images) sample by a per-triangle table of their
+  texture instead of uniformly by area: 7.7x (ramp) to 47-54x (bright spots, instanced, rect
+  image) lower variance at equal spp, means unchanged, CPU = GPU. The UsdLux check found
+  nothing to fix: the two differences from Karma (soft cone edge, 200-degree distant light) are
+  Karma's. Left in P7: particles as emitters.

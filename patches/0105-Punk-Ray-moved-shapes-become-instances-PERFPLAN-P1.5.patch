@@ -1,7 +1,7 @@
 From abaa6648e9d06075799e00eb67eadb8e096931b2 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 18:21:51 +0100
-Subject: [PATCH 105/156] Punk Ray: moved shapes become instances (PERFPLAN
+Subject: [PATCH 105/157] Punk Ray: moved shapes become instances (PERFPLAN
  P1.5b)
 
 A static top-level shape's first transform edit makes it once more in

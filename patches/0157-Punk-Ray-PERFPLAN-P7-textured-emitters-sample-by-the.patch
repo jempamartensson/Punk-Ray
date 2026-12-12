@@ -1,0 +1,544 @@
+From 4400792d4ec680f9c02da928fdff450ba5b4d0d3 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 10:28:42 +0100
+Subject: [PATCH 157/157] Punk Ray (PERFPLAN P7): textured emitters sample by
+ their texture
+
+A triangle light with an emission texture (punkrayltexture) or an image
+(a USD rect light's texture) picked its points uniformly by area, so a
+sign with a few bright spots on black was sampled mostly where it is
+black. Each such triangle now gets a PiecewiseConstant2D over
+Triangle::Sample(u)'s space: about a cell per texel it covers (2..32 a
+side; 4 for textures of unknown resolution, e.g. primvars). A cell is the
+largest of an edge-inclusive lattice of area-mean lookups
+(TextureEvalContext::punkrayAreaMean, MIPMap::PunkRayAreaMean), plus 2%
+of the mean, so no emitting part is under-valued. Nearly flat tables
+(max <= 1.25 mean) aren't made: those keep spherical triangle sampling.
+
+SampleLi samples the table, PDF_Li inverts the hit's barycentrics
+(Triangle::PunkRayHitBarycentrics); mesh-mode instanced emitters use the
+prototype triangle's table (PunkRayBarycentrics in prototype space).
+Light bounds: the texture's mean over the shape (8 area-mean points),
+image lights their own triangle's image mean. PUNKRAY_EMIT_DIST=0 off.
+
+64 spp, variance over 8 seeds: ramp texture 7.7x lower, sparse spots
+49x, instanced 54x, rect-light image 47x; means within noise of 16k-spp
+references. CPU, wavefront and GPU agree; section 4 80/80 + 80/80.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/render.cpp  |   2 +-
+ src/pbrt/lights.cpp      | 224 +++++++++++++++++++++++++++++++++++----
+ src/pbrt/lights.h        |  17 ++-
+ src/pbrt/scene.cpp       |   4 +-
+ src/pbrt/shapes.h        |  30 ++++++
+ src/pbrt/textures.cpp    |   5 +-
+ src/pbrt/textures.h      |  12 +++
+ src/pbrt/util/mipmap.cpp |  15 +++
+ src/pbrt/util/mipmap.h   |   5 +
+ 9 files changed, 284 insertions(+), 30 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 81966ae..05c5d9e 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -275,7 +275,7 @@ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+         DiffuseAreaLight *old = l.Cast<DiffuseAreaLight>();
+         *old = std::move(*made[i++]);
+         if (ltex)
+-            old->SetPunkRayTexture(ltex);
++            old->SetPunkRayTexture(ltex, alloc);
+     }
+ }
+ 
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 417a434..ba20f28 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -903,8 +903,13 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+         } else
+             k = punkrayMesh->alias.Sample(u[0], &pmf, &ur);
+         const DiffuseAreaLight *tl = punkrayMesh->lights[k];
+-        pstd::optional<ShapeSample> ss =
+-            tl->shape.Sample(Point2f(std::min<Float>(ur, OneMinusEpsilon), u[1]));
++        Point2f uu(std::min<Float>(ur, OneMinusEpsilon), u[1]);
++        if (tl->punkrayEmitDist) {  // (PERFPLAN P7: the triangle's table)
++            Float pdfU;
++            uu = tl->punkrayEmitDist->Sample(uu, &pdfU);
++            pmf *= pdfU;
++        }
++        pstd::optional<ShapeSample> ss = tl->shape.Sample(uu);
+         if (!ss || pmf == 0)
+             return {};
+         ss->punkrayPrimvars.inst = punkrayInstPv;
+@@ -931,7 +936,25 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+     }
+     // Sample point on shape for _DiffuseAreaLight_
+     ShapeSampleContext shapeCtx(ctx.pi, ctx.n, ctx.ns, ctx.time);
+-    pstd::optional<ShapeSample> ss = shape.Sample(shapeCtx, u);
++    pstd::optional<ShapeSample> ss;
++    if (punkrayEmitDist) {
++        // Punk Ray (PERFPLAN P7): by the emission's table, by area within it.
++        Float pdfU;
++        const Point2f uu = punkrayEmitDist->Sample(u, &pdfU);
++        ss = shape.Sample(uu);
++        if (!ss || pdfU == 0)
++            return {};
++        ss->intr.time = ctx.time;
++        const Vector3f d = ss->intr.p() - ctx.p();
++        const Float d2 = LengthSquared(d);
++        const Float cosL = d2 > 0 ? AbsDot(ss->intr.n, -d / std::sqrt(d2)) : Float(0);
++        if (cosL == 0)
++            return {};
++        ss->pdf *= pdfU * d2 / cosL;
++        if (IsInf(ss->pdf))
++            return {};
++    } else
++        ss = shape.Sample(shapeCtx, u);
+     if (!ss || ss->pdf == 0 || LengthSquared(ss->intr.p() - ctx.p()) == 0)
+         return {};
+     DCHECK(!IsNaN(ss->pdf));
+@@ -956,6 +979,23 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PDF_Li(LightSampleContext ctx, Vector3f wi,
+     if (punkrayMesh)
+         return 0;
+     ShapeSampleContext shapeCtx(ctx.pi, ctx.n, ctx.ns, ctx.time);
++    if (punkrayEmitDist) {
++        // Punk Ray (PERFPLAN P7): area pdf by the table at the hit.
++        const Ray ray = shapeCtx.SpawnRay(wi);
++        pstd::optional<ShapeIntersection> isect = shape.Intersect(ray);
++        if (!isect)
++            return 0;
++        pstd::optional<pstd::array<Float, 3>> b =
++            shape.Cast<Triangle>()->PunkRayHitBarycentrics(ray, Infinity);
++        if (!b)
++            return 0;
++        const Float cosL = AbsDot(isect->intr.n, -wi);
++        if (cosL == 0)
++            return 0;
++        const Float pdf = punkrayEmitDist->PDF(InvertUniformTriangleSample(*b)) /
++                          shape.Area() * DistanceSquared(ctx.p(), isect->intr.p()) / cosL;
++        return IsInf(pdf) ? 0 : pdf;
++    }
+     return shape.PDF(shapeCtx, wi);
+ }
+ 
+@@ -978,42 +1018,175 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PunkRayMeshPDF(const LightSampleContext &ct
+         pmf = punkrayMesh->bvh->PMF(PunkRayProtoContext(ctx, t), l);
+     } else
+         pmf = punkrayMesh->alias.PMF(k);
++    if (const PiecewiseConstant2D *dist = punkrayMesh->lights[k]->punkrayEmitDist) {
++        // (PERFPLAN P7: the triangle's table, at the hit in prototype space;
++        // prototypes are taken as static meshes here.)
++        const Triangle *tri = punkrayMesh->lights[k]->shape.Cast<Triangle>();
++        pmf *= dist->PDF(InvertUniformTriangleSample(tri->PunkRayBarycentrics(t.ApplyInverse(p))));
++    }
+     return pmf / (punkrayMesh->area[k] * s) * d2 / cosL;
+ }
+ 
+-void DiffuseAreaLight::SetPunkRayTexture(SpectrumTexture tex) {
++void DiffuseAreaLight::SetPunkRayTexture(SpectrumTexture tex, Allocator alloc) {
+     punkrayLTex = tex;
+     punkrayLMax = punkrayLAvg = 0;
+     if (!tex)
+         return;
+-    // A few points of the shape (near the corners of a triangle, its middle,
+-    // and some others) at a few wavelengths: the power for light sampling.
+-    // Never 0 where the shape may emit, so it keeps being sampled.
+-    const Point2f us[] = {{0.02f, 0.02f}, {0.98f, 0.02f}, {0.02f, 0.98f}, {0.5f, 0.5f},
+-                          {0.25f, 0.75f}, {0.75f, 0.25f}, {0.3f, 0.3f}, {0.7f, 0.7f}};
+-    int n = 0;
+-    for (Point2f u : us) {
+-        pstd::optional<ShapeSample> ss = shape.Sample(u);
+-        if (!ss)
++    // The power for light sampling (PERFPLAN P7): the texture's mean over the
++    // shape, from 8 points on a 2x4 grid of the shape's sample space (equal
++    // areas), each looked up as the mean over its share of the shape's uvs
++    // (`punkrayAreaMean`: image textures read the MIP level of that width;
++    // other textures their value at the point), at 3 wavelengths.
++    // punkrayLMax is the mean of each point's largest wavelength value (as
++    // pbrt bounds a plain light by its spectrum's maximum), punkrayLAvg the
++    // mean value. Before, the bounds took the largest of 8 bilinear point
++    // values: a steep ramp counted as its brightest texels, small bright
++    // features were missed.
++    constexpr int nx = 2, ny = 4, n = nx * ny;
++    pstd::optional<ShapeSample> ss[n];
++    Bounds2f uvb;
++    for (int i = 0; i < n; ++i) {
++        ss[i] = shape.Sample(Point2f((i % nx + 0.5f) / nx, (i / nx + 0.5f) / ny));
++        if (ss[i])
++            uvb = Union(uvb, ss[i]->intr.uv);
++    }
++    // Each point stands for 1/n of the shape; the sample points' uv box is
++    // about twice a triangle's uv area.
++    const Float w = uvb.IsEmpty() ? Float(0) : std::sqrt(uvb.Area() / (2 * n));
++    int count = 0;
++    for (int i = 0; i < n; ++i) {
++        if (!ss[i])
+             continue;
+         TextureEvalContext ctx;
+-        ctx.p = ss->intr.p();
+-        ctx.n = ss->intr.n;
+-        ctx.uv = ss->intr.uv;
+-        ctx.punkrayPrimvars = ss->punkrayPrimvars;
++        ctx.p = ss[i]->intr.p();
++        ctx.n = ss[i]->intr.n;
++        ctx.uv = ss[i]->intr.uv;
++        ctx.dudx = ctx.dvdy = w / 2;  // MIPMap's width is twice the derivative
++        ctx.punkrayAreaMean = true;
++        ctx.punkrayPrimvars = ss[i]->punkrayPrimvars;
++        Float mx = 0, avg = 0;
+         for (Float l : {0.1f, 0.5f, 0.9f}) {
+             SampledWavelengths lambda = SampledWavelengths::SampleVisible(l);
+             SampledSpectrum s = ClampZero(UniversalTextureEvaluator()(tex, ctx, lambda));
+-            punkrayLMax = std::max(punkrayLMax, s.MaxComponentValue());
+-            punkrayLAvg += s.Average();
+-            ++n;
++            mx = std::max(mx, s.MaxComponentValue());
++            avg += s.Average() / 3;
+         }
++        punkrayLMax += mx;
++        punkrayLAvg += avg;
++        ++count;
++    }
++    if (count) {
++        punkrayLMax /= count;
++        punkrayLAvg /= count;
+     }
+-    if (n)
+-        punkrayLAvg /= n;
+     // Lights brighter than the samples show still need some power.
+     punkrayLMax = std::max(punkrayLMax, Float(1e-3));
+     punkrayLAvg = std::max(punkrayLAvg, Float(1e-3));
++    PunkRayMakeEmitDist(alloc);
++}
++
++// The largest image side a spectrum texture reads (0: none known).
++static int PunkRayTextureTexels(SpectrumTexture tex, int depth = 0) {
++    if (!tex || depth > 4)
++        return 0;
++    if (tex.Is<SpectrumImageTexture>()) {
++        const Point2i r = tex.Cast<SpectrumImageTexture>()->PunkRayTexels();
++        return std::max(r.x, r.y);
++    }
++    if (tex.Is<SpectrumScaledTexture>())
++        return PunkRayTextureTexels(tex.Cast<SpectrumScaledTexture>()->PunkRayTexture(),
++                                    depth + 1);
++    if (tex.Is<SpectrumMixTexture>()) {
++        const SpectrumMixTexture *m = tex.Cast<SpectrumMixTexture>();
++        return std::max(PunkRayTextureTexels(m->PunkRayTexture(0), depth + 1),
++                        PunkRayTextureTexels(m->PunkRayTexture(1), depth + 1));
++    }
++    return 0;
++}
++
++void DiffuseAreaLight::PunkRayMakeEmitDist(Allocator alloc) {
++    punkrayEmitDist = nullptr;
++    punkrayImageMean = -1;
++    if (punkrayMesh || !shape.Is<Triangle>() || (!punkrayLTex && !image))
++        return;
++    if (const char *e = std::getenv("PUNKRAY_EMIT_DIST"); e && std::atoi(e) == 0)
++        return;
++    // The triangle's uv area (Sample(u) at (0,0), (1,0), (0,1): its corners).
++    pstd::optional<ShapeSample> c0 = shape.Sample(Point2f(0, 0)),
++                                c1 = shape.Sample(Point2f(1, 0)),
++                                c2 = shape.Sample(Point2f(0, 1));
++    if (!c0 || !c1 || !c2)
++        return;
++    const Vector2f e1 = c1->intr.uv - c0->intr.uv, e2 = c2->intr.uv - c0->intr.uv;
++    const Float uvArea = std::abs(e1.x * e2.y - e1.y * e2.x) / 2;
++    const int texels = image ? std::max(image.Resolution().x, image.Resolution().y)
++                             : PunkRayTextureTexels(punkrayLTex);
++    // A texture without a known resolution (primvars: linear over the
++    // triangle) gets a 4 x 4 table; images about a cell per texel, 2..32.
++    const int n = texels > 0 ? Clamp(int(std::ceil(std::sqrt(uvArea) * texels)), 2, 32) : 4;
++    // Lattice points per cell side (k + 1, shared with the neighbours), about
++    // one per texel; each looked up as the mean over its spacing.
++    const int k = texels > 0 ? Clamp(int(std::ceil(std::sqrt(uvArea) * texels / n)), 1, 8)
++                             : 1;
++    const int m = n * k + 1;
++    const Float spacing = std::sqrt(uvArea) / (n * k);
++    std::vector<Float> lat(m * m);
++    double latSum = 0;
++    for (int y = 0; y < m; ++y)
++        for (int x = 0; x < m; ++x) {
++            Float v = 0;
++            pstd::optional<ShapeSample> ss =
++                shape.Sample(Point2f(std::min<Float>(Float(x) / (m - 1), OneMinusEpsilon),
++                                     std::min<Float>(Float(y) / (m - 1), OneMinusEpsilon)));
++            if (ss && image) {
++                Point2f uv = ss->intr.uv;
++                uv[1] = 1 - uv[1];  // as L()
++                for (int c = 0; c < 3; ++c)
++                    v += std::max<Float>(0, image.BilerpChannel(uv, c)) * punkrayTint[c] / 3;
++            } else if (ss) {
++                TextureEvalContext ctx;
++                ctx.p = ss->intr.p();
++                ctx.n = ss->intr.n;
++                ctx.uv = ss->intr.uv;
++                ctx.dudx = ctx.dvdy = spacing / 2;  // MIPMap width = 2 x derivative
++                ctx.punkrayAreaMean = true;
++                ctx.punkrayPrimvars = ss->punkrayPrimvars;
++                for (Float l : {0.1f, 0.5f, 0.9f}) {
++                    SampledWavelengths lambda = SampledWavelengths::SampleVisible(l);
++                    v += ClampZero(UniversalTextureEvaluator()(punkrayLTex, ctx, lambda))
++                             .Average() /
++                         3;
++                }
++            }
++            lat[y * m + x] = v;
++            latSum += v;
++        }
++    // A cell's value: the largest of its lattice points, edges included, so
++    // a bright feature anywhere in or at the cell is never under-valued.
++    std::vector<Float> f(n * n);
++    double sum = 0;
++    Float fmax = 0;
++    for (int y = 0; y < n; ++y)
++        for (int x = 0; x < n; ++x) {
++            Float v = 0;
++            for (int j = 0; j <= k; ++j)
++                for (int i = 0; i <= k; ++i)
++                    v = std::max(v, lat[(y * k + j) * m + x * k + i]);
++            f[y * n + x] = v;
++            sum += v;
++            fmax = std::max(fmax, v);
++        }
++    const Float mean = Float(sum / (n * n));
++    if (image)
++        punkrayImageMean = Float(latSum / (m * m));
++    // Nearly flat (or dark everywhere it was looked at): keep pbrt's sampling.
++    if (!(mean > 0) || fmax <= Float(1.25) * mean)
++        return;
++    // Floor: a part the table saw as dark may still emit (between lookups).
++    for (Float &v : f)
++        v += Float(0.02) * mean;
++    punkrayEmitDist = alloc.new_object<PiecewiseConstant2D>(pstd::span<const Float>(f), n, n,
++                                                            alloc);
+ }
+ 
+ SampledSpectrum DiffuseAreaLight::Phi(SampledWavelengths lambda) const {
+@@ -1075,7 +1248,10 @@ pstd::optional<LightBounds> DiffuseAreaLight::Bounds() const {
+     }
+     // Compute _phi_ for diffuse area light bounds
+     Float phi = 0;
+-    if (image) {
++    if (image && punkrayImageMean >= 0) {
++        // Punk Ray (PERFPLAN P7): this triangle's part of the image (tinted).
++        phi = punkrayImageMean;
++    } else if (image) {
+         // Compute average _DiffuseAreaLight_ image channel value
+         // Assume no distortion in the mapping, FWIW...
+         for (int y = 0; y < image.Resolution().y; ++y)
+@@ -1280,6 +1456,8 @@ DiffuseAreaLight *DiffuseAreaLight::Create(const Transform &renderFromLight,
+     std::vector<RGB> tint = parameters.GetRGBArray("punkraytint");               // Punk Ray
+     if (!tint.empty())
+         light->punkrayTint = tint[0];
++    if (light->image)
++        light->PunkRayMakeEmitDist(alloc);  // Punk Ray (PERFPLAN P7)
+     return light;
+ }
+ 
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 30cf275..3c1a0a2 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -677,11 +677,22 @@ class DiffuseAreaLight : public LightBase {
+     bool punkrayCameraVisible = true;
+     RGB punkrayTint = RGB(1, 1, 1);
+     // Punk Ray: emission from an illuminant spectrum texture ("string
+-    // punkrayltexture" on the AreaLightSource) in place of L, and its maximum
+-    // and mean over a few points of the shape (light sampling's power).
+-    void SetPunkRayTexture(SpectrumTexture tex);
++    // punkrayltexture" on the AreaLightSource) in place of L, and its mean
++    // over the shape (light sampling's power; PERFPLAN P7: area means at 8
++    // points): punkrayLMax of the largest wavelength value (the bounds, as
++    // pbrt's Lemit->MaxValue()), punkrayLAvg of the average (Phi).
++    void SetPunkRayTexture(SpectrumTexture tex, Allocator alloc);
+     SpectrumTexture punkrayLTex;
+     Float punkrayLMax = 0, punkrayLAvg = 0;
++    // Punk Ray (PERFPLAN P7): a textured triangle (emission texture or image)
++    // samples its points by a table of the emission's area means over its
++    // sample space (Triangle::Sample(u), uniform by area), floored so every
++    // part that may emit stays sampled. Not made where the emission is
++    // nearly flat (spherical triangle sampling stays). punkrayImageMean:
++    // the triangle's own image mean (< 0: none), for its light bounds.
++    void PunkRayMakeEmitDist(Allocator alloc);
++    const PiecewiseConstant2D *punkrayEmitDist = nullptr;
++    Float punkrayImageMean = -1;
+ 
+     // Punk Ray (patch 47): a prototype triangle's light carries its emitter
+     // slot (which emissive shape of the instance definition) and triangle
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 5827a25..59a1e71 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1681,7 +1681,7 @@ std::vector<Light> BasicScene::CreateLights(
+                 areaLightEntity.name, areaLightEntity.parameters, *sh.renderFromObject,
+                 mi, ps, alphaTex, &areaLightEntity.loc, alloc);
+             if (area && punkrayLTex && area.Is<DiffuseAreaLight>())
+-                area.Cast<DiffuseAreaLight>()->SetPunkRayTexture(punkrayLTex);
++                area.Cast<DiffuseAreaLight>()->SetPunkRayTexture(punkrayLTex, alloc);
+             if (area)
+                 shapeLights->push_back(area);
+         }
+@@ -1983,7 +1983,7 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+             same = area && area.Is<DiffuseAreaLight>() &&
+                    (*areaLights)[j].Is<DiffuseAreaLight>();
+             if (same && ltex)
+-                area.Cast<DiffuseAreaLight>()->SetPunkRayTexture(ltex);
++                area.Cast<DiffuseAreaLight>()->SetPunkRayTexture(ltex, alloc);
+             made->push_back(area);
+         }
+         if (!same) {
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 384b236..63e8ca1 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1079,6 +1079,36 @@ class Triangle {
+         return isect;
+     }
+ 
++    // Punk Ray (PERFPLAN P7): the barycentrics of the ray's hit (at its time),
++    // and of a point in the triangle's plane (first pose), to invert Sample(u).
++    PBRT_CPU_GPU
++    pstd::optional<pstd::array<Float, 3>> PunkRayHitBarycentrics(const Ray &ray,
++                                                                 Float tMax) const {
++        const TriangleMesh *mesh = GetMesh();
++        const int *v = &mesh->vertexIndices[3 * triIndex];
++        const TriangleMesh::MotionSegment mf = mesh->MotionFactor(ray.time);
++        pstd::optional<TriangleIntersection> ti =
++            IntersectTriangle(ray, tMax, mesh->P(v[0], mf), mesh->P(v[1], mf),
++                              mesh->P(v[2], mf));
++        if (!ti)
++            return {};
++        return pstd::array<Float, 3>{ti->b0, ti->b1, ti->b2};
++    }
++    PBRT_CPU_GPU
++    pstd::array<Float, 3> PunkRayBarycentrics(Point3f p) const {
++        const TriangleMesh *mesh = GetMesh();
++        const int *v = &mesh->vertexIndices[3 * triIndex];
++        const Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
++        const Vector3f e1 = p1 - p0, e2 = p2 - p0, d = p - p0;
++        const Float d11 = Dot(e1, e1), d12 = Dot(e1, e2), d22 = Dot(e2, e2);
++        const Float det = d11 * d22 - d12 * d12;
++        if (det == 0)
++            return {1, 0, 0};
++        const Float b1 = Clamp((d22 * Dot(d, e1) - d12 * Dot(d, e2)) / det, 0, 1);
++        const Float b2 = Clamp((d11 * Dot(d, e2) - d12 * Dot(d, e1)) / det, 0, 1 - b1);
++        return {1 - b1 - b2, b1, b2};
++    }
++
+     PBRT_CPU_GPU
+     pstd::optional<ShapeSample> Sample(Point2f u) const {
+         // Get triangle vertices in _p0_, _p1_, and _p2_
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index ac9994b..0f720ae 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -385,7 +385,10 @@ PBRT_CPU_GPU SampledSpectrum SpectrumImageTexture::Evaluate(TextureEvalContext c
+     // Lookup filtered RGB value in _MIPMap_
+     RGB rgb;
+     if (m) {
+-        rgb = scale * m->Filter<RGB>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy});
++        rgb = scale * (ctx.punkrayAreaMean
++                           ? m->PunkRayAreaMean<RGB>(c.st, {c.dsdx, c.dtdx},
++                                                     {c.dsdy, c.dtdy})
++                           : m->Filter<RGB>(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy}));
+         rgb = ClampZero(invert ? (RGB(1, 1, 1) - rgb) : rgb);
+     } else {
+         // A missing UDIM tile: the default, in the working space.
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 65b0445..0f7254e 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -82,6 +82,10 @@ struct TextureEvalContext {
+     Point2f uv;
+     Float dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
+     int faceIndex = 0;
++    // Punk Ray (PERFPLAN P7): the mean over the footprint, not a filtered
++    // lookup: image textures read a trilinear MIP level of the footprint's
++    // width whatever their filter (an area light's power estimate).
++    bool punkrayAreaMean = false;
+     // Punk Ray: per-vertex primvars at the hit (empty off meshes).
+     PunkRayPrimvarHit punkrayPrimvars;
+ };
+@@ -922,6 +926,12 @@ class ImageTextureBase {
+ 
+     void MultiplyScale(Float s) { scale *= s; }
+ 
++    // Punk Ray (PERFPLAN P7): the image's size in texels (the first tile's
++    // for UDIMs), for how finely a textured emitter's sampling is tabulated.
++    Point2i PunkRayTexels() const {
++        return mipmap ? mipmap->LevelResolution(0) : Point2i(0, 0);
++    }
++
+   protected:
+     // Punk Ray: the MIPMap for c (nullptr: a UDIM tile that isn't there), with
+     // c's st made the tile's image coordinates (t flipped, as pbrt does).
+@@ -1293,6 +1303,7 @@ class SpectrumMixTexture {
+   public:
+     SpectrumMixTexture(SpectrumTexture tex1, SpectrumTexture tex2, FloatTexture amount)
+         : tex1(tex1), tex2(tex2), amount(amount) {}
++    SpectrumTexture PunkRayTexture(int i) const { return i ? tex2 : tex1; }  // Punk Ray (P7)
+ 
+     PBRT_CPU_GPU
+     SampledSpectrum Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const {
+@@ -1502,6 +1513,7 @@ class SpectrumScaledTexture {
+   public:
+     SpectrumScaledTexture(SpectrumTexture tex, FloatTexture scale)
+         : tex(tex), scale(scale) {}
++    SpectrumTexture PunkRayTexture() const { return tex; }  // Punk Ray (P7)
+ 
+     PBRT_CPU_GPU
+     SampledSpectrum Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const {
+diff --git a/src/pbrt/util/mipmap.cpp b/src/pbrt/util/mipmap.cpp
+index 057edb7..7c841c0 100644
+--- a/src/pbrt/util/mipmap.cpp
++++ b/src/pbrt/util/mipmap.cpp
+@@ -240,6 +240,19 @@ PBRT_CPU_GPU RGB MIPMap::Texel(int level, Point2i st) const {
+     }
+ }
+ 
++template <typename T>
++PBRT_CPU_GPU T MIPMap::PunkRayAreaMean(Point2f st, Vector2f dst0, Vector2f dst1) const {
++    const Float width = 2 * std::max(std::max(std::abs(dst0[0]), std::abs(dst0[1])),
++                                     std::max(std::abs(dst1[0]), std::abs(dst1[1])));
++    const Float level = Levels() - 1 + Log2(std::max<Float>(width, 1e-8));
++    if (level >= Levels() - 1)
++        return Texel<T>(Levels() - 1, Point2i(0, 0));
++    if (level <= 0)
++        return Bilerp<T>(0, st);
++    const int iLevel = int(pstd::floor(level));
++    return Lerp(level - iLevel, Bilerp<T>(iLevel, st), Bilerp<T>(iLevel + 1, st));
++}
++
+ template <typename T>
+ PBRT_CPU_GPU T MIPMap::Filter(Point2f st, Vector2f dst0, Vector2f dst1) const {
+     if (options.filter != FilterFunction::EWA) {
+@@ -481,5 +494,7 @@ std::string MIPMap::ToString() const {
+ // (HIP's clang wants the instantiation's host/device attributes to match.)
+ template PBRT_CPU_GPU Float MIPMap::Filter(Point2f st, Vector2f, Vector2f) const;
+ template PBRT_CPU_GPU RGB MIPMap::Filter(Point2f st, Vector2f, Vector2f) const;
++template PBRT_CPU_GPU Float MIPMap::PunkRayAreaMean(Point2f st, Vector2f, Vector2f) const;
++template PBRT_CPU_GPU RGB MIPMap::PunkRayAreaMean(Point2f st, Vector2f, Vector2f) const;
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/mipmap.h b/src/pbrt/util/mipmap.h
+index 0382e35..0fcaa5c 100644
+--- a/src/pbrt/util/mipmap.h
++++ b/src/pbrt/util/mipmap.h
+@@ -67,6 +67,11 @@ class MIPMap {
+     // software (pbrt's own filters instead of texture objects).
+     template <typename T>
+     PBRT_CPU_GPU T Filter(Point2f st, Vector2f dstdx, Vector2f dstdy) const;
++    // Punk Ray (PERFPLAN P7): the mean over the footprint whatever the
++    // filter (trilinear between the MIP levels of its width), for estimates
++    // of a textured area light's power.
++    template <typename T>
++    PBRT_CPU_GPU T PunkRayAreaMean(Point2f st, Vector2f dstdx, Vector2f dstdy) const;
+ 
+     std::string ToString() const;
+ 
+-- 
+2.43.0
+
