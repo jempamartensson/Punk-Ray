@@ -11,6 +11,26 @@ estimate; the random numbers differ.
 
 The film still gets its first-hit AOVs (albedo, normals, depth, ...); its colour is black.
 
+## From husk and Houdini
+
+Set `pbrt:recordPaths` ("Record Paths To" on the Render Settings LOP's Punk Ray tab) to the cache's
+path; `$F`, `$F4` is the frame. Each frame of a batch render then writes a cache, on the device
+`pbrt:device` names; the viewport ignores the setting. Samples, depth, resolution and time limits
+are the render's. Denoising, checkpoints and other integrators don't apply to a recording.
+
+- **The image:** the render still writes its EXR: black, with the first-hit AOVs, and the cache's
+  path and size as `punkray:pathCache`.
+- **If the cache can't be written:** the reason is in husk's output. Check that the file exists
+  rather than husk's exit code: husk can exit with 0 after an error.
+- **Lights for a gather:** in world units and the working space (ACEScg by default), USD's
+  `intensity` x 2^`exposure` is the radiance (with `normalize` off): `cache.white(intensity)` for a
+  white light. Lights without `visibleInPrimaryRay` are hidden from the camera (`camera=False`).
+  The camera's exposure is in the cache's `outputResponse`. husk writes colour vars as Rec.709;
+  a gather is in the working space. `tests/paths/husk_compare.py` is an example.
+- **Link bits** are numbered in the order the render meets its light-link collections; a light that
+  lights everything has none. The cache doesn't name them: with several collections, read a light's
+  bit (`punkraylightlink`) from the same render's `pbrt:exportPath` scene.
+
 ## What a gather does
 
 A path is a chain of vertices. Each vertex but the last carries `w`, the spectral throughput of
@@ -101,4 +121,5 @@ the first samples the recorder estimates the size and stops if the disk can't ho
 - Positions are exact to 1 part in 2 million of a chunk's bounds, which can be the whole scene: a
   10 km backdrop makes that 5 mm.
 - No checkpoints or resume, no path guiding, no texture baking.
-- There is no render delegate setting yet: use a .pbrt file or the scene API.
+- Motion blur is recorded (each path at its own time), but the cache doesn't store the time: a
+  gather's lights stand still.

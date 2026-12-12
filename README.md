@@ -120,6 +120,11 @@ isn't noticed. A checkpoint holds the film's sums: about 60-150 bytes per pixel 
 120-300 MB, more with AOVs). Every integrator and the GPU take limits except
 `sppm` and `mlt`, which ignore them.
 
+Path caches (batch renders): `pbrt:recordPaths` (a path; `$F`, `$F4`: the frame) writes the
+render's camera paths instead of an image. Any light rig can be gathered from that file
+afterwards, without rendering again: [docs/PATH_CACHE.md](docs/PATH_CACHE.md). About 70-130 bytes
+per sample.
+
 Environment: `PUNKRAY_EXECUTABLE`, `PUNKRAY_TMPDIR`, `PUNKRAY_KEEP_TMP=1`,
 `PUNKRAY_DEVICE=cpu|gpu` (overrides `pbrt:device`), `PUNKRAY_OIDN_DEVICE=cpu|hip|default`
 (where the denoiser runs; default: OIDN's choice, a supported GPU first), `PUNKRAY_HIPRT_CACHE` (HIPRT's compiled

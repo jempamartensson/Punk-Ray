@@ -1,7 +1,7 @@
 From 8e3dbe8006fbf9d1499ec9c564c95897f501f1fd Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 14:01:35 +0100
-Subject: [PATCH 148/161] Procedural chunks as cached build products (PERFPLAN
+Subject: [PATCH 148/162] Procedural chunks as cached build products (PERFPLAN
  P12.7)
 
 A deferred procedural's cooked chunks become product files (".pgchunk")

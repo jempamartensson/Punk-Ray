@@ -41,6 +41,12 @@ SETTINGS = [
     ('pbrt:checkpointInterval', 'Checkpoint Interval (s)', 'float', 300.0, (0, 3600), 'Sampling',
      'Seconds between checkpoints while rendering, so a killed job loses at most this much '
      '(0 = only at the end).'),
+    ('pbrt:recordPaths', 'Record Paths To', 'file', '', None, 'Sampling',
+     'Batch renders (husk) write their camera paths here ($F, $F4: the frame) instead of '
+     'computing an image: a .prpaths cache that any light rig can be gathered from afterwards '
+     '(docs/PATH_CACHE.md). The image is black; first-hit AOVs (depth, normals, albedo) are '
+     'written. About 100 bytes per sample: 10 GB for 1080p at 64 samples. Empty: a normal '
+     'render.'),
     ('pbrt:sampler', 'Sampler', 'menu', 'zsobol',
      ['zsobol', 'sobol', 'paddedsobol', 'halton', 'pmj02bn', 'stratified', 'independent'],
      'Sampling', "pbrt's sampler."),

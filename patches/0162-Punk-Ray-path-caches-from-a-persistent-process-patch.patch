@@ -1,0 +1,193 @@
+From 01e7d2de6906fcee40f4cfcaca3f5cc456f31d70 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 16:59:27 +0100
+Subject: [PATCH 162/162] Punk Ray: path caches from a persistent process
+ (patch 162)
+
+A render delegate records one cache per frame in one process. The cache's file name is no
+longer part of the world's key, so a new frame keeps the world when only the view changes, and
+the wavefront recorder takes the new name. Its world has no lights: light edits are ignored, and
+shape, texture, material and medium edits build it again. A stopped recording leaves nothing
+behind for the next one. The cache's name and size are printed when it is complete.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YAMjfxE4zvfSrBLSB
+---
+ src/pbrt/punkrayapi.cpp              | 17 ++++++++++++++++-
+ src/pbrt/punkraypaths.h              | 21 ++++++++++++++++-----
+ src/pbrt/wavefront/integrator.cpp    |  3 +++
+ src/pbrt/wavefront/integrator.h      |  2 ++
+ src/pbrt/wavefront/punkrayrecord.cpp |  5 +++++
+ src/pbrt/wavefront/wavefront.cpp     |  4 ++++
+ src/pbrt/wavefront/wavefront.h       |  2 ++
+ 7 files changed, 48 insertions(+), 6 deletions(-)
+
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 5f5dc3e..205ca8c 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1301,6 +1301,10 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         for (const Params::Entry &e : p.entries) {
+             k.Str(e.type);
+             k.Str(e.name);
++            // PERFPLAN P14: where a path recording goes isn't the world (a
++            // sequence writes one file per frame).
++            if (e.name == "punkrayrecordfile")
++                continue;
+             k.Vec(e.floats);
+             k.Vec(e.ints);
+             k.U64(e.strings.size());
+@@ -1638,7 +1642,15 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+         if (it->second != bytes)
+             materialsChanged.insert(ord);
+     }
+-    const std::map<int64_t, std::string> &area = desc.area;
++    // PERFPLAN P14: a wavefront path recorder's world was built without
++    // lights: theirs may change, anything else builds it again.
++    const bool records =
++        world->wavefront && pbrt::PunkRayWavefrontRecords(world->wavefront);
++    if (records && !(texturesChanged.empty() && materialsChanged.empty() &&
++                     mediaChanged.empty() && shapesChanged.empty()))
++        return false;
++    const std::map<int64_t, std::string> noArea;
++    const std::map<int64_t, std::string> &area = records ? noArea : desc.area;
+     // The area lights whose parameters changed, made again in place (at most
+     // 100k triangles' worth: past that a rebuild is about as quick).
+     areaChanged.clear();
+@@ -1674,6 +1686,9 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+     // goes); unchanged ones stay (a dome keeps its map). With a light more or
+     // fewer, all are made again. False, with the world unchanged, when a
+     // wavefront world can't take the new lights.
++    lightsChanged = false;
++    if (world->wavefront && pbrt::PunkRayWavefrontRecords(world->wavefront))
++        return true;  // (no lights, and CanKeepWorld: nothing else changed)
+     pbrt::PunkRayCPUWorld *lw = world->Lights();
+     std::vector<pbrt::Light> &all = pbrt::PunkRayCPULights(lw);
+     const size_t nArea = all.size() - world->nonAreaLights;
+diff --git a/src/pbrt/punkraypaths.h b/src/pbrt/punkraypaths.h
+index 71df396..c66b11d 100644
+--- a/src/pbrt/punkraypaths.h
++++ b/src/pbrt/punkraypaths.h
+@@ -150,8 +150,8 @@ class PunkRayPathWriter {
+             return 0;
+         thread_local uint64_t lastMask = ~uint64_t(0);
+         thread_local uint16_t lastIndex = 0;
+-        thread_local const void *lastWriter = nullptr;
+-        if (mask == lastMask && lastWriter == this)
++        thread_local uint64_t lastWriter = 0;
++        if (mask == lastMask && lastWriter == id)
+             return lastIndex;
+         std::lock_guard<std::mutex> l(mutex);
+         auto [it, isNew] = masks.try_emplace(mask, int(maskList.size()));
+@@ -161,7 +161,7 @@ class PunkRayPathWriter {
+             maskList.push_back(mask);
+         }
+         lastMask = mask;
+-        lastWriter = this;
++        lastWriter = id;
+         return lastIndex = uint16_t(it->second);
+     }
+ 
+@@ -296,8 +296,12 @@ class PunkRayPathWriter {
+                     "where they enter one.");
+         if (truncated > 0)
+             Warning("Path recorder: %d paths were cut short.", int64_t(truncated));
+-        LOG_VERBOSE("Punk Ray: path cache %s: %d paths, %d vertices, %.1f MiB", name,
+-                    int64_t(paths), int64_t(vertices), double(offset) / (1 << 20));
++        // The delegate reads this line when the render ends: flushed.
++        if (!Options->quiet) {
++            Printf("Punk Ray: path cache: %s: %d paths, %d vertices, %.1f MiB\n", name,
++                   int64_t(paths), int64_t(vertices), double(offset) / (1 << 20));
++            std::fflush(stdout);
++        }
+     }
+ 
+     const std::string name, partial;
+@@ -314,6 +318,13 @@ class PunkRayPathWriter {
+         offset += n;
+     }
+ 
++    // Which writer a thread's last link mask belongs to (not its address: a
++    // session's next writer can have the same one).
++    static uint64_t NewId() {
++        static std::atomic<uint64_t> n{0};
++        return ++n;
++    }
++    const uint64_t id = NewId();
+     std::FILE *f = nullptr;
+     std::mutex mutex;
+     std::vector<uint64_t> chunks, maskList;
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 1b77da5..6484e98 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -438,6 +438,9 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     filter = film.GetFilter();
+     sampler = newSampler;
+     samplesPerPixel = sampler.SamplesPerPixel();
++    if (punkrayRecorder)  // PERFPLAN P14: this render's cache file
++        punkrayRecorder->filename = PunkRayPathFileName(scene.integrator.parameters, camera,
++                                                        &scene.integrator.loc);
+     return true;
+ }
+ 
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index d592590..47b03bf 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -240,6 +240,8 @@ class WavefrontPathIntegrator {
+     // built again in the default allocator. PunkRayTakeLights after, for the
+     // new bounds.
+     bool PunkRayKeepsShapes() const;
++    // PERFPLAN P14: a path recorder (its world was built without lights).
++    bool PunkRayRecords() const { return punkrayLog != nullptr; }
+     void PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots,
+                               const std::vector<int> &refit = {});
+     Primitive PunkRayShapeRoot(int index) const;
+diff --git a/src/pbrt/wavefront/punkrayrecord.cpp b/src/pbrt/wavefront/punkrayrecord.cpp
+index 32bb475..bf7b11b 100644
+--- a/src/pbrt/wavefront/punkrayrecord.cpp
++++ b/src/pbrt/wavefront/punkrayrecord.cpp
+@@ -53,6 +53,11 @@ void WavefrontPathIntegrator::PunkRayRecordStart(int firstSample) {
+     if (haveSubsurface)
+         punkrayRecorder->writer->bssrdfEnds = -1;  // (not counted)
+     punkrayRecorder->hostSeconds = 0;
++    // (what a stopped render left)
++    RecordWait();
++    punkrayRecorder->spill.clear();
++    punkrayLog->count = 0;
++    punkrayLog->truncated = 0;
+ }
+ 
+ void WavefrontPathIntegrator::PunkRayRecordFinish(int samplesReached) {
+diff --git a/src/pbrt/wavefront/wavefront.cpp b/src/pbrt/wavefront/wavefront.cpp
+index b7f20d8..14fa2b1 100644
+--- a/src/pbrt/wavefront/wavefront.cpp
++++ b/src/pbrt/wavefront/wavefront.cpp
+@@ -50,6 +50,10 @@ PunkRayCPUWorld *PunkRayWavefrontLights(WavefrontPathIntegrator *integrator) {
+     return integrator->punkrayLights;
+ }
+ 
++bool PunkRayWavefrontRecords(WavefrontPathIntegrator *integrator) {
++    return integrator->PunkRayRecords();
++}
++
+ bool PunkRayWavefrontCanTakeLights(WavefrontPathIntegrator *integrator,
+                                    const std::vector<Light> &lights) {
+     return integrator->PunkRayCanTakeLights(lights);
+diff --git a/src/pbrt/wavefront/wavefront.h b/src/pbrt/wavefront/wavefront.h
+index 71924a7..b3002fc 100644
+--- a/src/pbrt/wavefront/wavefront.h
++++ b/src/pbrt/wavefront/wavefront.h
+@@ -30,6 +30,8 @@ bool PunkRayRebindWavefront(WavefrontPathIntegrator *integrator, BasicScene &sce
+ struct PunkRayCPUWorld;
+ class Light;
+ PunkRayCPUWorld *PunkRayWavefrontLights(WavefrontPathIntegrator *integrator);
++// PERFPLAN P14: it records paths (its world was built without lights).
++bool PunkRayWavefrontRecords(WavefrontPathIntegrator *integrator);
+ bool PunkRayWavefrontCanTakeLights(WavefrontPathIntegrator *integrator,
+                                    const std::vector<Light> &lights);
+ void PunkRayWavefrontTakeLights(WavefrontPathIntegrator *integrator, Allocator alloc);
+-- 
+2.43.0
+

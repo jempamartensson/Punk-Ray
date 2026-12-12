@@ -84,6 +84,18 @@
     }
 
     parm {
+        name    "xn__pbrtrecordPaths_g0a"
+        label   "Record Paths To"
+        type    file
+        size    1
+        default { "" }
+        help    "Batch renders (husk) write their camera paths here ($F, $F4: the frame) instead of computing an image: a .prpaths cache that any light rig can be gathered from afterwards (docs/PATH_CACHE.md). The image is black; first-hit AOVs (depth, normals, albedo) are written. About 100 bytes per sample: 10 GB for 1080p at 64 samples. Empty: a normal render."
+        parmtag { "spare_category" "Sampling" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "string" }
+    }
+
+    parm {
         name    "xn__pbrtsampler_xta"
         label   "Sampler"
         type    string

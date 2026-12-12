@@ -2462,7 +2462,17 @@ Jens, 2026-12-12. A recording mode for camera paths, for Punk-Manager's neural r
   80/80 + 80/80, images byte-identical except one pixel (1.5e-5) of `gen_splats_only` on the GPU,
   which has alternated between the same two images since early December; Typhoon classes
   unchanged; unit tests pass on CPU and GPU.
-- **Open:** a render delegate setting (husk, Houdini); a fast gather (Punk-Manager's tool).
+- **From husk and Houdini (2026-12-12, patch 162):** the render setting `pbrt:recordPaths` ("Record
+  Paths To", `$F` = frame) makes batch renders write one cache per frame. `tests/paths/husk.sh`
+  records three frames in one husk process (moving camera, light and object, light linking, camera
+  exposure) in all three modes: every gather equals husk's normal render within 0.2% and the noise.
+  Relative paths, an unwritable cache and a time limit are checked too. When only the view changes
+  the world is kept, and the cache gathers to a fresh process's image (largest pixel difference
+  4e-5 of the mean, all modes). An edited shape, texture, material or medium rebuilds the world of
+  a wavefront or GPU recording (the CPU edits it in place). Regression against patch
+  161: every comparison image byte-identical, Typhoon classes unchanged, unit tests pass.
+- **Open:** the names of the light collections behind the link bits aren't in the cache; recording
+  from Houdini's own interface hasn't been tried (husk has); a fast gather (Punk-Manager's tool).
 - **Found, older than P14:** the normal wavefront reads 0.12-0.14% low in red against volpath when a
   scene has both a thin wall and a subsurface ball (z -5 at 8192 spp); either alone agrees. Not the
   loop's limit on iterations (tested). Cause unknown.
@@ -2762,3 +2772,5 @@ hashes.)
   light linking included; CPU, CPU wavefront and GPU. Gathers equal the normal render within noise
   on 9 scenes x 3 modes. 70-130 bytes per path; recording takes about as long as rendering. Table
   in P14 ("P14 results").
+- **2026-12-12, path caches from husk (pbrt patch 162).** `pbrt:recordPaths` writes one cache per
+  frame from batch renders; a kept world takes a new cache name without a rebuild. Results in P14.

@@ -112,7 +112,7 @@ static std::string HdPunkRay_SceneHash(const std::string &text, const std::strin
     return TfStringPrintf("%016llx", (unsigned long long)h);
 }
 
-// $F and $F2..$F9 (zero padded) in a checkpoint path.
+// $F and $F2..$F9 (zero padded) in a checkpoint or path cache path.
 static std::string HdPunkRay_ExpandFrame(std::string path, double frame)
 {
     const long f = std::lround(frame);
@@ -245,6 +245,9 @@ void HdPunkRayRenderDelegate::_Init()
     add("Checkpoint ($F: frame)", HdPunkRaySettingsTokens->checkpoint, VtValue(std::string()));
     add("Resume From Checkpoint", HdPunkRaySettingsTokens->resume, VtValue(true));
     add("Checkpoint Interval (s)", HdPunkRaySettingsTokens->checkpointInterval, VtValue(300.f));
+    // PERFPLAN P14: write the camera paths instead of an image (batch renders).
+    add("Record Paths To ($F: frame)", HdPunkRaySettingsTokens->recordPaths,
+        VtValue(std::string()));
     add("Max Depth", HdPunkRaySettingsTokens->maxDepth, VtValue(5));
     add("Integrator (volpath, path, bdpt, simplepath, ambientocclusion, ...)",
         HdPunkRaySettingsTokens->integrator, VtValue(std::string("volpath")));
@@ -484,12 +487,16 @@ VtDictionary HdPunkRayRenderDelegate::GetRenderStats() const
         d["time_to_first_pixel"] = ttfp;
     int spp = GetSpp();
     // GPUPLAN L16: a limited or resumed render reports what it reached.
-    std::string limitsNote;
+    std::string limitsNote, pathsNote;
     if (finished && !_session.Failed()) {
         std::ifstream log(_session.LogFile());
         std::string line, resumed;
         while (std::getline(log, line)) {
-            if (TfStringStartsWith(line, "Punk Ray: limits: ")) {
+            // PERFPLAN P14 (this frame's: a session's log goes on over its frames)
+            if (!_recordPath.empty() &&
+                TfStringStartsWith(line, "Punk Ray: path cache: " + _recordPath + ": "))
+                pathsNote = line.substr(22);
+            else if (TfStringStartsWith(line, "Punk Ray: limits: ")) {
                 limitsNote = line.substr(18);
                 spp = std::max(0, atoi(limitsNote.c_str()));
             } else if (TfStringStartsWith(line, "Punk Ray: resumed ") ||
@@ -502,6 +509,8 @@ VtDictionary HdPunkRayRenderDelegate::GetRenderStats() const
                 limitsNote += "; " + resumed;
             d["punkray_limits"] = limitsNote;
         }
+        if (!pathsNote.empty())
+            d["punkray_path_cache"] = pathsNote;
     }
     d["samples_per_pixel"] = spp;
     std::string progressNote;
@@ -520,6 +529,8 @@ VtDictionary HdPunkRayRenderDelegate::GetRenderStats() const
         progressNote = TfStringPrintf("%d spp in %.1f s", spp, elapsed);
     if (!limitsNote.empty())
         progressNote = limitsNote;
+    if (!pathsNote.empty())
+        progressNote += "; path cache " + pathsNote;
     d["renderProgressAnnotation"] = progressNote;
     std::string device = _renderDevice;
     if (device == "gpu") {
@@ -1572,9 +1583,27 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     // (Karma's "Af"; the camera rays all hit the mesh), whatever the lights.
     if (!hasEnvironment || !bakeCamera.empty())
         os << " \"bool punkrayalpha\" true";
+    // PERFPLAN P14: a path recording writes its cache instead of an image (the
+    // colour is black; the first-hit AOVs are there). Batch renders only.
+    static const TfToken renderModeTok("renderMode"), frameTok("houdini:frame");
+    const bool batch = GetSetting<std::string>(renderModeTok, "") == "batch";
+    const float frame = GetSetting<float>(frameTok, 1.f);
+    std::string recordPaths =
+        batch ? GetSetting<std::string>(HdPunkRaySettingsTokens->recordPaths, "") : "";
+    if (!recordPaths.empty()) {
+        std::error_code ec;
+        recordPaths =
+            std::filesystem::absolute(HdPunkRay_ExpandFrame(recordPaths, frame), ec).string();
+        std::filesystem::create_directories(std::filesystem::path(recordPaths).parent_path(), ec);
+        if (recordPaths == _recordPath && frame != _recordFrame)
+            PUNKRAY_WARN("hdPunkRay: frame %g's path cache replaces frame %g's: put $F in "
+                         "pbrt:recordPaths (%s).", frame, _recordFrame, recordPaths.c_str());
+        _recordFrame = frame;
+    }
+    _recordPath = recordPaths;
     // GPUPLAN L3: OpenImageDenoise on the finished image (albedo and normal
     // guides from the first hit); the viewport shows it once pbrt is done.
-    if (GetSetting<bool>(HdPunkRaySettingsTokens->denoise, false))
+    if (GetSetting<bool>(HdPunkRaySettingsTokens->denoise, false) && recordPaths.empty())
         os << " \"bool punkraydenoise\" true";
     // GPUPLAN L15.1: first-hit AOVs the render vars ask for.
     if (!aovs.empty()) {
@@ -1599,12 +1628,15 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     // GPUPLAN L16: the limits and checkpoint parameters go here once the
     // scene's hash is known (batch renders only; the viewport never stops early).
     static const std::string limitsMark = " @punkray-limits@";
-    static const TfToken renderModeTok("renderMode"), frameTok("houdini:frame");
-    const bool batch = GetSetting<std::string>(renderModeTok, "") == "batch";
     std::string checkpoint =
         batch ? GetSetting<std::string>(HdPunkRaySettingsTokens->checkpoint, "") : "";
+    if (!checkpoint.empty() && !recordPaths.empty()) {
+        PUNKRAY_WARN("hdPunkRay: path recordings can't continue from a checkpoint: "
+                     "pbrt:checkpoint is ignored.");
+        checkpoint.clear();
+    }
     if (!checkpoint.empty())
-        checkpoint = HdPunkRay_ExpandFrame(checkpoint, GetSetting<float>(frameTok, 1.f));
+        checkpoint = HdPunkRay_ExpandFrame(checkpoint, frame);
     const float timeLimit =
         batch ? std::max(0.f, GetSetting<float>(HdPunkRaySettingsTokens->timeLimit, 0.f)) : 0.f;
     const float cpuHours =
@@ -1628,10 +1660,19 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     // GPUPLAN L10.2: a bake's texel is its own uv area (Karma: a 1-texel box).
     if (!bakeCamera.empty())
         os << "PixelFilter \"box\" \"float xradius\" 0.5 \"float yradius\" 0.5\n";
-    os << "Integrator "
-       << HdPunkRay_Quote(GetSetting<std::string>(HdPunkRaySettingsTokens->integrator, "volpath"))
+    std::string integrator =
+        GetSetting<std::string>(HdPunkRaySettingsTokens->integrator, "volpath");
+    if (!recordPaths.empty() && integrator != "volpath") {
+        PUNKRAY_WARN("hdPunkRay: path recordings use the volpath integrator, not %s.",
+                     integrator.c_str());
+        integrator = "volpath";
+    }
+    os << "Integrator " << HdPunkRay_Quote(integrator)
        << " \"integer maxdepth\" "
        << std::max(1, GetSetting<int>(HdPunkRaySettingsTokens->maxDepth, 5));
+    if (!recordPaths.empty())
+        os << " \"bool punkrayrecordpaths\" true \"string punkrayrecordfile\" "
+           << HdPunkRay_Quote(recordPaths);
     if (GetSetting<bool>(HdPunkRaySettingsTokens->regularize, false))
         os << " \"bool regularize\" true";
     // PERFPLAN P5.3: path guiding. Only pbrt's CPU volpath guides; the GPU and

@@ -163,6 +163,31 @@
     }
 
     parm {
+        name    "xn__pbrtrecordPaths_control_heb"
+        label   "Record Paths To"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtrecordPaths_g0a"
+        label   "Record Paths To"
+        type    file
+        size    1
+        default { "" }
+        help    "Batch renders (husk) write their camera paths here ($F, $F4: the frame) instead of computing an image: a .prpaths cache that any light rig can be gathered from afterwards (docs/PATH_CACHE.md). The image is black; first-hit AOVs (depth, normals, albedo) are written. About 100 bytes per sample: 10 GB for 1080p at 64 samples. Empty: a normal render."
+        parmtag { "spare_category" "Sampling" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "string" }
+        disablewhen "{ xn__pbrtrecordPaths_control_heb == block } { xn__pbrtrecordPaths_control_heb == none }"
+    }
+
+    parm {
         name    "xn__pbrtsampler_control_y6a"
         label   "Sampler"
         type    string

@@ -54,6 +54,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((checkpoint, "pbrt:checkpoint"))           \
     ((resume, "pbrt:resume"))                   \
     ((checkpointInterval, "pbrt:checkpointInterval")) \
+    ((recordPaths, "pbrt:recordPaths"))         \
     ((maxDepth, "pbrt:maxDepth"))               \
     ((integrator, "pbrt:integrator"))           \
     ((integratorMode, "pbrt:integratorMode"))   \
@@ -1173,6 +1174,9 @@ private:
     // entries come from here.
     mutable VtDictionary _worldStatistics;
     bool _warnedGpuFallback = false;
+    // PERFPLAN P14: the path cache this session wrote last, and its frame.
+    std::string _recordPath;
+    float _recordFrame = 0;
     int _renderCount = 0;
     GfVec2f _shutter{0.f, 0.f};
 
