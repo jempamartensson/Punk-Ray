@@ -2414,6 +2414,59 @@ scenes set them.
     comparison does);
   - CPU/GPU parity.
 
+## P14. Path recorder (for neural render proxies, Punk-Manager A7)
+
+Jens, 2026-12-12. A recording mode for camera paths, for Punk-Manager's neural render proxies
+(ARCHITECTURE.md 3.10).
+
+- **Mode:** volpath (CPU first, then wavefront/GPU) with `"bool punkrayrecordpaths"`: BSDF and
+  free-flight sampling only, NEE and emitter hits off. The image is not the output; the cache
+  is.
+- **Per vertex:** position, spectral throughput with the path's hero wavelengths, surface or
+  medium flag, light-link bits (patch 9/31). Escaped paths: escape direction and throughput.
+  Pixel id per path.
+- **Storage:** reuse Open PGL's record structures (P5) where they fit; a compact binary file
+  (quantised positions in the render-origin frame, half throughput), written in chunks so it
+  can be larger than memory.
+- **Check:** gathering a scene's own lights from the cache equals the normal render's beauty
+  within noise (sphere, quad, dome, a coloured medium, light linking); bit-identical normal
+  renders with the mode off.
+
+**P14 results (2026-12-12, pbrt patches 160-161): done on the CPU, the CPU wavefront and the GPU.**
+
+- **Use:** `Integrator "volpath" "bool punkrayrecordpaths" true "string punkrayrecordfile"
+  "shot.prpaths"`. Format: `docs/PATH_CACHE.md`. Reader and reference gather (numpy):
+  `tools/pathcache/prpaths.py`.
+- **Throughput holds along a whole segment.** A light may stand anywhere between two vertices, and
+  in coloured media volpath's throughput changes with distance. While recording, free flights use
+  a grey majorant (the largest over the wavelengths), which cancels that. Throughput then changes
+  only at collisions; a null collision that changes it is stored as a vertex.
+- **The scene's lights aren't in the cache.** Paths go through USD light shapes. In a render they
+  end there, so the gather applies that rule itself (or not, for one image per light).
+- **Own records, not Open PGL's:** those hold one scalar per vertex, in memory.
+- **Wavefront and GPU:** the scene is built without lights, so the normal kernels need no changes;
+  small kernels between them log the vertices, and the host sorts and writes them after each pass.
+- **Check** (`tests/paths/run.sh`, 9 scenes: sphere, quad, dome, all three, coloured fog, coloured
+  RGB grid, light linking, dispersion, subsurface walk + thin wall): every gather equals the
+  volpath render within noise in all three modes; 8192 spp x 3 seeds on the noisiest scenes
+  showed no bias. All 80 comparison scenes record (wavefront and GPU refuse the two with splats).
+- **Cost** (1080p, 32 spp, rendering -> recording):
+
+  | scene | GPU | CPU | cache |
+  |---|---|---|---|
+  | cycles_scene | 6.3 -> 7.2 s | 8.5 -> 8.0 s | 4.8 GB |
+  | volume_scene | 21.8 -> 23.3 s | 15.1 -> 10.5 s | 5.5 GB |
+
+  About 1.2-1.5 s of the GPU's time is the host sorting and writing 66M paths.
+- **Regression (patch 161 against 159):** 80/80 volpath renders byte-identical at 8 spp; section 4
+  80/80 + 80/80, images byte-identical except one pixel (1.5e-5) of `gen_splats_only` on the GPU,
+  which has alternated between the same two images since early December; Typhoon classes
+  unchanged; unit tests pass on CPU and GPU.
+- **Open:** a render delegate setting (husk, Houdini); a fast gather (Punk-Manager's tool).
+- **Found, older than P14:** the normal wavefront reads 0.12-0.14% low in red against volpath when a
+  scene has both a thin wall and a subsurface ball (z -5 at 8192 spp); either alone agrees. Not the
+  loop's limit on iterations (tested). Cause unknown.
+
 ## Estimates
 
 Measured in working days of focused sessions, at this project's pace so far (L4 A and B took
@@ -2448,6 +2501,8 @@ about a day; L16 a day). Calendar time depends on how much else is running.
 | P10 runtime format | 1–2 weeks | Offset fix-ups for every pbrt type; HIPRT rebuild time on big scenes |
 | P11 light groups | 2–3 days | Every emitter type tagged correctly (infinite, mesh, instanced) |
 | P12 deferred procedurals | 1–2 weeks | Thread-safe on-demand expansion during traversal; memory limits |
+| P13 per-type ray limits | 2–3 days | Unbiased lobe exclusion at a capped vertex; GPU path-state size |
+| P14 path recorder | 2–3 days | Cache size (GB per frame); GPU recording without stalling the wavefront |
 
 **P1 for lighting work** (P1.0–P1.3, P1.8, hardening) is about 3–4 weeks. That's what
 Punk-Manager's render server (ARCHITECTURE A1) needs; P1.4–P1.7 can follow while A1–A3 are
@@ -2702,3 +2757,8 @@ hashes.)
   and motion blur: the same image and noise as emissive spheres, 21% less variance x time and a
   quarter of the memory at 100k. Deforming mesh lights are sampled at the ray's time (small ones
   were up to 14% dark). P7 is done.
+- **2026-12-12, P14 path recorder (pbrt patches 160-161).** `"bool punkrayrecordpaths"` writes
+  camera paths to a `.prpaths` file from which any light rig can be gathered, coloured media and
+  light linking included; CPU, CPU wavefront and GPU. Gathers equal the normal render within noise
+  on 9 scenes x 3 modes. 70-130 bytes per path; recording takes about as long as rendering. Table
+  in P14 ("P14 results").

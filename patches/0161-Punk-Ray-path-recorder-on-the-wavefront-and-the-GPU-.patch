@@ -1,0 +1,1669 @@
+From 0318b77885a774e7c9941cc1c3d0ac410496e1c0 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 15:17:37 +0100
+Subject: [PATCH 161/161] Punk Ray: path recorder on the wavefront and the GPU
+ (patch 161)
+
+"bool punkrayrecordpaths" now also works with --wavefront and --gpu. The scene is built without
+lights, so the normal kernels neither sample nor end paths at them; small kernels log the
+vertices and the host sorts and writes them after each pass. Media use a gray majorant while
+recording. Scenes with Gaussian splats are refused. The cache writer moves to punkraypaths.*,
+shared with the CPU recorder. Normal renders are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YAMjfxE4zvfSrBLSB
+---
+ CMakeLists.txt                       |   4 +
+ src/pbrt/cpu/punkrayrecord.cpp       | 366 +--------------------------
+ src/pbrt/media.h                     |  10 +-
+ src/pbrt/punkraypaths.cpp            |  68 +++++
+ src/pbrt/punkraypaths.h              | 333 ++++++++++++++++++++++++
+ src/pbrt/wavefront/integrator.cpp    |  56 +++-
+ src/pbrt/wavefront/integrator.h      |  22 ++
+ src/pbrt/wavefront/media.cpp         |   6 +
+ src/pbrt/wavefront/punkrayrecord.cpp | 344 +++++++++++++++++++++++++
+ src/pbrt/wavefront/punkrayrecord.h   | 126 +++++++++
+ 10 files changed, 973 insertions(+), 362 deletions(-)
+ create mode 100644 src/pbrt/punkraypaths.cpp
+ create mode 100644 src/pbrt/punkraypaths.h
+ create mode 100644 src/pbrt/wavefront/punkrayrecord.cpp
+ create mode 100644 src/pbrt/wavefront/punkrayrecord.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 919e964..6827360 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -644,6 +644,7 @@ set (PBRT_SOURCE
+   src/pbrt/punkraytrace.cpp
+   src/pbrt/punkrayremote.cpp
+   src/pbrt/punkraylimits.cpp
++  src/pbrt/punkraypaths.cpp
+   src/pbrt/punkraysnapshot.cpp
+   src/pbrt/ray.cpp
+   src/pbrt/samplers.cpp
+@@ -682,6 +683,7 @@ set (PBRT_SOURCE_HEADERS
+   src/pbrt/punkraytext.h
+   src/pbrt/punkraytrace.h
+   src/pbrt/punkrayremote.h
++  src/pbrt/punkraypaths.h
+   src/pbrt/ray.h
+   src/pbrt/samplers.h
+   src/pbrt/scene.h
+@@ -716,6 +718,7 @@ SET (PBRT_WAVEFRONT_SOURCE
+   src/pbrt/wavefront/film.cpp
+   src/pbrt/wavefront/integrator.cpp
+   src/pbrt/wavefront/media.cpp
++  src/pbrt/wavefront/punkrayrecord.cpp
+   src/pbrt/wavefront/samples.cpp
+   src/pbrt/wavefront/surfscatter.cpp
+   src/pbrt/wavefront/subsurface.cpp
+@@ -726,6 +729,7 @@ SET (PBRT_WAVEFRONT_SOURCE_HEADERS
+   src/pbrt/wavefront/aggregate.h
+   src/pbrt/wavefront/integrator.h
+   src/pbrt/wavefront/intersect.h
++  src/pbrt/wavefront/punkrayrecord.h
+   src/pbrt/wavefront/wavefront.h
+   src/pbrt/wavefront/workitems.h
+   src/pbrt/wavefront/workitems.soa
+diff --git a/src/pbrt/cpu/punkrayrecord.cpp b/src/pbrt/cpu/punkrayrecord.cpp
+index 454e63f..6b75a63 100644
+--- a/src/pbrt/cpu/punkrayrecord.cpp
++++ b/src/pbrt/cpu/punkrayrecord.cpp
+@@ -19,335 +19,18 @@
+ #include <pbrt/options.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/punkraynest.h>
++#include <pbrt/punkraypaths.h>
+ #include <pbrt/samplers.h>
+ #include <pbrt/util/error.h>
+-#include <pbrt/util/file.h>
+-#include <pbrt/util/float.h>
+ #include <pbrt/util/hash.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/rng.h>
+ #include <pbrt/util/sampling.h>
+-#include <pbrt/util/stats.h>
+ 
+-#include <atomic>
+-#include <cerrno>
+-#include <chrono>
+-#include <cstdio>
+-#include <cstring>
+-#include <filesystem>
+-#include <map>
+-#include <mutex>
+-#include <vector>
++#include <string>
+ 
+ namespace pbrt {
+ 
+-STAT_COUNTER("Path recorder/Paths", nRecordedPaths);
+-STAT_COUNTER("Path recorder/Vertices", nRecordedVertices);
+-
+-// Vertex types (the low bits) and flags, as in the file.
+-enum : uint8_t {
+-    kCamera = 0,   // the camera ray's origin
+-    kSurface = 1,  // a scattering surface
+-    kMedium = 2,   // a real scattering event in a medium
+-    kPass = 3,     // not a scattering event: the throughput changes here (a null
+-                   // collision, a thin wall passed straight)
+-    kEnd = 4,      // the path ends at this point (absorbed, cut or terminated)
+-    kEscape = 5,   // the path leaves the scene; the position is its direction
+-    kDark = 16     // flag: the segment leaving this vertex can't be lit (it is
+-                   // inside a subsurface walk's object)
+-};
+-
+-static constexpr char kMagic[9] = "PRPATHS1";
+-static constexpr uint32_t kChunkMagic = 0x4b435250;  // "PRCK"
+-static constexpr Float kLambdaLo = 360, kLambdaHi = 1100;
+-static constexpr int kMaxVertices = 65535;
+-
+-// One thread's paths on their way to the file.
+-struct PunkRayPathBuffer {
+-    // Per path
+-    std::vector<uint16_t> pixel, lambda, invPdf, count;
+-    std::vector<float> filterWeight;
+-    // Per vertex (w: every vertex but a path's last)
+-    std::vector<Point3f> p;
+-    std::vector<Vector3f> d;  // escape directions, in order
+-    std::vector<uint8_t> type;
+-    std::vector<uint16_t> link, w;
+-
+-    size_t Bytes() const { return type.size() * 11 + w.size() * 2 + count.size() * 26; }
+-    void Clear() {
+-        for (auto *v : {&pixel, &lambda, &invPdf, &count, &link, &w})
+-            v->clear();
+-        filterWeight.clear();
+-        p.clear();
+-        d.clear();
+-        type.clear();
+-    }
+-
+-    // The current path
+-    int n = 0;
+-    void Begin(Point2i pPixel) {
+-        pixel.push_back(uint16_t(pPixel.x));
+-        pixel.push_back(uint16_t(pPixel.y));
+-        n = 0;
+-    }
+-    void Vertex(uint8_t t, Point3f pos, uint16_t l) {
+-        p.push_back(pos);
+-        type.push_back(t);
+-        link.push_back(l);
+-        ++n;
+-    }
+-    void Vertex(uint8_t t, Point3f pos, uint16_t l, const SampledSpectrum &weight) {
+-        Vertex(t, pos, l);
+-        for (int i = 0; i < NSpectrumSamples; ++i)
+-            w.push_back(Half(float(std::min<Float>(weight[i], 65504))).Bits());
+-    }
+-    void End(Point3f pos) { Vertex(kEnd, pos, 0); }
+-    void Escape(Vector3f dir) {
+-        Vertex(kEscape, Point3f(0, 0, 0), 0);
+-        d.push_back(dir);
+-    }
+-    void Finish(const SampledWavelengths &lam, Float weight) {
+-        for (int i = 0; i < NSpectrumSamples; ++i) {
+-            lambda.push_back(uint16_t(std::lround(
+-                Clamp((lam[i] - kLambdaLo) / (kLambdaHi - kLambdaLo), 0, 1) * 65535)));
+-            const Float pdf = lam.PDF()[i];
+-            invPdf.push_back(Half(float(pdf > 0 ? std::min<Float>(1 / pdf, 65504) : 0)).Bits());
+-        }
+-        count.push_back(uint16_t(n));
+-        filterWeight.push_back(float(weight));
+-    }
+-};
+-
+-// The cache file: <name>.partial until it is complete.
+-class PunkRayPathWriter {
+-  public:
+-    static constexpr size_t kChunkBytes = 4 * 1024 * 1024;
+-
+-    PunkRayPathWriter(const std::string &name, const std::string &header)
+-        : name(name), partial(name + ".partial"), buffers([]() { return PunkRayPathBuffer(); }) {
+-        masks[~uint64_t(0)] = 0;
+-        maskList.push_back(~uint64_t(0));
+-        f = std::fopen(partial.c_str(), "wb");
+-        if (!f)
+-            ErrorExit("%s: couldn't write the path cache: %s", partial, std::strerror(errno));
+-        std::string h = header;
+-        while ((h.size() + 16) % 8)
+-            h += ' ';
+-        const uint32_t v[2] = {1, uint32_t(h.size())};
+-        Write(kMagic, 8);
+-        Write(v, sizeof(v));
+-        Write(h.data(), h.size());
+-    }
+-    ~PunkRayPathWriter() { Discard(); }  // (not finished: cancelled or failed)
+-    // Drops the unfinished file (ErrorExit doesn't run destructors).
+-    void Discard() {
+-        if (f) {
+-            std::fclose(f);
+-            f = nullptr;
+-            std::remove(partial.c_str());
+-        }
+-    }
+-
+-    PunkRayPathBuffer &Buffer() { return buffers.Get(); }
+-
+-    // The file's index of a surface's light-link mask.
+-    uint16_t Link(uint64_t mask) {
+-        if (mask == ~uint64_t(0))
+-            return 0;
+-        thread_local uint64_t lastMask = ~uint64_t(0);
+-        thread_local uint16_t lastIndex = 0;
+-        thread_local const void *lastWriter = nullptr;
+-        if (mask == lastMask && lastWriter == this)
+-            return lastIndex;
+-        std::lock_guard<std::mutex> l(mutex);
+-        auto [it, isNew] = masks.try_emplace(mask, int(maskList.size()));
+-        if (isNew) {
+-            if (maskList.size() > 65535)
+-                ErrorExit("Path cache: more than 65535 different light-link sets.");
+-            maskList.push_back(mask);
+-        }
+-        lastMask = mask;
+-        lastWriter = this;
+-        return lastIndex = uint16_t(it->second);
+-    }
+-
+-    void FlushIfFull(PunkRayPathBuffer &b) {
+-        if (b.Bytes() >= kChunkBytes)
+-            Flush(b);
+-    }
+-
+-    void Flush(PunkRayPathBuffer &b) {
+-        const size_t nPaths = b.count.size(), nV = b.type.size();
+-        if (nPaths == 0)
+-            return;
+-        Bounds3f bounds;
+-        for (size_t i = 0; i < nV; ++i)
+-            if (b.type[i] != kEscape)
+-                bounds = Union(bounds, b.p[i]);
+-        if (bounds.IsDegenerate())  // (only escapes: can't happen with camera vertices)
+-            bounds = Bounds3f(Point3f(0, 0, 0));
+-        // 21 bits per axis over the chunk's bounds; a direction: 2 x 32 bits,
+-        // octahedral.
+-        std::vector<uint64_t> q(nV);
+-        const Vector3f ext = bounds.Diagonal();
+-        size_t nd = 0;
+-        for (size_t i = 0; i < nV; ++i) {
+-            if (b.type[i] == kEscape) {
+-                const Vector3f v = b.d[nd++];
+-                const double s = std::abs(double(v.x)) + std::abs(double(v.y)) +
+-                                 std::abs(double(v.z));
+-                double x = v.x / s, y = v.y / s;
+-                if (v.z < 0) {
+-                    const double xo = x;
+-                    x = (1 - std::abs(y)) * (xo < 0 ? -1 : 1);
+-                    y = (1 - std::abs(xo)) * (y < 0 ? -1 : 1);
+-                }
+-                auto enc = [](double a) {
+-                    return uint64_t(std::llround(std::clamp((a + 1) / 2, 0., 1.) * 4294967295.));
+-                };
+-                q[i] = enc(x) | (enc(y) << 32);
+-            } else
+-                for (int c = 0; c < 3; ++c) {
+-                    const double a =
+-                        ext[c] > 0 ? (double(b.p[i][c]) - bounds.pMin[c]) / ext[c] : 0;
+-                    q[i] |= uint64_t(std::llround(std::clamp(a, 0., 1.) * 2097151.)) << (21 * c);
+-                }
+-        }
+-        const uint32_t head[4] = {kChunkMagic, uint32_t(nPaths), uint32_t(nV), 0};
+-        float bb[6];
+-        for (int c = 0; c < 3; ++c) {
+-            bb[c] = bounds.pMin[c];
+-            bb[3 + c] = bounds.pMax[c];
+-        }
+-        {
+-            std::lock_guard<std::mutex> l(mutex);
+-            chunks.push_back(offset);
+-            Write(head, sizeof(head));
+-            Write(bb, sizeof(bb));
+-            Write(q.data(), q.size() * 8);
+-            Write(b.w.data(), b.w.size() * 2);
+-            Write(b.lambda.data(), b.lambda.size() * 2);
+-            Write(b.invPdf.data(), b.invPdf.size() * 2);
+-            Write(b.filterWeight.data(), b.filterWeight.size() * 4);
+-            Write(b.pixel.data(), b.pixel.size() * 2);
+-            Write(b.count.data(), b.count.size() * 2);
+-            Write(b.link.data(), b.link.size() * 2);
+-            Write(b.type.data(), b.type.size());
+-            const char pad[8] = {};
+-            Write(pad, (8 - offset % 8) % 8);
+-            paths += nPaths;
+-            vertices += nV;
+-        }
+-        nRecordedPaths += nPaths;
+-        nRecordedVertices += nV;
+-        b.Clear();
+-    }
+-
+-    // Bytes so far, the threads' buffers included (between waves only).
+-    uint64_t Bytes() {
+-        uint64_t s = offset;
+-        buffers.ForAll([&](PunkRayPathBuffer &b) { s += b.Bytes(); });
+-        return s;
+-    }
+-    uint64_t FreeSpace() const {
+-        std::error_code ec;
+-        const auto dir = std::filesystem::absolute(partial, ec).parent_path();
+-        const auto s = std::filesystem::space(dir, ec);
+-        return ec ? ~uint64_t(0) : uint64_t(s.available);
+-    }
+-
+-    void Finish(int samplesPerPixel) {
+-        buffers.ForAll([&](PunkRayPathBuffer &b) { Flush(b); });
+-        const uint64_t index = offset;
+-        Write(chunks.data(), chunks.size() * 8);
+-        std::string s = StringPrintf("{\"samplesPerPixel\": %d, \"paths\": %d, \"vertices\": %d, "
+-                                     "\"truncated\": %d, \"subsurfaceDropped\": %d, "
+-                                     "\"chunkCount\": %d, \"chunkIndexOffset\": %d, "
+-                                     "\"linkMasks\": [",
+-                                     samplesPerPixel, int64_t(paths), int64_t(vertices),
+-                                     int64_t(truncated), int64_t(bssrdfEnds),
+-                                     int64_t(chunks.size()), int64_t(index));
+-        for (size_t i = 0; i < maskList.size(); ++i) {
+-            char hex[32];
+-            std::snprintf(hex, sizeof(hex), "%s\"%016llx\"", i ? ", " : "",
+-                          (unsigned long long)maskList[i]);
+-            s += hex;
+-        }
+-        s += "]}";
+-        const uint64_t footer = offset;
+-        Write(s.data(), s.size());
+-        Write(&footer, 8);
+-        Write(kMagic, 8);
+-        const bool ok = std::fclose(f) == 0;
+-        f = nullptr;
+-        if (!ok || std::rename(partial.c_str(), name.c_str()) != 0) {
+-            const std::string why = std::strerror(errno);
+-            std::remove(partial.c_str());
+-            ErrorExit("%s: couldn't finish the path cache: %s", name, why);
+-        }
+-    }
+-
+-    const std::string name, partial;
+-    uint64_t offset = 0, paths = 0, vertices = 0;
+-    std::atomic<int64_t> truncated{0}, bssrdfEnds{0};
+-
+-  private:
+-    void Write(const void *data, size_t n) {
+-        if (n && std::fwrite(data, 1, n, f) != n) {
+-            const std::string why = std::strerror(errno);
+-            Discard();
+-            ErrorExit("%s: couldn't write the path cache: %s", partial, why);
+-        }
+-        offset += n;
+-    }
+-
+-    std::FILE *f = nullptr;
+-    std::mutex mutex;
+-    std::vector<uint64_t> chunks, maskList;
+-    std::map<uint64_t, int> masks;
+-    ThreadLocal<PunkRayPathBuffer> buffers;
+-};
+-
+-// The file's description of the render: what a gather needs to turn spectral
+-// radiance into this film's RGB, and the frame the positions are in.
+-static std::string HeaderJson(const Camera &camera, int spp, int maxDepth) {
+-    const Film film = camera.GetFilm();
+-    const RGBFilm *rgb = film.CastOrNullptr<RGBFilm>();
+-    const Bounds2i pb = film.PixelBounds();
+-    const Point2i res = film.FullResolution();
+-    const SquareMatrix<4> m = camera.GetCameraTransform().WorldFromRender().GetMatrix();
+-    std::string s = StringPrintf(
+-        "{\"resolution\": [%d, %d], \"pixelBounds\": [%d, %d, %d, %d], "
+-        "\"requestedSamplesPerPixel\": %d, \"maxDepth\": %d, \"lambdaRange\": [%f, %f], "
+-        "\"worldFromRender\": [",
+-        res.x, res.y, pb.pMin.x, pb.pMin.y, pb.pMax.x, pb.pMax.y, spp, maxDepth, kLambdaLo,
+-        kLambdaHi);
+-    for (int i = 0; i < 4; ++i)
+-        for (int j = 0; j < 4; ++j)
+-            s += StringPrintf("%s%.9g", i + j ? ", " : "", double(m[i][j]));
+-    // The film's output RGB per unit radiance at each nanometer.
+-    s += "], \"outputResponse\": [";
+-    for (int l = int(kLambdaLo); l <= int(kLambdaHi); ++l) {
+-        const RGB r = rgb->PunkRayOutputResponse(Float(l));
+-        s += StringPrintf("%s%.9g, %.9g, %.9g", l > int(kLambdaLo) ? ", " : "", double(r.r),
+-                          double(r.g), double(r.b));
+-    }
+-    // The working space's white, at 1 nit: an RGB light's spectrum is this
+-    // times its (reflectance-like) RGB spectrum.
+-    s += "], \"illuminant\": [";
+-    const Spectrum white = &rgb->PunkRayColorSpace()->illuminant;
+-    const Float y = SpectrumToPhotometric(white);
+-    for (int l = int(kLambdaLo); l <= int(kLambdaHi); ++l)
+-        s += StringPrintf("%s%.9g", l > int(kLambdaLo) ? ", " : "", double(white(Float(l)) / y));
+-    // CIE Y: pbrt scales a light's spectrum so its luminance is 1 (its integral
+-    // against this curve) before "scale".
+-    s += "], \"photopic\": [";
+-    for (int l = int(kLambdaLo); l <= int(kLambdaHi); ++l)
+-        s += StringPrintf("%s%.9g", l > int(kLambdaLo) ? ", " : "",
+-                          double(Spectra::Y()(Float(l))));
+-    return s + "]}";
+-}
+-
+ PunkRayPathRecorder::PunkRayPathRecorder(int maxDepth, const std::string &filename,
+                                          Camera camera, Sampler sampler, Primitive aggregate,
+                                          std::vector<Light> lights)
+@@ -361,9 +44,7 @@ std::unique_ptr<PunkRayPathRecorder> PunkRayPathRecorder::Create(
+     const ParameterDictionary &parameters, Camera camera, Sampler sampler,
+     Primitive aggregate, std::vector<Light> lights, const FileLoc *loc) {
+     const int maxDepth = parameters.GetOneInt("maxdepth", 5);
+-    std::string file = parameters.GetOneString("punkrayrecordfile", "");
+-    if (file.empty())
+-        file = RemoveExtension(camera.GetFilm().GetFilename()) + ".prpaths";
++    const std::string file = PunkRayPathFileName(parameters, camera, loc);
+     // volpath's other parameters don't matter without light sampling.
+     (void)parameters.GetOneString("lightsampler", "bvh");
+     if (parameters.GetOneBool("regularize", false))
+@@ -374,13 +55,6 @@ std::unique_ptr<PunkRayPathRecorder> PunkRayPathRecorder::Create(
+     (void)parameters.GetOneInt("punkrayguidingtraining", 128);
+     (void)parameters.GetOneFloat("punkrayguidingprobability", 0.5f);
+     (void)parameters.GetOneString("punkrayguidingvertices", "both");
+-    if (!camera.GetFilm().Is<RGBFilm>())
+-        ErrorExit(loc, "The path recorder needs the \"rgb\" film.");
+-    if (camera.Is<PunkRayBakeCamera>())
+-        ErrorExit(loc, "The path recorder doesn't support texture baking.");
+-    const Point2i res = camera.GetFilm().FullResolution();
+-    if (res.x > 65535 || res.y > 65535)
+-        ErrorExit(loc, "The path recorder supports at most 65535 pixels a side.");
+     return std::make_unique<PunkRayPathRecorder>(maxDepth, file, camera, sampler, aggregate,
+                                                  lights);
+ }
+@@ -391,7 +65,7 @@ std::string PunkRayPathRecorder::ToString() const {
+ 
+ void PunkRayPathRecorder::Render() {
+     writer = std::make_unique<PunkRayPathWriter>(
+-        filename, HeaderJson(camera, samplerPrototype.SamplesPerPixel(), maxDepth));
++        filename, PunkRayPathHeader(camera, samplerPrototype.SamplesPerPixel(), maxDepth));
+     recordedSamples = 0;
+     ImageTileIntegrator::Render();
+     if (PunkRayRenderCancelled()) {
+@@ -399,15 +73,6 @@ void PunkRayPathRecorder::Render() {
+         return;
+     }
+     writer->Finish(recordedSamples);
+-    if (writer->bssrdfEnds > 0)
+-        Warning("Path recorder: pbrt's \"subsurface\" materials aren't supported: %d paths end "
+-                "where they enter one.", int64_t(writer->bssrdfEnds));
+-    if (writer->truncated > 0)
+-        Warning("Path recorder: %d paths were cut at %d vertices.", int64_t(writer->truncated),
+-                kMaxVertices);
+-    LOG_VERBOSE("Punk Ray: path cache %s: %d paths, %d vertices, %.1f MiB", filename,
+-                int64_t(writer->paths), int64_t(writer->vertices),
+-                double(writer->offset) / (1 << 20));
+     writer.reset();
+ }
+ 
+@@ -419,20 +84,8 @@ void PunkRayPathRecorder::PunkRayLoadState(const std::string &, int startSamples
+ 
+ void PunkRayPathRecorder::PunkRayWaveDone(int waveStart, int waveEnd) {
+     recordedSamples = waveEnd;
+-    // After the first wave the size is known well enough to stop a recording
+-    // the disk can't hold.
+-    if (waveStart == 0 && !PunkRayRenderCancelled()) {
+-        const double total =
+-            double(writer->Bytes()) / waveEnd * samplerPrototype.SamplesPerPixel();
+-        const uint64_t room = writer->FreeSpace();
+-        LOG_VERBOSE("Punk Ray: path cache: about %.2f GiB expected", total / (1 << 30));
+-        if (total > double(room)) {
+-            writer->Discard();
+-            ErrorExit("%s: the path cache would need about %.1f GiB; %.1f GiB are free. Use "
+-                      "fewer samples or pixels.",
+-                      filename, total / (1 << 30), double(room) / (1 << 30));
+-        }
+-    }
++    if (waveStart == 0 && !PunkRayRenderCancelled())
++        writer->CheckRoom(waveEnd, samplerPrototype.SamplesPerPixel());
+ }
+ 
+ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler sampler,
+@@ -637,14 +290,17 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+         }
+         if (canPass && bs->IsSpecular() && bs->IsTransmission()) {
+             // Straight through a thin wall: not a bounce.
+-            beta *= bs->f * AbsDot(bs->wi, isect.shading.n) / bs->pdf;
++            const SampledSpectrum f = bs->f * AbsDot(bs->wi, isect.shading.n) / bs->pdf;
++            beta *= f;
+             depth = depthIn;
+             if (!beta) {
+                 b.End(isect.p());
+                 break;
+             }
+             ray = isect.SpawnRay(ray, bsdf, bs->wi, bs->flags, bs->eta);
+-            b.Vertex(kPass | dark(), ray.o, link, weight());
++            if (std::abs(f.MinComponentValue() - 1) > 2e-5f ||
++                std::abs(f.MaxComponentValue() - 1) > 2e-5f)
++                b.Vertex(kPass | dark(), ray.o, link, weight());
+             continue;
+         }
+         if (atMaxDepth) {
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 813ee03..a69b184 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -1120,6 +1120,10 @@ struct PunkRayNoTrackEmission {
+                                  const SampledSpectrum &) const {}
+ };
+ 
++// Punk Ray (PERFPLAN P14): the same, and the majorant is gray (the largest over
++// the wavelengths that carry the path), for the path recorder.
++struct PunkRayGrayMajorant : PunkRayNoTrackEmission {};
++
+ template <typename F, typename E = PunkRayNoTrackEmission>
+ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+                                          const SampledWavelengths &lambda, F callback,
+@@ -1151,7 +1155,7 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+ template <typename ConcreteMedium, typename E>
+ struct PunkRayTrackRun {
+     static constexpr bool active = std::is_same_v<ConcreteMedium, NanoVDBMedium> &&
+-                                   !std::is_same_v<E, PunkRayNoTrackEmission>;
++                                   !std::is_base_of_v<PunkRayNoTrackEmission, E>;
+     Float len = 0, t = 0;
+     SampledSpectrum T;
+ 
+@@ -1215,6 +1219,10 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+             run.Flush(medium, ray, lambda, emission);
+         if (!seg)
+             return T_maj;
++        if constexpr (std::is_same_v<E, PunkRayGrayMajorant>)
++            seg->sigma_maj = SampledSpectrum(lambda.SecondaryTerminated()
++                                                 ? seg->sigma_maj[0]
++                                                 : seg->sigma_maj.MaxComponentValue());
+         // Handle zero-valued majorant for current segment
+         if (seg->sigma_maj[0] == 0) {
+             if (seg->emissive)
+diff --git a/src/pbrt/punkraypaths.cpp b/src/pbrt/punkraypaths.cpp
+new file mode 100644
+index 0000000..6d940db
+--- /dev/null
++++ b/src/pbrt/punkraypaths.cpp
+@@ -0,0 +1,68 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/punkraypaths.h>
++
++#include <pbrt/film.h>
++#include <pbrt/paramdict.h>
++#include <pbrt/util/colorspace.h>
++#include <pbrt/util/file.h>
++
++namespace pbrt {
++
++// The file's description of the render: what a gather needs to turn spectral
++// radiance into this film's RGB, and the frame the positions are in.
++std::string PunkRayPathHeader(const Camera &camera, int spp, int maxDepth) {
++    const Film film = camera.GetFilm();
++    const RGBFilm *rgb = film.CastOrNullptr<RGBFilm>();
++    const Bounds2i pb = film.PixelBounds();
++    const Point2i res = film.FullResolution();
++    const SquareMatrix<4> m = camera.GetCameraTransform().WorldFromRender().GetMatrix();
++    std::string s = StringPrintf(
++        "{\"resolution\": [%d, %d], \"pixelBounds\": [%d, %d, %d, %d], "
++        "\"requestedSamplesPerPixel\": %d, \"maxDepth\": %d, \"lambdaRange\": [%f, %f], "
++        "\"worldFromRender\": [",
++        res.x, res.y, pb.pMin.x, pb.pMin.y, pb.pMax.x, pb.pMax.y, spp, maxDepth, kLambdaLo,
++        kLambdaHi);
++    for (int i = 0; i < 4; ++i)
++        for (int j = 0; j < 4; ++j)
++            s += StringPrintf("%s%.9g", i + j ? ", " : "", double(m[i][j]));
++    // The film's output RGB per unit radiance at each nanometer.
++    s += "], \"outputResponse\": [";
++    for (int l = int(kLambdaLo); l <= int(kLambdaHi); ++l) {
++        const RGB r = rgb->PunkRayOutputResponse(Float(l));
++        s += StringPrintf("%s%.9g, %.9g, %.9g", l > int(kLambdaLo) ? ", " : "", double(r.r),
++                          double(r.g), double(r.b));
++    }
++    // The working space's white, at 1 nit: an RGB light's spectrum is this
++    // times its (reflectance-like) RGB spectrum.
++    s += "], \"illuminant\": [";
++    const Spectrum white = &rgb->PunkRayColorSpace()->illuminant;
++    const Float y = SpectrumToPhotometric(white);
++    for (int l = int(kLambdaLo); l <= int(kLambdaHi); ++l)
++        s += StringPrintf("%s%.9g", l > int(kLambdaLo) ? ", " : "", double(white(Float(l)) / y));
++    // CIE Y: pbrt scales a light's spectrum so its luminance is 1 (its integral
++    // against this curve) before "scale".
++    s += "], \"photopic\": [";
++    for (int l = int(kLambdaLo); l <= int(kLambdaHi); ++l)
++        s += StringPrintf("%s%.9g", l > int(kLambdaLo) ? ", " : "",
++                          double(Spectra::Y()(Float(l))));
++    return s + "]}";
++}
++
++std::string PunkRayPathFileName(const ParameterDictionary &parameters, const Camera &camera,
++                                const FileLoc *loc) {
++    std::string file = parameters.GetOneString("punkrayrecordfile", "");
++    if (file.empty())
++        file = RemoveExtension(camera.GetFilm().GetFilename()) + ".prpaths";
++    if (!camera.GetFilm().Is<RGBFilm>())
++        ErrorExit(loc, "The path recorder needs the \"rgb\" film.");
++    if (camera.Is<PunkRayBakeCamera>())
++        ErrorExit(loc, "The path recorder doesn't support texture baking.");
++    const Point2i res = camera.GetFilm().FullResolution();
++    if (res.x > 65535 || res.y > 65535)
++        ErrorExit(loc, "The path recorder supports at most 65535 pixels a side.");
++    return file;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/punkraypaths.h b/src/pbrt/punkraypaths.h
+new file mode 100644
+index 0000000..71df396
+--- /dev/null
++++ b/src/pbrt/punkraypaths.h
+@@ -0,0 +1,333 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (PERFPLAN P14): path cache files (.prpaths), written by the path
++// recorders (cpu/punkrayrecord.h, wavefront/punkrayrecord.h). Host only.
++// Format: docs/PATH_CACHE.md in the Punk Ray repository.
++
++#ifndef PBRT_PUNKRAYPATHS_H
++#define PBRT_PUNKRAYPATHS_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/cameras.h>
++#include <pbrt/util/check.h>
++#include <pbrt/util/error.h>
++#include <pbrt/util/float.h>
++#include <pbrt/util/log.h>
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/print.h>
++#include <pbrt/util/spectrum.h>
++#include <pbrt/util/vecmath.h>
++
++#include <atomic>
++#include <cerrno>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++// Vertex types (the low bits) and flags, as in the file.
++enum PunkRayPathVertex : uint8_t {
++    kCamera = 0,   // the camera ray's origin
++    kSurface = 1,  // a scattering surface
++    kMedium = 2,   // a real scattering event in a medium
++    kPass = 3,     // not a scattering event: the throughput changes here (a null
++                   // collision, a thin wall passed straight)
++    kEnd = 4,      // the path ends at this point (absorbed, cut or terminated)
++    kEscape = 5,   // the path leaves the scene; the position is its direction
++    kDark = 16     // flag: the segment leaving this vertex can't be lit (it is
++                   // inside a subsurface walk's object)
++};
++
++static constexpr char kMagic[9] = "PRPATHS1";
++static constexpr uint32_t kChunkMagic = 0x4b435250;  // "PRCK"
++static constexpr Float kLambdaLo = 360, kLambdaHi = 1100;
++static constexpr int kMaxVertices = 65535;
++
++// One thread's paths on their way to the file.
++struct PunkRayPathBuffer {
++    // Per path
++    std::vector<uint16_t> pixel, lambda, invPdf, count;
++    std::vector<float> filterWeight;
++    // Per vertex (w: every vertex but a path's last)
++    std::vector<Point3f> p;
++    std::vector<Vector3f> d;  // escape directions, in order
++    std::vector<uint8_t> type;
++    std::vector<uint16_t> link, w;
++
++    size_t Bytes() const { return type.size() * 11 + w.size() * 2 + count.size() * 26; }
++    void Clear() {
++        for (auto *v : {&pixel, &lambda, &invPdf, &count, &link, &w})
++            v->clear();
++        filterWeight.clear();
++        p.clear();
++        d.clear();
++        type.clear();
++    }
++
++    // The current path
++    int n = 0;
++    void Begin(Point2i pPixel) {
++        pixel.push_back(uint16_t(pPixel.x));
++        pixel.push_back(uint16_t(pPixel.y));
++        n = 0;
++    }
++    void Vertex(uint8_t t, Point3f pos, uint16_t l) {
++        p.push_back(pos);
++        type.push_back(t);
++        link.push_back(l);
++        ++n;
++    }
++    void Vertex(uint8_t t, Point3f pos, uint16_t l, const SampledSpectrum &weight) {
++        Vertex(t, pos, l);
++        for (int i = 0; i < NSpectrumSamples; ++i)
++            w.push_back(Half(float(std::min<Float>(weight[i], 65504))).Bits());
++    }
++    // (with the weight as four halves)
++    void Vertex(uint8_t t, Point3f pos, uint16_t l, const uint16_t *half) {
++        Vertex(t, pos, l);
++        w.insert(w.end(), half, half + NSpectrumSamples);
++    }
++    void End(Point3f pos) { Vertex(kEnd, pos, 0); }
++    void Escape(Vector3f dir) {
++        Vertex(kEscape, Point3f(0, 0, 0), 0);
++        d.push_back(dir);
++    }
++    void Finish(const SampledWavelengths &lam, Float weight) {
++        for (int i = 0; i < NSpectrumSamples; ++i) {
++            lambda.push_back(uint16_t(std::lround(
++                Clamp((lam[i] - kLambdaLo) / (kLambdaHi - kLambdaLo), 0, 1) * 65535)));
++            const Float pdf = lam.PDF()[i];
++            invPdf.push_back(Half(float(pdf > 0 ? std::min<Float>(1 / pdf, 65504) : 0)).Bits());
++        }
++        count.push_back(uint16_t(n));
++        filterWeight.push_back(float(weight));
++    }
++};
++
++// The cache file: <name>.partial until it is complete.
++class PunkRayPathWriter {
++  public:
++    static constexpr size_t kChunkBytes = 4 * 1024 * 1024;
++
++    PunkRayPathWriter(const std::string &name, const std::string &header)
++        : name(name), partial(name + ".partial"), buffers([]() { return PunkRayPathBuffer(); }) {
++        masks[~uint64_t(0)] = 0;
++        maskList.push_back(~uint64_t(0));
++        f = std::fopen(partial.c_str(), "wb");
++        if (!f)
++            ErrorExit("%s: couldn't write the path cache: %s", partial, std::strerror(errno));
++        std::string h = header;
++        while ((h.size() + 16) % 8)
++            h += ' ';
++        const uint32_t v[2] = {1, uint32_t(h.size())};
++        Write(kMagic, 8);
++        Write(v, sizeof(v));
++        Write(h.data(), h.size());
++    }
++    ~PunkRayPathWriter() { Discard(); }  // (not finished: cancelled or failed)
++    // Drops the unfinished file (ErrorExit doesn't run destructors).
++    void Discard() {
++        if (f) {
++            std::fclose(f);
++            f = nullptr;
++            std::remove(partial.c_str());
++        }
++    }
++
++    PunkRayPathBuffer &Buffer() { return buffers.Get(); }
++
++    // The file's index of a surface's light-link mask.
++    uint16_t Link(uint64_t mask) {
++        if (mask == ~uint64_t(0))
++            return 0;
++        thread_local uint64_t lastMask = ~uint64_t(0);
++        thread_local uint16_t lastIndex = 0;
++        thread_local const void *lastWriter = nullptr;
++        if (mask == lastMask && lastWriter == this)
++            return lastIndex;
++        std::lock_guard<std::mutex> l(mutex);
++        auto [it, isNew] = masks.try_emplace(mask, int(maskList.size()));
++        if (isNew) {
++            if (maskList.size() > 65535)
++                ErrorExit("Path cache: more than 65535 different light-link sets.");
++            maskList.push_back(mask);
++        }
++        lastMask = mask;
++        lastWriter = this;
++        return lastIndex = uint16_t(it->second);
++    }
++
++    void FlushIfFull(PunkRayPathBuffer &b) {
++        if (b.Bytes() >= kChunkBytes)
++            Flush(b);
++    }
++
++    void Flush(PunkRayPathBuffer &b) {
++        const size_t nPaths = b.count.size(), nV = b.type.size();
++        if (nPaths == 0)
++            return;
++        Bounds3f bounds;
++        for (size_t i = 0; i < nV; ++i)
++            if (b.type[i] != kEscape)
++                bounds = Union(bounds, b.p[i]);
++        if (bounds.IsDegenerate())  // (only escapes: can't happen with camera vertices)
++            bounds = Bounds3f(Point3f(0, 0, 0));
++        // 21 bits per axis over the chunk's bounds; a direction: 2 x 32 bits,
++        // octahedral.
++        std::vector<uint64_t> q(nV);
++        const Vector3f ext = bounds.Diagonal();
++        size_t nd = 0;
++        for (size_t i = 0; i < nV; ++i) {
++            if (b.type[i] == kEscape) {
++                const Vector3f v = b.d[nd++];
++                const double s = std::abs(double(v.x)) + std::abs(double(v.y)) +
++                                 std::abs(double(v.z));
++                double x = v.x / s, y = v.y / s;
++                if (v.z < 0) {
++                    const double xo = x;
++                    x = (1 - std::abs(y)) * (xo < 0 ? -1 : 1);
++                    y = (1 - std::abs(xo)) * (y < 0 ? -1 : 1);
++                }
++                auto enc = [](double a) {
++                    return uint64_t(std::llround(std::clamp((a + 1) / 2, 0., 1.) * 4294967295.));
++                };
++                q[i] = enc(x) | (enc(y) << 32);
++            } else
++                for (int c = 0; c < 3; ++c) {
++                    const double a =
++                        ext[c] > 0 ? (double(b.p[i][c]) - bounds.pMin[c]) / ext[c] : 0;
++                    q[i] |= uint64_t(std::llround(std::clamp(a, 0., 1.) * 2097151.)) << (21 * c);
++                }
++        }
++        const uint32_t head[4] = {kChunkMagic, uint32_t(nPaths), uint32_t(nV), 0};
++        float bb[6];
++        for (int c = 0; c < 3; ++c) {
++            bb[c] = bounds.pMin[c];
++            bb[3 + c] = bounds.pMax[c];
++        }
++        {
++            std::lock_guard<std::mutex> l(mutex);
++            chunks.push_back(offset);
++            Write(head, sizeof(head));
++            Write(bb, sizeof(bb));
++            Write(q.data(), q.size() * 8);
++            Write(b.w.data(), b.w.size() * 2);
++            Write(b.lambda.data(), b.lambda.size() * 2);
++            Write(b.invPdf.data(), b.invPdf.size() * 2);
++            Write(b.filterWeight.data(), b.filterWeight.size() * 4);
++            Write(b.pixel.data(), b.pixel.size() * 2);
++            Write(b.count.data(), b.count.size() * 2);
++            Write(b.link.data(), b.link.size() * 2);
++            Write(b.type.data(), b.type.size());
++            const char pad[8] = {};
++            Write(pad, (8 - offset % 8) % 8);
++            paths += nPaths;
++            vertices += nV;
++        }
++        b.Clear();
++    }
++
++    // After the first samples (between waves only) the size is known well
++    // enough to stop a recording the disk can't hold.
++    void CheckRoom(int samples, int samplesPerPixel) {
++        const double total = double(Bytes()) / samples * samplesPerPixel;
++        const uint64_t room = FreeSpace();
++        LOG_VERBOSE("Punk Ray: path cache: about %.2f GiB expected", total / (1 << 30));
++        if (total > double(room)) {
++            Discard();
++            ErrorExit("%s: the path cache would need about %.1f GiB; %.1f GiB are free. Use "
++                      "fewer samples or pixels.",
++                      name, total / (1 << 30), double(room) / (1 << 30));
++        }
++    }
++
++    // Bytes so far, the threads' buffers included (between waves only).
++    uint64_t Bytes() {
++        uint64_t s = offset;
++        buffers.ForAll([&](PunkRayPathBuffer &b) { s += b.Bytes(); });
++        return s;
++    }
++    uint64_t FreeSpace() const {
++        std::error_code ec;
++        const auto dir = std::filesystem::absolute(partial, ec).parent_path();
++        const auto s = std::filesystem::space(dir, ec);
++        return ec ? ~uint64_t(0) : uint64_t(s.available);
++    }
++
++    void Finish(int samplesPerPixel) {
++        buffers.ForAll([&](PunkRayPathBuffer &b) { Flush(b); });
++        const uint64_t index = offset;
++        Write(chunks.data(), chunks.size() * 8);
++        std::string s = StringPrintf("{\"samplesPerPixel\": %d, \"paths\": %d, \"vertices\": %d, "
++                                     "\"truncated\": %d, \"subsurfaceDropped\": %d, "
++                                     "\"chunkCount\": %d, \"chunkIndexOffset\": %d, "
++                                     "\"linkMasks\": [",
++                                     samplesPerPixel, int64_t(paths), int64_t(vertices),
++                                     int64_t(truncated), int64_t(bssrdfEnds),
++                                     int64_t(chunks.size()), int64_t(index));
++        for (size_t i = 0; i < maskList.size(); ++i) {
++            char hex[32];
++            std::snprintf(hex, sizeof(hex), "%s\"%016llx\"", i ? ", " : "",
++                          (unsigned long long)maskList[i]);
++            s += hex;
++        }
++        s += "]}";
++        const uint64_t footer = offset;
++        Write(s.data(), s.size());
++        Write(&footer, 8);
++        Write(kMagic, 8);
++        const bool ok = std::fclose(f) == 0;
++        f = nullptr;
++        if (!ok || std::rename(partial.c_str(), name.c_str()) != 0) {
++            const std::string why = std::strerror(errno);
++            std::remove(partial.c_str());
++            ErrorExit("%s: couldn't finish the path cache: %s", name, why);
++        }
++        if (bssrdfEnds != 0)
++            Warning("Path recorder: pbrt's \"subsurface\" materials aren't supported: paths end "
++                    "where they enter one.");
++        if (truncated > 0)
++            Warning("Path recorder: %d paths were cut short.", int64_t(truncated));
++        LOG_VERBOSE("Punk Ray: path cache %s: %d paths, %d vertices, %.1f MiB", name,
++                    int64_t(paths), int64_t(vertices), double(offset) / (1 << 20));
++    }
++
++    const std::string name, partial;
++    uint64_t offset = 0, paths = 0, vertices = 0;
++    std::atomic<int64_t> truncated{0}, bssrdfEnds{0};
++
++  private:
++    void Write(const void *data, size_t n) {
++        if (n && std::fwrite(data, 1, n, f) != n) {
++            const std::string why = std::strerror(errno);
++            Discard();
++            ErrorExit("%s: couldn't write the path cache: %s", partial, why);
++        }
++        offset += n;
++    }
++
++    std::FILE *f = nullptr;
++    std::mutex mutex;
++    std::vector<uint64_t> chunks, maskList;
++    std::map<uint64_t, int> masks;
++    ThreadLocal<PunkRayPathBuffer> buffers;
++};
++
++// The file's description of the render.
++std::string PunkRayPathHeader(const Camera &camera, int spp, int maxDepth);
++// "string punkrayrecordfile", or the film's name with .prpaths; stops on films
++// and cameras the recorders don't support.
++std::string PunkRayPathFileName(const ParameterDictionary &parameters, const Camera &camera,
++                                const FileLoc *loc);
++
++}  // namespace pbrt
++
++#endif  // PBRT_PUNKRAYPATHS_H
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 1adc561..1b77da5 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -39,6 +39,7 @@
+ #include <pbrt/util/string.h>
+ #include <pbrt/util/taggedptr.h>
+ #include <pbrt/wavefront/aggregate.h>
++#include <pbrt/wavefront/punkrayrecord.h>
+ #include <pbrt/punkraylimits.h>
+ 
+ #include <atomic>
+@@ -119,6 +120,19 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+                 haveMedia = true;
+     }
+ 
++    // Punk Ray (PERFPLAN P14): the path recorder's scene has no lights: none is
++    // sampled, and paths go through light shapes.
++    const bool recordPaths =
++        scene.integrator.parameters.GetOneBool("punkrayrecordpaths", false);
++    (void)scene.integrator.parameters.GetOneString("punkrayrecordfile", "");
++    if (recordPaths) {
++        for (auto &shape : scene.shapes)
++            shape.lightIndex = -1;
++        for (auto &def : scene.instanceDefinitions)
++            for (auto &shape : def.second->shapes)
++                shape.lightIndex = -1;
++    }
++
+     // Textures
+     LOG_VERBOSE("Starting to create textures");
+     NamedTextures textures = scene.CreateTextures();
+@@ -131,6 +145,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     infiniteLights = alloc.new_object<pstd::vector<Light>>(alloc);
+ 
+     auto addLight = [&](Light l) {
++        if (recordPaths)
++            return;
+         // Punk Ray (patch 10, W5): by type, as volpath: a distant light with an
+         // angular size ("punkrayangle") is an infinite light escaping rays hit.
+         if (l.Type() == LightType::Infinite)
+@@ -215,13 +231,13 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     for (const auto &m : media)
+         haveLights |= m.second.IsEmissive();
+     haveLights |= punkraySceneHasSplats.load();  // Punk Ray (L5): splats emit
+-    if (!haveLights)
++    if (!haveLights && !recordPaths)
+         ErrorExit("No light sources specified");
+ 
+     LOG_VERBOSE("Starting to create light sampler");
+     std::string lightSamplerName =
+         scene.integrator.parameters.GetOneString("lightsampler", "bvh");
+-    if (allLights.size() == 1)
++    if (allLights.size() == 1 || recordPaths)
+         lightSamplerName = "uniform";
+     lightSampler = LightSampler::Create(lightSamplerName, allLights, alloc);
+     LOG_VERBOSE("Finished creating light sampler");
+@@ -233,8 +249,6 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         shapeIndexToAreaLights, namedMaterials, materials,
+         scene.punkrayKeepShapes ? &scene.accelerator.parameters : nullptr);
+ 
+-    if (scene.integrator.parameters.GetOneBool("punkrayrecordpaths", false))
+-        ErrorExit("The path recorder (\"punkrayrecordpaths\") runs on the CPU with volpath only.");
+     if (scene.integrator.name != "path" && scene.integrator.name != "volpath")
+         Warning(&scene.integrator.loc,
+                 "Ignoring specified integrator \"%s\": the wavefront integrator "
+@@ -357,7 +371,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+             alloc.new_object<SubsurfaceScatterQueue>(maxQueueSize, alloc);
+     }
+ 
+-    if (infiniteLights->size())
++    if (infiniteLights->size() || recordPaths)
+         escapedRayQueue = alloc.new_object<EscapedRayQueue>(maxQueueSize, alloc);
+     hitAreaLightQueue = alloc.new_object<HitAreaLightQueue>(maxQueueSize, alloc);
+ 
+@@ -382,6 +396,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     }
+ 
+     stats = alloc.new_object<Stats>(maxDepth, alloc);
++    if (recordPaths)
++        PunkRayRecordInit(scene, alloc);
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     mutableScope.reset();
+ #endif
+@@ -455,7 +471,7 @@ bool WavefrontPathIntegrator::PunkRayMaterialFits(Material m) const {
+ 
+ bool WavefrontPathIntegrator::PunkRayKeepsShapes() const {
+     const CPUAggregate *ca = dynamic_cast<const CPUAggregate *>(aggregate);
+-    return ca && ca->PunkRayKeepsShapes();
++    return ca && ca->PunkRayKeepsShapes() && !punkrayLog;
+ }
+ 
+ Primitive WavefrontPathIntegrator::PunkRayShapeRoot(int index) const {
+@@ -538,6 +554,8 @@ Float WavefrontPathIntegrator::Render() {
+     PunkRayLimiter limiter(film, samplesPerPixel);
+     int firstSampleIndex = limiter.Start(), lastSampleIndex = limiter.Target();
+     int punkrayReached = firstSampleIndex;
++    if (punkrayLog)
++        PunkRayRecordStart(firstSampleIndex);
+     // Update sample index range based on debug start, if provided
+     if (!Options->debugStart.empty()) {
+         std::vector<int> values = SplitStringToInts(Options->debugStart, ',');
+@@ -603,6 +621,9 @@ Float WavefrontPathIntegrator::Render() {
+                    "Update camera ray stats",
+                    PBRT_CPU_GPU_LAMBDA() { stats->cameraRays += cameraRayQueue->Size(); });
+ 
++                if (punkrayLog)
++                    PunkRayRecordCameraRays();
++
+                 // Trace rays and estimate radiance up to maximum ray depth
+                 for (int wavefrontDepth = 0; true; ++wavefrontDepth) {
+                     // Reset queues before tracing rays
+@@ -649,6 +670,22 @@ Float WavefrontPathIntegrator::Render() {
+                            });
+                     }
+ 
++                    if (punkrayLog) {  // Punk Ray (PERFPLAN P14)
++                        PunkRayRecordMedia(wavefrontDepth);
++                        PunkRayRecordEscapes();
++                        PunkRayRecordAllHits();
++                        EvaluateMaterialsAndBSDFs(wavefrontDepth, cameraMotion);
++                        PunkRayTraceOcclusion();
++                        PunkRayRecordRays(wavefrontDepth);
++                        PunkRayRecordMakeRoom();
++                        // (The bound below cuts paths with several long
++                        // subsurface walks; volpath gives each walk 256 steps.)
++                        if (wavefrontDepth >= (maxDepth + 1) * (64 + 256) ||
++                            NextRayQueue(wavefrontDepth)->Size() == 0)
++                            break;
++                        continue;
++                    }
++
+                     SampleMediumInteraction(wavefrontDepth);
+ 
+                     HandleEscapedRays();
+@@ -675,6 +712,8 @@ Float WavefrontPathIntegrator::Render() {
+                         break;
+                 }
+ 
++                if (punkrayLog)
++                    PunkRayRecordPass();
+                 UpdateFilm();
+             }
+ 
+@@ -693,6 +732,8 @@ Float WavefrontPathIntegrator::Render() {
+                     GPUWait();  // time the pass, not its launch
+ #endif
+                 punkrayReached = sampleIndex + 1;
++                if (punkrayLog)
++                    PunkRayRecordCheckRoom(punkrayReached);
+                 limiter.WaveDone(punkrayReached);
+             }
+         }
+@@ -744,6 +785,8 @@ Float WavefrontPathIntegrator::Render() {
+ #endif  // PBRT_BUILD_GPU_RENDERER
+     Float seconds = timer.ElapsedSeconds();
+     punkraySamplesReached = punkrayReached;
++    if (punkrayLog)
++        PunkRayRecordFinish(punkrayReached);
+     if (!PunkRayRenderCancelled())
+         limiter.Finish(punkrayReached);  // Punk Ray (L16)
+ 
+@@ -1097,6 +1140,7 @@ WavefrontPathIntegrator::~WavefrontPathIntegrator() {
+     // the world), not to it.
+     delete aggregate;
+     delete exitCopyThread;
++    delete punkrayRecorder;
+ }
+ 
+ void WavefrontPathIntegrator::StopDisplayThread() {
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 5f3a9be..d592590 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -70,6 +70,8 @@ class WavefrontAggregate {
+ };
+ 
+ struct PunkRayCPUWorld;
++struct PunkRayPathLog;
++struct PunkRayWavefrontRecorder;
+ 
+ // WavefrontPathIntegrator Definition
+ class WavefrontPathIntegrator {
+@@ -111,6 +113,23 @@ class WavefrontPathIntegrator {
+ 
+     void UpdateFilm();
+ 
++    // Punk Ray (PERFPLAN P14): the path recorder (wavefront/punkrayrecord.cpp);
++    // punkrayLog is null when not recording.
++    void PunkRayRecordInit(BasicScene &scene, Allocator alloc);
++    void PunkRayRecordStart(int firstSample);
++    void PunkRayRecordCameraRays();
++    void PunkRayRecordMedia(int wavefrontDepth);
++    void PunkRayScatterMedia(int wavefrontDepth);
++    void PunkRayRecordEscapes();
++    void PunkRayRecordAllHits();
++    template <typename ConcreteMaterial>
++    void PunkRayRecordHits();
++    void PunkRayRecordRays(int wavefrontDepth);
++    void PunkRayRecordMakeRoom();
++    void PunkRayRecordPass();
++    void PunkRayRecordCheckRoom(int samples);
++    void PunkRayRecordFinish(int samplesReached);
++
+     WavefrontPathIntegrator(pstd::pmr::memory_resource *memoryResource,
+                             BasicScene &scene);
+     // Punk Ray (P1 hardening): deletes the aggregate (pbrt never deleted the
+@@ -279,6 +298,9 @@ class WavefrontPathIntegrator {
+     GetBSSRDFAndProbeRayQueue *bssrdfEvalQueue = nullptr;
+     SubsurfaceScatterQueue *subsurfaceScatterQueue = nullptr;
+ 
++    PunkRayPathLog *punkrayLog = nullptr;  // PERFPLAN P14
++    PunkRayWavefrontRecorder *punkrayRecorder = nullptr;
++
+     RGB *displayRGB = nullptr, *displayRGBHost = nullptr;
+     std::atomic<bool> *exitCopyThread;
+     std::thread *copyThread;
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 82dc20d..0d0b2ad 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -318,6 +318,12 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                 PhaseFunction::Types());
+ }
+ 
++// Punk Ray (PERFPLAN P14): the scattering events PunkRayRecordMedia queued.
++void WavefrontPathIntegrator::PunkRayScatterMedia(int wavefrontDepth) {
++    ForEachType(SampleMediumScatteringCallback{wavefrontDepth, this},
++                PhaseFunction::Types());
++}
++
+ template <typename ConcretePhaseFunction>
+ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+     RayQueue *currentRayQueue = CurrentRayQueue(wavefrontDepth);
+diff --git a/src/pbrt/wavefront/punkrayrecord.cpp b/src/pbrt/wavefront/punkrayrecord.cpp
+new file mode 100644
+index 0000000..32bb475
+--- /dev/null
++++ b/src/pbrt/wavefront/punkrayrecord.cpp
+@@ -0,0 +1,344 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (PERFPLAN P14): the wavefront path recorder. See punkrayrecord.h.
++
++#include <pbrt/wavefront/punkrayrecord.h>
++
++#include <pbrt/media.h>
++#include <pbrt/options.h>
++#include <pbrt/scene.h>
++#include <pbrt/util/progressreporter.h>
++#include <pbrt/util/rng.h>
++#include <pbrt/util/sampling.h>
++#include <pbrt/wavefront/integrator.h>
++#include <pbrt/wavefront/intersect.h>
++
++#ifdef PBRT_BUILD_GPU_RENDERER
++#include <pbrt/gpu/memory.h>
++#include <pbrt/gpu/util.h>
++#endif
++
++namespace pbrt {
++
++void WavefrontPathIntegrator::PunkRayRecordInit(BasicScene &scene, Allocator alloc) {
++    punkrayRecorder = new PunkRayWavefrontRecorder;
++    punkrayRecorder->filename =
++        PunkRayPathFileName(scene.integrator.parameters, camera, &scene.integrator.loc);
++    if (punkraySceneHasSplats.load())
++        ErrorExit("The wavefront and GPU path recorder doesn't support Gaussian splats; record "
++                  "on the CPU with volpath.");
++    if (Options->interactive || !Options->debugStart.empty())
++        ErrorExit("The path recorder doesn't support --interactive and --debugstart.");
++    punkrayLog = alloc.new_object<PunkRayPathLog>();
++    punkrayLog->states = alloc.allocate_object<PunkRayPathState>(maxQueueSize);
++    punkrayLog->paths = alloc.allocate_object<PunkRayPathLogPath>(maxQueueSize);
++    punkrayLog->capacity = 4 * std::max(maxQueueSize, 1024);
++    punkrayLog->vertices = alloc.allocate_object<PunkRayPathLogVertex>(punkrayLog->capacity);
++}
++
++static void RecordWait() {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU)
++        GPUWait();
++#endif
++}
++
++void WavefrontPathIntegrator::PunkRayRecordStart(int firstSample) {
++    if (firstSample > 0)
++        ErrorExit("The path recorder can't resume from a checkpoint: the cache would miss the "
++                  "first %d samples per pixel.", firstSample);
++    punkrayRecorder->writer = std::make_unique<PunkRayPathWriter>(
++        punkrayRecorder->filename, PunkRayPathHeader(camera, samplesPerPixel, maxDepth));
++    if (haveSubsurface)
++        punkrayRecorder->writer->bssrdfEnds = -1;  // (not counted)
++    punkrayRecorder->hostSeconds = 0;
++}
++
++void WavefrontPathIntegrator::PunkRayRecordFinish(int samplesReached) {
++    if (!PunkRayRenderCancelled()) {
++        punkrayRecorder->writer->Finish(samplesReached);
++        LOG_VERBOSE("Punk Ray: path cache: %.3f s on the host", punkrayRecorder->hostSeconds);
++    }
++    punkrayRecorder->writer.reset();
++}
++
++void WavefrontPathIntegrator::PunkRayRecordCameraRays() {
++    PunkRayPathLog *log = punkrayLog;
++    ParallelFor(
++        "Record: reset paths", maxQueueSize,
++        PBRT_CPU_GPU_LAMBDA(int i) { log->states[i] = PunkRayPathState(); });
++    ForAllQueued(
++        "Record camera rays", CurrentRayQueue(0), maxQueueSize,
++        PBRT_CPU_GPU_LAMBDA(const RayWorkItem w) {
++            const bool dark = haveMedia && PunkRayInWalk(w.ray.medium, w.ray.o, w.lambda);
++            log->Add(w.pixelIndex, kCamera | (dark ? kDark : 0), w.ray.o, ~uint64_t(0),
++                     w.beta / PunkRayMisAverage(w.r_u, w.lambda),
++                     pixelSampleState.cameraRayWeight[w.pixelIndex]);
++        });
++}
++
++void WavefrontPathIntegrator::PunkRayRecordEscapes() {
++    PunkRayPathLog *log = punkrayLog;
++    ForAllQueued(
++        "Record escaped rays", escapedRayQueue, maxQueueSize,
++        PBRT_CPU_GPU_LAMBDA(const EscapedRayWorkItem w) { log->Escape(w.pixelIndex, w.rayd); });
++}
++
++struct PunkRayRecordHitsCallback {
++    WavefrontPathIntegrator *integrator;
++    template <typename ConcreteMaterial>
++    void operator()() {
++        if constexpr (!std::is_same_v<ConcreteMaterial, MixMaterial>)
++            integrator->PunkRayRecordHits<ConcreteMaterial>();
++    }
++};
++
++void WavefrontPathIntegrator::PunkRayRecordAllHits() {
++    ForEachType(PunkRayRecordHitsCallback{this}, Material::Types());
++}
++
++// Where a path ends if nothing leaves the surface it reached.
++template <typename ConcreteMaterial>
++void WavefrontPathIntegrator::PunkRayRecordHits() {
++    PunkRayPathLog *log = punkrayLog;
++    const int index = Material::TypeIndex<ConcreteMaterial>();
++    for (int k = 0; k < 2; ++k) {
++        if (!(k ? haveUniversalEvalMaterial : haveBasicEvalMaterial)[index])
++            continue;
++        ForAllQueued(
++            "Record surface hits",
++            (k ? universalEvalMaterialQueue : basicEvalMaterialQueue)
++                ->Get<MaterialEvalWorkItem<ConcreteMaterial>>(),
++            maxQueueSize, PBRT_CPU_GPU_LAMBDA(const MaterialEvalWorkItem<ConcreteMaterial> w) {
++                log->End(w.pixelIndex, Point3f(w.pi));
++            });
++    }
++}
++
++// The rays the surfaces and media sent on: their new vertices.
++void WavefrontPathIntegrator::PunkRayRecordRays(int wavefrontDepth) {
++    PunkRayPathLog *log = punkrayLog;
++    ForAllQueued(
++        "Record scattered rays", NextRayQueue(wavefrontDepth), maxQueueSize,
++        PBRT_CPU_GPU_LAMBDA(const RayWorkItem w) {
++            PunkRayPathState &s = log->states[w.pixelIndex];
++            if (s.dead)
++                return;
++            const SampledSpectrum weight = w.beta / PunkRayMisAverage(w.r_u, w.lambda);
++            const bool walk = haveMedia && PunkRayInWalk(w.ray.medium, w.ray.o, w.lambda);
++            uint8_t type;
++            if (w.depth > s.depth)
++                type = w.prevIntrCtx.n == Normal3f(0, 0, 0) ? kMedium : kSurface;
++            else if (w.sssSteps == 0 && !walk && log->Changed(w.pixelIndex, weight))
++                type = kPass;  // a thin wall
++            else {
++                // An interface (the segment goes on), or a walk's step.
++                s.open = true;
++                return;
++            }
++            s.depth = w.depth;
++            log->Add(w.pixelIndex, type | (walk ? kDark : 0), w.ray.o,
++                     w.prevIntrCtx.punkrayLinkMask, weight,
++                     pixelSampleState.cameraRayWeight[w.pixelIndex]);
++        });
++}
++
++// SampleMediumInteraction's counterpart: a gray majorant, no emission, and
++// null collisions that change the throughput become vertices.
++void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
++    if (!haveMedia)
++        return;
++    PunkRayPathLog *log = punkrayLog;
++    RayQueue *nextRayQueue = NextRayQueue(wavefrontDepth);
++    ForAllQueued(
++        "Record media", mediumSampleQueue, maxQueueSize,
++        PBRT_CPU_GPU_LAMBDA(MediumSampleWorkItem w) {
++            const Ray ray = w.ray;
++            const SampledWavelengths lambda = w.lambda;
++            SampledSpectrum beta = w.beta, r_u = w.r_u;
++            RNG rng(Hash(ray.o, w.tMax), Hash(ray.d));
++            const Float uDist = rng.Uniform<Float>();
++            Float uMode = rng.Uniform<Float>();
++            bool ended = false;
++            SampleT_maj(
++                ray, w.tMax, uDist, rng, lambda,
++                [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj, SampledSpectrum) {
++                    const Float sigma = sigma_maj[0];  // gray
++                    const Float pAbsorb = mp.sigma_a[0] / sigma, pScatter = mp.sigma_s[0] / sigma;
++                    const Float pNull = std::max<Float>(0, 1 - pAbsorb - pScatter);
++                    const int mode = SampleDiscrete({pAbsorb, pScatter, pNull}, uMode);
++                    if (mode == 1) {
++                        const SampledSpectrum f = mp.sigma_s / mp.sigma_s[0];
++                        beta *= f;
++                        r_u *= f;
++                        log->End(w.pixelIndex, p);  // (if it doesn't scatter on)
++                        auto enqueue = [=](auto ptr) {
++                            using PhaseFunction = typename std::remove_const_t<
++                                std::remove_reference_t<decltype(*ptr)>>;
++                            mediumScatterQueue->Push(MediumScatterWorkItem<PhaseFunction>{
++                                p, w.depth, lambda, beta, r_u, ptr, -ray.d, ray.time,
++                                w.etaScale, ray.medium, w.pixelIndex, w.sssSteps,
++                                int(mp.sss)});
++                        };
++                        if (beta && r_u)
++                            mp.phase.Dispatch(enqueue);
++                        ended = true;
++                        return false;
++                    }
++                    SampledSpectrum sigma_n(0.f);
++                    if (mode == 2)
++                        sigma_n = ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
++                    if (!(sigma_n[0] > 0)) {  // absorbed
++                        log->End(w.pixelIndex, p);
++                        ended = true;
++                        return false;
++                    }
++                    const SampledSpectrum f = sigma_n / sigma_n[0];
++                    beta *= f;
++                    r_u *= f;
++                    uMode = rng.Uniform<Float>();
++                    if (!mp.sss && !log->states[w.pixelIndex].dead) {
++                        const SampledSpectrum weight = beta / PunkRayMisAverage(r_u, lambda);
++                        if (log->Changed(w.pixelIndex, weight))
++                            log->Add(w.pixelIndex, kPass, p, w.prevIntrCtx.punkrayLinkMask,
++                                     weight, pixelSampleState.cameraRayWeight[w.pixelIndex]);
++                    }
++                    return true;
++                },
++                PunkRayGrayMajorant());
++            if (ended)
++                return;
++            if (w.tMax == Infinity) {
++                log->Escape(w.pixelIndex, ray.d);
++                return;
++            }
++            // The surface behind the medium, queued as one outside media.
++            SurfaceInteraction intr;
++            intr.pi = w.pi;
++            intr.time = ray.time;
++            intr.wo = w.wo;
++            intr.n = w.n;
++            intr.uv = w.uv;
++            intr.mediumInterface = &w.mediumInterface;
++            intr.dpdu = w.dpdu;
++            intr.dpdv = w.dpdv;
++            intr.shading.n = w.ns;
++            intr.shading.dpdu = w.dpdus;
++            intr.shading.dpdv = w.dpdvs;
++            intr.shading.dndu = w.dndus;
++            intr.shading.dndv = w.dndvs;
++            intr.faceIndex = w.faceIndex;
++            intr.material = w.material;
++            intr.punkrayPrimvars = w.pv;
++            intr.punkrayLinkMask = w.linkMask;
++            intr.punkrayShadowLift = w.lift;
++            intr.punkrayPrimId = w.primId;
++            intr.punkrayInstanceId = w.instanceId;
++            intr.punkrayNest = w.nest;
++            RayWorkItem r;
++            r.ray = ray;
++            r.depth = w.depth;
++            r.sssSteps = w.sssSteps;
++            r.lambda = lambda;
++            r.pixelIndex = w.pixelIndex;
++            r.beta = beta;
++            r.r_u = r_u;
++            r.r_l = w.r_l;
++            r.prevIntrCtx = w.prevIntrCtx;
++            r.etaScale = w.etaScale;
++            r.specularBounce = w.specularBounce;
++            r.anyNonSpecularBounces = w.anyNonSpecularBounces;
++            EnqueueWorkAfterIntersection(r, nullptr, w.tMax, intr, mediumSampleQueue,
++                                         nextRayQueue, hitAreaLightQueue, basicEvalMaterialQueue,
++                                         universalEvalMaterialQueue, punkrayNest);
++        });
++    PunkRayScatterMedia(wavefrontDepth);
++}
++
++// Between iterations: makes room for the next one's vertices.
++void WavefrontPathIntegrator::PunkRayRecordMakeRoom() {
++    RecordWait();
++    PunkRayPathLog &log = *punkrayLog;
++    const int n = std::min(log.count, log.capacity);
++    if (n > log.capacity / 2) {
++        punkrayRecorder->spill.insert(punkrayRecorder->spill.end(), log.vertices,
++                                      log.vertices + n);
++        log.count = 0;
++    }
++}
++
++// The end of a pass: its paths, in order, to the file.
++void WavefrontPathIntegrator::PunkRayRecordPass() {
++    PunkRayPathLog *log = punkrayLog;
++    ParallelFor(
++        "Record: finish paths", maxQueueSize, PBRT_CPU_GPU_LAMBDA(int i) {
++            PunkRayPathLogPath &r = log->paths[i];
++            const PunkRayPathState &s = log->states[i];
++            const Point2i pPixel = pixelSampleState.pPixel[i];
++            if (!InsideExclusive(pPixel, film.PixelBounds())) {
++                r.n = -1;
++                return;
++            }
++            r.pixel[0] = uint16_t(pPixel.x);
++            r.pixel[1] = uint16_t(pPixel.y);
++            r.n = s.n;
++            r.endType = s.endType;
++            r.end = s.end;
++            if (s.open)  // (the loop's limit on interfaces crossed)
++                PunkRayPathLog::Increment(&log->truncated);
++            r.lambda = pixelSampleState.lambda[i];
++            r.filterWeight = pixelSampleState.filterWeight[i];
++        });
++    RecordWait();
++
++    Timer timer;
++    PunkRayPathWriter &writer = *punkrayRecorder->writer;
++    std::vector<PunkRayPathLogVertex> &spill = punkrayRecorder->spill;
++    const size_t nSpill = spill.size(), nLog = std::min(log->count, log->capacity);
++    auto vertex = [&](size_t i) -> const PunkRayPathLogVertex & {
++        return i < nSpill ? spill[i] : log->vertices[i - nSpill];
++    };
++    std::vector<size_t> first(maxQueueSize + 1);
++    for (int i = 0; i < maxQueueSize; ++i)
++        first[i + 1] = first[i] + std::max(0, log->paths[i].n);
++    CHECK_EQ(first[maxQueueSize], nSpill + nLog);
++    std::vector<uint32_t> order(nSpill + nLog);
++    pbrt::ParallelFor(0, int64_t(nSpill + nLog), [&](int64_t start, int64_t end) {
++        for (int64_t i = start; i < end; ++i) {
++            const PunkRayPathLogVertex &v = vertex(i);
++            order[first[v.path] + v.seq] = uint32_t(i);
++        }
++    });
++    pbrt::ParallelFor(0, maxQueueSize, [&](int64_t start, int64_t end) {
++        PunkRayPathBuffer &b = writer.Buffer();
++        for (int64_t i = start; i < end; ++i) {
++            const PunkRayPathLogPath &r = log->paths[i];
++            if (r.n < 0)
++                continue;
++            b.Begin(Point2i(r.pixel[0], r.pixel[1]));
++            for (int k = 0; k < r.n; ++k) {
++                const PunkRayPathLogVertex &v = vertex(order[first[i] + k]);
++                b.Vertex(v.type, v.p, writer.Link(v.link), v.w);
++            }
++            if (r.endType == kEscape)
++                b.Escape(Vector3f(r.end));
++            else
++                b.End(r.end);
++            b.Finish(r.lambda, r.filterWeight);
++            writer.FlushIfFull(b);
++        }
++    });
++    writer.truncated += log->truncated;
++    log->truncated = 0;
++    log->count = 0;
++    spill.clear();
++    punkrayRecorder->hostSeconds += timer.ElapsedSeconds();
++}
++
++void WavefrontPathIntegrator::PunkRayRecordCheckRoom(int samples) {
++    if (samples == 1)
++        punkrayRecorder->writer->CheckRoom(samples, samplesPerPixel);
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/wavefront/punkrayrecord.h b/src/pbrt/wavefront/punkrayrecord.h
+new file mode 100644
+index 0000000..2f3600a
+--- /dev/null
++++ b/src/pbrt/wavefront/punkrayrecord.h
+@@ -0,0 +1,126 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (PERFPLAN P14): the path recorder for the wavefront integrator (CPU
++// and GPU). The scene is built without lights, so the normal kernels sample
++// none and no shape emits; recording kernels between them log each path's
++// vertices into a buffer the host turns into a path cache after every pass.
++
++#ifndef PBRT_WAVEFRONT_PUNKRAYRECORD_H
++#define PBRT_WAVEFRONT_PUNKRAYRECORD_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/punkraypaths.h>
++
++namespace pbrt {
++
++// A path being recorded (one per pixel sample of the pass).
++struct PunkRayPathState {
++    int n = 0;       // vertices logged
++    int depth = 0;   // the last one's depth
++    bool open = false;  // the segment leaving it has no known end yet
++    bool dead = false;  // not recorded any further (ended, or the log was full)
++    uint8_t endType = kEnd;
++    Point3f end;        // where the path ends if nothing follows (kEscape: direction)
++    SampledSpectrum w;  // the last throughput logged
++};
++
++struct PunkRayPathLogVertex {
++    int path;
++    uint16_t seq;
++    uint8_t type;
++    Point3f p;
++    uint64_t link;
++    uint16_t w[NSpectrumSamples];
++};
++
++// A finished path, without the vertices in the log.
++struct PunkRayPathLogPath {
++    uint16_t pixel[2];
++    int n = -1;  // logged vertices (-1: no such pixel)
++    uint8_t endType;
++    Point3f end;
++    SampledWavelengths lambda;
++    Float filterWeight;
++};
++
++struct PunkRayPathLog {
++    PunkRayPathState *states = nullptr;
++    PunkRayPathLogPath *paths = nullptr;
++    PunkRayPathLogVertex *vertices = nullptr;
++    int capacity = 0;
++    int count = 0;      // may run past capacity
++    int truncated = 0;  // paths cut short
++
++    PBRT_CPU_GPU static int Increment(int *i) {
++#ifdef PBRT_IS_GPU_CODE
++        return atomicAdd(i, 1);
++#else
++        return reinterpret_cast<std::atomic<int> *>(i)->fetch_add(1, std::memory_order_relaxed);
++#endif
++    }
++
++    PBRT_CPU_GPU void Add(int path, uint8_t type, Point3f p, uint64_t link,
++                          const SampledSpectrum &weight, const SampledSpectrum &cameraWeight) {
++        PunkRayPathState &s = states[path];
++        s.w = weight;
++        s.end = p;
++        s.endType = kEnd;
++        const int i = s.n < kMaxVertices - 2 ? Increment(&count) : capacity;
++        if (i >= capacity) {
++            Increment(&truncated);
++            s.dead = true;
++            s.open = false;
++            return;
++        }
++        s.open = true;
++        PunkRayPathLogVertex &v = vertices[i];
++        v.path = path;
++        v.seq = uint16_t(s.n++);
++        v.type = type;
++        v.p = p;
++        v.link = link;
++        for (int c = 0; c < NSpectrumSamples; ++c)
++            v.w[c] =
++                Half(float(std::min<Float>(weight[c] * cameraWeight[c], 65504))).Bits();
++    }
++    PBRT_CPU_GPU void End(int path, Point3f p) {
++        PunkRayPathState &s = states[path];
++        if (!s.dead) {
++            s.end = p;
++            s.open = false;
++        }
++    }
++    PBRT_CPU_GPU void Escape(int path, Vector3f d) {
++        End(path, Point3f(Normalize(d)));
++        states[path].endType = kEscape;
++        states[path].dead = true;
++    }
++    // Whether the throughput changed by more than rounding.
++    PBRT_CPU_GPU bool Changed(int path, const SampledSpectrum &w) const {
++        const SampledSpectrum &o = states[path].w;
++        for (int c = 0; c < NSpectrumSamples; ++c)
++            if (std::abs(w[c] - o[c]) > 2e-5f * o[c])
++                return true;
++        return false;
++    }
++};
++
++// Is a ray at p inside a subsurface walk's object? No light reaches it there.
++PBRT_CPU_GPU inline bool PunkRayInWalk(Medium m, Point3f p, const SampledWavelengths &lambda) {
++    return m && m.Is<HomogeneousMedium>() &&
++           m.Cast<HomogeneousMedium>()->SamplePoint(p, lambda).sss;
++}
++
++// The host side: the file, and vertices taken out of the log during a pass.
++struct PunkRayWavefrontRecorder {
++    std::string filename;
++    std::unique_ptr<PunkRayPathWriter> writer;
++    std::vector<PunkRayPathLogVertex> spill;
++    double hostSeconds = 0;
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_WAVEFRONT_PUNKRAYRECORD_H
+-- 
+2.43.0
+

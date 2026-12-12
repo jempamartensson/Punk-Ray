@@ -1,7 +1,7 @@
 From f4068385f908f587b58ca46d061a78c2a1fbf436 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 20:22:46 +0100
-Subject: [PATCH 156/159] Punk Ray (PERFPLAN P7): light BVH for instanced and
+Subject: [PATCH 156/161] Punk Ray (PERFPLAN P7): light BVH for instanced and
  moving emitters
 
 A mesh-mode light (an instance of an emissive prototype shape, patch 47;
