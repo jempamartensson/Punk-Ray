@@ -1,7 +1,7 @@
 From 310df80d5e1306b7baa789dfb327421540ab3848 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Fri, 11 Dec 2026 17:05:43 +0100
-Subject: [PATCH 153/157] Punk Ray (PERFPLAN P6.2): pyro fire as a light
+Subject: [PATCH 153/159] Punk Ray (PERFPLAN P6.2): pyro fire as a light
 
 PunkRayFireLight samples fire cells by power (mean emission times the
 share of light leaving the smoke), then a uniform point in the cell,

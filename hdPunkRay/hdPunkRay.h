@@ -399,6 +399,8 @@ constexpr const char *HdPunkRay_ObjectPPrimvar = "__punkrayPobject";
 // A primvar value as `width` floats per element (fewer components broadcast
 // from one, else padded with zeros). False for types that aren't numbers.
 bool HdPunkRay_FlattenPrimvar(const VtValue &v, int width, std::vector<float> *out);
+// Points at time t from samples (mesh.cpp; linear between neighbors).
+VtVec3fArray HdPunkRay_PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, float t);
 // Primvar `name` (Houdini's Cd falls back to displayColor;
 // HdPunkRay_ObjectPPrimvar is the points) as `width` floats per element, with
 // its interpolation. False when the prim doesn't have it (*unsupported: it
@@ -525,13 +527,16 @@ protected:
     // pbrt Shape lines in object space ("" for nothing); extra goes on every
     // Shape (prim id, alpha). Called with _mutex held.
     virtual std::string _Shapes(std::string const &extra) const = 0;
-    // Emissive materials become area lights on these shapes (meshes).
+    // Emissive materials become area lights on these shapes (meshes, points).
     virtual bool _CanEmit() const { return false; }
     // Displaced by the material's displacement (meshes with uvs).
     virtual bool _CanDisplace() const { return false; }
     // Called first when the scene is written, with whether the material asks
     // for displacement (curves then become tube meshes). With _mutex held.
     virtual void _PrepareWrite(bool displaced) const {}
+    // Called before that with whether the material emits (points then become
+    // one particle cloud). With _mutex held.
+    virtual void _PrepareEmitter(bool emissive) const {}
     // `width` floats per pbrt vertex of primvar `name` for displacement
     // graphs (null when the prim lacks it), kept until the geometry changes.
     // Called with _mutex held.
@@ -738,13 +743,24 @@ protected:
     std::string _Shapes(std::string const &extra) const override;
     std::vector<std::string> _ShapePrimvars(PrimvarList const &pvs,
                                             std::set<std::string> *found) const override;
+    bool _CanEmit() const override { return true; }
+    void _PrepareEmitter(bool emissive) const override;
+    FloatsPtr _PrimvarValues(std::string const &name, int width) const override;
     HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
     void _InitRepr(TfToken const &reprToken, HdDirtyBits *dirtyBits) override {}
 
 private:
-    std::vector<std::string> _shapes;  // one sphere per point, object space
-    std::vector<int> _pointIndex;      // per sphere: its point (shape primvars)
-    size_t _numPoints = 0;
+    std::string _CloudShape(std::string const &extra) const;
+
+    VtVec3fArray _points;
+    std::shared_ptr<const std::vector<float>> _radii;  // per point (<= 0: not drawn)
+    // The points over HdPunkRay_SampleWindow when they move (count 0: static).
+    HdTimeSampleArray<VtVec3fArray, 4> _samples;
+    std::vector<int> _pointIndex;  // per drawn sphere: its point
+    // PERFPLAN P7: emissive points are one "punkrayparticles" shape (pbrt
+    // patch 158) with per-point primvars; others a sphere each.
+    mutable bool _cloud = false;
+    mutable std::map<std::string, FloatsPtr> _pvValues;  // name#width
 };
 
 // ---------------------------------------------------------------------------

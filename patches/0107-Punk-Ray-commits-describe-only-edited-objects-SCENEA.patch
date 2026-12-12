@@ -1,7 +1,7 @@
 From 11afb3947c7c13a88a90f4381671b96c71f3b50b Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 5 Dec 2026 19:15:52 +0100
-Subject: [PATCH 107/157] Punk Ray: commits describe only edited objects
+Subject: [PATCH 107/159] Punk Ray: commits describe only edited objects
  (SCENEAPI step 13b)
 
 Describe keeps each object's bytes between commits and describes again

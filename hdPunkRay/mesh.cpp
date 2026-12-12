@@ -188,7 +188,7 @@ std::string HdPunkRayMesh::_PlyFile() const
 
 // Points at time t from samples (linear between neighbors; nearest when the
 // sizes differ).
-static VtVec3fArray _PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, float t)
+VtVec3fArray HdPunkRay_PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, float t)
 {
     if (sa.count == 1 || t <= sa.times[0])
         return sa.values[0];
@@ -538,7 +538,7 @@ void HdPunkRayMesh::_UpdateMotion(std::vector<float> const &times) const
     const _Motion &mo = *_motion;
     std::vector<HdPunkRayPlyData> poses;
     for (size_t e = 0; e < times.size(); ++e) {
-        VtVec3fArray pts = _PointsAt(mo.points, times[e]);
+        VtVec3fArray pts = HdPunkRay_PointsAt(mo.points, times[e]);
         if (mo.subdiv)
             pts = mo.subdiv->RefinePoints(pts);
         if (pts.empty()) {

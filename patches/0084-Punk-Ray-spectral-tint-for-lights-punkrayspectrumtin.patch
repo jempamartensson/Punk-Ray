@@ -1,7 +1,7 @@
 From de8c790613118057d9593f81de0df3062ea5ef41 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Wed, 2 Dec 2026 20:46:22 +0100
-Subject: [PATCH 084/157] Punk Ray: spectral tint for lights
+Subject: [PATCH 084/159] Punk Ray: spectral tint for lights
  (punkrayspectrumtint)
 
 "rgb punkrayspectrumtint" multiplies a point, spot, distant, diffuse area

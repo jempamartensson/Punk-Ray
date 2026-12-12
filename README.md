@@ -153,7 +153,8 @@ process: for render servers, not for an artist's application; ignored inside Hou
 Meshes (catmullClark/loop subdivision with OpenSubdiv, creases, holes), implicit shapes,
 3D Gaussian splat captures (`UsdVolParticleField3DGaussianSplat`: semi-transparent emitters that
 occlude and shadow CG and show in its reflections; they don't receive CG light),
-basis curves (bspline, bezier, catmullRom, linear; tubes or ribbons), points (spheres),
+basis curves (bspline, bezier, catmullRom, linear; tubes or ribbons), points (spheres; with
+an emissive material a light per point, with per-point colour or temperature and motion blur),
 point instancers, volumes (OpenVDB fields as a pbrt NanoVDB medium); UsdPreviewSurface and MaterialX standard_surface /
 open_pbr_surface (mapped to pbrt conductor, dielectric or coateddiffuse) with image textures
 (exr, png, hdr, pfm, jpg, tga; UDIM sets as `<UDIM>`, `<UVTILE>` or `%(UDIM)d`, with the

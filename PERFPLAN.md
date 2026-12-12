@@ -1302,8 +1302,8 @@ Added 2026-12-09 (from RenderMan 28):
   pre-transformed (1.0000), and the same mesh moving in the shutter, BVH against the alias
   table (1.0002). The hdPunkRay PointInstancer of 100 emissive quads against separate meshes:
   mean 1.0000.
-- **Still open in P7:** ~~textured area lights' bounds~~ (done, below); particles as emitters;
-  ~~the UsdLux conformance check~~ (done, below).
+- **Still open in P7:** ~~textured area lights' bounds~~ (done, below); ~~particles as emitters~~
+  (done, below); ~~the UsdLux conformance check~~ (done, below).
 
 **P7 results (2026-12-12, pbrt patch 157): importance sampling inside textured emitters.**
 
@@ -1371,7 +1371,54 @@ Added 2026-12-09 (from RenderMan 28):
   | distant, angle 0 and 10, normalize | 1.004 (analytic 0.1378, Punk Ray 0.1378) | both |
   | distant, angle 200, normalize | 1.018 | Punk Ray (analytic 0.1508, Punk Ray 0.1508, Karma 0.1480) |
 
-- Left in P7: particles as emitters.
+- ~~Left in P7: particles as emitters~~ (done, below).
+
+**P7 results (2026-12-12, pbrt patches 158-159): particles as emitters.**
+
+- **Found:**
+  - USD Points never emitted in Punk Ray: an emissive material on points gave no light.
+  - Moving mesh emitters were too dark (a bug from before this work): for small triangles, light
+    sampling used the mesh's pose at shutter open.
+- **Change:**
+  - New shape `"punkrayparticles"`: one cloud with per-particle radius, primvars and motion. Each
+    particle is a light in the light BVH, sampled by the cone it fills as seen from the shading
+    point; also inside instances.
+  - Points whose material emits are written as one cloud; other points stay spheres. Emission
+    colour can come from a primvar, or from MaterialX `ND_blackbody` with the temperature in a
+    primvar (optionally times a constant): the black body's own spectrum at the luminance of
+    white, as patch 84's lights. Authored motion and `velocities` blur them.
+  - The light BVH builds in parallel: a scene of 1M particles is ready in 0.94 s (was 11.97 s).
+  - Deforming mesh lights are sampled at the ray's time (patch 159).
+- **The same converged image** (`tests/particles/run.sh`; particles / emissive spheres, mean):
+  1.0001 (in fog 1.0002), instanced 1.0003 (0.9985), non-uniformly scaled 1.0001, moving 1.0029
+  against the mean of 32 static renders, temperatures against `"blackbody L"` 0.9996. Wavefront
+  and GPU agree. Against the power light sampler at 4096 spp: 0.9999 (10k), 0.9995 (1M).
+- **Spark cloud in smoke** (`tests/particles/scale.sh`, 480 x 320, 64 spp, 4 seeds, CPU):
+
+  | Sparks | | variance | time | memory |
+  |---|---|---|---|---|
+  | 10k | spheres | 0.00314 | 4.10 s | 84 MB |
+  | 10k | particles | 0.00315 | 3.95 s | 38 MB |
+  | 100k | spheres | 0.00454 | 7.47 s | 594 MB |
+  | 100k | particles | 0.00457 | 5.83 s | 157 MB |
+  | 1M | particles | | 13.8 s | 1.31 GB |
+
+  - The noise per sample is the same (both are sampled by the cone they fill), so variance x time
+    is 4% lower at 10k and 21% lower at 100k. The gain is memory and load time.
+- **Through the delegate** (`tests/particles/run_usd.sh`, husk, Points / sphere meshes, mean): colour
+  0.9994, temperature 0.9995, velocities 0.9995, instanced 0.9990. Live edits
+  (`tests/particles/live_edits.py`): 11 of 12 edits give a new session's image exactly; switching
+  emission back on gives the same means with different noise (the lights come in another order).
+- **Moving mesh emitters** (`tests/deforming_lights/run.sh`, three keys against 48 static renders):
+  means 0.9994-1.0001. Before patch 159 the test floor near small moving emitters read 0.857 of
+  the truth, and some scenes aborted.
+- **Regression checks:** section 4 80/80 + 80/80, unit tests (CPU 495, GPU 496) pass, Typhoon
+  materials 34/8/0, usdlux 326/328, linking 2/2/1 with no fixture changing class and 0 "hdpbrt
+  failed". Points that don't emit render byte-identically to before.
+- **Open:** a mesh light of 1152 deforming triangles is slow on the GPU (27 s against 5.5 s on the
+  CPU, 256 spp), as it was before these patches.
+- **Limits:** temperature graphs other than a primvar (times a constant) or a constant use the
+  input's value, with a warning.
 
 ## P8. Memory
 
@@ -2650,3 +2697,8 @@ hashes.)
   image) lower variance at equal spp, means unchanged, CPU = GPU. The UsdLux check found
   nothing to fix: the two differences from Karma (soft cone edge, 200-degree distant light) are
   Karma's. Left in P7: particles as emitters.
+- **2026-12-12, P7 particles as emitters (pbrt patches 158-159).** Emissive USD Points are one
+  cloud with a light per point (they gave no light before), with per-point colour or temperature
+  and motion blur: the same image and noise as emissive spheres, 21% less variance x time and a
+  quarter of the memory at 100k. Deforming mesh lights are sampled at the ray's time (small ones
+  were up to 14% dark). P7 is done.

@@ -1,0 +1,275 @@
+From 3ff2b74c57fa089c9fb10b87131f1eb4587c3fe6 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 11:25:15 +0100
+Subject: [PATCH 159/159] Punk Ray: deforming mesh lights are sampled at the
+ ray's time (patch 159)
+
+Triangle's area sampling (small or very large solid angles), its choice between
+area and spherical sampling, its area pdfs, the emission tables (patch 157),
+instanced prototypes (patch 47) and light paths used the first pose of a
+deforming mesh. Small moving emitters read too dark (14% on the test floor) and
+could abort in SampleSphericalTriangle. Static meshes: the same bits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/lights.cpp | 43 ++++++++++++++++++++++++++----------
+ src/pbrt/shapes.h   | 53 +++++++++++++++++++++++++++++----------------
+ 2 files changed, 66 insertions(+), 30 deletions(-)
+
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 552ce16..d1b09a7 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -925,8 +925,16 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+             pmf *= pdfU;
+         }
+         if (!particle) {
+-            ss = tl->shape.Sample(uu);
+-            areaPDF = 1 / punkrayMesh->area[k];
++            // (A deforming prototype: its triangle at the sample's time.)
++            const Triangle *tri = tl->shape.CastOrNullptr<Triangle>();
++            if (tri) {
++                const TriangleMesh::MotionSegment mf = tri->PunkRayMotion(ctx.time);
++                ss = tri->Sample(uu, mf);
++                areaPDF = 1 / tri->Area(mf);
++            } else {
++                ss = tl->shape.Sample(uu);
++                areaPDF = 1 / punkrayMesh->area[k];
++            }
+         }
+         if (!ss || pmf == 0 || areaPDF == 0)
+             return {};
+@@ -959,7 +967,9 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+         // Punk Ray (PERFPLAN P7): by the emission's table, by area within it.
+         Float pdfU;
+         const Point2f uu = punkrayEmitDist->Sample(u, &pdfU);
+-        ss = shape.Sample(uu);
++        // (Only triangles have tables.)
++        const Triangle *tri = shape.Cast<Triangle>();
++        ss = tri->Sample(uu, tri->PunkRayMotion(ctx.time));
+         if (!ss || pdfU == 0)
+             return {};
+         ss->intr.time = ctx.time;
+@@ -1003,15 +1013,16 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PDF_Li(LightSampleContext ctx, Vector3f wi,
+         pstd::optional<ShapeIntersection> isect = shape.Intersect(ray);
+         if (!isect)
+             return 0;
+-        pstd::optional<pstd::array<Float, 3>> b =
+-            shape.Cast<Triangle>()->PunkRayHitBarycentrics(ray, Infinity);
++        const Triangle *tri = shape.Cast<Triangle>();
++        pstd::optional<pstd::array<Float, 3>> b = tri->PunkRayHitBarycentrics(ray, Infinity);
+         if (!b)
+             return 0;
+         const Float cosL = AbsDot(isect->intr.n, -wi);
+         if (cosL == 0)
+             return 0;
+         const Float pdf = punkrayEmitDist->PDF(InvertUniformTriangleSample(*b)) /
+-                          shape.Area() * DistanceSquared(ctx.p(), isect->intr.p()) / cosL;
++                          tri->Area(tri->PunkRayMotion(ctx.time)) *
++                          DistanceSquared(ctx.p(), isect->intr.p()) / cosL;
+         return IsInf(pdf) ? 0 : pdf;
+     }
+     return shape.PDF(shapeCtx, wi);
+@@ -1034,6 +1045,15 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PunkRayMeshPDF(const LightSampleContext &ct
+         np = Normal3f(v);
+         areaPDF = particle->AreaPDF(ShapeSampleContext(pc.pi, pc.n, pc.ns, time), v);
+     }
++    // (A deforming prototype's triangle: at the hit's time, as SampleLi.)
++    const Triangle *tri = punkrayMesh->lights[k]->shape.CastOrNullptr<Triangle>();
++    const TriangleMesh::MotionSegment mf =
++        tri ? tri->PunkRayMotion(time) : TriangleMesh::MotionSegment{};
++    if (tri && (mf.k > 0 || mf.f > 0)) {
++        areaPDF = 1 / tri->Area(mf);
++        if (pstd::optional<ShapeSample> c = tri->Sample(Point2f(0.5f, 0.5f), mf))
++            np = c->intr.n;
++    }
+     const Float s = PunkRayLightXform::AreaScale(t, np);
+     const Float d2 = DistanceSquared(ctx.p(), p);
+     const Float cosL = AbsDot(n, wi);
+@@ -1048,10 +1068,9 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PunkRayMeshPDF(const LightSampleContext &ct
+     } else
+         pmf = punkrayMesh->alias.PMF(k);
+     if (const PiecewiseConstant2D *dist = punkrayMesh->lights[k]->punkrayEmitDist) {
+-        // (PERFPLAN P7: the triangle's table, at the hit in prototype space;
+-        // prototypes are taken as static meshes here.)
+-        const Triangle *tri = punkrayMesh->lights[k]->shape.Cast<Triangle>();
+-        pmf *= dist->PDF(InvertUniformTriangleSample(tri->PunkRayBarycentrics(t.ApplyInverse(p))));
++        // (PERFPLAN P7: the triangle's table, at the hit in prototype space.)
++        pmf *= dist->PDF(
++            InvertUniformTriangleSample(tri->PunkRayBarycentrics(t.ApplyInverse(p), mf)));
+     }
+     return pmf * areaPDF / s * d2 / cosL;
+ }
+@@ -1309,7 +1328,9 @@ PBRT_CPU_GPU pstd::optional<LightLeSample> DiffuseAreaLight::SampleLe(Point2f u1
+     if (punkrayMesh)
+         return {};  // (Punk Ray mesh mode: light paths aren't supported)
+     // Sample a point on the area light's _Shape_
+-    pstd::optional<ShapeSample> ss = shape.Sample(u1);
++    const Triangle *tri = shape.CastOrNullptr<Triangle>();  // (Punk Ray: at `time`)
++    pstd::optional<ShapeSample> ss =
++        tri ? tri->Sample(u1, tri->PunkRayMotion(time)) : shape.Sample(u1);
+     if (!ss)
+         return {};
+     ss->intr.time = time;
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 2487b57..801103b 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -872,11 +872,18 @@ class Triangle {
+     bool IntersectP(const Ray &ray, Float tMax = Infinity) const;
+ 
+     PBRT_CPU_GPU
+-    Float Area() const {
++    Float Area() const { return Area(TriangleMesh::MotionSegment{}); }
++    // Punk Ray: at a deforming mesh's time (PunkRayMotion(time)).
++    PBRT_CPU_GPU
++    TriangleMesh::MotionSegment PunkRayMotion(Float time) const {
++        return GetMesh()->MotionFactor(time);
++    }
++    PBRT_CPU_GPU
++    Float Area(TriangleMesh::MotionSegment mf) const {
+         // Get triangle vertices in _p0_, _p1_, and _p2_
+         const TriangleMesh *mesh = GetMesh();
+         const int *v = &mesh->vertexIndices[3 * triIndex];
+-        Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
++        Point3f p0 = mesh->P(v[0], mf), p1 = mesh->P(v[1], mf), p2 = mesh->P(v[2], mf);
+ 
+         return 0.5f * Length(Cross(p1 - p0, p2 - p0));
+     }
+@@ -892,11 +899,11 @@ class Triangle {
+                                     const FileLoc *loc, Allocator alloc);
+ 
+     PBRT_CPU_GPU
+-    Float SolidAngle(Point3f p) const {
++    Float SolidAngle(Point3f p, TriangleMesh::MotionSegment mf = {}) const {
+         // Get triangle vertices in _p0_, _p1_, and _p2_
+         const TriangleMesh *mesh = GetMesh();
+         const int *v = &mesh->vertexIndices[3 * triIndex];
+-        Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
++        Point3f p0 = mesh->P(v[0], mf), p1 = mesh->P(v[1], mf), p2 = mesh->P(v[2], mf);
+ 
+         return SphericalTriangleArea(Normalize(p0 - p), Normalize(p1 - p),
+                                      Normalize(p2 - p));
+@@ -1080,7 +1087,7 @@ class Triangle {
+     }
+ 
+     // Punk Ray (PERFPLAN P7): the barycentrics of the ray's hit (at its time),
+-    // and of a point in the triangle's plane (first pose), to invert Sample(u).
++    // and of a point in the triangle's plane at motion segment mf, to invert Sample(u).
+     PBRT_CPU_GPU
+     pstd::optional<pstd::array<Float, 3>> PunkRayHitBarycentrics(const Ray &ray,
+                                                                  Float tMax) const {
+@@ -1095,10 +1102,11 @@ class Triangle {
+         return pstd::array<Float, 3>{ti->b0, ti->b1, ti->b2};
+     }
+     PBRT_CPU_GPU
+-    pstd::array<Float, 3> PunkRayBarycentrics(Point3f p) const {
++    pstd::array<Float, 3> PunkRayBarycentrics(Point3f p,
++                                                TriangleMesh::MotionSegment mf = {}) const {
+         const TriangleMesh *mesh = GetMesh();
+         const int *v = &mesh->vertexIndices[3 * triIndex];
+-        const Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
++        const Point3f p0 = mesh->P(v[0], mf), p1 = mesh->P(v[1], mf), p2 = mesh->P(v[2], mf);
+         const Vector3f e1 = p1 - p0, e2 = p2 - p0, d = p - p0;
+         const Float d11 = Dot(e1, e1), d12 = Dot(e1, e2), d22 = Dot(e2, e2);
+         const Float det = d11 * d22 - d12 * d12;
+@@ -1111,10 +1119,14 @@ class Triangle {
+ 
+     PBRT_CPU_GPU
+     pstd::optional<ShapeSample> Sample(Point2f u) const {
++        return Sample(u, TriangleMesh::MotionSegment{});
++    }
++    PBRT_CPU_GPU
++    pstd::optional<ShapeSample> Sample(Point2f u, TriangleMesh::MotionSegment mf) const {
+         // Get triangle vertices in _p0_, _p1_, and _p2_
+         const TriangleMesh *mesh = GetMesh();
+         const int *v = &mesh->vertexIndices[3 * triIndex];
+-        Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
++        Point3f p0 = mesh->P(v[0], mf), p1 = mesh->P(v[1], mf), p2 = mesh->P(v[2], mf);
+ 
+         // Sample point on triangle uniformly by area
+         pstd::array<Float, 3> b = SampleUniformTriangle(u);
+@@ -1123,8 +1135,8 @@ class Triangle {
+         // Compute surface normal for sampled point on triangle
+         Normal3f n = Normalize(Normal3f(Cross(p1 - p0, p2 - p0)));
+         if (mesh->n) {
+-            Normal3f ns(b[0] * mesh->n[v[0]] + b[1] * mesh->n[v[1]] +
+-                        (1 - b[0] - b[1]) * mesh->n[v[2]]);
++            Normal3f ns(b[0] * mesh->N(v[0], mf) + b[1] * mesh->N(v[1], mf) +
++                        (1 - b[0] - b[1]) * mesh->N(v[2], mf));
+             n = FaceForward(n, ns);
+         } else if (mesh->reverseOrientation ^ mesh->transformSwapsHandedness)
+             n *= -1;
+@@ -1143,13 +1155,15 @@ class Triangle {
+         Point3f pAbsSum = Abs(b[0] * p0) + Abs(b[1] * p1) + Abs((1 - b[0] - b[1]) * p2);
+         Vector3f pError = Vector3f(gamma(6) * pAbsSum);
+ 
+-        ShapeSample ss{Interaction(Point3fi(p, pError), n, uvSample), 1 / Area()};
++        ShapeSample ss{Interaction(Point3fi(p, pError), n, uvSample), 1 / Area(mf)};
+         PunkRaySetPrimvarHit(mesh, v, b, &ss.punkrayPrimvars);
+         return ss;
+     }
+ 
+     PBRT_CPU_GPU
+-    Float PDF(const Interaction &) const { return 1 / Area(); }
++    Float PDF(const Interaction &intr) const {
++        return 1 / Area(GetMesh()->MotionFactor(intr.time));
++    }
+ 
+     PBRT_CPU_GPU
+     pstd::optional<ShapeSample> Sample(const ShapeSampleContext &ctx, Point2f u) const {
+@@ -1161,10 +1175,10 @@ class Triangle {
+         Point3f p0 = mesh->P(v[0], mf), p1 = mesh->P(v[1], mf), p2 = mesh->P(v[2], mf);
+ 
+         // Use uniform area sampling for numerically unstable cases
+-        Float solidAngle = SolidAngle(ctx.p());
++        Float solidAngle = SolidAngle(ctx.p(), mf);
+         if (solidAngle < MinSphericalSampleArea || solidAngle > MaxSphericalSampleArea) {
+             // Sample shape by area and compute incident direction _wi_
+-            pstd::optional<ShapeSample> ss = Sample(u);
++            pstd::optional<ShapeSample> ss = Sample(u, mf);
+             DCHECK(ss.has_value());
+             ss->intr.time = ctx.time;
+             Vector3f wi = ss->intr.p() - ctx.p();
+@@ -1214,8 +1228,8 @@ class Triangle {
+         // Compute surface normal for sampled point on triangle
+         Normal3f n = Normalize(Normal3f(Cross(p1 - p0, p2 - p0)));
+         if (mesh->n) {
+-            Normal3f ns(b[0] * mesh->n[v[0]] + b[1] * mesh->n[v[1]] +
+-                        (1 - b[0] - b[1]) * mesh->n[v[2]]);
++            Normal3f ns(b[0] * mesh->N(v[0], mf) + b[1] * mesh->N(v[1], mf) +
++                        (1 - b[0] - b[1]) * mesh->N(v[2], mf));
+             n = FaceForward(n, ns);
+         } else if (mesh->reverseOrientation ^ mesh->transformSwapsHandedness)
+             n *= -1;
+@@ -1237,7 +1251,9 @@ class Triangle {
+ 
+     PBRT_CPU_GPU
+     Float PDF(const ShapeSampleContext &ctx, Vector3f wi) const {
+-        Float solidAngle = SolidAngle(ctx.p());
++        // Punk Ray: all of it at the reference point's time.
++        const TriangleMesh::MotionSegment mf = GetMesh()->MotionFactor(ctx.time);
++        Float solidAngle = SolidAngle(ctx.p(), mf);
+         // Return PDF based on uniform area sampling for challenging triangles
+         if (solidAngle < MinSphericalSampleArea || solidAngle > MaxSphericalSampleArea) {
+             // Intersect sample ray with shape geometry
+@@ -1247,7 +1263,7 @@ class Triangle {
+                 return 0;
+ 
+             // Compute PDF in solid angle measure from shape intersection point
+-            Float pdf = (1 / Area()) / (AbsDot(isect->intr.n, -wi) /
++            Float pdf = (1 / Area(mf)) / (AbsDot(isect->intr.n, -wi) /
+                                         DistanceSquared(ctx.p(), isect->intr.p()));
+             if (IsInf(pdf))
+                 pdf = 0;
+@@ -1261,7 +1277,6 @@ class Triangle {
+             // Get triangle vertices in _p0_, _p1_, and _p2_
+             const TriangleMesh *mesh = GetMesh();
+             const int *v = &mesh->vertexIndices[3 * triIndex];
+-            const TriangleMesh::MotionSegment mf = mesh->MotionFactor(ctx.time);  // Punk Ray
+             Point3f p0 = mesh->P(v[0], mf), p1 = mesh->P(v[1], mf), p2 = mesh->P(v[2], mf);
+ 
+             Point2f u = InvertSphericalTriangleSample({p0, p1, p2}, ctx.p(), wi);
+-- 
+2.43.0
+

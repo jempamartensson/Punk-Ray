@@ -1,7 +1,7 @@
 From aa793952f2f50424f9df77bdcb141b0107cb1cc6 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 6 Dec 2026 09:28:04 +0100
-Subject: [PATCH 115/157] Punk Ray: layered-material albedo tables made at
+Subject: [PATCH 115/159] Punk Ray: layered-material albedo tables made at
  build time (SCENEAPI step 23)
 
 punkray_albedo_gen (a host tool, built without the GPU definitions, like

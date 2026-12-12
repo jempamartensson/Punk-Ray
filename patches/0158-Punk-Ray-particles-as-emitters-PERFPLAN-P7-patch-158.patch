@@ -1,0 +1,928 @@
+From dccc8c509e2771f12d9991552274051da5600779 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 11:07:45 +0100
+Subject: [PATCH 158/159] Punk Ray: particles as emitters (PERFPLAN P7, patch
+ 158)
+
+Shape "punkrayparticles": a cloud of spheres with per-particle radius, primvars
+and motion poses, each a light sampled by its visible cone (also inside
+instanced emitters, in prototype space). Primvar textures take "bool
+blackbody": a temperature as the black body's own spectrum with white's
+luminance. The light BVH builds in parallel and keeps its depth within the 32
+levels bit trails hold.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/base/shape.h      |   5 +-
+ src/pbrt/cpu/render.cpp    |  18 +++
+ src/pbrt/lights.cpp        |  87 +++++++++++--
+ src/pbrt/lights.h          |  13 ++
+ src/pbrt/lightsamplers.cpp |  60 +++++----
+ src/pbrt/lightsamplers.h   |  10 +-
+ src/pbrt/scene.cpp         |  25 ++--
+ src/pbrt/shapes.cpp        | 118 ++++++++++++++++++
+ src/pbrt/shapes.h          | 242 +++++++++++++++++++++++++++++++++++++
+ src/pbrt/textures.cpp      |  19 ++-
+ src/pbrt/textures.h        |  35 +++++-
+ 11 files changed, 577 insertions(+), 55 deletions(-)
+
+diff --git a/src/pbrt/base/shape.h b/src/pbrt/base/shape.h
+index 199ed7a..bdd6de2 100644
+--- a/src/pbrt/base/shape.h
++++ b/src/pbrt/base/shape.h
+@@ -1,7 +1,7 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+-// Modified for Punk Ray by Jens Mårtensson, 2026: Gaussian splats.
++// Modified for Punk Ray by Jens Mårtensson, 2026: Gaussian splats, particles.
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BASE_SHAPE_H
+@@ -26,6 +26,7 @@ class Sphere;
+ class Cylinder;
+ class Disk;
+ class PunkRayGaussian;
++class PunkRayParticle;
+ 
+ struct ShapeSample;
+ struct ShapeIntersection;
+@@ -34,7 +35,7 @@ struct ShapeSampleContext;
+ // Shape Definition
+ class Shape
+     : public TaggedPointer<Sphere, Cylinder, Disk, Triangle, BilinearPatch, Curve,
+-                           PunkRayGaussian> {
++                           PunkRayGaussian, PunkRayParticle> {
+   public:
+     // Shape Interface
+     using TaggedPointer::TaggedPointer;
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 05c5d9e..2f55226 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -261,6 +261,24 @@ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+         ltex = it->second;
+     }
+     std::vector<DiffuseAreaLight *> made;
++    pstd::vector<Light> &lights = *world->areaLights.at(shapeIndex);
++    if (!lights.empty() &&
++        lights[0].Cast<DiffuseAreaLight>()->PunkRayShape().Is<PunkRayParticle>()) {
++        // PERFPLAN P7: particles (one transform, medium and alpha for all).
++        std::vector<Shape> shapes;
++        for (const Light &l : lights)
++            shapes.push_back(l.Cast<DiffuseAreaLight>()->PunkRayShape());
++        const DiffuseAreaLight *old = lights[0].Cast<DiffuseAreaLight>();
++        std::vector<Light> n = PunkRayCreateAreaLights(
++            type, params, old->PunkRayRenderFromLight(), old->PunkRayMediumInterface(),
++            pstd::span<const Shape>(shapes), old->PunkRayAlpha(), ltex, loc, alloc);
++        for (const Light &l : n)
++            if (!l || !l.Is<DiffuseAreaLight>())
++                ErrorExit(loc, "%s: area light type changed.", type);
++        for (size_t i = 0; i < n.size(); ++i)
++            *lights[i].Cast<DiffuseAreaLight>() = std::move(*n[i].Cast<DiffuseAreaLight>());
++        return;
++    }
+     for (const Light &l : *world->areaLights.at(shapeIndex)) {
+         const DiffuseAreaLight *old = l.Cast<DiffuseAreaLight>();
+         Light n = Light::CreateArea(type, params, old->PunkRayRenderFromLight(),
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index ba20f28..552ce16 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -860,7 +860,8 @@ DiffuseAreaLight::DiffuseAreaLight(const Transform &renderFromLight,
+ 
+     // Warn if light has transformation with non-uniform scale, though not
+     // for Triangles or bilinear patches, since this doesn't matter for them.
+-    if (renderFromLight.HasScale() && !shape.Is<Triangle>() && !shape.Is<BilinearPatch>())
++    if (renderFromLight.HasScale() && !shape.Is<Triangle>() && !shape.Is<BilinearPatch>() &&
++        !shape.Is<PunkRayParticle>())
+         Warning("Scaling detected in rendering to light space transformation! "
+                 "The system has numerous assumptions, implicit and explicit, "
+                 "that this transform will have no scale factors in it. "
+@@ -904,13 +905,30 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+             k = punkrayMesh->alias.Sample(u[0], &pmf, &ur);
+         const DiffuseAreaLight *tl = punkrayMesh->lights[k];
+         Point2f uu(std::min<Float>(ur, OneMinusEpsilon), u[1]);
++        // PERFPLAN P7: a particle: the side of it the shading point sees, in
++        // prototype space (what is visible is the same through an affine
++        // transform); areaPDF: by area there.
++        const PunkRayParticle *particle = tl->shape.CastOrNullptr<PunkRayParticle>();
++        pstd::optional<ShapeSample> ss;
++        Float areaPDF = 0;
++        if (particle) {
++            const LightSampleContext pc = PunkRayProtoContext(ctx, t);
++            const ShapeSampleContext sc(pc.pi, pc.n, pc.ns, ctx.time);
++            ss = particle->Sample(sc, uu);
++            if (ss)
++                areaPDF = particle->AreaPDF(
++                    sc, Normalize(ss->intr.p() - particle->Center(ctx.time)));
++        }
+         if (tl->punkrayEmitDist) {  // (PERFPLAN P7: the triangle's table)
+             Float pdfU;
+             uu = tl->punkrayEmitDist->Sample(uu, &pdfU);
+             pmf *= pdfU;
+         }
+-        pstd::optional<ShapeSample> ss = tl->shape.Sample(uu);
+-        if (!ss || pmf == 0)
++        if (!particle) {
++            ss = tl->shape.Sample(uu);
++            areaPDF = 1 / punkrayMesh->area[k];
++        }
++        if (!ss || pmf == 0 || areaPDF == 0)
+             return {};
+         ss->punkrayPrimvars.inst = punkrayInstPv;
+         ss->punkrayPrimvars.instCount = punkrayInstPvCount;
+@@ -926,7 +944,7 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+         const Float cosL = AbsDot(n, -wi);
+         if (cosL == 0)
+             return {};
+-        const Float pdf = pmf / (punkrayMesh->area[k] * s) * d2 / cosL;
++        const Float pdf = pmf * areaPDF / s * d2 / cosL;
+         SampledSpectrum Le = L(Point3f(pi), n, ss->intr.uv, -wi, lambda, &ss->punkrayPrimvars);
+         if (!Le)
+             return {};
+@@ -1005,7 +1023,18 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PunkRayMeshPDF(const LightSampleContext &ct
+     if (!punkrayMesh || k < 0 || k >= int(punkrayMesh->area.size()))
+         return 0;
+     const Transform t = punkrayXform->At(time);
+-    const Float s = PunkRayLightXform::AreaScale(t, punkrayMesh->normal[k]);
++    // (PERFPLAN P7: particles: the hit's own normal, and SampleLi's pdf by
++    // area there, in prototype space.)
++    Normal3f np = punkrayMesh->normal[k];
++    Float areaPDF = 1 / punkrayMesh->area[k];
++    if (const PunkRayParticle *particle =
++            punkrayMesh->lights[k]->shape.CastOrNullptr<PunkRayParticle>()) {
++        const LightSampleContext pc = PunkRayProtoContext(ctx, t);
++        const Vector3f v = Normalize(t.ApplyInverse(p) - particle->Center(time));
++        np = Normal3f(v);
++        areaPDF = particle->AreaPDF(ShapeSampleContext(pc.pi, pc.n, pc.ns, time), v);
++    }
++    const Float s = PunkRayLightXform::AreaScale(t, np);
+     const Float d2 = DistanceSquared(ctx.p(), p);
+     const Float cosL = AbsDot(n, wi);
+     if (s == 0 || cosL == 0)
+@@ -1024,7 +1053,7 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PunkRayMeshPDF(const LightSampleContext &ct
+         const Triangle *tri = punkrayMesh->lights[k]->shape.Cast<Triangle>();
+         pmf *= dist->PDF(InvertUniformTriangleSample(tri->PunkRayBarycentrics(t.ApplyInverse(p))));
+     }
+-    return pmf / (punkrayMesh->area[k] * s) * d2 / cosL;
++    return pmf * areaPDF / s * d2 / cosL;
+ }
+ 
+ void DiffuseAreaLight::SetPunkRayTexture(SpectrumTexture tex, Allocator alloc) {
+@@ -1042,8 +1071,11 @@ void DiffuseAreaLight::SetPunkRayTexture(SpectrumTexture tex, Allocator alloc) {
+     // mean value. Before, the bounds took the largest of 8 bilinear point
+     // values: a steep ramp counted as its brightest texels, small bright
+     // features were missed.
+-    constexpr int nx = 2, ny = 4, n = nx * ny;
+-    pstd::optional<ShapeSample> ss[n];
++    // Particles: their primvars are constant over them, so two points.
++    constexpr int maxPoints = 8;
++    const bool particle = shape.Is<PunkRayParticle>();
++    const int nx = particle ? 1 : 2, ny = particle ? 2 : 4, n = nx * ny;
++    pstd::optional<ShapeSample> ss[maxPoints];
+     Bounds2f uvb;
+     for (int i = 0; i < n; ++i) {
+         ss[i] = shape.Sample(Point2f((i % nx + 0.5f) / nx, (i / nx + 0.5f) / ny));
+@@ -2313,6 +2345,45 @@ Light Light::Create(const std::string &name, const ParameterDictionary &paramete
+     return light;
+ }
+ 
++std::vector<Light> PunkRayCreateAreaLights(
++    const std::string &name, const ParameterDictionary &parameters,
++    const Transform &renderFromLight, const MediumInterface &mediumInterface,
++    pstd::span<const Shape> shapes, FloatTexture alpha, SpectrumTexture ltex,
++    const FileLoc *loc, Allocator alloc) {
++    std::vector<Light> lights;
++    auto create = [&](Shape s) {
++        Light l = Light::CreateArea(name, parameters, renderFromLight, mediumInterface, s,
++                                    alpha, loc, alloc);
++        if (l && ltex && l.Is<DiffuseAreaLight>())
++            l.Cast<DiffuseAreaLight>()->SetPunkRayTexture(ltex, alloc);
++        lights.push_back(l);
++    };
++    if (shapes.empty())
++        return lights;
++    create(shapes[0]);
++    // Particles: the first one's light with their own shape (its parameters
++    // are read once), in parallel: nothing of it is allocated ("power" and
++    // images depend on the shape).
++    if (shapes.size() > 1 && shapes[0].Is<PunkRayParticle>() && lights[0] &&
++        lights[0].Is<DiffuseAreaLight>() && parameters.GetOneFloat("power", -1.f) <= 0 &&
++        parameters.GetOneString("filename", "").empty()) {
++        const DiffuseAreaLight &first = *lights[0].Cast<DiffuseAreaLight>();
++        const size_t n = shapes.size();
++        DiffuseAreaLight *dl = alloc.allocate_object<DiffuseAreaLight>(n - 1);
++        lights.resize(n);
++        ParallelFor(1, int64_t(n), [&](int64_t i) {
++            new (&dl[i - 1]) DiffuseAreaLight(first, shapes[i]);
++            if (ltex)
++                dl[i - 1].SetPunkRayTexture(ltex, alloc);
++            lights[i] = &dl[i - 1];
++        });
++        return lights;
++    }
++    for (size_t i = 1; i < shapes.size(); ++i)
++        create(shapes[i]);
++    return lights;
++}
++
+ Light Light::CreateArea(const std::string &name, const ParameterDictionary &parameters,
+                         const Transform &renderFromLight,
+                         const MediumInterface &mediumInterface, const Shape shape,
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 3c1a0a2..50b0193 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -611,6 +611,11 @@ class DiffuseAreaLight : public LightBase {
+                                     const RGBColorSpace *colorSpace, const FileLoc *loc,
+                                     Allocator alloc, const Shape shape,
+                                     FloatTexture alpha);
++    // Punk Ray (PERFPLAN P7): light `o` on another shape (no image).
++    DiffuseAreaLight(const DiffuseAreaLight &o, Shape s) : DiffuseAreaLight(o) {
++        shape = s;
++        area = s.Area();
++    }
+ 
+     void Preprocess(const Bounds3f &sceneBounds) {}
+ 
+@@ -1176,6 +1181,14 @@ PBRT_CPU_GPU inline SampledSpectrum Light::L(Point3f p, Normal3f n, Point2f uv,
+     return Dispatch(l);
+ }
+ 
++// Punk Ray: the area lights of one shape statement's shapes (`ltex`: their
++// emission texture or null), in order; null where CreateArea gives none.
++std::vector<Light> PunkRayCreateAreaLights(
++    const std::string &name, const ParameterDictionary &parameters,
++    const Transform &renderFromLight, const MediumInterface &mediumInterface,
++    pstd::span<const Shape> shapes, FloatTexture alpha, SpectrumTexture ltex,
++    const FileLoc *loc, Allocator alloc);
++
+ // Punk Ray: the light pdf of a BSDF-sampled ray that hit emitter `light` at
+ // `hit` (MIS). Mesh emitters (instanced / moving, patch 47) need the hit's
+ // triangle; every other light uses PDF_Li.
+diff --git a/src/pbrt/lightsamplers.cpp b/src/pbrt/lightsamplers.cpp
+index 1592d35..eee6d74 100644
+--- a/src/pbrt/lightsamplers.cpp
++++ b/src/pbrt/lightsamplers.cpp
+@@ -12,6 +12,7 @@
+ #include <pbrt/util/lowdiscrepancy.h>
+ #include <pbrt/util/math.h>
+ #include <pbrt/util/memory.h>
++#include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/sampling.h>
+ #include <pbrt/util/spectrum.h>
+@@ -124,26 +125,31 @@ BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc
+             allLightBounds = Union(allLightBounds, lightBounds->bounds);
+         }
+     }
+-    if (!bvhLights.empty())
+-        buildBVH(bvhLights, 0, bvhLights.size(), 0, 0);
++    if (!bvhLights.empty()) {
++        const size_t n = bvhLights.size();
++        nodes.resize(2 * n - 1);
++        std::vector<uint32_t> trails(n);
++        buildBVH(bvhLights, 0, int(n), 0, 0, 0, trails);
++        for (size_t i = 0; i < n; ++i)
++            lightToBitTrail.Insert(lights[bvhLights[i].first], trails[i]);
++    }
+     lightBVHBytes += nodes.size() * sizeof(LightBVHNode) +
+                      lightToBitTrail.capacity() * sizeof(uint32_t) +
+                      lights.size() * sizeof(Light) +
+                      infiniteLights.size() * sizeof(Light);
+ }
+ 
+-std::pair<int, LightBounds> BVHLightSampler::buildBVH(
++LightBounds BVHLightSampler::buildBVH(
+     std::vector<std::pair<int, LightBounds>> &bvhLights, int start, int end,
+-    uint32_t bitTrail, int depth) {
++    uint32_t bitTrail, int depth, int nodeIndex, std::vector<uint32_t> &trails) {
+     DCHECK_LT(start, end);
+     // Initialize leaf node if only a single light remains
+     if (end - start == 1) {
+-        int nodeIndex = nodes.size();
+         CompactLightBounds cb(bvhLights[start].second, allLightBounds);
+         int lightIndex = bvhLights[start].first;
+-        nodes.push_back(LightBVHNode::MakeLeaf(lightIndex, cb));
+-        lightToBitTrail.Insert(lights[lightIndex], bitTrail);
+-        return {nodeIndex, bvhLights[start].second};
++        nodes[nodeIndex] = LightBVHNode::MakeLeaf(lightIndex, cb);
++        trails[start] = bitTrail;
++        return bvhLights[start].second;
+     }
+ 
+     // Choose split dimension and position using modified SAH
+@@ -200,7 +206,10 @@ std::pair<int, LightBounds> BVHLightSampler::buildBVH(
+ 
+     // Partition lights according to chosen split
+     int mid;
+-    if (minCostSplitDim == -1)
++    // Punk Ray (PERFPLAN P7): the bit trails hold 32 levels. Where halving is
++    // the only split that still fits (deep trees over clustered particles),
++    // halve.
++    if (minCostSplitDim == -1 || depth + 1 + Log2Int(uint32_t(end - start - 1)) >= 31)
+         mid = (start + end) / 2;
+     else {
+         const auto *pmid = std::partition(
+@@ -221,20 +230,27 @@ std::pair<int, LightBounds> BVHLightSampler::buildBVH(
+     }
+ 
+     // Allocate interior _LightBVHNode_ and recursively initialize children
+-    int nodeIndex = nodes.size();
+-    nodes.push_back(LightBVHNode());
+-    CHECK_LT(depth, 64);
+-    std::pair<int, LightBounds> child0 =
+-        buildBVH(bvhLights, start, mid, bitTrail, depth + 1);
+-    DCHECK_EQ(nodeIndex + 1, child0.first);
+-    std::pair<int, LightBounds> child1 =
+-        buildBVH(bvhLights, mid, end, bitTrail | (1u << depth), depth + 1);
+-
+-    // Initialize interior node and return node index and bounds
+-    LightBounds lb = Union(child0.second, child1.second);
++    CHECK_LT(depth, 32);
++    const int index1 = nodeIndex + 1 + (2 * (mid - start) - 1);
++    LightBounds child[2];
++    auto build = [&](int c) {
++        child[c] = c == 0 ? buildBVH(bvhLights, start, mid, bitTrail, depth + 1,
++                                     nodeIndex + 1, trails)
++                          : buildBVH(bvhLights, mid, end, bitTrail | (1u << depth),
++                                     depth + 1, index1, trails);
++    };
++    if (end - start > 4096)
++        ParallelFor(0, 2, [&](int64_t c) { build(int(c)); });
++    else {
++        build(0);
++        build(1);
++    }
++
++    // Initialize interior node and return bounds
++    LightBounds lb = Union(child[0], child[1]);
+     CompactLightBounds cb(lb, allLightBounds);
+-    nodes[nodeIndex] = LightBVHNode::MakeInterior(child1.first, cb);
+-    return {nodeIndex, lb};
++    nodes[nodeIndex] = LightBVHNode::MakeInterior(index1, cb);
++    return lb;
+ }
+ 
+ std::string BVHLightSampler::ToString() const {
+diff --git a/src/pbrt/lightsamplers.h b/src/pbrt/lightsamplers.h
+index 861a551..e94673c 100644
+--- a/src/pbrt/lightsamplers.h
++++ b/src/pbrt/lightsamplers.h
+@@ -388,9 +388,13 @@ class BVHLightSampler {
+ 
+   private:
+     // BVHLightSampler Private Methods
+-    std::pair<int, LightBounds> buildBVH(
+-        std::vector<std::pair<int, LightBounds>> &bvhLights, int start, int end,
+-        uint32_t bitTrail, int depth);
++    // Punk Ray (PERFPLAN P7): builds the subtree of lights [start, end) into
++    // nodes[nodeIndex ...] (2 (end - start) - 1 of them, depth first, as
++    // pbrt's push_backs laid them out), large subtrees in parallel; trails[i]
++    // gets light i's bit trail.
++    LightBounds buildBVH(std::vector<std::pair<int, LightBounds>> &bvhLights, int start,
++                         int end, uint32_t bitTrail, int depth, int nodeIndex,
++                         std::vector<uint32_t> &trails);
+ 
+     Float EvaluateCost(const LightBounds &b, const Bounds3f &bounds, int dim) const {
+         // Evaluate direction bounds measure for _LightBounds_
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 59a1e71..bdd75da 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1676,15 +1676,11 @@ std::vector<Light> BasicScene::CreateLights(
+                 punkrayLTex = it->second;
+             }
+         }
+-        for (pbrt::Shape ps : shapeObjects) {
+-            Light area = Light::CreateArea(
+-                areaLightEntity.name, areaLightEntity.parameters, *sh.renderFromObject,
+-                mi, ps, alphaTex, &areaLightEntity.loc, alloc);
+-            if (area && punkrayLTex && area.Is<DiffuseAreaLight>())
+-                area.Cast<DiffuseAreaLight>()->SetPunkRayTexture(punkrayLTex, alloc);
++        for (Light area : PunkRayCreateAreaLights(
++                 areaLightEntity.name, areaLightEntity.parameters, *sh.renderFromObject, mi,
++                 shapeObjects, alphaTex, punkrayLTex, &areaLightEntity.loc, alloc))
+             if (area)
+                 shapeLights->push_back(area);
+-        }
+ 
+         return shapeLights;
+     };
+@@ -1976,16 +1972,13 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+             ltex = it->second;
+         }
+         bool same = shapes.size() == areaLights->size();
+-        for (size_t j = 0; same && j < shapes.size(); ++j) {
+-            Light area =
+-                Light::CreateArea(areaLight->name, areaLight->parameters, *sh.renderFromObject,
+-                                  mi, shapes[j], alphaTex, &areaLight->loc, alloc);
+-            same = area && area.Is<DiffuseAreaLight>() &&
++        if (same)
++            *made = PunkRayCreateAreaLights(areaLight->name, areaLight->parameters,
++                                            *sh.renderFromObject, mi, shapes, alphaTex, ltex,
++                                            &areaLight->loc, alloc);
++        for (size_t j = 0; same && j < shapes.size(); ++j)
++            same = (*made)[j] && (*made)[j].Is<DiffuseAreaLight>() &&
+                    (*areaLights)[j].Is<DiffuseAreaLight>();
+-            if (same && ltex)
+-                area.Cast<DiffuseAreaLight>()->SetPunkRayTexture(ltex, alloc);
+-            made->push_back(area);
+-        }
+         if (!same) {
+             made->clear();
+             sh.parameters.FreeParameters();
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index b28b07f..72e6830 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -1569,6 +1569,7 @@ std::string BilinearPatch::ToString() const {
+ }
+ 
+ STAT_COUNTER("Geometry/Spheres", nSpheres);
++STAT_COUNTER("Geometry/Particles", nParticles);
+ STAT_COUNTER("Geometry/Cylinders", nCylinders);
+ STAT_COUNTER("Geometry/Disks", nDisks);
+ STAT_COUNTER("Geometry/Triangles added from displacement mapping", displacedTrisDelta);
+@@ -1730,6 +1731,120 @@ std::string PunkRayGaussian::ToString() const {
+     return StringPrintf("[ PunkRayGaussian index: %d of %d ]", index, cloud->n);
+ }
+ 
++// Punk Ray (PERFPLAN P7): particles as spheres. "point3 P" [n] (object space),
++// "float radius" [n, or one for all], "point3 punkraymotionP" (the later poses,
++// n each) with "float motiontimes" [poses], and per-particle primvars as
++// plymesh's: "string punkrayprimvars" [name width file ...] with the values in
++// "float punkrayprimvar:<name>" or the file. Particles without a positive
++// radius are left out.
++pstd::vector<Shape> PunkRayParticle::Create(const Transform *renderFromObject,
++                                            bool reverseOrientation,
++                                            const ParameterDictionary &parameters,
++                                            const FileLoc *loc, Allocator alloc) {
++    std::vector<Point3f> P = parameters.GetPoint3fArray("P");
++    std::vector<Float> radius = parameters.GetFloatArray("radius");
++    const size_t n = P.size();
++    if (n == 0)
++        return pstd::vector<Shape>(alloc);
++    if (radius.size() != n && radius.size() != 1)
++        ErrorExit(loc, "punkrayparticles: \"radius\" needs 1 or %d values, not %d.", int(n),
++                  int(radius.size()));
++
++    // Spheres stay spheres: the mean scale of a transform that isn't a
++    // similarity (instances apply theirs exactly).
++    const SquareMatrix<4> &m = renderFromObject->GetMatrix();
++    Vector3f col[3];
++    for (int j = 0; j < 3; ++j)
++        col[j] = Vector3f(m[0][j], m[1][j], m[2][j]);
++    const Float scale = std::cbrt(std::abs(Dot(Cross(col[0], col[1]), col[2])));
++    for (int j = 0; j < 3; ++j)
++        if (std::abs(Length(col[j]) - scale) > 1e-3f * scale ||
++            std::abs(Dot(col[j], col[(j + 1) % 3])) > 1e-3f * Sqr(scale)) {
++            Warning(loc, "punkrayparticles: the transform scales unevenly; the particles stay "
++                         "spheres of the same volume.");
++            break;
++        }
++
++    PunkRayParticleCloud *c = alloc.new_object<PunkRayParticleCloud>();
++    c->n = int(n);
++    c->flipNormal = reverseOrientation;
++
++    std::vector<Point3f> later = parameters.GetPoint3fArray("punkraymotionP");
++    std::vector<Float> times = parameters.GetFloatArray("motiontimes");
++    if (!later.empty()) {
++        if (later.size() % n || times.size() != later.size() / n + 1)
++            Warning(loc, "punkrayparticles: %d motion positions and %d motiontimes for %d "
++                         "particles; no motion.",
++                    int(later.size()), int(times.size()), int(n));
++        else
++            c->nPoses = int(times.size());
++    }
++    Point3f *center = alloc.allocate_object<Point3f>(n * c->nPoses);
++    Float *rad = alloc.allocate_object<Float>(n);
++    ParallelFor(0, int64_t(n * c->nPoses), [&](int64_t i0, int64_t i1) {
++        for (int64_t i = i0; i < i1; ++i)
++            center[i] = (*renderFromObject)(i < int64_t(n) ? P[i] : later[i - n]);
++    });
++    for (size_t i = 0; i < n; ++i)
++        rad[i] = scale * radius[radius.size() == 1 ? 0 : i];
++    c->center = center;
++    c->radius = rad;
++    if (c->nPoses > 1) {
++        Float *t = alloc.allocate_object<Float>(times.size());
++        std::copy(times.begin(), times.end(), t);
++        c->times = t;
++    }
++
++    std::vector<std::string> pv = parameters.GetStringArray("punkrayprimvars");
++    if (pv.size() >= 3) {
++        PunkRayMeshPrimvar *out = alloc.allocate_object<PunkRayMeshPrimvar>(pv.size() / 3);
++        for (size_t i = 0; i + 2 < pv.size(); i += 3) {
++            const int w = std::max(1, std::atoi(pv[i + 1].c_str()));
++            const size_t need = n * w;
++            std::vector<Float> v = parameters.GetFloatArray("punkrayprimvar:" + pv[i]);
++            if (v.empty() && !pv[i + 2].empty()) {
++                std::vector<float> raw(need);
++                FILE *f = fopen(ResolveFilename(pv[i + 2]).c_str(), "rb");
++                raw.resize(f ? fread(raw.data(), sizeof(float), need, f) : 0);
++                if (f)
++                    fclose(f);
++                v.assign(raw.begin(), raw.end());
++            }
++            if (v.size() != need) {
++                Warning(loc, "punkrayparticles: primvar %s has %d values, needs %d.", pv[i],
++                        int(v.size()), int(need));
++                continue;
++            }
++            Float *d = alloc.allocate_object<Float>(need);
++            std::copy(v.begin(), v.end(), d);
++            out[c->nPrimvars].id = PunkRayPrimvarId(pv[i]);
++            out[c->nPrimvars].width = w;
++            out[c->nPrimvars].data = d;
++            ++c->nPrimvars;
++        }
++        c->primvars = out;
++    }
++
++    size_t count = 0;
++    for (size_t i = 0; i < n; ++i)
++        count += rad[i] > 0;
++    pstd::vector<Shape> shapes(count, alloc);
++    PunkRayParticle *p = alloc.allocate_object<PunkRayParticle>(count);
++    for (size_t i = 0, k = 0; i < n; ++i)
++        if (rad[i] > 0) {
++            alloc.construct(&p[k], c, int(i));
++            shapes[k] = &p[k];
++            ++k;
++        }
++    nParticles += count;
++    return shapes;
++}
++
++std::string PunkRayParticle::ToString() const {
++    return StringPrintf("[ PunkRayParticle index: %d of %d radius: %f ]", index, cloud->n,
++                        Radius());
++}
++
+ // Punk Ray (scene API, SCENEAPI.md): plymesh's mesh source. With "string
+ // filename" the PLY file; without it the mesh comes from its parameters, which
+ // the scene API fills from host buffers: "point3 P", "integer indices"
+@@ -1914,6 +2029,9 @@ pstd::vector<Shape> Shape::Create(
+     pstd::vector<Shape> shapes(alloc);
+     if (name == "punkraygaussians")
+         shapes = PunkRayGaussian::Create(renderFromObject, parameters, loc, alloc);
++    else if (name == "punkrayparticles")  // Punk Ray (PERFPLAN P7)
++        shapes = PunkRayParticle::Create(renderFromObject, reverseOrientation, parameters, loc,
++                                         alloc);
+     else if (name == "sphere") {
+         shapes = {Sphere::Create(renderFromObject, objectFromRender, reverseOrientation,
+                                  parameters, loc, alloc)};
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 63e8ca1..2487b57 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1821,6 +1821,248 @@ class PunkRayGaussian {
+     int index;
+ };
+ 
++// Punk Ray (PERFPLAN P7): the spheres of a particle cloud (Shape
++// "punkrayparticles", from USD points), each an index into shared arrays: 24
++// bytes a particle and its handle, no transform. Positions and radii are in
++// render space (prototype space inside an object definition); a particle's
++// primvars are the cloud's values at its index, on hits and on sampled points,
++// so an emission texture gives every particle its own light. With poses, the
++// centers move linearly between them over the shutter.
++struct PunkRayParticleCloud {
++    int n = 0, nPoses = 1;
++    const Point3f *center = nullptr;  // nPoses * n, pose after pose
++    const Float *radius = nullptr;    // n
++    const Float *times = nullptr;     // nPoses (more than one pose)
++    const PunkRayMeshPrimvar *primvars = nullptr;
++    int nPrimvars = 0;
++    bool flipNormal = false;  // ReverseOrientation
++};
++
++class PunkRayParticle {
++  public:
++    static pstd::vector<Shape> Create(const Transform *renderFromObject,
++                                      bool reverseOrientation,
++                                      const ParameterDictionary &parameters,
++                                      const FileLoc *loc, Allocator alloc);
++    PunkRayParticle(const PunkRayParticleCloud *cloud, int index)
++        : cloud(cloud), index(index) {}
++
++    std::string ToString() const;
++
++    PBRT_CPU_GPU Float Radius() const { return cloud->radius[index]; }
++
++    PBRT_CPU_GPU Point3f Center(Float time) const {
++        const Point3f *c = cloud->center + index;
++        const int np = cloud->nPoses;
++        if (np == 1 || time <= cloud->times[0])
++            return c[0];
++        if (time >= cloud->times[np - 1])
++            return c[size_t(np - 1) * cloud->n];
++        // (No early exit: with `while (times[k + 1] <= time) ++k`, whose trip
++        // count differs between a wave's rays, ROCm 10.2 gave k = 0 but
++        // k + 1 = 2 in the closest-hit kernel.)
++        int k = 0;
++        for (int i = 1; i + 1 < np; ++i)
++            if (cloud->times[i] <= time)
++                k = i;
++        const Float t0 = cloud->times[k], t1 = cloud->times[k + 1];
++        return Lerp(t1 > t0 ? (time - t0) / (t1 - t0) : 0, c[size_t(k) * cloud->n],
++                    c[size_t(k + 1) * cloud->n]);
++    }
++
++    PBRT_CPU_GPU Bounds3f Bounds() const {
++        Bounds3f b;
++        for (int k = 0; k < cloud->nPoses; ++k)
++            b = Union(b, cloud->center[size_t(k) * cloud->n + index]);
++        return Expand(b, Radius());
++    }
++    PBRT_CPU_GPU DirectionCone NormalBounds() const { return DirectionCone::EntireSphere(); }
++
++    // The nearest hit in (0, tMax): t and the hit relative to the center
++    // (as Sphere::BasicIntersect, with the center in place of a transform).
++    PBRT_CPU_GPU bool Hit(const Ray &r, Float tMax, Float *tHit, Vector3f *pRel) const {
++        const Point3f c = Center(r.time);
++        const Float radius = Radius();
++        Vector3fi oi(Interval(r.o.x) - Interval(c.x), Interval(r.o.y) - Interval(c.y),
++                     Interval(r.o.z) - Interval(c.z));
++        Vector3fi di(r.d);
++        Interval a = Sqr(di.x) + Sqr(di.y) + Sqr(di.z);
++        Interval b = 2 * (di.x * oi.x + di.y * oi.y + di.z * oi.z);
++        Interval cc = Sqr(oi.x) + Sqr(oi.y) + Sqr(oi.z) - Sqr(Interval(radius));
++        Vector3fi v(oi - b / (2 * a) * di);
++        Interval length = Length(v);
++        Interval discrim =
++            4 * a * (Interval(radius) + length) * (Interval(radius) - length);
++        if (discrim.LowerBound() < 0)
++            return false;
++        Interval rootDiscrim = Sqrt(discrim);
++        Interval q;
++        if ((Float)b < 0)
++            q = -.5f * (b - rootDiscrim);
++        else
++            q = -.5f * (b + rootDiscrim);
++        Interval t0 = q / a, t1 = cc / q;
++        if (t0.LowerBound() > t1.LowerBound())
++            pstd::swap(t0, t1);
++        if (t0.UpperBound() > tMax || t1.LowerBound() <= 0)
++            return false;
++        Interval t = t0;
++        if (t.LowerBound() <= 0) {
++            t = t1;
++            if (t.UpperBound() > tMax)
++                return false;
++        }
++        Vector3f p = Vector3f(oi) + (Float)t * Vector3f(di);
++        const Float len = Length(p);
++        if (!(len > 0))
++            return false;
++        *tHit = (Float)t;
++        *pRel = p * (radius / len);
++        return true;
++    }
++
++    PBRT_CPU_GPU bool IntersectP(const Ray &ray, Float tMax = Infinity) const {
++        Float t;
++        Vector3f p;
++        return Hit(ray, tMax, &t, &p);
++    }
++
++    PBRT_CPU_GPU pstd::optional<ShapeIntersection> Intersect(const Ray &ray,
++                                                            Float tMax = Infinity) const {
++        Float t;
++        Vector3f p;
++        if (!Hit(ray, tMax, &t, &p))
++            return {};
++        const Point3f c = Center(ray.time);
++        const Float r = Radius();
++        // Longitude and latitude about z, as pbrt's full sphere.
++        Float zRadius = std::sqrt(Sqr(p.x) + Sqr(p.y));
++        if (zRadius < 1e-5f * r) {
++            p.x = 1e-5f * r;
++            zRadius = std::sqrt(Sqr(p.x) + Sqr(p.y));
++        }
++        const Float cosPhi = p.x / zRadius, sinPhi = p.y / zRadius;
++        Vector3f dpdu(-2 * Pi * p.y, 2 * Pi * p.x, 0);
++        Vector3f dpdv = -Pi * Vector3f(p.z * cosPhi, p.z * sinPhi, -zRadius);
++        // A sphere's normal changes as its position does, over the radius.
++        Normal3f dndu(dpdu / r), dndv(dpdv / r);
++        Vector3f pError = gamma(5) * Abs(p) + gamma(3) * Abs(Vector3f(c));
++        SurfaceInteraction si(Point3fi(c + p, pError), UV(p), -ray.d, dpdu, dpdv, dndu, dndv,
++                              ray.time, cloud->flipNormal);
++        SetPrimvarHit(&si.punkrayPrimvars);
++        return ShapeIntersection{si, t};
++    }
++
++    PBRT_CPU_GPU Float Area() const { return 4 * Pi * Sqr(Radius()); }
++
++    PBRT_CPU_GPU Float PDF(const Interaction &) const { return 1 / Area(); }
++
++    // Uniform by area, at the first pose.
++    PBRT_CPU_GPU pstd::optional<ShapeSample> Sample(Point2f u) const {
++        return AtNormal(SampleUniformSphere(u), Center(cloud->times ? cloud->times[0] : 0), 0,
++                        1 / Area());
++    }
++
++    // Inside the cone the particle subtends from ctx at ctx.time (by area from
++    // inside it), as pbrt's sphere.
++    PBRT_CPU_GPU pstd::optional<ShapeSample> Sample(const ShapeSampleContext &ctx,
++                                                   Point2f u) const {
++        const Point3f c = Center(ctx.time);
++        const Float radius = Radius(), d2 = DistanceSquared(ctx.p(), c);
++        if (d2 <= Sqr(radius)) {
++            pstd::optional<ShapeSample> ss =
++                AtNormal(SampleUniformSphere(u), c, ctx.time, 1 / Area());
++            Vector3f wi = ss->intr.p() - ctx.p();
++            if (LengthSquared(wi) == 0)
++                return {};
++            wi = Normalize(wi);
++            ss->pdf /= AbsDot(ss->intr.n, -wi) / DistanceSquared(ctx.p(), ss->intr.p());
++            if (IsInf(ss->pdf))
++                return {};
++            return ss;
++        }
++        const Float sin2ThetaMax = Sqr(radius) / d2, sinThetaMax = std::sqrt(sin2ThetaMax);
++        const Float oneMinusCosThetaMax = OneMinusCosThetaMax(sin2ThetaMax);
++        if (!(oneMinusCosThetaMax > 0))  // (too small and far for a float)
++            return {};
++        Float cosTheta = 1 - oneMinusCosThetaMax * u[0];
++        Float sin2Theta = 1 - Sqr(cosTheta);
++        if (sin2ThetaMax < 0.00068523f /* sin^2(1.5 deg) */) {
++            sin2Theta = sin2ThetaMax * u[0];
++            cosTheta = std::sqrt(1 - sin2Theta);
++        }
++        const Float cosAlpha = sin2Theta / sinThetaMax +
++                               cosTheta * SafeSqrt(1 - sin2Theta / sin2ThetaMax);
++        const Float sinAlpha = SafeSqrt(1 - Sqr(cosAlpha));
++        const Vector3f w = SphericalDirection(sinAlpha, cosAlpha, u[1] * 2 * Pi);
++        const Frame frame = Frame::FromZ(Normalize(c - ctx.p()));
++        return AtNormal(frame.FromLocal(-w), c, ctx.time, 1 / (2 * Pi * oneMinusCosThetaMax));
++    }
++
++    PBRT_CPU_GPU Float PDF(const ShapeSampleContext &ctx, Vector3f wi) const {
++        const Point3f c = Center(ctx.time);
++        const Float d2 = DistanceSquared(ctx.p(), c);
++        if (d2 <= Sqr(Radius())) {
++            pstd::optional<ShapeIntersection> isect = Intersect(ctx.SpawnRay(wi));
++            if (!isect)
++                return 0;
++            const Float pdf = DistanceSquared(ctx.p(), isect->intr.p()) /
++                              (Area() * AbsDot(isect->intr.n, -wi));
++            return IsInf(pdf) ? 0 : pdf;
++        }
++        const Float o = OneMinusCosThetaMax(Sqr(Radius()) / d2);
++        return o > 0 ? 1 / (2 * Pi * o) : 0;
++    }
++
++    // Instanced emitters (DiffuseAreaLight's mesh mode): the pdf by area that
++    // Sample(ctx, u) has at the point with outward unit normal n (both in the
++    // cloud's own space), 0 where ctx can't see it.
++    PBRT_CPU_GPU Float AreaPDF(const ShapeSampleContext &ctx, Vector3f n) const {
++        const Point3f c = Center(ctx.time);
++        const Float radius = Radius(), d2 = DistanceSquared(ctx.p(), c);
++        if (d2 <= Sqr(radius))
++            return 1 / Area();
++        const Float o = OneMinusCosThetaMax(Sqr(radius) / d2);
++        const Vector3f v = ctx.p() - (c + radius * n);
++        const Float l2 = LengthSquared(v);
++        if (!(o > 0) || !(l2 > 0))
++            return 0;
++        return std::max<Float>(0, Dot(n, v)) / std::sqrt(l2) / l2 / (2 * Pi * o);
++    }
++
++  private:
++    PBRT_CPU_GPU static Float OneMinusCosThetaMax(Float sin2ThetaMax) {
++        return sin2ThetaMax < 0.00068523f ? sin2ThetaMax / 2
++                                          : 1 - SafeSqrt(1 - sin2ThetaMax);
++    }
++    PBRT_CPU_GPU static Point2f UV(Vector3f p) {
++        Float phi = std::atan2(p.y, p.x);
++        if (phi < 0)
++            phi += 2 * Pi;
++        return Point2f(phi * Inv2Pi, 1 - SafeACos(p.z / Length(p)) * InvPi);
++    }
++    PBRT_CPU_GPU void SetPrimvarHit(PunkRayPrimvarHit *h) const {
++        h->primvars = cloud->primvars;
++        h->count = cloud->nPrimvars;
++        h->v[0] = h->v[1] = h->v[2] = index;
++        h->b[0] = 1;
++        h->b[1] = h->b[2] = 0;
++    }
++    // The sample at outward unit normal n of the particle centered at c.
++    PBRT_CPU_GPU ShapeSample AtNormal(Vector3f n, Point3f c, Float time, Float pdf) const {
++        const Vector3f p = Radius() * n;
++        const Vector3f pError = gamma(5) * Abs(p) + gamma(3) * Abs(Vector3f(c));
++        ShapeSample ss{Interaction(Point3fi(c + p, pError),
++                                   Normal3f(cloud->flipNormal ? -n : n), time, UV(n)),
++                       pdf};
++        SetPrimvarHit(&ss.punkrayPrimvars);
++        return ss;
++    }
++
++    const PunkRayParticleCloud *cloud;
++    int index;
++};
++
+ PBRT_CPU_GPU inline Bounds3f Shape::Bounds() const {
+     auto bounds = [&](auto ptr) { return ptr->Bounds(); };
+     return Dispatch(bounds);
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 0f720ae..fa6f839 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1763,8 +1763,25 @@ SpectrumPunkRayPrimvarTexture *SpectrumPunkRayPrimvarTexture::Create(
+         def = RGB(d[0], d[0], d[0]);
+     else if (d.size() >= 3)
+         def = RGB(d[0], d[1], d[2]);
++    Float *blackbody = nullptr;
++    if (parameters.GetOneBool("blackbody", false)) {
++        // log(white's luminance / the black body's), by 1 / T.
++        using Tex = SpectrumPunkRayPrimvarTexture;
++        constexpr int n = Tex::BlackbodySteps;
++        blackbody = alloc.allocate_object<Float>(n);
++        const Float white = SpectrumToPhotometric(&cs->illuminant);
++        for (int i = 0; i < n; ++i) {
++            const Float T = 1 / Lerp(Float(i) / (n - 1), 1 / Tex::BlackbodyMax,
++                                     1 / Tex::BlackbodyMin);
++            double y = 0;
++            for (int l = int(Lambda_min); l <= 830; ++l)
++                y += double(Spectra::Y()(Float(l))) * Blackbody(Float(l), T);
++            blackbody[i] = Float(std::log(double(white) / y));
++        }
++    }
+     return alloc.new_object<SpectrumPunkRayPrimvarTexture>(
+-        PunkRayPrimvarId(name), def, parameters.GetOneFloat("scale", 1.f), cs, spectrumType);
++        PunkRayPrimvarId(name), def, parameters.GetOneFloat("scale", 1.f), cs, spectrumType,
++        blackbody);
+ }
+ 
+ std::string SpectrumPunkRayPrimvarTexture::ToString() const {
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 0f7254e..52a6aa7 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -307,7 +307,10 @@ class FloatConstantTexture {
+ // Punk Ray: a mesh primvar at the hit point (per-vertex values interpolated
+ // barycentrically; pbrt plymesh "punkrayprimvars"). Shapes without it give
+ // "default". Float: one component ("integer component"); spectrum: the first
+-// three as RGB in the texture's color space.
++// three as RGB in the texture's color space, or with "bool blackbody" the
++// first component x "scale" as a temperature (kelvin, clamped to 800..40000):
++// the black body's own spectrum with the luminance of the color space's
++// white, as Punk Ray's color-temperature lights (PERFPLAN P7).
+ class FloatPunkRayPrimvarTexture {
+   public:
+     FloatPunkRayPrimvarTexture(int id, int component, Float def, Float scale, Float power)
+@@ -332,11 +335,35 @@ class FloatPunkRayPrimvarTexture {
+ class SpectrumPunkRayPrimvarTexture {
+   public:
+     SpectrumPunkRayPrimvarTexture(int id, RGB def, Float scale, const RGBColorSpace *cs,
+-                                 SpectrumType spectrumType)
+-        : id(id), def(def), scale(scale), cs(cs), spectrumType(spectrumType) {}
++                                 SpectrumType spectrumType, const Float *blackbody)
++        : id(id), def(def), scale(scale), cs(cs), spectrumType(spectrumType),
++          blackbody(blackbody) {}
++    static constexpr int BlackbodySteps = 256;
++    static constexpr Float BlackbodyMin = 800, BlackbodyMax = 40000;
+     PBRT_CPU_GPU
+     SampledSpectrum Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const {
+         Float v[3] = {def.r, def.g, def.b};
++        if (blackbody) {
++            if (ctx.punkrayPrimvars.Lookup(id, 1, v))
++                v[0] *= scale;
++            // (The comparison also takes a NaN to the minimum.)
++            const Float T = v[0] > BlackbodyMin ? std::min<Float>(v[0], BlackbodyMax)
++                                                : BlackbodyMin;
++            // log of the normalization: nearly linear in 1 / T.
++            const Float x = (1 / T - 1 / BlackbodyMax) /
++                            (1 / BlackbodyMin - 1 / BlackbodyMax) * (BlackbodySteps - 1);
++            const int i = Clamp(int(x), 0, BlackbodySteps - 2);
++            const Float norm = std::exp(Lerp(x - i, blackbody[i], blackbody[i + 1]));
++            SampledSpectrum s;
++            for (int k = 0; k < NSpectrumSamples; ++k)
++                s[k] = Blackbody(lambda[k], T) * norm;
++            if (spectrumType != SpectrumType::Illuminant) {
++                s = SafeDiv(s, cs->illuminant.Sample(lambda));
++                if (spectrumType == SpectrumType::Albedo)
++                    s = Clamp(s, 0, 1);
++            }
++            return s;
++        }
+         RGB rgb = def;
+         if (ctx.punkrayPrimvars.Lookup(id, 3, v))
+             rgb = RGB(v[0], v[1], v[2]) * scale;
+@@ -359,6 +386,8 @@ class SpectrumPunkRayPrimvarTexture {
+     Float scale;
+     const RGBColorSpace *cs;
+     SpectrumType spectrumType;
++    // BlackbodySteps values, uniform in 1 / T (null: an RGB primvar).
++    const Float *blackbody;
+ };
+ 
+ // Punk Ray (GPUPLAN L12): where a shading lookup (point read, volume sample)
+-- 
+2.43.0
+

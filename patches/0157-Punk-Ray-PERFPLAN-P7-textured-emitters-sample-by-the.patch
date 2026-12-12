@@ -1,7 +1,7 @@
 From 4400792d4ec680f9c02da928fdff450ba5b4d0d3 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 12 Dec 2026 10:28:42 +0100
-Subject: [PATCH 157/157] Punk Ray (PERFPLAN P7): textured emitters sample by
+Subject: [PATCH 157/159] Punk Ray (PERFPLAN P7): textured emitters sample by
  their texture
 
 A triangle light with an emission texture (punkrayltexture) or an image

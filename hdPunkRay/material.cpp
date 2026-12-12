@@ -230,6 +230,11 @@ bool _IsPrimvarNode(const HdMaterialNode2 &n)
            TfStringStartsWith(t, "ND_geompropvalue") || TfStringStartsWith(t, "ND_geomcolor");
 }
 
+bool _IsBlackbodyNode(const HdMaterialNode2 &n)
+{
+    return TfStringStartsWith(n.nodeTypeId.GetString(), "ND_blackbody");
+}
+
 // A primvar reader's primvar name, width (from the node type) and default.
 // UsdPrimvarReader_*: varname / fallback; ND_geompropvalue_*: geomprop /
 // default; ND_geomcolor_*: displayColor.
@@ -327,6 +332,47 @@ struct _Builder {
         auto entry = std::make_pair(pv, width);
         if (std::find(desc.surfacePrimvars.begin(), desc.surfacePrimvars.end(), entry) ==
             desc.surfacePrimvars.end())
+            desc.surfacePrimvars.push_back(entry);
+        return name;
+    }
+
+    // PERFPLAN P7: ND_blackbody (temperature constant, a primvar, or a primvar
+    // times a constant) as the black body's own spectrum at the luminance of
+    // white (MaterialX's normalization), as pbrt:spectrum's colour-temperature
+    // lights. Empty for other temperature graphs (with a warning).
+    std::string BlackbodyTexture(const HdMaterialNode2 &n, const char *input) {
+        std::string pv;
+        int width = 1;
+        float scale = 1.f;
+        GfVec4f def(_Float(n, "temperature", 5000.f));
+        const HdMaterialNode2 *t = net.Upstream(n, TfToken("temperature"));
+        if (t && t->nodeTypeId == TfToken("ND_multiply_float")) {
+            const HdMaterialNode2 *a = net.Upstream(*t, TfToken("in1")),
+                                  *b = net.Upstream(*t, TfToken("in2"));
+            if (!a != !b) {
+                scale = _Float(*t, a ? "in2" : "in1", a ? 1.f : 0.f);
+                t = a ? a : b;
+            }
+        }
+        if (t) {
+            if (!_IsPrimvarNode(*t) || !primvarTextures) {
+                PUNKRAY_WARN("hdPunkRay: blackbody: a temperature from %s isn't supported (a "
+                             "primvar, or a primvar times a constant, is); using the input's value",
+                             t->nodeTypeId.GetText());
+                return {};
+            }
+            _PrimvarReader(*t, &pv, &width, &def);
+        }
+        const std::string name = prefix + "_" + input + std::to_string(texCount++);
+        std::ostringstream os;
+        os << "Texture " << HdPunkRay_Quote(name)
+           << " \"spectrum\" \"punkrayprimvar\" \"bool blackbody\" true \"string primvar\" "
+           << HdPunkRay_Quote(pv.empty() ? "__punkrayNone" : pv) << " \"float scale\" " << scale
+           << " \"float default\" " << def[0] * scale << "\n";
+        desc.textures += os.str();
+        const auto entry = std::make_pair(pv, width);
+        if (!pv.empty() && std::find(desc.surfacePrimvars.begin(), desc.surfacePrimvars.end(),
+                                     entry) == desc.surfacePrimvars.end())
             desc.surfacePrimvars.push_back(entry);
         return name;
     }
@@ -558,6 +604,8 @@ struct _Builder {
             return PointReadTexture(*up, input, isColor, component);
         if (TfStringStartsWith(up->nodeTypeId.GetString(), "ND_punkray_vdbsample_"))
             return VdbSampleTexture(*up, input, isColor, component);
+        if (isColor && _IsBlackbodyNode(*up))
+            return BlackbodyTexture(*up, input);
         if (_IsPrimvarNode(*up)) {
             std::string pv;
             int width = 1;

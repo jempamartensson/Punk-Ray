@@ -753,6 +753,10 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
         _diceValid = true;
     }
     const HdPunkRayDiceCamera &dice = _dice;
+    const bool emissive =
+        _CanEmit() && (mat.emission[0] > 0 || mat.emission[1] > 0 || mat.emission[2] > 0 ||
+                       !mat.emissionTexture.empty());
+    _PrepareEmitter(emissive);
     _PrepareWrite(displaced);
     // Per-vertex primvars for "punkrayprimvar" textures (meshes and tubes;
     // other shapes give _PrimvarFile nothing and the textures their defaults).
@@ -856,10 +860,6 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
     // Transmissive materials with an interior medium (pbrt's volpath).
     if (!mat.mediumName.empty())
         matLine += "  MediumInterface " + HdPunkRay_Quote(mat.mediumName) + " \"\"\n";
-    const bool emissive =
-        _CanEmit() && (mat.emission[0] > 0 || mat.emission[1] > 0 || mat.emission[2] > 0 ||
-                       !mat.emissionTexture.empty());
-
     // punkrayprimid: Hydra's prim id, streamed back by pbrt for the primId AOV
     // (selection). Alpha cut-outs go on the shapes too.
     std::ostringstream extra;
