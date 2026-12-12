@@ -2466,12 +2466,14 @@ add up with the beauty: it has no light in it. See "The loss AOV".
 - **The walk's entry isn't counted:** SSS 0 then means subsurface lit by direct light only, as the
   other limits. The light-path AOVs treat a walk the same way (patch 74).
 - **Layered materials:** a sampled direction carries several lobes at once. The bounce is called
-  diffuse with the probability of the diffuse lobes' share of `f` (`PunkRayLpeDiffuseShare`, averaged
-  over the path's wavelengths). The random number is a hash of pixel, sample and depth, so no
-  sampler dimension moves.
-- **Cost of that choice:** where a coloured base and a white coat mix, the cut uses the average
-  share, not one per wavelength. Reweighting per wavelength would fix it, with more colour noise
-  and without the exact sum test below. Proposed: the average.
+  diffuse with probability q, the diffuse lobes' mean share of `f` over the path's wavelengths
+  (`PunkRayLpeDiffuseShare`). The random number is a hash of the direction, wavelength and depth,
+  so no sampler dimension moves.
+- **Exact per wavelength** (changed while building P13.1). The proposal was to use the mean share
+  alone. With a red base (0.8, 0.4, 0.1) and diffuse bounces forbidden, the reflections that stay
+  then came out 1.67, 0.93 and 0.35 times what they should be. So the throughput is scaled by
+  share / q, or (1 - share) / (1 - q), **from the next vertex on**; light the bounce reaches
+  directly is unchanged. The same test now gives 0.998, 0.998, 1.001.
 
 **3. Parameters.** Film/integrator: `punkraymaxdiffuse`, `...reflection`, `...refraction`,
 `...volume`, `...sss`, floats, **in bounces as Karma counts them**, -1 = unlimited (default). A
@@ -2498,7 +2500,8 @@ shape, as link masks have; only if scenes need it.
 they find goes to this AOV instead of the beauty. It is the light the limits removed, measured:
 
 - beauty + `limitLoss` = the unlimited render, sample by sample (same random numbers), which is
-  also the strongest test of the whole phase;
+  also the strongest test of the whole phase. The path keeps its unlimited throughput and the scale
+  above apart: each contribution c gives scale x c to the beauty and the rest to the loss;
 - it costs as much as rendering without limits, so it is for checking a setup, not for production;
 - per type on request (`punkray:limitLoss:diffuse`): the type that stopped the path first.
 
@@ -2528,13 +2531,13 @@ without limits must stay within 1%, otherwise it goes into its own kernel varian
 
 | Step | Content | Days |
 |---|---|---|
-| P13.1 | Parameters, volpath, labels, tests | 0.5-1 |
+| P13.1 | Parameters, volpath, labels, tests: **built 2026-12-12**, `tests/bounces/` | 0.5-1 |
 | P13.2 | Wavefront and GPU, path recorder, timing | 1 |
 | P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping | 0.5-1 |
 | P13.4 | `punkray:limitLoss` | 0.5-1 |
 | P13.5 | Per object, only if wanted | 1-1.5 |
 
-**Questions for Jens**
+**Questions for Jens (all three agreed, 2026-12-12)**
 
 1. Following Karma is off by default, with one setting to turn it on: agreed?
 2. Are limits for the whole scene enough to start with, or do your scenes set them per object
