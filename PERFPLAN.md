@@ -1463,6 +1463,19 @@ volpath, replayed captures (`tests/perf/capture_scenes.sh`), peak memory and the
 - A deformed mesh is now always updated in place under Embree (no old tree to get loose). The
   product cache has no `.bvh` files for shapes of Embree scenes.
 
+**P8.2 results (2026-12-13, pbrt patch 169).** A `GeometricPrimitive` is its shape and a pointer to a
+record its shape's primitives share (`PunkRayPrimitiveData`; a triangle that emits has one of its own,
+for its light): 80 -> 16 bytes. Byte-identical on the 80 comparison scenes (volpath, wavefront, GPU) and
+the five below; GPU time unchanged (`cycles_scene` +0.3%, `volume_scene` -0.3%, within the spread).
+
+| scene (CPU, peak MB) | before P8 | P8.1 | P8.2 |
+|---|---|---|---|
+| bigmesh | 2551 | 2179 | 1690 |
+| shaderballs | 1213 | 1055 | 877 |
+| rock | 405 | 374 | 308 |
+| cubes50k | 646 | 625 | 592 |
+| hair | 236 | 221 | 207 |
+
 ## P9. XPU: CPU and GPU on one frame (measurement, then a cheap experiment)
 
 **Why.** XPU (RenderMan's term) gives two things:

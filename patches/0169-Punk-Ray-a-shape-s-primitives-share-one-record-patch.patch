@@ -1,0 +1,349 @@
+From 3aa1cb70850098896a329d24e792821781f18565 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 13 Dec 2026 09:46:14 +0100
+Subject: [PATCH 169/169] Punk Ray: a shape's primitives share one record
+ (patch 169)
+
+PERFPLAN P8.2. GeometricPrimitive held material, light, medium interface, alpha, ids, link mask and
+primvars for every triangle (80 bytes); now a pointer to its shape's record (16). Emissive primitives
+have a record of their own. Images unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YAMjfxE4zvfSrBLSB
+---
+ src/pbrt/cpu/primitive.cpp | 70 +++++++++++++++++++++++---------------
+ src/pbrt/cpu/primitive.h   | 51 ++++++++++++++-------------
+ src/pbrt/scene.cpp         | 70 +++++++++++++++++++++++++++-----------
+ 3 files changed, 120 insertions(+), 71 deletions(-)
+
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index 55bf04c..7fd094f 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -43,14 +43,26 @@ PBRT_CPU_GPU bool Primitive::IntersectP(const Ray &r, Float tMax) const {
+ GeometricPrimitive::GeometricPrimitive(Shape shape, Material material, Light areaLight,
+                                        const MediumInterface &mediumInterface,
+                                        FloatTexture alpha)
+-    : shape(shape),
+-      material(material),
+-      areaLight(areaLight),
+-      mediumInterface(mediumInterface),
+-      alpha(alpha) {
++    : shape(shape) {
++    PunkRayPrimitiveData d;
++    d.material = material;
++    d.areaLight = areaLight;
++    d.mediumInterface = mediumInterface;
++    d.alpha = alpha;
++    data = PunkRayNewPrimitiveData(d);
+     primitiveMemory += sizeof(*this);
+ }
+ 
++GeometricPrimitive::GeometricPrimitive(Shape shape, const PunkRayPrimitiveData *data)
++    : shape(shape), data(data) {
++    primitiveMemory += sizeof(*this);
++}
++
++const PunkRayPrimitiveData *PunkRayNewPrimitiveData(const PunkRayPrimitiveData &d) {
++    primitiveMemory += sizeof(d);
++    return GPUVisibleNew<PunkRayPrimitiveData>(d);
++}
++
+ Bounds3f GeometricPrimitive::Bounds() const {
+     return shape.Bounds();
+ }
+@@ -62,27 +74,27 @@ PBRT_CPU_GPU pstd::optional<ShapeIntersection> GeometricPrimitive::Intersect(con
+         return {};
+     CHECK_LT(si->tHit, 1.001 * tMax);
+     // Punk Ray: shape primvars (where the shape has none of its own: meshes).
+-    if (nPunkRayShapePv > 0 && si->intr.punkrayPrimvars.count == 0) {
++    if (data->nShapePv > 0 && si->intr.punkrayPrimvars.count == 0) {
+         PunkRayPrimvarHit &h = si->intr.punkrayPrimvars;
+         int k = 0;
+         Float f = 0;
+-        if (punkrayShapePvCount > 1) {
++        if (data->shapePvCount > 1) {
+             // Curves: segment index in v[0], its u in b[0].
+-            k = Clamp(h.v[0], 0, punkrayShapePvCount - 2);
++            k = Clamp(h.v[0], 0, data->shapePvCount - 2);
+             f = Clamp(h.b[0], 0, 1);
+         }
+-        h.primvars = punkrayShapePv;
+-        h.count = nPunkRayShapePv;
++        h.primvars = data->shapePv;
++        h.count = data->nShapePv;
+         h.v[0] = k;
+-        h.v[1] = std::min(k + 1, punkrayShapePvCount - 1);
++        h.v[1] = std::min(k + 1, data->shapePvCount - 1);
+         h.v[2] = k;
+         h.b[0] = 1 - f;
+         h.b[1] = f;
+         h.b[2] = 0;
+     }
+     // Test intersection against alpha texture, if present
+-    if (alpha) {
+-        if (Float a = alpha.Evaluate(si->intr); a < 1) {
++    if (data->alpha) {
++        if (Float a = data->alpha.Evaluate(si->intr); a < 1) {
+             // Possibly ignore intersection based on stochastic alpha test
+             Float u = (a <= 0) ? 1.f : HashFloat(r.o, r.d, si->tHit);
+             if (u > a) {
+@@ -98,40 +110,42 @@ PBRT_CPU_GPU pstd::optional<ShapeIntersection> GeometricPrimitive::Intersect(con
+     }
+ 
+     // Initialize _SurfaceInteraction_ after _Shape_ intersection
+-    si->intr.SetIntersectionProperties(material, areaLight, &mediumInterface, r.medium);
+-    si->intr.punkrayPrimId = punkrayPrimId;
+-    si->intr.punkrayNest = punkrayNest;
+-    si->intr.punkrayLinkMask = punkrayLinkMask;
++    si->intr.SetIntersectionProperties(data->material, data->areaLight,
++                                       &data->mediumInterface, r.medium);
++    si->intr.punkrayPrimId = data->primId;
++    si->intr.punkrayNest = data->nest;
++    si->intr.punkrayLinkMask = data->linkMask;
+ 
+     return si;
+ }
+ 
+ void GeometricPrimitive::PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const {
+-    if (nPunkRayShapePv > 0 && intr.punkrayPrimvars.count == 0) {
++    if (data->nShapePv > 0 && intr.punkrayPrimvars.count == 0) {
+         PunkRayPrimvarHit &h = intr.punkrayPrimvars;
+         int k = 0;
+         Float f = 0;
+-        if (punkrayShapePvCount > 1) {
+-            k = Clamp(h.v[0], 0, punkrayShapePvCount - 2);
++        if (data->shapePvCount > 1) {
++            k = Clamp(h.v[0], 0, data->shapePvCount - 2);
+             f = Clamp(h.b[0], 0, 1);
+         }
+-        h.primvars = punkrayShapePv;
+-        h.count = nPunkRayShapePv;
++        h.primvars = data->shapePv;
++        h.count = data->nShapePv;
+         h.v[0] = k;
+-        h.v[1] = std::min(k + 1, punkrayShapePvCount - 1);
++        h.v[1] = std::min(k + 1, data->shapePvCount - 1);
+         h.v[2] = k;
+         h.b[0] = 1 - f;
+         h.b[1] = f;
+         h.b[2] = 0;
+     }
+-    intr.SetIntersectionProperties(material, areaLight, &mediumInterface, r.medium);
+-    intr.punkrayPrimId = punkrayPrimId;
+-    intr.punkrayNest = punkrayNest;
+-    intr.punkrayLinkMask = punkrayLinkMask;
++    intr.SetIntersectionProperties(data->material, data->areaLight,
++                                       &data->mediumInterface, r.medium);
++    intr.punkrayPrimId = data->primId;
++    intr.punkrayNest = data->nest;
++    intr.punkrayLinkMask = data->linkMask;
+ }
+ 
+ PBRT_CPU_GPU bool GeometricPrimitive::IntersectP(const Ray &r, Float tMax) const {
+-    if (alpha)
++    if (data->alpha)
+         return Intersect(r, tMax).has_value();
+     else
+         return shape.IntersectP(r, tMax);
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index 47eb2e3..ccd08ba 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -55,16 +55,39 @@ class Primitive
+     bool IntersectP(const Ray &r, Float tMax = Infinity) const;
+ };
+ 
++// Punk Ray (PERFPLAN P8.2): what the primitives of one shape have in common, stored
++// once (a mesh has one GeometricPrimitive per triangle). An area light is per
++// primitive: an emissive one has a record of its own.
++struct PunkRayPrimitiveData {
++    Material material;
++    Light areaLight;
++    MediumInterface mediumInterface;
++    FloatTexture alpha;
++    // Id reported for hits on this primitive.
++    int primId = -1;
++    // GPUPLAN L13: nested-dielectric id and priority (punkraynest.h).
++    int nest = -1;
++    // Light-linking collection membership reported for hits.
++    uint64_t linkMask = ~uint64_t(0);
++    // Primvars of the shape statement ("punkrayshapeprimvars"): shapePvCount
++    // values each, one (constant) or one per curve segment boundary.
++    const PunkRayMeshPrimvar *shapePv = nullptr;
++    int nShapePv = 0, shapePvCount = 1;
++};
++
+ // GeometricPrimitive Definition
+ class GeometricPrimitive {
+   public:
+     // GeometricPrimitive Public Methods
++    // (Makes a record of its own.)
+     GeometricPrimitive(Shape shape, Material material, Light areaLight,
+                        const MediumInterface &mediumInterface,
+                        FloatTexture alpha = nullptr);
++    // Punk Ray (PERFPLAN P8.2): data in the world's memory (PunkRayNewPrimitiveData).
++    GeometricPrimitive(Shape shape, const PunkRayPrimitiveData *data);
+     // Punk Ray (GPUPLAN H5): for hardware triangle traversal.
+     Shape PunkRayShape() const { return shape; }
+-    bool PunkRayHasAlpha() const { return bool(alpha); }
++    bool PunkRayHasAlpha() const { return bool(data->alpha); }
+     // Punk Ray (PERFPLAN P3): what Intersect adds to an alpha-free shape hit
+     // (host only; the Embree aggregate's fallback when pbrt's own triangle test
+     // misses a triangle Embree hit).
+@@ -74,34 +97,16 @@ class GeometricPrimitive {
+     pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const;
+     PBRT_CPU_GPU
+     bool IntersectP(const Ray &r, Float tMax) const;
+-    // Punk Ray: id reported for hits on this primitive.
+-    void SetPunkRayPrimId(int id) { punkrayPrimId = id; }
+-    // Punk Ray (GPUPLAN L13): nested-dielectric id and priority (punkraynest.h).
+-    void SetPunkRayNest(int nest) { punkrayNest = nest; }
+-    // Punk Ray: light-linking collection membership reported for hits.
+-    void SetPunkRayLinkMask(uint64_t m) { punkrayLinkMask = m; }
+-    // Punk Ray: primvars of the shape statement ("punkrayshapeprimvars"): `count`
+-    // values each, one (constant) or one per curve segment boundary.
+-    void SetPunkRayShapePrimvars(const PunkRayMeshPrimvar *pv, int n, int count) {
+-        punkrayShapePv = pv;
+-        nPunkRayShapePv = n;
+-        punkrayShapePvCount = count;
+-    }
+ 
+   private:
+     // GeometricPrimitive Private Members
+     Shape shape;
+-    Material material;
+-    Light areaLight;
+-    MediumInterface mediumInterface;
+-    FloatTexture alpha;
+-    int punkrayPrimId = -1;
+-    int punkrayNest = -1;
+-    uint64_t punkrayLinkMask = ~uint64_t(0);
+-    const PunkRayMeshPrimvar *punkrayShapePv = nullptr;
+-    int nPunkRayShapePv = 0, punkrayShapePvCount = 1;
++    const PunkRayPrimitiveData *data;
+ };
+ 
++// Punk Ray (PERFPLAN P8.2): a copy of d where primitives live (GPUVisibleNew).
++const PunkRayPrimitiveData *PunkRayNewPrimitiveData(const PunkRayPrimitiveData &d);
++
+ // SimplePrimitive Definition
+ class SimplePrimitive {
+   public:
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index d94946a..7f409ee 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1881,17 +1881,23 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+     if (sh.name == "punkgraph" && shapes.empty()) {
+         PunkGraphMakePrimitives make = [=](pstd::vector<pbrt::Shape> &made,
+                                            std::vector<Primitive> *out) {
++            const PunkRayPrimitiveData *data = nullptr;
+             for (pbrt::Shape s : made) {
+                 if (!mi.IsMediumTransition() && !alphaTex && punkrayPrimId < 0 &&
+                     punkrayNest < 0 && punkrayLinkMask == ~uint64_t(0))
+                     out->push_back(GPUVisibleNew<SimplePrimitive>(s, mtl));
+                 else {
+-                    GeometricPrimitive *gp =
+-                        GPUVisibleNew<GeometricPrimitive>(s, mtl, nullptr, mi, alphaTex);
+-                    gp->SetPunkRayPrimId(punkrayPrimId);
+-                    gp->SetPunkRayNest(punkrayNest);
+-                    gp->SetPunkRayLinkMask(punkrayLinkMask);
+-                    out->push_back(gp);
++                    if (!data) {
++                        PunkRayPrimitiveData d;
++                        d.material = mtl;
++                        d.mediumInterface = mi;
++                        d.alpha = alphaTex;
++                        d.primId = punkrayPrimId;
++                        d.nest = punkrayNest;
++                        d.linkMask = punkrayLinkMask;
++                        data = PunkRayNewPrimitiveData(d);
++                    }
++                    out->push_back(GPUVisibleNew<GeometricPrimitive>(s, data));
+                 }
+             }
+         };
+@@ -1900,6 +1906,18 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+                                     alloc, primitives, sh.punkrayOwner);
+     }
+ 
++    // PERFPLAN P8.2: one record for the shape's primitives that don't emit.
++    PunkRayPrimitiveData common;
++    common.material = mtl;
++    common.mediumInterface = mi;
++    common.alpha = alphaTex;
++    common.primId = punkrayPrimId;
++    common.nest = punkrayNest;
++    common.linkMask = punkrayLinkMask;
++    common.shapePv = punkrayPv.pv;
++    common.nShapePv = punkrayPv.n;
++    common.shapePvCount = punkrayPv.count;
++    const PunkRayPrimitiveData *shared = nullptr;
+     for (size_t j = 0; j < shapes.size(); ++j) {
+         // Possibly create area light for shape
+         Light area = nullptr;
+@@ -1912,13 +1930,17 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+             punkrayNest < 0 && punkrayLinkMask == ~uint64_t(0) && punkrayPv.n == 0)
+             primitives->push_back(GPUVisibleNew<SimplePrimitive>(shapes[j], mtl));
+         else {
+-            GeometricPrimitive *gp =
+-                GPUVisibleNew<GeometricPrimitive>(shapes[j], mtl, area, mi, alphaTex);
+-            gp->SetPunkRayPrimId(punkrayPrimId);
+-            gp->SetPunkRayNest(punkrayNest);
+-            gp->SetPunkRayLinkMask(punkrayLinkMask);
+-            gp->SetPunkRayShapePrimvars(punkrayPv.pv, punkrayPv.n, punkrayPv.count);
+-            primitives->push_back(gp);
++            const PunkRayPrimitiveData *data;
++            if (area) {
++                PunkRayPrimitiveData own = common;
++                own.areaLight = area;
++                data = PunkRayNewPrimitiveData(own);
++            } else {
++                if (!shared)
++                    shared = PunkRayNewPrimitiveData(common);
++                data = shared;
++            }
++            primitives->push_back(GPUVisibleNew<GeometricPrimitive>(shapes[j], data));
+         }
+     }
+     sh.parameters.FreeParameters();
+@@ -2268,6 +2290,7 @@ Primitive BasicScene::CreateAggregate(
+             const int punkrayNest = PunkRayReadNest(sh.parameters, mtl);
+ 
+             std::vector<Primitive> prims;
++            const PunkRayPrimitiveData *data = nullptr;  // PERFPLAN P8.2
+             for (auto &s : shapes) {
+                 if (sh.lightIndex != -1) {
+                     CHECK(sh.renderFromObject.IsAnimated());
+@@ -2279,13 +2302,20 @@ Primitive BasicScene::CreateAggregate(
+                     punkrayLinkMask == ~uint64_t(0) && punkrayPv.n == 0)
+                     prims.push_back(GPUVisibleNew<SimplePrimitive>(s, mtl));
+                 else {
+-                    GeometricPrimitive *gp = GPUVisibleNew<GeometricPrimitive>(
+-                        s, mtl, nullptr /* area light */, mi, alphaTex);
+-                    gp->SetPunkRayPrimId(punkrayPrimId);
+-                    gp->SetPunkRayNest(punkrayNest);
+-                    gp->SetPunkRayLinkMask(punkrayLinkMask);
+-                    gp->SetPunkRayShapePrimvars(punkrayPv.pv, punkrayPv.n, punkrayPv.count);
+-                    prims.push_back(gp);
++                    if (!data) {
++                        PunkRayPrimitiveData d;  // (no area light)
++                        d.material = mtl;
++                        d.mediumInterface = mi;
++                        d.alpha = alphaTex;
++                        d.primId = punkrayPrimId;
++                        d.nest = punkrayNest;
++                        d.linkMask = punkrayLinkMask;
++                        d.shapePv = punkrayPv.pv;
++                        d.nShapePv = punkrayPv.n;
++                        d.shapePvCount = punkrayPv.count;
++                        data = PunkRayNewPrimitiveData(d);
++                    }
++                    prims.push_back(GPUVisibleNew<GeometricPrimitive>(s, data));
+                 }
+             }
+ 
+-- 
+2.43.0
+
