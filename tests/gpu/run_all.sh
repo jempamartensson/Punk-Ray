@@ -16,6 +16,9 @@
 #   NOBUILD=1  skip building
 #   OLD_RUNS   older runs (a glob)                 ($WORK/run_*)
 #   KEEP=1     leave older runs' images alone
+#   CAP        prefix of the build commands        (a 64 GB memory limit)
+#   GPU_WRAP   prefix of the GPU steps             (none)
+#   SCENE_TIMEOUT  seconds per render              (1800)
 # At the end finish_run.py compares the images with the last passed run's and, when this run passed,
 # deletes the older runs' images (logs and reports stay).
 # Scenes come from $WORK/scenes.txt (tests/gpu/collect_scenes.sh makes it; it
@@ -30,7 +33,9 @@ OUT=${OUT:-$WORK/run_$(date +%Y%m%d-%H%M)}
 SPP=${SPP:-64}
 J=${J:-8}
 OLD_RUNS=${OLD_RUNS:-$WORK/run_*}
-CAP="systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0"
+CAP=${CAP-systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0}
+GPU_WRAP=${GPU_WRAP-}
+SCENE_TIMEOUT=${SCENE_TIMEOUT:-1800}
 mkdir -p "$OUT"
 report="$OUT/report.txt"
 : > "$report"
@@ -47,7 +52,7 @@ if [ "${NOBUILD:-0}" != 1 ]; then
 fi
 
 say "== GPU self-test"
-if "$HIP_BUILD/pbrt_test" --test-filter 'GPUBackend*' > "$OUT/selftest.log" 2>&1; then
+if $GPU_WRAP "$HIP_BUILD/pbrt_test" --test-filter 'GPUBackend*' > "$OUT/selftest.log" 2>&1; then
   say "$(grep -m1 'fill' "$OUT/selftest.log")"
 else
   say "GPU self-test FAILED (selftest.log)"; status=1
@@ -64,15 +69,16 @@ say "spp: $SPP"
 # Both comparisons share $OUT, so the CPU wavefront renders are reused.
 say "== volpath vs CPU wavefront"
 python3 "$here/compare_backends.py" "$WORK/scenes.txt" "$OUT" --ref volpath --test wavefront \
-  --pbrt "$CPU_BUILD/punkray" --spp "$SPP" --aovs --guides > "$OUT/wavefront.log" 2>&1
+  --pbrt "$CPU_BUILD/punkray" --spp "$SPP" --aovs --guides --timeout "$SCENE_TIMEOUT" \
+  > "$OUT/wavefront.log" 2>&1
 say "$(tail -1 "$OUT/wavefront.log")"
 grep -E " (FAIL|ERROR) " "$OUT/wavefront.log" | cut -c1-160 | tee -a "$report"
 grep -q " 0 fail, 0 error" "$OUT/wavefront.log" || status=1
 
 say "== CPU wavefront vs GPU"
-python3 "$here/compare_backends.py" "$WORK/scenes.txt" "$OUT" --ref wavefront --test gpu \
+$GPU_WRAP python3 "$here/compare_backends.py" "$WORK/scenes.txt" "$OUT" --ref wavefront --test gpu \
   --pbrt "$CPU_BUILD/punkray" --pbrt-test "$HIP_BUILD/punkray-hip" --spp "$SPP" --aovs --guides \
-  --aov-tol 0.002 --depth-tol 1e-3 > "$OUT/gpu.log" 2>&1
+  --aov-tol 0.002 --depth-tol 1e-3 --timeout "$SCENE_TIMEOUT" > "$OUT/gpu.log" 2>&1
 say "$(tail -1 "$OUT/gpu.log")"
 grep -E " (FAIL|ERROR) " "$OUT/gpu.log" | cut -c1-160 | tee -a "$report"
 grep -q " 0 fail, 0 error" "$OUT/gpu.log" || status=1

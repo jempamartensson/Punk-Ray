@@ -11,6 +11,12 @@ workflow*). The script:
    CPU wavefront vs GPU) with the scenes in `~/dev/pbrt_hydra/gpu_work/scenes.txt`.
 3. runs `tests/restart/camera_moves.py` (the persistent camera-only fast path).
 
+When `~/.claude/skills/nightworker/scripts/nightworker.py` is there (or `NIGHTWORKER` names another copy),
+every step runs through it: between 21:00 and 08:00 the jobs get 8 threads' worth of CPU and the
+power-saver profile, and the steps that use the GPU are also paused half of the time. The check
+takes about 50 minutes at full speed and several hours like this; a run that's still going at 08:00
+continues at full speed. `NIGHTWORKER= tests/ci/nightly.sh` runs it without limits.
+
 Results stay on the machine in `~/dev/pbrt_hydra/ci/runs/<date>-<commit>/`. The GitHub
 log shows only `summary.txt` (pass counts, failing scene names). The Typhoon suites need
 hython with the delegate and are not part of it.

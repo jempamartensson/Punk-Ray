@@ -15,7 +15,9 @@
 # 3. tests/restart/camera_moves.py (persistent fast path, cpu / cpu-wf / gpu).
 #
 # The Typhoon suites need hython with this build's delegate and aren't run here.
-# Variables: CI_ROOT (default ~/dev/pbrt_hydra/ci), J (build jobs, default 8).
+# Variables: CI_ROOT (default ~/dev/pbrt_hydra/ci), J (build jobs, default 8), NIGHTWORKER (a
+# helper that limits CPU, power and GPU load during quiet hours, default the one in ~/.claude when it's
+# there; NIGHTWORKER= runs at full speed).
 # Output: $CI_ROOT/runs/<date>-<sha>/ (summary.txt, logs). Exit status 0 when all pass.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -29,6 +31,24 @@ summary="$RUN/summary.txt"
 : > "$summary"
 say() { echo "$*" | tee -a "$summary"; }
 CAP="systemd-run --user --scope -q -p MemoryMax=64G -p MemorySwapMax=0"
+NIGHTWORKER=${NIGHTWORKER-$HOME/.claude/skills/nightworker/scripts/nightworker.py}
+[ -f "$NIGHTWORKER" ] || NIGHTWORKER=
+# quiet COMMAND...: through nightworker with the memory limit. nightworker limits the job's systemd
+# scope, and a scope started inside it would leave it: the limit goes on nightworker's own scope.
+# shellcheck disable=SC2016  # (expanded by the inner shell)
+quiet() {
+  if [ -z "$NIGHTWORKER" ]; then
+    $CAP "$@"
+  else
+    python3 "$NIGHTWORKER" run -- bash -c '
+      unit=$(sed -n "s|^0::.*/||p" /proc/self/cgroup)
+      case "$unit" in nightworker-*.scope) ;; *) echo "not in nightworker: $unit"; exit 1 ;; esac
+      systemctl --user set-property --runtime "$unit" MemoryMax=64G MemorySwapMax=0 || exit 1
+      exec "$@"' quiet "$@"
+  fi
+}
+# Steps that use the GPU are also paused half of the time.
+GPU_WRAP=${NIGHTWORKER:+python3 $NIGHTWORKER run --gpu --}
 status=0
 say "Punk Ray nightly, commit $sha, $(date -Iseconds)"
 
@@ -55,7 +75,7 @@ for b in punkray-houdini punkray-blender; do
 done
 say "== build.sh (GPU=1)"
 if GIT_COMMITTER_NAME=PunkRayCI GIT_COMMITTER_EMAIL=ci@invalid \
-   GPU=1 WORK="$WORK" PREFIX="$CI_ROOT/install" J="$J" $CAP "$ROOT/scripts/build.sh" \
+   GPU=1 WORK="$WORK" PREFIX="$CI_ROOT/install" J="$J" quiet "$ROOT/scripts/build.sh" \
    > "$RUN/build.log" 2>&1; then
   echo "$patch_sum" > "$WORK/patches.sum"
   say "build OK ($(grep -c 'warning:' "$RUN/build.log") warnings)"
@@ -66,14 +86,14 @@ fi
 # 2. The backend comparison on the fresh binaries (run_all.sh builds pbrt_test too).
 say "== tests/gpu/run_all.sh"
 CPU_BUILD="$WORK/build/pbrt" HIP_BUILD="$WORK/build/pbrt-hip" OUT="$RUN/gpu" J="$J" \
-  OLD_RUNS="$CI_ROOT/runs/*/gpu" \
-  "$ROOT/tests/gpu/run_all.sh" > "$RUN/gpu.log" 2>&1 || status=1
+  OLD_RUNS="$CI_ROOT/runs/*/gpu" CAP="" GPU_WRAP="$GPU_WRAP" SCENE_TIMEOUT=10800 \
+  quiet "$ROOT/tests/gpu/run_all.sh" > "$RUN/gpu.log" 2>&1 || status=1
 grep -E "pass,|FAIL|ERROR|fill" "$RUN/gpu/report.txt" 2>/dev/null | cut -c1-160 | tee -a "$summary"
 
 # 3. Persistent camera-only fast path.
 say "== tests/restart/camera_moves.py"
 PUNKRAY="$WORK/build/pbrt/punkray" PUNKRAY_HIP="$WORK/build/pbrt-hip/punkray-hip" \
-  python3 "$ROOT/tests/restart/camera_moves.py" --out "$RUN/camera_moves" > "$RUN/camera_moves.log" 2>&1 || status=1
+  $GPU_WRAP python3 "$ROOT/tests/restart/camera_moves.py" --out "$RUN/camera_moves" > "$RUN/camera_moves.log" 2>&1 || status=1
 grep -E "^(cpu|cpu-wf|gpu) " "$RUN/camera_moves.log" | tee -a "$summary"
 
 say "== $([ $status = 0 ] && echo PASS || echo FAIL)"

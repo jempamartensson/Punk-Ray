@@ -19,7 +19,7 @@ jobs:
   gpu:
     if: github.repository == 'jempamartensson/Punk-Ray'
     runs-on: [self-hosted, linux, x64, gfx1151]
-    timeout-minutes: 300
+    timeout-minutes: 600  # (51 minutes at full speed; nightworker slows it during quiet hours)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
