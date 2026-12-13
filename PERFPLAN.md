@@ -739,6 +739,40 @@ Cycles-like; the relative metric sqrt(var/n) / Y saves less everywhere):
   when few pixels remain, several sample indices per pass with the film update per pixel in
   index order (race-free, same bits).
 
+**P4.0b trial of moving samples (2026-12-13, no renderer change: `tests/perf/adaptive_trial.py`).**
+P4.0 only asked what stopping saves. This asks what the image gains when the time saved on clean
+pixels goes to noisy ones, at the **same render time**. 64 independent 16-spp passes per scene
+(GPU, half resolution), 256 spp on average, each pixel between 64 and 1024, cost = CPU time per
+pixel. "1.4x" = uniform sampling needs 1.4x the time for the same error. Error in display space;
+worst areas = 95th percentile of 8x8 blocks. Stopping decided by the other half of the samples:
+
+| scene | average | worst areas | denoised average | denoised worst areas |
+|---|---|---|---|---|
+| rock | 0.95x | 1.54x | **0.83x** | **0.68x** |
+| cloud | 1.35x | 1.43x | 1.36x | 1.28x |
+| pyro | 2.09x | 2.13x | 3.14x | 2.51x |
+| shaderballs | 1.43x | 1.89x | 1.68x | 1.72x |
+| hair | 1.29x | 1.45x | 1.43x | 1.85x |
+| skin | 1.25x | 1.22x | 1.51x | 1.80x |
+| transmission | 1.92x | 2.22x | 1.74x | 2.41x |
+| nested glass | 1.31x | 1.97x | 1.55x | 1.80x |
+
+- **Worth building: 1.25-2.1x on seven of eight scenes, and the gain survives OIDN.** Rock, evenly
+  noisy, gets worse after denoising. This replaces P4.0's reading that P4 is mainly a noise target.
+- **Stopping rule:** stop on sigma / (n sqrt(Y) sqrt(cost)), which minimises the total error. The
+  usual rule (stop at equal error, sigma / sqrt(n)) gives 0.8-1.4x on average.
+- **Bias:** a pixel that stops by its own samples stops early if it hasn't met a bright path yet:
+  skin -0.64%, nested -0.32%, hair -0.29%. Two half-buffers, each stopped by the other's noise:
+  skin -0.16% (uniform -0.07%), the others within 0.04% of uniform. It costs part of the average gain
+  (skin 1.60 -> 1.25x, nested 1.55 -> 1.31x), most of which was the missing bright paths.
+- **Not covered:** the GPU's cost per pixel and the cost of small passes on it; the loss of zsobol's
+  stratification (the passes used independent seeds); 64 spp with half-buffers; full resolution;
+  why rock loses after OIDN, and whether a larger uniform share fixes it.
+- Uncertainty: measuring cloud's pixel times again moved its worst areas after denoising from 1.28x
+  to 1.41x, the other figures by at most 0.02x. One set of seeds per scene.
+- References: two independent ones of 2048 spp, error = mean of (image - ref1)(image - ref2), so
+  their noise cancels. Subtracting one reference's estimated noise went wrong on the noisy scenes.
+
 ## P5. Path guiding (Open PGL) — design first
 
 Goal: converge difficult light (interiors lit through gaps, caustics, volumes lit from inside
@@ -3043,3 +3077,6 @@ hashes.)
   edge exactly (P8.1). Results in P8.
 - **2026-12-13, CPU wavefront 24-32% less render time (pbrt patches 171-172).** Found while looking at
   its memory: cache conflicts between the queues' arrays, and threads woken for tiny loops. P8.5-P8.6.
+- **2026-12-13, P4.0b trial of adaptive sampling at equal time (no renderer change).** Moving samples
+  to noisy pixels is worth 1.25-2.1x render time on seven of eight showcase scenes and survives OIDN;
+  rock loses. Needs half-buffers, or it darkens skin by 0.6%. Table in P4 ("P4.0b trial").
