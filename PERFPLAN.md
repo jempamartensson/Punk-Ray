@@ -1492,8 +1492,28 @@ the husk tests pass; GPU time unchanged (volume -0.15% +- 0.13%). Section 4's im
 identical except one pixel (8e-4 of the mean) of `gen_splats_only` seed 2 on the GPU: that render has
 two possible results, about half the time each, in old builds too (runs back to patch 6 have either).
 
-The CPU wavefront adds a fixed 0.8-0.9 GB of path queues at a million paths per pass
-(less for small images); not looked at.
+**P8.5-P8.6 results (2026-12-13, pbrt patches 171-172): the CPU wavefront's queues.** They take up to
+0.9 GB at a million paths per pass. Trying smaller passes showed two unrelated costs:
+
+- P8.5: arrays over 256 KB all started at the same place in a page, so a path's values in ~100 arrays
+  evicted each other from the L1 cache (a step of 25% in CPU time exactly at 65,536 paths). Each array
+  now starts at another cache line. Images byte-identical on the 80 scenes.
+- P8.6: every loop woke all threads, however short its queue. Loops of up to 16 paths now run on the
+  calling thread, longer ones wake as many threads as they have pieces. On 6 of 80 scenes (and some
+  albedo guides) the rounding changed: the same image at any thread count and loop size, typically
+  within 1e-5 of the mean, 5e-3 at worst (one pixel set of `translucent_bsdf`, mean -1.5e-7).
+
+| scene, s (best of 3) | before | P8.5 | P8.6 | P8.6, 256K paths | P8.6, 64K paths |
+|---|---|---|---|---|---|
+| shaderballs, 16 spp | 41.0 | 31.1 | 27.9 | 29.5 | 33.5 |
+| hair, 16 spp | 27.5 | 20.5 | 20.2 | 21.0 | 22.6 |
+| rock, 32 spp | 18.2 | 13.2 | 13.2 | 13.3 | 13.5 |
+| cubes50k, 64 spp | 14.3 | 10.6 | 10.4 | 10.4 | 10.5 |
+| peak MB, shaderballs / hair / rock | 1681 / 1056 / 1049 | same | same | 1094 / 576 / 579 | 824 / 322 / 362 |
+
+The pass stays at a million paths, the fastest; `PUNKRAY_WAVEFRONT_BATCH` sets it. A smaller default or
+a render setting is Jens's call. Regression set (patch 172 against 170): all pass; volpath and GPU
+images identical.
 
 ## P9. XPU: CPU and GPU on one frame (measurement, then a cheap experiment)
 
@@ -3021,3 +3041,5 @@ hashes.)
 - **2026-12-13, P8 memory per triangle (pbrt patches 168-170).** Under Embree an 8M-triangle mesh peaks
   at 1462 MB instead of 2551 and starts sooner; images unchanged except pixels where a ray hits an
   edge exactly (P8.1). Results in P8.
+- **2026-12-13, CPU wavefront 24-32% less render time (pbrt patches 171-172).** Found while looking at
+  its memory: cache conflicts between the queues' arrays, and threads woken for tiny loops. P8.5-P8.6.
