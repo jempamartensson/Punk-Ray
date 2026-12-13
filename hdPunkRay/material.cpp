@@ -1494,7 +1494,9 @@ bool HdPunkRay_PyroVolume(const HdMaterialNetwork2 &net, const HdMaterialNode2 &
            << " \"float punkrayfiretempscale\" " << num("firetempscale", 2500);
         if (int(num("firecolormode", 0)) == 1) {
             os << " \"float punkrayfirebbtable\" [";
-            // Measured in Rec.709; converted like a light's color temperature.
+            // Karma puts these Rec.709 numbers into ACEScg as they are, so its fire
+            // is redder than a black body. Converted, they are one (2000 K, g/r: 0.436,
+            // the spectrum 0.446, Karma 0.256).
             for (const float(&e)[4] : _karmaBlackbody) {
                 const GfVec3f c = t_workingSpace.FromRec709(GfVec3f(e[1], e[2], e[3]));
                 os << " " << e[0] << " " << c[0] << " " << c[1] << " " << c[2];

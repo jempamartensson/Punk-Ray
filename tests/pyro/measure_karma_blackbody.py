@@ -4,6 +4,7 @@
 # (needs husk on PATH and pbrt's imgtool):
 #
 #   rez env houdini-22 -- python3 measure_karma_blackbody.py <work dir> <imgtool>
+import glob
 import os
 import subprocess
 import sys
@@ -12,6 +13,8 @@ import numpy as np
 
 work, imgtool = os.path.abspath(sys.argv[1]), sys.argv[2]
 os.makedirs(work, exist_ok=True)
+# Karma's own numbers: with Houdini's default config husk would convert the image.
+os.environ['OCIO'] = glob.glob(os.environ['HFS'] + '/packages/ocio/cg-config-*.ocio')[0]
 temps = list(range(0, 3000, 100)) + list(range(3000, 10000, 250)) + list(range(10000, 20001, 1000))
 cols = 12
 rows = (len(temps) + cols - 1) // cols

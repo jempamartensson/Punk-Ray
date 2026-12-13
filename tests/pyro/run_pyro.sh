@@ -20,6 +20,8 @@ if [ ! -f "$OUT/karma/karma.0005.exr" ]; then
   cat > "$OUT/husk.sh" <<'EOF'
 #!/bin/bash
 cd "$(dirname "$0")"
+# ACEScg, as hdPunkRay renders (Houdini's default config writes Rec.709).
+export OCIO=$(ls "$HFS"/packages/ocio/cg-config-*.ocio | head -1)
 exec husk -R BRAY_HdKarma --res 240 240 -f 1 -n 5 -c /World/camera --pixel-samples 64 \
   -o 'karma/karma.$F4.exr' pyro_scene.usda
 EOF

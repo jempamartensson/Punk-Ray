@@ -2558,9 +2558,8 @@ off, so limits have surface kernels of their own: -0.02% +- 0.48% (14 pairs).
 **P13.3 results** (2026-12-12, `tests/bounces/karma.sh`, husk, both renderers on the CPU, the same stage
 with `pbrt:useKarmaLimits`). Diffuse sphere, limits 0, 1, 1.5, 2 and Karma's defaults: within 0.1%. The
 light the limit adds: skin within 0.8%; metal 2.5% less, as with `maxDepth` in the table above.
-Smoke (`typhoon/pyro_work`), limits 0, 1, 2, 4, 8: Punk Ray 1, 1.26, 1.33, 1.36, 1.36 and Karma 1, 1.28,
-1.37, 1.41, 1.42, relative to limit 0. **Open:** at limit 0 that smoke is already 10% darker than
-Karma's. That isn't the limits but the smoke shader's translation; cause not looked for.
+Smoke (`typhoon/pyro_work`), limits 0, 1, 2, 4, 8 (2026-12-13): within 0.2% of Karma at each. An earlier
+version of this paragraph had it 10% darker: that test lacked the smoke's material file.
 
 **P13.4 results** (2026-12-12, `tests/bounces/loss.sh`, husk). Four scenes (layered and glass balls, a
 mixed scene, a cloud, skin) on volpath, the wavefront and the GPU: beauty + `limitLoss` is the render

@@ -11,3 +11,14 @@
 # (blue 0.87). Fire was 107x bright before dividing by the illuminant's photometric scale, and
 # blackbody needs Karma's own ND_blackbody (tabulated by measure_karma_blackbody.py): it has
 # MaterialX's chromaticity above ~2000 K but grows ~T^4 instead of luminance 1.
+
+# 2026-12-13, hdPunkRay in ACEScg (as since 2026-11-26), Karma with Houdini's ACEScg config, 64x64,
+# 256 spp against Karma's default samples (frame 1 is 0.998 with 256 path-traced samples in Karma):
+1 smoke            karma [0.0184 0.0184 0.0184]  ratio [1.009 1.009 1.010]
+2 fire, ramp       karma [0.0061 0.0020 0.0006]  ratio [0.998 0.996 0.991]
+3 fire, blackbody  karma [0.0022 0.0004 0.0000]  ratio [0.677 1.357 -    ]
+4 tinted smoke x3  karma [0.0289 0.0148 0.0061]  ratio [1.006 1.077 1.004]
+5 smoke + fire     karma [0.0156 0.0112 0.0104]  ratio [0.877 1.026 1.027]
+# Frames 3 and 5 differ on purpose: Karma uses the Rec.709 numbers of ND_blackbody as ACEScg, so its
+# fire is redder than a black body; ours has the black body's chromaticity (2000 K, green over red:
+# spectrum 0.446, hdPunkRay 0.436, Karma 0.256). Frame 4's green is the spectral upsampling again.
