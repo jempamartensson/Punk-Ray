@@ -14,6 +14,10 @@
 #   SPP        samples per pixel                   (64)
 #   J          build jobs                          (8)
 #   NOBUILD=1  skip building
+#   OLD_RUNS   older runs (a glob)                 ($WORK/run_*)
+#   KEEP=1     leave older runs' images alone
+# At the end finish_run.py compares the images with the last passed run's and, when this run passed,
+# deletes the older runs' images (logs and reports stay).
 # Scenes come from $WORK/scenes.txt (tests/gpu/collect_scenes.sh makes it; it
 # needs Houdini's hython). Exit status: 0 when both comparisons pass.
 set -uo pipefail
@@ -25,6 +29,7 @@ WORK=${WORK:-$ROOT/gpu_work}
 OUT=${OUT:-$WORK/run_$(date +%Y%m%d-%H%M)}
 SPP=${SPP:-64}
 J=${J:-8}
+OLD_RUNS=${OLD_RUNS:-$WORK/run_*}
 CAP="systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0"
 mkdir -p "$OUT"
 report="$OUT/report.txt"
@@ -54,6 +59,7 @@ if [ ! -s "$WORK/scenes.txt" ]; then
     { say "scene collection FAILED (collect.log)"; exit 1; }
 fi
 say "scenes: $(wc -l < "$WORK/scenes.txt")"
+say "spp: $SPP"
 
 # Both comparisons share $OUT, so the CPU wavefront renders are reused.
 say "== volpath vs CPU wavefront"
@@ -70,6 +76,13 @@ python3 "$here/compare_backends.py" "$WORK/scenes.txt" "$OUT" --ref wavefront --
 say "$(tail -1 "$OUT/gpu.log")"
 grep -E " (FAIL|ERROR) " "$OUT/gpu.log" | cut -c1-160 | tee -a "$report"
 grep -q " 0 fail, 0 error" "$OUT/gpu.log" || status=1
+
+if [ "${KEEP:-0}" != 1 ]; then
+  say "== last run"
+  # shellcheck disable=SC2086  # (a glob)
+  python3 "$here/finish_run.py" "$OUT" "$([ $status = 0 ] && echo passed || echo failed)" \
+    $OLD_RUNS 2>&1 | tee -a "$report"
+fi
 
 say "== $([ $status = 0 ] && echo PASS || echo FAIL) ($OUT)"
 exit $status

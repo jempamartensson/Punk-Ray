@@ -42,6 +42,17 @@ if [ -d "$WORK/pbrt-v4/.git" ] && [ "$(cat "$WORK/patches.sum" 2>/dev/null)" != 
     $g submodule update -q --init --recursive && $g am -q "$ROOT"/patches/*.patch; } \
     > "$RUN/patches.log" 2>&1 || { say "patches FAILED to apply (patches.log)"; exit 1; }
 fi
+# The runner and a run by hand use different checkouts, and CMake refuses a build folder made from
+# another one: such a delegate build starts over. (The others build from $WORK.)
+for b in punkray-houdini punkray-blender; do
+  cache="$WORK/build/$b/CMakeCache.txt"
+  [ -f "$cache" ] || continue
+  src=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$cache")
+  if [ "$(realpath -m "$src")" != "$(realpath "$ROOT")" ]; then
+    say "== $b was built from $src: starting it over"
+    rm -rf "${WORK:?}/build/$b"
+  fi
+done
 say "== build.sh (GPU=1)"
 if GIT_COMMITTER_NAME=PunkRayCI GIT_COMMITTER_EMAIL=ci@invalid \
    GPU=1 WORK="$WORK" PREFIX="$CI_ROOT/install" J="$J" $CAP "$ROOT/scripts/build.sh" \
@@ -55,6 +66,7 @@ fi
 # 2. The backend comparison on the fresh binaries (run_all.sh builds pbrt_test too).
 say "== tests/gpu/run_all.sh"
 CPU_BUILD="$WORK/build/pbrt" HIP_BUILD="$WORK/build/pbrt-hip" OUT="$RUN/gpu" J="$J" \
+  OLD_RUNS="$CI_ROOT/runs/*/gpu" \
   "$ROOT/tests/gpu/run_all.sh" > "$RUN/gpu.log" 2>&1 || status=1
 grep -E "pass,|FAIL|ERROR|fill" "$RUN/gpu/report.txt" 2>/dev/null | cut -c1-160 | tee -a "$summary"
 

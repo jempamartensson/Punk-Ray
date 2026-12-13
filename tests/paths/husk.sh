@@ -42,5 +42,7 @@ check python3 -c "
 import sys; sys.path.insert(0, '$here/../../tools/pathcache'); import prpaths
 c = prpaths.Cache('sub/limit.prpaths'); n = c.footer['samplesPerPixel']
 assert 0 < n < 65536 and c.footer['paths'] == n * 64 * 48, c.footer"
+# The recordings are large (gigabytes): kept only to look into a failure, or with KEEP=1.
+[ $fail = 0 ] && [ "${KEEP:-0}" != 1 ] && find . -type f -name '*.prpaths' -delete
 echo "work dir: $OUT"
 exit $fail
