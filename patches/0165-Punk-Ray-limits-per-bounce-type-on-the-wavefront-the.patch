@@ -1,7 +1,7 @@
 From 4a0cf1bdbbfcbfbfe5c5ea9c3a13d66d461770b3 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 12 Dec 2026 20:36:44 +0100
-Subject: [PATCH 165/167] Punk Ray: limits per bounce type on the wavefront,
+Subject: [PATCH 165/168] Punk Ray: limits per bounce type on the wavefront,
  the GPU and in path caches (patch 165)
 
 PERFPLAN P13.2. What a path has left is kept per pixel sample, allocated with a limit set. Limits

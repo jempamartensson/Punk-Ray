@@ -1429,6 +1429,40 @@ Added 2026-12-09 (from RenderMan 28):
   to P1.6's threshold re-dicing.
 - Check: peak RSS on Typhoon and the groom, and images within noise.
 
+**P8.0 measured first (2026-12-13).** An 8M-triangle mesh (`make_bigmesh.py`), CPU, the delegate's
+default Embree: 2.55 GB peak, about 286 bytes per triangle. The vertices and indices the ideas above
+would pack are 18 of them.
+
+| per triangle | bytes | |
+|---|---|---|
+| `GeometricPrimitive` (material, medium, alpha, ids, link mask again for every triangle) | 80 | P8.2: shared per shape, 16 left |
+| pbrt's BVH nodes, built per shape and never traversed under Embree | 56 | P8.1: not built |
+| Embree's BVH | 60 | needed |
+| Embree's vertex and index copies, three vertices per triangle | 48 | P8.3: shared vertices, about 18 |
+| `Triangle`, two primitive pointers | 24 | |
+| the mesh's own vertices and indices | 18 | |
+
+So the order is P8.1, P8.2, P8.3 (images unchanged by all three), then measure again before packing
+normals or indices.
+
+**P8.1 results (2026-12-13, pbrt patch 168).** Under Embree a shape's root is its list of primitives and
+their bounds, without BVH nodes (first build and edits; instance prototypes keep theirs for now). CPU
+volpath, replayed captures (`tests/perf/capture_scenes.sh`), peak memory and the whole run at 1 spp:
+
+| scene | peak MB | s |
+|---|---|---|
+| bigmesh (8M triangles) | 2551 -> 2179 | 1.15 -> 0.72 |
+| shaderballs | 1213 -> 1056 | 0.78 -> 0.64 |
+| rock | 405 -> 373 | 0.51 -> 0.47 |
+| cubes50k | 646 -> 625 | 1.58 -> 1.47 |
+| hair | 236 -> 222 | 0.74 -> 0.72 |
+
+- Images: identical but for rays that hit an edge of two faces exactly, where the order of triangles
+  decides which face it is: at 32 spp 8 of 230400 pixels of cubes50k and 1 of 1.44M of shaderballs
+  (eight changed pixels logged ray by ray in two 5000-cube scenes: each one such a ray).
+- A deformed mesh is now always updated in place under Embree (no old tree to get loose). The
+  product cache has no `.bvh` files for shapes of Embree scenes.
+
 ## P9. XPU: CPU and GPU on one frame (measurement, then a cheap experiment)
 
 **Why.** XPU (RenderMan's term) gives two things:
