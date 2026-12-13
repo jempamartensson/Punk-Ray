@@ -1481,6 +1481,12 @@ triangles (static and deforming), unless the mesh has more vertices than they ha
 material part of a big mesh). Byte-identical on the 80 scenes with Embree (five with deforming
 meshes) and the five above; times unchanged.
 
+**P8.4, the same for the GPU: tried and dropped (2026-12-13).** HIPRT builds its own BVH too, but
+`HiprtAccel` falls back to pbrt's when pbrt's watertight test rejects HIPRT's candidate (a ray along a
+shared edge). Without the nodes those rays went through: `cubes50k` 0.14% brighter, 8718 pixels
+changed. What it would save: 46 bytes per triangle and 0.3 s on bigmesh. To get that, the fallback
+would have to accept HIPRT's hit with its barycentrics, as the Embree one does. Not done.
+
 The CPU wavefront adds a fixed 0.8-0.9 GB of path queues at a million paths per pass
 (less for small images); not looked at.
 
