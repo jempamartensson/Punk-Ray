@@ -21,7 +21,10 @@ bad = 0
 DIFFUSE = 'Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]\n'
 MIRROR = 'Material "conductor" "rgb reflectance" [1 1 1] "float roughness" 0\n'
 PANE = 'Material "thindielectric" "float eta" 1.5\n'
-MEDIUM = ('MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [0 0 0] "rgb sigma_s" [.3 .3 .3]\n')
+BOX = ('Shape "trianglemesh" "integer indices" [0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 2 3 7 2 7 6 0 4 7 0 7 3 1 2 6 '
+       '1 6 5] "point3 P" [-1 -1 .3 1 -1 .3 1 1 .3 -1 1 .3 -1 -1 .7 1 -1 .7 1 1 .7 -1 1 .7]\n')
+MEDIUM = ('MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [0 0 0] "rgb sigma_s" [.3 .3 .3]%s\n')
+SMOKE = MEDIUM.replace('"fog"', '"smoke"').replace('[.3 .3 .3]', '[2.5 2.5 2.5]')
 
 
 def half(seen, n=48, m=96, r=2.0):
@@ -39,8 +42,9 @@ SEEN, UNSEEN = half(True), half(False)
 
 
 def render(name, sets, seen, unseen, how='plain', scene='', front='', front_set=0, spp=1024, integ='',
-           medium='', aov=''):
-    """sets: diffuse limits of sets 1, 2, ...; seen, unseen: their set (0: the scene's)"""
+           medium='', aov='', smoke=None, medium_set=0):
+    """sets: diffuse limits of sets 1, 2, ...; seen, unseen: their set (0: the scene's); smoke: a slab of it in
+    front of the camera, with that set; medium: fog everywhere, with medium_set"""
     def shape(geo, k):
         s = geo + (' "integer punkraylimitset" %d\n' % k if k else '\n')
         if how == 'instance':
@@ -50,7 +54,8 @@ def render(name, sets, seen, unseen, how='plain', scene='', front='', front_set=
             return ('ObjectBegin "o%d%s"\n%sObjectEnd\nAttributeBegin\nActiveTransform EndTime Translate 0 1e-5 0\n'
                     'ActiveTransform All\nObjectInstance "o%d%s"\nAttributeEnd\n' % (k, geo is SEEN, s, k, geo is SEEN))
         return s
-    t = ' "float punkraylimitsets" [%s]' % ' '.join('%g -1 -1 -1 -1' % d for d in sets) if sets else ''
+    t = ' "float punkraylimitsets" [%s]' % ' '.join('%g %g %g %g %g' % tuple(d if isinstance(d, list) else [d, -1, -1, -1, -1]) for d in sets) if sets else ''
+    own = lambda k: ' "integer punkraylimitset" %d' % k if k else ''
     h, a = 0.06, math.radians(30)
     quad = 'Shape "bilinearmesh" "point3 P" [%s]' % ' '.join(
         '%g %g %g' % (x * math.cos(a), y, 0.9 - x * math.sin(a)) for x, y in ((-h, -h), (h, -h), (-h, h), (h, h)))
@@ -66,11 +71,12 @@ def render(name, sets, seen, unseen, how='plain', scene='', front='', front_set=
                 'AttributeBegin\nAreaLightSource "diffuse" "rgb L" [400 400 400] "bool punkraycamera" false\n'
                 'Material "interface"\nShape "sphere" "float radius" 0.05\nAttributeEnd\n%s%s%s' % (
                     name, aov, spp, scene, t, integ, look,
-                    MEDIUM + 'MediumInterface "" "fog"\n' if medium else '',
+                    MEDIUM % own(medium_set) + 'MediumInterface "" "fog"\n' if medium else '',
                     'MediumInterface "fog" "fog"\n' if medium else '', DIFFUSE,
                     shape(SEEN, seen) + shape(UNSEEN, unseen),
                     front + quad + (' "integer punkraylimitset" %d\n' % front_set if front_set else '\n')
-                    if front else ''))
+                    if front else '') + ('' if smoke is None else 'AttributeBegin\n' + SMOKE % own(smoke) +
+                                         'MediumInterface "smoke" ""\nMaterial "interface"\n' + BOX + 'AttributeEnd\n'))
     r = subprocess.run([pbrt] + mode + ['--quiet', name + '.pbrt'], capture_output=True, text=True)
     if r.returncode or 'rror' in r.stderr:
         sys.exit('%s: %s' % (name, r.stderr[-800:]))
@@ -122,4 +128,20 @@ a = render('fog_c', [0], 1, 1, scene=' "float punkraymaxdiffuse" 9', medium=1).m
 b = render('fog_d', [], 0, 0, scene=' "float punkraymaxdiffuse" 0', medium=1).mean()
 c = render('fog_e', [], 0, 0, scene=' "float punkraymaxdiffuse" 9', medium=1).mean()
 check('in fog: between the object\'s and the scene\'s', b < a < c, '%.4f < %.4f < %.4f' % (b, a, c))
+a = render('fog_f', [1], 1, 1, scene=' "float punkraymaxdiffuse" 1', medium=1, medium_set=1, spp=64)
+b = render('fog_b', [], 0, 0, scene=' "float punkraymaxdiffuse" 1', medium=1, spp=64)
+check('the fog\'s set too: the same image', np.array_equal(a, b))
+# Smoke in front (karma_smoke.py): paths that scatter in it first have its limits, the others the wall's.
+for what, sets, limit in (('diffuse', [0, 3], ' "float punkraymaxdiffuse" %d'),
+                          ('volume', [[-1, -1, -1, 0, -1], [-1, -1, -1, 4, -1]], ' "float punkraymaxvolume" %d')):
+    m = {(s, w): render('smoke_%s%d%d' % (what, s, w), sets, w + 1, w + 1, scene=limit % 9, smoke=s + 1, spp=4096).mean()
+         for s in (0, 1) for w in (0, 1)}
+    for k in (0, 1):
+        a, b = (render('smoke_%s_%s%d' % (what, n, k), *c, smoke=c[1], spp=64)
+                for n, c in (('a', (sets, k + 1, k + 1, 'plain', limit % 9)),
+                             ('b', ([], 0, 0, 'plain', limit % (0 if not k else 3 if what == 'diffuse' else 4)))))
+        check('smoke, %s: one set on all = the scene\'s limits' % what, np.array_equal(a, b))
+    near('smoke, %s: its part and the wall\'s add up' % what, m[0, 1] + m[1, 0], m[0, 0] + m[1, 1], 0.002)
+    check('smoke, %s: both count' % what, m[0, 0] < 0.998 * min(m[0, 1], m[1, 0]) and max(m[0, 1], m[1, 0]) < 0.998 * m[1, 1],
+          ' '.join('%.4f' % v for v in m.values()))
 sys.exit(bad > 0)

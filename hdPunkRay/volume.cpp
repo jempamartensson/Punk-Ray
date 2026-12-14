@@ -236,6 +236,8 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
         else
             os << " \"float Lescale\" 0";
     }
+    if (const int set = _delegate->LimitSet(_ownLimits, _ownKarmaLimits))  // PERFPLAN P13.5
+        os << " \"integer punkraylimitset\" " << set;
     os << "\n  MediumInterface " << HdPunkRay_Quote(name) << " \"\"\n  Material \"interface\"\n"
        << box << "AttributeEnd\n";
 }

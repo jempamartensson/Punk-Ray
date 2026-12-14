@@ -267,8 +267,8 @@ Limits per object: the primvars `pbrt:maxDiffuse`, `pbrt:maxReflection`, `pbrt:m
 `pbrt:maxVolume` and `pbrt:maxSSS` (Render Geometry Settings LOP, Punk Ray tab; `pbrt_maxDiffuse` and so
 on as SOP attributes) override the render settings, and so do Karma's `karma:object:*limit` with
 `pbrt:useKarmaLimits` on. As in Karma, the first object a camera path hits, also a mirror or a pane of
-glass, sets the limits for the whole path: an object's limit says how much light arrives where the camera
-sees it, not what it passes on to its neighbours. Volumes use the scene's limits.
+glass, or smoke it scatters in, sets the limits for the whole path: an object's limit says how much light
+arrives where the camera sees it, not what it passes on to its neighbours.
 Texture baking: Houdini's Karma Bake LOP works with Punk Ray (render its settings with husk
 `-R HdPunkRayRendererPlugin`): the low res mesh's outgoing light, lighting-only (diffuse) passes
 normals/positions, ambient occlusion and coverage are baked into its uv space, one image per

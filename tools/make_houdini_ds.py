@@ -246,8 +246,8 @@ GEOMETRY_SETTINGS = [
      'overrides the render setting. Without it Karma\'s Geometry Time Samples is read.'),
     ('primvars:pbrt:maxDiffuse', 'Max Diffuse Bounces', 'float', -1.0, (-1, 16), 'Limits',
      "Diffuse bounces for paths that start on these objects; overrides the render setting (-1 = the "
-     "render setting). As in Karma, the first object the camera sees, be it a mirror or glass, sets the "
-     "limits for the whole path; light the object passes on to others isn't limited. With Use Karma's "
+     "render setting). As in Karma, the first object the camera sees, be it a mirror, glass or "
+     "smoke, sets the limits for the whole path; light the object passes on to others isn't limited. With Use Karma's "
      "Limits on, Karma's limits (Karma tab) are read where these are unset."),
     ('primvars:pbrt:maxReflection', 'Max Reflections', 'float', -1.0, (-1, 16), 'Limits',
      'As Max Diffuse Bounces, for glossy and mirror reflections.'),

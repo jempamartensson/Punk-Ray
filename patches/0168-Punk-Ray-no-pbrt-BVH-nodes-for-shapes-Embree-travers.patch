@@ -1,7 +1,7 @@
 From 50d7b06d3c7cb34b5fe2c15f325d73331cf73252 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 13 Dec 2026 09:19:17 +0100
-Subject: [PATCH 168/174] Punk Ray: no pbrt BVH nodes for shapes Embree
+Subject: [PATCH 168/175] Punk Ray: no pbrt BVH nodes for shapes Embree
  traverses (patch 168)
 
 PERFPLAN P8.1. Embree takes a shape root's primitives and bounds and builds its own BVH; pbrt's nodes

@@ -580,7 +580,6 @@ public:
     // PERFPLAN P13.5: the object's own limits per bounce type (primvars:pbrt:max*)
     // and Karma's (primvars:karma:object:*limit), negative without one.
     void OwnLimits(HdPunkRayLimits *own, HdPunkRayLimits *karma) const;
-    SdfPath const &GeomId() const { return _Prim().GetId(); }
 protected:
     void _SyncTransform(HdSceneDelegate *sd);
     void _SyncInstancing(HdSceneDelegate *sd);  // after the instancer synced

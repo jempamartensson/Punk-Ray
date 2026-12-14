@@ -68,4 +68,11 @@ for r in karma punkray; do
   (cd "objects_$r" && for f in *.usda; do $HUSK -R $d -s /Render/r -f 1 "$f" > "${f%.usda}.log" 2>&1; done)
 done
 $HYTHON "$here/karma_objects.py" compare "$OUT/objects_punkray" "$OUT/objects_karma" || fail=1
+# Smoke with limits of its own, in front of an object.
+for r in karma punkray; do
+  $HYTHON "$here/karma_smoke.py" write "$OUT/smoke_$r" || exit 1
+  [ $r = karma ] && d=BRAY_HdKarma || d=HdPunkRayRendererPlugin
+  (cd "smoke_$r" && for f in [dv]*.usda; do $HUSK -R $d -s /Render/r -f 1 "$f" > "${f%.usda}.log" 2>&1; done)
+done
+$HYTHON "$here/karma_smoke.py" compare "$OUT/smoke_punkray" "$OUT/smoke_karma" || fail=1
 exit $fail

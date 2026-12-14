@@ -4,14 +4,14 @@
 sphere of karma_scenes.py with a slab of even smoke (optical depth 1) in front of the camera; the scene,
 the smoke and the sphere have each a limit of their own, all combinations of two values.
 
-  karma_smoke.py write <dir> <pyro_mat.usda> [spp]   (hython) the stages; the material is tests/pyro's
-  karma_smoke.py report <dir>                        (hython) the table
+  karma_smoke.py write <dir> [spp]      (hython) the stages
+  karma_smoke.py report <dir>           (hython) the table
+  karma_smoke.py compare <dir> <dir>    (hython) Punk Ray's against Karma's (karma.sh)
 
 Outputs: C all light, V paths that scatter in the smoke first, D paths that reach the sphere first."""
 import itertools
 import os
 import runpy
-import shutil
 import sys
 
 # which limit, its values, the other limits on everything
@@ -23,11 +23,16 @@ def prims(limits):
     return ''.join('float primvars:karma:object:%slimit=%g\n' % kv for kv in limits.items())
 
 
-def write(out, material, spp='1024'):
+def write(out, spp='4096'):
     import hou
     out = os.path.abspath(out)
     os.makedirs(out, exist_ok=True)
-    shutil.copy(material, os.path.join(out, 'pyro_mat.usda'))
+    lib = hou.node('/stage').createNode('materiallibrary')  # Houdini's own file: not kept in the repo
+    lib.createNode('kma_pyroshader', 'pyro').setMaterialFlag(True)
+    for p, v in dict(materials=1, matnode1='pyro', matpath1='/materials/pyro').items():
+        lib.parm(p).set(v)
+    lib.cook(force=True)
+    lib.stage().Export(os.path.join(out, 'pyro_mat.usda'))
     box = hou.node('/obj').createNode('geo').createNode('volume')
     for p, v in dict(name='density', initialval1=1, sizex=2, sizey=2, sizez=0.4, tz=0.5, samplediv=80).items():
         box.parm(p).set(v)
@@ -97,5 +102,21 @@ def report(out):
             print('%5d %5d %4d ' % c + ' '.join('%8.5f' % m.get(a, float('nan')) for a in AOVS), '' if set(AOVS) <= set(m) else sorted(m))
 
 
+def compare(ours, karmas):
+    """What each limit adds, over both limits at their lowest: the smoke's edges differ a little (PERFPLAN)."""
+    bad = 0
+    for kind, (values, _) in KINDS.items():
+        for c in itertools.product(values, repeat=3):
+            a, b = ([means(os.path.join(d, '%s_%d_%d_%d.exr' % ((kind,) + k))) for k in (c, (0, 0, 0))]
+                    for d in (ours, karmas))
+            for aov, what in (('V', 'smoke first'), ('D', 'wall first')):
+                x, y = a[0][aov] / a[1][aov], b[0][aov] / b[1][aov]
+                ok = abs(x / y - 1) < 0.015
+                bad += not ok
+                print('%s  %s, %s limit, scene %d, smoke %d, wall %d: Punk Ray x%.4f, Karma x%.4f' % (
+                    ('PASS' if ok else 'FAIL', what, kind) + c + (x, y)))
+    sys.exit(bad > 0)
+
+
 if __name__ == '__main__':
-    {'write': write, 'report': report}[sys.argv[1]](*sys.argv[2:])
+    {'write': write, 'report': report, 'compare': compare}[sys.argv[1]](*sys.argv[2:])

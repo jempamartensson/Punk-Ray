@@ -440,21 +440,13 @@ std::string HdPunkRayRenderDelegate::_DepthParameters()
     // PERFPLAN P13.5: objects with limits of their own. Sorted by value, so the
     // numbers don't depend on the order objects came in.
     _limitSets.clear();
-    int volumes = 0;
-    std::string firstVolume;
     {
         std::lock_guard<std::mutex> lock(_registryMutex);
         for (HdPunkRayGeom *g : _geoms) {
             HdPunkRayLimits own, theirs;
             g->OwnLimits(&own, &theirs);
             const HdPunkRayLimits l = _ResolveLimits(own, theirs);
-            if (l == _limits)
-                continue;
-            if (dynamic_cast<HdPunkRayVolume *>(g)) {
-                const std::string id = g->GeomId().GetString();
-                if (!volumes++ || id < firstVolume)
-                    firstVolume = id;
-            } else
+            if (l != _limits)
                 _limitSets[l] = 0;
         }
     }
@@ -481,9 +473,6 @@ std::string HdPunkRayRenderDelegate::_DepthParameters()
     }
     if (set > 0)
         limits += " \"float punkraylimitsets\" [" + _limitSetText + " ]";
-    if (volumes > 0)
-        PUNKRAY_WARN("hdPunkRay: volumes with ray limits of their own use the scene's instead (%d; "
-                     "first %s).", volumes, firstVolume.c_str());
     if (!karma) {
         if (authored && !_notedKarmaLimits) {
             _notedKarmaLimits = true;
