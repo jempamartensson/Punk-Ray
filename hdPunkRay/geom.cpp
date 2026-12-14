@@ -34,6 +34,15 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens, (displayColor)(displayOpacity)
                          ((karmaDicingQuality, "karma:object:dicingquality"))
                          ((karmaDielectricPriority, "karma:object:dielectricpriority"))
                          ((karmaRenderVisibility, "karma:object:rendervisibility"))
+                         ((pbrtMotionBlur, "pbrt:motionBlur"))
+                         ((pbrtMotionBlurSop, "pbrt_motionBlur"))
+                         ((karmaMotionBlur, "karma:object:mblur"))
+                         ((pbrtXformSamples, "pbrt:xformSamples"))
+                         ((pbrtXformSamplesSop, "pbrt_xformSamples"))
+                         ((karmaXformSamples, "karma:object:xformsamples"))
+                         ((pbrtGeoSamples, "pbrt:geoSamples"))
+                         ((pbrtGeoSamplesSop, "pbrt_geoSamples"))
+                         ((karmaGeoSamples, "karma:object:geosamples"))
                          ((pbrtDielectricPriority, "pbrt:dielectricPriority"))
                          ((pbrtDielectricPrioritySop, "pbrt_dielectricPriority")));
 
@@ -77,6 +86,10 @@ float _Scalar(VtValue const &v, float fallback)
         return (float)v.UncheckedGet<double>();
     if (v.IsHolding<int>())
         return (float)v.UncheckedGet<int>();
+    if (v.IsHolding<bool>())
+        return v.UncheckedGet<bool>() ? 1.f : 0.f;
+    if (v.IsHolding<VtBoolArray>() && !v.UncheckedGet<VtBoolArray>().empty())
+        return v.UncheckedGet<VtBoolArray>()[0] ? 1.f : 0.f;
     if (v.IsHolding<VtFloatArray>() && !v.UncheckedGet<VtFloatArray>().empty())
         return v.UncheckedGet<VtFloatArray>()[0];
     if (v.IsHolding<VtDoubleArray>() && !v.UncheckedGet<VtDoubleArray>().empty())
@@ -259,6 +272,8 @@ HdPunkRayGeom::HdPunkRayGeom(HdPunkRayRenderDelegate *delegate) : _delegate(dele
 HdPunkRayGeom::~HdPunkRayGeom()
 {
     _delegate->Unregister(this);
+    if (_ownBlur > 0)
+        _delegate->CountOwnBlur(-1);
     _ForgetPrimvarFiles();
 }
 
@@ -393,8 +408,30 @@ float HdPunkRayGeom::KarmaLimit(TfToken const &name) const
     return pv.valid ? _Scalar(pv.value, -1.f) : -1.f;
 }
 
+// Motion blur of this object: on or off whatever the render setting says, and
+// its own samples over the shutter (1: none of that kind).
+void HdPunkRayGeom::_SyncMotionBlur(HdSceneDelegate *sd)
+{
+    auto scalar = [&](std::vector<TfToken> const &names) {
+        HdPunkRayPrimvar pv = HdPunkRay_FindPrimvar(sd, _Prim().GetId(), names);
+        return pv.valid ? _Scalar(pv.value, -1.f) : -1.f;
+    };
+    const float blur = scalar(
+        {_tokens->pbrtMotionBlur, _tokens->pbrtMotionBlurSop, _tokens->karmaMotionBlur});
+    const float xform = scalar({_tokens->pbrtXformSamples, _tokens->pbrtXformSamplesSop,
+                                _tokens->karmaXformSamples});
+    const float geo = scalar(
+        {_tokens->pbrtGeoSamples, _tokens->pbrtGeoSamplesSop, _tokens->karmaGeoSamples});
+    std::lock_guard<std::mutex> lock(_mutex);
+    _delegate->CountOwnBlur((blur > 0) - (_ownBlur > 0));
+    _ownBlur = blur;
+    _ownXformSamples = xform;
+    _ownGeoSamples = geo;
+}
+
 void HdPunkRayGeom::_SyncDisplayColor(HdSceneDelegate *sd)
 {
+    _SyncMotionBlur(sd);
     SdfPath const &id = _Prim().GetId();
     HdPunkRayPrimvar c = HdPunkRay_FindPrimvar(sd, id, {_tokens->displayColor});
     bool ok = false;
@@ -569,6 +606,21 @@ std::vector<float> HdPunkRay_ShutterTimes(GfVec2f shutter, int n)
     return t;
 }
 
+GfVec2f HdPunkRayGeom::_Shutter() const
+{
+    const bool blur = _ownBlur < 0 ? _delegate->GetBlurDefault() : _ownBlur > 0;
+    return blur ? _delegate->GetShutter() : GfVec2f(0.f);
+}
+
+std::vector<float> HdPunkRayGeom::_MotionTimes(TfToken const &setting, float own) const
+{
+    const int n = own >= 0 ? (int)std::min(own + 0.5f, 64.f)
+                           : std::max(2, _delegate->GetSetting<int>(setting, 2));
+    if (n < 2)
+        return {0.f};
+    return HdPunkRay_ShutterTimes(_Shutter(), n);
+}
+
 GfMatrix4d HdPunkRayGeom::WorldXformAt(float t) const
 {
     std::lock_guard<std::mutex> lock(_mutex);
@@ -699,10 +751,8 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
         std::find(renderTags.begin(), renderTags.end(), prim.GetRenderTag()) == renderTags.end())
         return;
     // Transform keys over the shutter (one without motion blur).
-    const GfVec2f shutter = _delegate->GetShutter();
-    const bool blur = shutter[0] != shutter[1];
-    const std::vector<float> xTimes = HdPunkRay_ShutterTimes(
-        shutter, std::max(2, _delegate->GetSetting<int>(HdPunkRaySettingsTokens->xformSamples, 2)));
+    const std::vector<float> xTimes =
+        _MotionTimes(HdPunkRaySettingsTokens->xformSamples, _ownXformSamples);
     const size_t nx = xTimes.size();
     std::vector<GfMatrix4d> xf(nx);
     for (size_t k = 0; k < nx; ++k)

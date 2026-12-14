@@ -190,7 +190,7 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
     }
     // A pbrt medium lives in the coordinate system current at MakeNamedMedium:
     // the volume's transform (at shutter open; media don't move).
-    const GfMatrix4d xf = HdPunkRay_XformAt(_xform, _delegate->GetShutter()[0]);
+    const GfMatrix4d xf = HdPunkRay_XformAt(_xform, _Shutter()[0]);
     const float density =
         _delegate->GetSetting<float>(HdPunkRaySettingsTokens->volumeDensity, 1.f);
     const float albedo = std::min(

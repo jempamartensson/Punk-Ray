@@ -427,8 +427,10 @@ void HdPunkRayProcedural::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam,
     // The scene index dirties every locator on any change to the procedural
     // or its inputs; read the graph again then.
     if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id) ||
-        (*dirtyBits & HdChangeTracker::DirtyPoints))
+        (*dirtyBits & HdChangeTracker::DirtyPoints)) {
+        _SyncMotionBlur(sd);
         _SyncGraph(sd);
+    }
 
     *dirtyBits &= ~HdChangeTracker::AllSceneDirtyBits;
 }

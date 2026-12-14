@@ -580,7 +580,8 @@ public:
 protected:
     void _SyncTransform(HdSceneDelegate *sd);
     void _SyncInstancing(HdSceneDelegate *sd);  // after the instancer synced
-    void _SyncDisplayColor(HdSceneDelegate *sd);
+    void _SyncDisplayColor(HdSceneDelegate *sd);  // and the other per-object primvars
+    void _SyncMotionBlur(HdSceneDelegate *sd);    // (called by _SyncDisplayColor)
     void _SyncCategories(HdSceneDelegate *sd);  // light-linking collections
 
     HdPunkRayRenderDelegate *_delegate;
@@ -603,6 +604,13 @@ protected:
     // GPUPLAN L13: nested-dielectric priority (Karma's: 0 = highest), -1 = unset.
     int _dielectricPriority = -1;
     bool _renderHidden = false;  // karma:object:rendervisibility "" (GPUPLAN L10.3)
+    // Motion blur per object (primvars pbrt:motionBlur, xformSamples, geoSamples, else
+    // karma:object:mblur, xformsamples, geosamples), < 0: the render settings.
+    float _ownBlur = -1.f, _ownXformSamples = -1.f, _ownGeoSamples = -1.f;
+    // This object's shutter ({0, 0}: no blur, it stands at the frame), and the times its
+    // motion is sampled at (one time without blur). With _mutex held.
+    GfVec2f _Shutter() const;
+    std::vector<float> _MotionTimes(TfToken const &setting, float own) const;
     mutable bool _warnedNoUV = false;  // displacement without uvs
     bool _instanced = false;
     VtArray<TfToken> _categories;
@@ -1128,6 +1136,12 @@ public:
     // prims sample their transforms over it when they sync.
     GfVec2f GetShutter() const { return _shutter; }
     void SetShutter(GfVec2f s) { _shutter = s; }
+    // pbrt:motionBlur: what objects without a setting of their own do. The shutter is also
+    // open when it is off but an object turns its blur on.
+    bool GetBlurDefault() const { return _blurDefault; }
+    void SetBlurDefault(bool b) { _blurDefault = b; }
+    void CountOwnBlur(int change) { _ownBlurOn += change; }
+    bool AnyOwnBlur() const { return _ownBlurOn > 0; }
 
 private:
     std::string _BakeCamera(HdRenderIndex *index) const;  // GPUPLAN L10
@@ -1199,6 +1213,8 @@ private:
     float _recordFrame = 0;
     int _renderCount = 0;
     GfVec2f _shutter{0.f, 0.f};
+    bool _blurDefault = true;
+    std::atomic<int> _ownBlurOn{0};  // objects with their own blur on
 
     static std::mutex _resourceRegistryMutex;
     static std::atomic_int _counterResourceRegistry;

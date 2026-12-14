@@ -729,12 +729,11 @@ std::string HdPunkRayMesh::_Shapes(std::string const &extra) const
         return "";
     // Deformation blur: the poses at the geo sample times (pbrt patches 5/6:
     // the first pose, then the rest as motionfilenames or punkraymotionP/N).
-    const GfVec2f shutter = _delegate->GetShutter();
-    const bool blur = shutter[0] != shutter[1];
+    const std::vector<float> times =
+        _MotionTimes(HdPunkRaySettingsTokens->geoSamples, _ownGeoSamples);
+    const bool blur = times.size() > 1;
     if (blur && _motion)
-        _UpdateMotion(HdPunkRay_ShutterTimes(
-            shutter,
-            std::max(2, _delegate->GetSetting<int>(HdPunkRaySettingsTokens->geoSamples, 2))));
+        _UpdateMotion(times);
     const bool deforming = blur && _motion && _motionPoses.size() >= 2;
     std::ostringstream shape;
     // SCENEAPI steps 14 and 16: the chunked API path sends the data as buffers.

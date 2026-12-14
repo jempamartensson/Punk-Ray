@@ -223,6 +223,12 @@ Debug: `PUNKRAY_KEEP_TMP=1` keeps them (scene_N.pbrt, mesh_N.ply, pbrt.log);
   Hydra export sends no shutter (0..0), so no motion blur there.
   Resampling at write time matters: re-dirtying the rprims from the render pass when the
   shutter changes worked in hython but never resynced them in Houdini's viewport.
+- Motion blur per object: constant primvars `pbrt:motionBlur`, `pbrt:xformSamples`, `pbrt:geoSamples`
+  (`pbrt_...` from SOPs), else `karma:object:mblur`, `xformsamples`, `geosamples`
+  (`HdPunkRayGeom::_SyncMotionBlur`). An object without blur stands at the frame's own time. With
+  `pbrt:motionBlur` off the shutter still opens when an object has its own blur on; the camera then
+  doesn't move. `disableMotionBlur` wins over everything. One sample = no blur of that kind.
+  Not read: Karma's velocity blur modes, instance samples and blur style. Test: `tests/motion/run.sh`.
 - **AOVs:** color (pbrt image), depth, primId and instanceId (selection), elementId (-1).
   Ids: each mesh's Shape gets `"integer punkrayprimid" <HdRprim::GetPrimId()>`, each
   ObjectInstance is preceded by `Attribute "shape" "integer punkrayinstanceid" <i>` (i = index

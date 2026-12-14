@@ -90,7 +90,11 @@ arrives through small openings or into fog, ~1.5x the time per sample; the field
 camera moves and edits, and in checkpoints), `pbrt:guidingTrainingSamples` (128),
 `pbrt:guidingProbability` (0.5), `pbrt:depthOfField` (default on),
 `pbrt:motionBlur` (default on),
-`pbrt:xformSamples` / `pbrt:geoSamples` (motion keys over the shutter, default 2),
+`pbrt:xformSamples` / `pbrt:geoSamples` (motion keys over the shutter, default 2); all three can be
+set per object too, as constant primvars of the same name (on the Render Geometry Settings LOP's
+Punk Ray tab; `pbrt_motionBlur` and so on as SOP attributes) or with Karma's `karma:object:mblur`,
+`xformsamples` and `geosamples`: an object can stand still in a blurred scene, or blur alone with
+the render setting off,
 `pbrt:subdivLevel` (uniform subdivision of catmullClark/loop meshes, default 2, 0 = off),
 `enableExposureCompensation` (apply the camera's exposure, default on),
 `pbrt:volumeDensity` (1), `pbrt:volumeAlbedo` (0.9), `pbrt:volumeTemperatureScale` (0: no emission),

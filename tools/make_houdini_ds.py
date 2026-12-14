@@ -233,6 +233,17 @@ GEOMETRY_SETTINGS = [
     ('primvars:pbrt:lightGroup', 'Light Group', 'string', '', None, 'AOVs',
      'The light group of these objects\' emission (emissive materials), for light-group AOVs '
      '(see the light\'s pbrt tab).'),
+    ('primvars:pbrt:motionBlur', 'Motion Blur', 'bool', True, None, 'Motion Blur',
+     'Motion blur of these objects, whatever the render setting says: off, they stand still at '
+     'the frame; on, they blur also when Motion Blur is off in the render settings. Without it '
+     'Karma\'s Enable Motion Blur (Karma tab) is read.'),
+    ('primvars:pbrt:xformSamples', 'Transform Motion Samples', 'int', 2, (1, 16), 'Motion Blur',
+     'Transform keys over the shutter for these objects (more than 2 follow curved motion, '
+     '1 = no transform blur); overrides the render setting. Without it Karma\'s Transform Time '
+     'Samples is read.'),
+    ('primvars:pbrt:geoSamples', 'Deformation Motion Samples', 'int', 2, (1, 16), 'Motion Blur',
+     'Point-position keys over the shutter for these objects (1 = no deformation blur); '
+     'overrides the render setting. Without it Karma\'s Geometry Time Samples is read.'),
     ('primvars:pbrt:curveTessellate', 'Curves as Tubes', 'bool', False, None, 'Curves',
      'Render these curves as real tube meshes (round, or flat strips for curves with normals): '
      'true thickness and self-shadowing up close. Curves whose material has displacement '

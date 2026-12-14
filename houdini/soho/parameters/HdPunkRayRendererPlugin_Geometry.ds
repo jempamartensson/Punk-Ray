@@ -137,6 +137,83 @@
     }
 
     parm {
+        name    "xn__primvarspbrtmotionBlur_control_zpbe"
+        label   "Motion Blur"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtmotionBlur_ycbe"
+        label   "Motion Blur"
+        type    toggle
+        size    1
+        default { 1 }
+        help    "Motion blur of these objects, whatever the render setting says: off, they stand still at the frame; on, they blur also when Motion Blur is off in the render settings. Without it Karma's Enable Motion Blur (Karma tab) is read."
+        parmtag { "spare_category" "Motion Blur" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__primvarspbrtmotionBlur_control_zpbe == block } { xn__primvarspbrtmotionBlur_control_zpbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtxformSamples_control_8sbe"
+        label   "Transform Motion Samples"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'int')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtxformSamples_7fbe"
+        label   "Transform Motion Samples"
+        type    integer
+        size    1
+        default { 2 }
+        range   { 1 16 }
+        help    "Transform keys over the shutter for these objects (more than 2 follow curved motion, 1 = no transform blur); overrides the render setting. Without it Karma's Transform Time Samples is read."
+        parmtag { "spare_category" "Motion Blur" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "int" }
+        disablewhen "{ xn__primvarspbrtxformSamples_control_8sbe == block } { xn__primvarspbrtxformSamples_control_8sbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtgeoSamples_control_zpbe"
+        label   "Deformation Motion Samples"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'int')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtgeoSamples_ycbe"
+        label   "Deformation Motion Samples"
+        type    integer
+        size    1
+        default { 2 }
+        range   { 1 16 }
+        help    "Point-position keys over the shutter for these objects (1 = no deformation blur); overrides the render setting. Without it Karma's Geometry Time Samples is read."
+        parmtag { "spare_category" "Motion Blur" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "int" }
+        disablewhen "{ xn__primvarspbrtgeoSamples_control_zpbe == block } { xn__primvarspbrtgeoSamples_control_zpbe == none }"
+    }
+
+    parm {
         name    "xn__primvarspbrtcurveTessellate_control_4xbe"
         label   "Curves as Tubes"
         type    string

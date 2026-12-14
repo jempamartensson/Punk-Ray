@@ -144,13 +144,9 @@ std::string HdPunkRayPoints::_CloudShape(std::string const &extra) const
 {
     if (_pointIndex.empty())
         return {};
-    const GfVec2f shutter = _delegate->GetShutter();
-    std::vector<float> times;
+    std::vector<float> times = _MotionTimes(HdPunkRaySettingsTokens->geoSamples, _ownGeoSamples);
     std::vector<VtVec3fArray> poses;
-    if (shutter[0] != shutter[1] && _samples.count > 1) {
-        times = HdPunkRay_ShutterTimes(
-            shutter,
-            std::max(2, _delegate->GetSetting<int>(HdPunkRaySettingsTokens->geoSamples, 2)));
+    if (times.size() > 1 && _samples.count > 1) {
         for (float t : times)
             poses.push_back(HdPunkRay_PointsAt(_samples, t));
     } else

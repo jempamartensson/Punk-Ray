@@ -122,8 +122,10 @@ void HdPunkRayParticleField::Sync(HdSceneDelegate *sd, HdRenderParam *renderPara
         _visible = IsVisible();
     }
     if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id) ||
-        (*dirtyBits & HdChangeTracker::DirtyPoints))
+        (*dirtyBits & HdChangeTracker::DirtyPoints)) {
+        _SyncMotionBlur(sd);
         _SyncSplats(sd);
+    }
 
     _UpdateInstancer(sd, dirtyBits);
     HdInstancer::_SyncInstancerAndParents(sd->GetRenderIndex(), GetInstancerId());

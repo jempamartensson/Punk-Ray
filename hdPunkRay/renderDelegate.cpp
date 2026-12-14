@@ -2026,7 +2026,7 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
             {
                 char b[64];
                 const GfVec2f sh = GetShutter();
-                snprintf(b, sizeof(b), "%.9g %.9g|", sh[0], sh[1]);
+                snprintf(b, sizeof(b), "%.9g %.9g %d|", sh[0], sh[1], int(GetBlurDefault()));
                 common += b;
                 for (TfToken const &t : renderTags)
                     common += t.GetString() + ",";

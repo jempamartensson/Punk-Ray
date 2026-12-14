@@ -460,11 +460,14 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
     // the aperture radius, focalLength / (2 fStop).
     HdPunkRayLens lens;
     GfVec2f shutter(0.f, 0.f);
+    bool blurDefault = false;
     if (HdCamera const *cam = state->GetCamera()) {
         // Motion blur over the camera shutter (frames relative to now).
-        const bool blur =
-            _delegate->GetSetting<bool>(HdPunkRaySettingsTokens->motionBlur, true) &&
+        const bool allowed =
             !_delegate->GetSetting<bool>(HdRenderSettingsPrimTokens->disableMotionBlur, false);
+        blurDefault =
+            allowed && _delegate->GetSetting<bool>(HdPunkRaySettingsTokens->motionBlur, true);
+        const bool blur = blurDefault || (allowed && _delegate->AnyOwnBlur());
         if (blur && cam->GetShutterOpen() < cam->GetShutterClose())
             shutter = GfVec2f(float(cam->GetShutterOpen()), float(cam->GetShutterClose()));
         const bool ortho = std::fabs(proj[3][3] - 1.0) < 1e-6;
@@ -524,7 +527,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
     // transform samples C(t): view(t) = C(t)^-1 * C(0) * view (= C(t)^-1 when
     // the view is the camera's own; keeps any extra viewport transform).
     GfMatrix4d viewOpen = view, viewClose = view;
-    if (shutter[0] < shutter[1]) {
+    if (blurDefault && shutter[0] < shutter[1]) {
         if (auto *pc = dynamic_cast<HdPunkRayCamera const *>(state->GetCamera())) {
             const HdTimeSampleArray<GfMatrix4d, 4> sa = pc->GetTransformSamples();
             if (sa.count > 1) {
@@ -536,8 +539,10 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
     }
     // The prims keep time samples around the current frame; a new shutter
     // only means writing the scene again.
-    const bool shutterChanged = shutter != _delegate->GetShutter();
+    const bool shutterChanged =
+        shutter != _delegate->GetShutter() || blurDefault != _delegate->GetBlurDefault();
     _delegate->SetShutter(shutter);
+    _delegate->SetBlurDefault(blurDefault);
 
     const bool changed = sceneVersion != _lastSceneVersion ||
                          settingsVersion != _lastSettingsVersion || view != _view ||
