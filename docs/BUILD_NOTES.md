@@ -521,7 +521,9 @@ memory); `PUNKRAY_GPU_TEXTURES=hardware` brings back CUDA/HIP texture objects.
   quad that rises and falls within the shutter. `docs/images/curved_motion.png` shows 2
   samples (chord, no deformation) next to 9 (arc, rise and fall).
 - Live viewport test without touching the user's desktop: `test/viewport/` (vp_test.py,
-  run_real.sh). Start a private headless compositor with an X server:
+  run_real.sh). **Not on a desktop in use: the second gnome-shell breaks its IBus (dead keyboard,
+  2026-12-14).** For interface tests use `tests/viewport/hidden.sh`. Viewport pictures: start a
+  private headless compositor with an X server:
   `dbus-run-session` running `gnome-shell --headless --virtual-monitor 1920x1080 --wayland
   --no-x11 --wayland-display=wl-hdtest` and `WAYLAND_DISPLAY=wl-hdtest Xwayland :7 -geometry
   1920x1080 -fullscreen -ac`, then Houdini on DISPLAY=:7 with its own HOUDINI_USER_PREF_DIR and
