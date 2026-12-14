@@ -2732,8 +2732,20 @@ each possible rule has an exact value (relative to limit 0 everywhere):
   can change when another's limit does; the geoms' text is then written again. On the GPU and in the
   wavefront integrator the hit's set goes into the path's bounce record, which only exists with limits, so
   no queue grew.
-- **Not followed:** volumes' own limits (a warning), a path that scatters in smoke before its first
-  surface has the scene's limits (what Karma does there isn't measured), limits per instance.
+- **Not followed:** volumes' own limits (a warning): a path that scatters in smoke before its first
+  surface has the scene's limits; Karma gives it the smoke's (below). Limits per instance.
+- **Smoke first, measured 2026-12-14** (`tests/bounces/karma_smoke.py`: even smoke, optical depth 1, between
+  the camera and the diffuse wall; scene, smoke and wall each with their own limit, all 8 combinations, for
+  the diffuse and the volume limit). In Karma **smoke is an object like any other, from the moment the path
+  scatters in it**: paths that scatter in it first have the smoke's limits (diffuse 0 or 3: 0.6785, 0.702;
+  volume 0 or 4: 0.440, 0.950), whatever the wall's and the scene's are. Paths that go straight through have
+  the wall's. Punk Ray: the second is the same, the first follows the scene's limits instead. Without limits
+  of the smoke's own the rule is therefore the same already.
+- **Found on the way, not about limits:** smoke with sharp edges is too thin by about 0.6 of a voxel along the
+  ray (optical depth against Karma's 1.003: 0.926, 0.965 and 0.985 with voxels of 0.05, 0.025 and
+  0.0125, the slab 0.4 thick). Likely `NanoVDBMedium`'s bounds (NanoVDB's `worldBBox`), which start at the first voxel's
+  centre while its interpolated density starts one voxel before. Smoke that fades out at its edges isn't
+  affected. And the light-path expression `CD.*[LO]` gives black: only `C<RD>.*[LO]` is understood.
 - **Checks:** the table above within 0.5%; all objects with the scene's own limits = byte-identical to none;
   no limits = byte-identical to patch 173 on the 80 scenes; volpath = wavefront = GPU; GPU time within 1%.
 - **Results:** volpath, CPU wavefront and GPU give the series to 0.1% (`tests/bounces/objects.py`, 20
