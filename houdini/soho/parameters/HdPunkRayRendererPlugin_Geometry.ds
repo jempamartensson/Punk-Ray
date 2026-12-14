@@ -214,6 +214,136 @@
     }
 
     parm {
+        name    "xn__primvarspbrtmaxDiffuse_control_zpbe"
+        label   "Max Diffuse Bounces"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtmaxDiffuse_ycbe"
+        label   "Max Diffuse Bounces"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "Diffuse bounces for paths that start on these objects; overrides the render setting (-1 = the render setting). As in Karma, the first object the camera sees, be it a mirror or glass, sets the limits for the whole path; light the object passes on to others isn't limited. With Use Karma's Limits on, Karma's limits (Karma tab) are read where these are unset."
+        parmtag { "spare_category" "Limits" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtmaxDiffuse_control_zpbe == block } { xn__primvarspbrtmaxDiffuse_control_zpbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtmaxReflection_control_vube"
+        label   "Max Reflections"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtmaxReflection_uhbe"
+        label   "Max Reflections"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for glossy and mirror reflections."
+        parmtag { "spare_category" "Limits" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtmaxReflection_control_vube == block } { xn__primvarspbrtmaxReflection_control_vube == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtmaxRefraction_control_vube"
+        label   "Max Refractions"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtmaxRefraction_uhbe"
+        label   "Max Refractions"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for refractions (one glass object takes two)."
+        parmtag { "spare_category" "Limits" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtmaxRefraction_control_vube == block } { xn__primvarspbrtmaxRefraction_control_vube == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtmaxVolume_control_dobe"
+        label   "Max Volume Bounces"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtmaxVolume_cbbe"
+        label   "Max Volume Bounces"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for scattering in smoke and fog behind the object."
+        parmtag { "spare_category" "Limits" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtmaxVolume_control_dobe == block } { xn__primvarspbrtmaxVolume_control_dobe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtmaxSSS_control_hjbe"
+        label   "Max SSS Bounces"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtmaxSSS_g5ae"
+        label   "Max SSS Bounces"
+        type    float
+        size    1
+        default { -1.0 }
+        range   { -1 16 }
+        help    "As Max Diffuse Bounces, for subsurface scattering and light through translucent sheets."
+        parmtag { "spare_category" "Limits" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtmaxSSS_control_hjbe == block } { xn__primvarspbrtmaxSSS_control_hjbe == none }"
+    }
+
+    parm {
         name    "xn__primvarspbrtcurveTessellate_control_4xbe"
         label   "Curves as Tubes"
         type    string

@@ -254,7 +254,7 @@
         type    toggle
         size    1
         default { 0 }
-        help    "Take the limits from the scene's Karma settings (karma:object:diffuselimit and so on; Karma's defaults where unset: diffuse 1, reflection 4, refraction 4, volume 0, SSS 1), to match a Karma render. A limit set above wins, and Max Depth grows to fit while it is at its default, 5. Limits on single objects are not followed."
+        help    "Take the limits from the scene's Karma settings (karma:object:diffuselimit and so on; Karma's defaults where unset: diffuse 1, reflection 4, refraction 4, volume 0, SSS 1), to match a Karma render. A limit set above wins, and Max Depth grows to fit while it is at its default, 5. Limits on single objects are followed too."
         parmtag { "spare_category" "Integrator" }
         parmtag { "uiscope" "viewport" }
         parmtag { "usdvaluetype" "bool" }

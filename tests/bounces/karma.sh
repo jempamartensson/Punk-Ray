@@ -43,8 +43,14 @@ def warns(f, text, want, name):
     ok = any(text in str(a.value) for a in s.extra_attribs) == want
     bad += not ok
     print('%s  %s: %s' % ('PASS' if ok else 'FAIL', f, name))
-warns('object', 'karma:object:diffuselimit on 1; first /W/s', True, "warns about the object's own limit")
-warns('same', 'limits of their own', False, "an object with the scene's limit is fine")
+warns('object', 'limits of their own', False, "no warning about the object's own limit")
+check("the object's own limit, 3", mean('punkray', 'object') / mean('punkray', 'diffuse_0'), 1.875, 0.005)
+check("an object with the scene's limit", mean('punkray', 'same'), mean('punkray', 'diffuse_1'), 0.003)
+check("pbrt:maxDiffuse 2 on the object, Karma's off", mean('punkray', 'own_object') / mean('punkray', 'diffuse_0'),
+      1.75, 0.005)
+check("pbrt:maxDiffuse 2 and Karma's 0 on the object", mean('punkray', 'own_both') / mean('punkray', 'diffuse_0'),
+      1.75, 0.005)
+check("Karma's 0 on the object, Karma's off", mean('punkray', 'off_object'), mean('punkray', 'off'), 0.003)
 warns('color', "limitcolor isn't followed", True, 'warns about the limit colour')
 # Metals and skin differ a little without limits too: the light the limit adds
 for k, n in (('metal', 2), ('sss', 1), ('sss', 3)):
@@ -55,4 +61,11 @@ check('off: 4 diffuse bounces (max depth 5) against the series', mean('punkray',
       1.9375, 0.005)
 sys.exit(bad > 0)
 PY
+# Objects with limits of their own (P13.5): both renderers on the same stages.
+for r in karma punkray; do
+  python3 "$here/karma_objects.py" write "$OUT/objects_$r" || exit 1
+  [ $r = karma ] && d=BRAY_HdKarma || d=HdPunkRayRendererPlugin
+  (cd "objects_$r" && for f in *.usda; do $HUSK -R $d -s /Render/r -f 1 "$f" > "${f%.usda}.log" 2>&1; done)
+done
+$HYTHON "$here/karma_objects.py" compare "$OUT/objects_punkray" "$OUT/objects_karma" || fail=1
 exit $fail

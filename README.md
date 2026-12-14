@@ -83,7 +83,7 @@ Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:maxDiffuse`, `pbrt:
 0 = direct light only, 1.5 = half the paths 1 and half 2, -1 = no limit, the default; light through
 translucent sheets counts as SSS), `pbrt:useKarmaLimits` (take them from the scene's
 `karma:object:*limit` settings, or Karma's defaults; off by default; a `pbrt:max*` wins, `pbrt:maxDepth`
-grows to fit while it is at its default, 5, limits on single objects aren't followed), `pbrt:integrator`, `pbrt:sampler`,
+grows to fit while it is at its default, 5, limits on single objects are followed too; see below), `pbrt:integrator`, `pbrt:sampler`,
 `pbrt:threads`, `pbrt:regularize`, `pbrt:accelerator` (`embree`, default: Intel Embree finds the CPU's ray hits, 1.3-1.4x faster on large meshes; or `bvh`: pbrt's own, the same hits within rounding; the GPU always uses HIPRT), `pbrt:roundCurves` (with `embree`: curves are round tubes instead of pbrt's ribbons facing each ray; the same shading, shadows and occlusion between strands follow the tubes; slower to trace), `pbrt:guiding` (path guiding with Open PGL: `off` (default),
 `surface`, `volume` or `both`; CPU volpath only, the GPU renders unguided; less noise where light
 arrives through small openings or into fog, ~1.5x the time per sample; the field is kept across
@@ -263,6 +263,12 @@ differently, and deforming displaced meshes are motion blurred. Dicing can be se
 constant primvars `pbrt:dicingRate` (pixels, overrides the render setting; `pbrt_dicingRate` as a
 SOP attribute), Karma's `karma:object:dicingquality` (divides the rate: 2 = twice as fine) and
 `pbrt:dicingMaxTriangles`; the Render Geometry Settings LOP has them on its pbrt tab.
+Limits per object: the primvars `pbrt:maxDiffuse`, `pbrt:maxReflection`, `pbrt:maxRefraction`,
+`pbrt:maxVolume` and `pbrt:maxSSS` (Render Geometry Settings LOP, Punk Ray tab; `pbrt_maxDiffuse` and so
+on as SOP attributes) override the render settings, and so do Karma's `karma:object:*limit` with
+`pbrt:useKarmaLimits` on. As in Karma, the first object a camera path hits, also a mirror or a pane of
+glass, sets the limits for the whole path: an object's limit says how much light arrives where the camera
+sees it, not what it passes on to its neighbours. Volumes use the scene's limits.
 Texture baking: Houdini's Karma Bake LOP works with Punk Ray (render its settings with husk
 `-R HdPunkRayRendererPlugin`): the low res mesh's outgoing light, lighting-only (diffuse) passes
 normals/positions, ambient occlusion and coverage are baked into its uv space, one image per

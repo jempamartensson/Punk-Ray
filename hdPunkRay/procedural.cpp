@@ -428,7 +428,7 @@ void HdPunkRayProcedural::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam,
     // or its inputs; read the graph again then.
     if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id) ||
         (*dirtyBits & HdChangeTracker::DirtyPoints)) {
-        _SyncMotionBlur(sd);
+        _SyncOverrides(sd);
         _SyncGraph(sd);
     }
 

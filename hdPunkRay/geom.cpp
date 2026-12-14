@@ -34,15 +34,6 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens, (displayColor)(displayOpacity)
                          ((karmaDicingQuality, "karma:object:dicingquality"))
                          ((karmaDielectricPriority, "karma:object:dielectricpriority"))
                          ((karmaRenderVisibility, "karma:object:rendervisibility"))
-                         ((pbrtMotionBlur, "pbrt:motionBlur"))
-                         ((pbrtMotionBlurSop, "pbrt_motionBlur"))
-                         ((karmaMotionBlur, "karma:object:mblur"))
-                         ((pbrtXformSamples, "pbrt:xformSamples"))
-                         ((pbrtXformSamplesSop, "pbrt_xformSamples"))
-                         ((karmaXformSamples, "karma:object:xformsamples"))
-                         ((pbrtGeoSamples, "pbrt:geoSamples"))
-                         ((pbrtGeoSamplesSop, "pbrt_geoSamples"))
-                         ((karmaGeoSamples, "karma:object:geosamples"))
                          ((pbrtDielectricPriority, "pbrt:dielectricPriority"))
                          ((pbrtDielectricPrioritySop, "pbrt_dielectricPriority")));
 
@@ -399,39 +390,67 @@ void HdPunkRayGeom::_SyncCategories(HdSceneDelegate *sd)
     _categories = c;
 }
 
-float HdPunkRayGeom::KarmaLimit(TfToken const &name) const
+// Motion blur of this object (on or off whatever the render setting says, and its
+// own samples over the shutter, 1: none of that kind) and its limits per bounce
+// type (PERFPLAN P13.5). One pass over the descriptors: most prims have none.
+void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
 {
+    SdfPath const &id = _Prim().GetId();
+    // Ours, as a SOP attribute (no colon there), Karma's.
+    static const TfToken names[][3] = {
+        {TfToken("pbrt:motionBlur"), TfToken("pbrt_motionBlur"), TfToken("karma:object:mblur")},
+        {TfToken("pbrt:xformSamples"), TfToken("pbrt_xformSamples"),
+         TfToken("karma:object:xformsamples")},
+        {TfToken("pbrt:geoSamples"), TfToken("pbrt_geoSamples"),
+         TfToken("karma:object:geosamples")},
+        {TfToken("pbrt:maxDiffuse"), TfToken("pbrt_maxDiffuse"),
+         TfToken("karma:object:diffuselimit")},
+        {TfToken("pbrt:maxReflection"), TfToken("pbrt_maxReflection"),
+         TfToken("karma:object:reflectlimit")},
+        {TfToken("pbrt:maxRefraction"), TfToken("pbrt_maxRefraction"),
+         TfToken("karma:object:refractlimit")},
+        {TfToken("pbrt:maxVolume"), TfToken("pbrt_maxVolume"),
+         TfToken("karma:object:volumelimit")},
+        {TfToken("pbrt:maxSSS"), TfToken("pbrt_maxSSS"), TfToken("karma:object:ssslimit")}};
+    constexpr int n = sizeof(names) / sizeof(names[0]);
+    float v[n][3];
+    for (auto &row : v)
+        row[0] = row[1] = row[2] = -1.f;
+    for (HdInterpolation interp :
+         {HdInterpolationConstant, HdInterpolationUniform, HdInterpolationVarying,
+          HdInterpolationVertex, HdInterpolationFaceVarying})
+        for (const HdPrimvarDescriptor &pv : sd->GetPrimvarDescriptors(id, interp)) {
+            const std::string &s = pv.name.GetString();
+            if (s.compare(0, 4, "pbrt") != 0 && s.compare(0, 13, "karma:object:") != 0)
+                continue;
+            for (int i = 0; i < n; ++i)
+                for (int k = 0; k < 3; ++k)
+                    if (pv.name == names[i][k] && v[i][k] < 0)
+                        v[i][k] = _Scalar(_GetFlat(sd, id, pv.name), -1.f);
+        }
+    auto own = [&](int i) { return v[i][0] >= 0 ? v[i][0] : v[i][1]; };
+    auto any = [&](int i) { return own(i) >= 0 ? own(i) : v[i][2]; };
     std::lock_guard<std::mutex> lock(_mutex);
-    if (!_sd)
-        return -1.f;
-    HdPunkRayPrimvar pv = HdPunkRay_FindPrimvar(_sd, _Prim().GetId(), {name});
-    return pv.valid ? _Scalar(pv.value, -1.f) : -1.f;
+    _delegate->CountOwnBlur((any(0) > 0) - (_ownBlur > 0));
+    _ownBlur = any(0);
+    _ownXformSamples = any(1);
+    _ownGeoSamples = any(2);
+    for (int t = 0; t < 5; ++t) {
+        _ownLimits[t] = own(3 + t);
+        _ownKarmaLimits[t] = v[3 + t][2];
+    }
 }
 
-// Motion blur of this object: on or off whatever the render setting says, and
-// its own samples over the shutter (1: none of that kind).
-void HdPunkRayGeom::_SyncMotionBlur(HdSceneDelegate *sd)
+void HdPunkRayGeom::OwnLimits(HdPunkRayLimits *own, HdPunkRayLimits *karma) const
 {
-    auto scalar = [&](std::vector<TfToken> const &names) {
-        HdPunkRayPrimvar pv = HdPunkRay_FindPrimvar(sd, _Prim().GetId(), names);
-        return pv.valid ? _Scalar(pv.value, -1.f) : -1.f;
-    };
-    const float blur = scalar(
-        {_tokens->pbrtMotionBlur, _tokens->pbrtMotionBlurSop, _tokens->karmaMotionBlur});
-    const float xform = scalar({_tokens->pbrtXformSamples, _tokens->pbrtXformSamplesSop,
-                                _tokens->karmaXformSamples});
-    const float geo = scalar(
-        {_tokens->pbrtGeoSamples, _tokens->pbrtGeoSamplesSop, _tokens->karmaGeoSamples});
     std::lock_guard<std::mutex> lock(_mutex);
-    _delegate->CountOwnBlur((blur > 0) - (_ownBlur > 0));
-    _ownBlur = blur;
-    _ownXformSamples = xform;
-    _ownGeoSamples = geo;
+    *own = _ownLimits;
+    *karma = _ownKarmaLimits;
 }
 
 void HdPunkRayGeom::_SyncDisplayColor(HdSceneDelegate *sd)
 {
-    _SyncMotionBlur(sd);
+    _SyncOverrides(sd);
     SdfPath const &id = _Prim().GetId();
     HdPunkRayPrimvar c = HdPunkRay_FindPrimvar(sd, id, {_tokens->displayColor});
     bool ok = false;
@@ -923,6 +942,8 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
     // (selection). Alpha cut-outs go on the shapes too.
     std::ostringstream extra;
     extra << " \"integer punkrayprimid\" " << prim.GetPrimId();
+    if (const int set = _delegate->LimitSet(_ownLimits, _ownKarmaLimits))  // PERFPLAN P13.5
+        extra << " \"integer punkraylimitset\" " << set;
     // GPUPLAN L13: nested dielectrics (pbrt patch 75).
     if (_dielectricPriority >= 0)
         extra << " \"integer punkraydielectricpriority\" " << _dielectricPriority;

@@ -1,7 +1,7 @@
 From 23dd3f8cc2b75cc08a957e74e047231b7f70249e Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 12 Dec 2026 21:43:36 +0100
-Subject: [PATCH 167/173] Punk Ray: punkray:limitLoss, the light the limits per
+Subject: [PATCH 167/174] Punk Ray: punkray:limitLoss, the light the limits per
  bounce type removed (patch 167)
 
 PERFPLAN P13.4. With this AOV asked for, paths go on past a limit; what they find there goes to a

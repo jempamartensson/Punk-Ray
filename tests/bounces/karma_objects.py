@@ -4,7 +4,8 @@
 karma_scenes.py in two halves, seen (S) and unseen (U), also in a mirror; against four possible rules.
 
   karma_objects.py write <dir>      the stages; render each with husk -R BRAY_HdKarma -s /Render/r -f 1
-  karma_objects.py report <dir>     (hython) the table"""
+  karma_objects.py report <dir>     (hython) the table
+  karma_objects.py compare <dir> <dir>   (hython) Punk Ray's against Karma's (karma.sh)"""
 import math
 import os
 import runpy
@@ -67,14 +68,29 @@ def rule(kind, lim):
     return seen(0, 0, 99)
 
 
-def report(out):
+def mean_of(out, n):
     import OpenImageIO as oiio
+    b = oiio.ImageBuf(os.path.join(out, n + '.exr'))
+    if b.has_error or not b.spec().width:
+        sys.exit('FAIL  no image %s: %s' % (n, b.geterror()))
+    return float(b.get_pixels(oiio.FLOAT)[10:22, 10:22, :3].mean())
 
+
+def compare(ours, karmas):
+    bad = 0
+    for kind, what, cases in (('halves', 'seen %d, unseen %d', HALVES), ('mirror', 'mirror %d, sphere %d', MIRROR)):
+        for c in cases:
+            n = '%s_%d_%d' % ((kind,) + c)
+            a, b = mean_of(ours, n), mean_of(karmas, n)
+            ok = abs(a / b - 1) < 0.005
+            bad += not ok
+            print('%s  objects, %s: Punk Ray %.4f, Karma %.4f' % ('PASS' if ok else 'FAIL', what % c, a, b))
+    sys.exit(bad > 0)
+
+
+def report(out):
     def mean(n):
-        b = oiio.ImageBuf(os.path.join(out, n + '.exr'))
-        if b.has_error or not b.spec().width:
-            sys.exit('no image %s: %s' % (n, b.geterror()))
-        return float(b.get_pixels(oiio.FLOAT)[10:22, 10:22, :3].mean())
+        return mean_of(out, n)
     print('S U  measured      own    first smallest')
     for s, u in HALVES[1:]:
         print('%d %d  %8.4f' % (s, u, mean('halves_%d_%d' % (s, u)) / mean('halves_0_0')) +
@@ -85,4 +101,4 @@ def report(out):
 
 
 if __name__ == '__main__':
-    {'write': write, 'report': report}[sys.argv[1]](sys.argv[2])
+    {'write': write, 'report': report, 'compare': compare}[sys.argv[1]](*sys.argv[2:])

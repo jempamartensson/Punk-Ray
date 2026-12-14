@@ -2704,7 +2704,7 @@ vertices, as today. Delegate: `pbrt:maxDiffuse` and so on.
 **5. Limits per object.** P13 proper has one set for the scene. An object with its own gets a
 warning naming it. Per object: P13.5, asked for by Jens 2026-12-14.
 
-**5b. P13.5 design (2026-12-14), not built.** Measured first (Karma CPU 22.0.508,
+**5b. P13.5 (built 2026-12-14, patch 174).** Measured first (Karma CPU 22.0.508,
 `tests/bounces/karma_objects.py`): the diffuse 0.5 sphere with the light inside, cut into the half the
 camera sees (S) and the other (U), each with its own diffuse limit. Every point sees half of each, so
 each possible rule has an exact value (relative to limit 0 everywhere):
@@ -2728,11 +2728,24 @@ each possible rule has an exact value (relative to limit 0 everywhere):
 - Objects: `primvars:pbrt:maxDiffuse`, `maxReflection`, `maxRefraction`, `maxVolume`, `maxSSS`; Karma's
   `karma:object:*limit` with `pbrt:useKarmaLimits` on, as for the scene. `maxDepth` stays the scene's, and
   grows to the largest set while it is 5. The "limits of their own" warning goes.
-- **Open, to measure while building:** smoke in front of an object (scattering before any surface), and
-  objects whose limit varies per instance.
+- As built: the sets are numbered by value (a set equal to the scene's is none), so an object's number
+  can change when another's limit does; the geoms' text is then written again. On the GPU and in the
+  wavefront integrator the hit's set goes into the path's bounce record, which only exists with limits, so
+  no queue grew.
+- **Not followed:** volumes' own limits (a warning), a path that scatters in smoke before its first
+  surface has the scene's limits (what Karma does there isn't measured), limits per instance.
 - **Checks:** the table above within 0.5%; all objects with the scene's own limits = byte-identical to none;
   no limits = byte-identical to patch 173 on the 80 scenes; volpath = wavefront = GPU; GPU time within 1%.
-- About 1-1.5 days.
+- **Results:** volpath, CPU wavefront and GPU give the series to 0.1% (`tests/bounces/objects.py`, 20
+  checks each: halves, instances, mirror, pane, fractions, fog, equal sets byte-identical); through husk
+  12 of 12 cases are within 0.2% of Karma (`tests/bounces/karma.sh`); live edits equal cold renders
+  (`PunkRayAPI.LimitSetEdits`).
+- **GPU time, 173 to 174** (medians of 6 alternating runs, identical images): Cycles scene 25.05 to 24.85 s
+  (-0.8%), smoke at 192 spp 11.94 to 11.85 s (-0.8%), Cycles scene with the scene's limits on 25.34 to
+  25.29 s (-0.2%). Within the 1%, and within the noise. A scene with objects' own limits wasn't timed.
+- **Regression against patch 173:** 80 scenes byte-identical on volpath, CPU wavefront and GPU without
+  limits; section 4 80/80; Typhoon's classes unchanged, 0 failed; pbrt_test passes on the CPU and GPU. One
+  value of `gen_splats_only` seed 2 on the GPU differs by 1.5e-5 (that scene's known variation).
 
 **6. The loss AOV, `punkray:limitLoss`.** When it is requested, paths go on past the limit and what
 they find goes to this AOV instead of the beauty. It is the light the limits removed, measured:
@@ -2774,7 +2787,7 @@ without limits must stay within 1%, otherwise it goes into its own kernel varian
 | P13.2 | Wavefront and GPU, path recorder, timing: **built 2026-12-12** | 1 |
 | P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping: **built 2026-12-12** | 0.5-1 |
 | P13.4 | `punkray:limitLoss`: **built 2026-12-12** (the total) | 0.5-1 |
-| P13.5 | Per object: designed 2026-12-14 (5b) | 1-1.5 |
+| P13.5 | Per object (5b): **built 2026-12-14** | 1-1.5 |
 
 **P13.2 results** (2026-12-12). Limits off, 80 scenes at full float: volpath and GPU byte-identical,
 CPU wavefront 60 of 80. The other 20 are rounding (the compiler fuses multiply-adds differently):

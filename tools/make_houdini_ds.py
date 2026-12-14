@@ -81,7 +81,7 @@ SETTINGS = [
      "Take the limits from the scene's Karma settings (karma:object:diffuselimit and so on; Karma's "
      'defaults where unset: diffuse 1, reflection 4, refraction 4, volume 0, SSS 1), to match a '
      'Karma render. A limit set above wins, and Max Depth grows to fit while it is at its default, 5. Limits on '
-     'single objects are not followed.'),
+     'single objects are followed too.'),
     ('pbrt:integrator', 'Integrator', 'menu', 'volpath',
      ['volpath', 'path', 'bdpt', 'mlt', 'sppm', 'simplepath', 'simplevolpath', 'lightpath',
       'ambientocclusion', 'randomwalk'],
@@ -244,6 +244,19 @@ GEOMETRY_SETTINGS = [
     ('primvars:pbrt:geoSamples', 'Deformation Motion Samples', 'int', 2, (1, 16), 'Motion Blur',
      'Point-position keys over the shutter for these objects (1 = no deformation blur); '
      'overrides the render setting. Without it Karma\'s Geometry Time Samples is read.'),
+    ('primvars:pbrt:maxDiffuse', 'Max Diffuse Bounces', 'float', -1.0, (-1, 16), 'Limits',
+     "Diffuse bounces for paths that start on these objects; overrides the render setting (-1 = the "
+     "render setting). As in Karma, the first object the camera sees, be it a mirror or glass, sets the "
+     "limits for the whole path; light the object passes on to others isn't limited. With Use Karma's "
+     "Limits on, Karma's limits (Karma tab) are read where these are unset."),
+    ('primvars:pbrt:maxReflection', 'Max Reflections', 'float', -1.0, (-1, 16), 'Limits',
+     'As Max Diffuse Bounces, for glossy and mirror reflections.'),
+    ('primvars:pbrt:maxRefraction', 'Max Refractions', 'float', -1.0, (-1, 16), 'Limits',
+     'As Max Diffuse Bounces, for refractions (one glass object takes two).'),
+    ('primvars:pbrt:maxVolume', 'Max Volume Bounces', 'float', -1.0, (-1, 16), 'Limits',
+     'As Max Diffuse Bounces, for scattering in smoke and fog behind the object.'),
+    ('primvars:pbrt:maxSSS', 'Max SSS Bounces', 'float', -1.0, (-1, 16), 'Limits',
+     'As Max Diffuse Bounces, for subsurface scattering and light through translucent sheets.'),
     ('primvars:pbrt:curveTessellate', 'Curves as Tubes', 'bool', False, None, 'Curves',
      'Render these curves as real tube meshes (round, or flat strips for curves with normals): '
      'true thickness and self-shadowing up close. Curves whose material has displacement '

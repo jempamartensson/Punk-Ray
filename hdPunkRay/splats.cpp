@@ -123,7 +123,7 @@ void HdPunkRayParticleField::Sync(HdSceneDelegate *sd, HdRenderParam *renderPara
     }
     if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id) ||
         (*dirtyBits & HdChangeTracker::DirtyPoints)) {
-        _SyncMotionBlur(sd);
+        _SyncOverrides(sd);
         _SyncSplats(sd);
     }
 

@@ -116,4 +116,8 @@ stage('off', DIFFUSE, sphere(), ONE, use=False)
 stage('own', DIFFUSE, sphere(), ONE, more='float pbrt:maxDiffuse=0\n')
 stage('object', DIFFUSE, sphere('float primvars:karma:object:diffuselimit=3'), ONE)
 stage('same', DIFFUSE, sphere('float primvars:karma:object:diffuselimit=1'), ONE)
+stage('own_object', DIFFUSE, sphere('float primvars:pbrt:maxDiffuse=2'), ONE, use=False)
+stage('own_both', DIFFUSE, sphere('float primvars:pbrt:maxDiffuse=2\n'
+                                  'float primvars:karma:object:diffuselimit=0'), ONE)
+stage('off_object', DIFFUSE, sphere('float primvars:karma:object:diffuselimit=0'), ONE, use=False)
 stage('color', DIFFUSE, sphere(), ONE, more='color3f karma:object:limitcolor=(0.3,0.3,0.3)\n')

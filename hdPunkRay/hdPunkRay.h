@@ -35,6 +35,7 @@
 
 #include "session.h"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -439,6 +440,9 @@ bool HdPunkRay_ApplyBakeFilters(std::string const &json, int w, int h,
 // values (x width) of each primvar in `values`, named by `names`.
 std::string HdPunkRay_ShapePrimvarParams(std::vector<std::pair<std::string, int>> const &names,
                                       std::vector<std::vector<float>> const &values, int count);
+// Limits per bounce type: diffuse, reflection, refraction, volume, SSS (negative: none).
+using HdPunkRayLimits = std::array<float, 5>;
+
 // N evenly spaced times over the shutter (N >= 2), or {open} without blur.
 std::vector<float> HdPunkRay_ShutterTimes(GfVec2f shutter, int n);
 
@@ -573,15 +577,15 @@ protected:
     std::string const &_ShapePv(size_t i) const;
 
 public:
-    // PERFPLAN P13: the object's own Karma limit (primvars:karma:object:*limit),
-    // negative without one. Read when the scene is written.
-    float KarmaLimit(TfToken const &name) const;
+    // PERFPLAN P13.5: the object's own limits per bounce type (primvars:pbrt:max*)
+    // and Karma's (primvars:karma:object:*limit), negative without one.
+    void OwnLimits(HdPunkRayLimits *own, HdPunkRayLimits *karma) const;
     SdfPath const &GeomId() const { return _Prim().GetId(); }
 protected:
     void _SyncTransform(HdSceneDelegate *sd);
     void _SyncInstancing(HdSceneDelegate *sd);  // after the instancer synced
     void _SyncDisplayColor(HdSceneDelegate *sd);  // and the other per-object primvars
-    void _SyncMotionBlur(HdSceneDelegate *sd);    // (called by _SyncDisplayColor)
+    void _SyncOverrides(HdSceneDelegate *sd);     // (called by _SyncDisplayColor)
     void _SyncCategories(HdSceneDelegate *sd);  // light-linking collections
 
     HdPunkRayRenderDelegate *_delegate;
@@ -607,6 +611,7 @@ protected:
     // Motion blur per object (primvars pbrt:motionBlur, xformSamples, geoSamples, else
     // karma:object:mblur, xformsamples, geosamples), < 0: the render settings.
     float _ownBlur = -1.f, _ownXformSamples = -1.f, _ownGeoSamples = -1.f;
+    HdPunkRayLimits _ownLimits{-1, -1, -1, -1, -1}, _ownKarmaLimits{-1, -1, -1, -1, -1};
     // This object's shutter ({0, 0}: no blur, it stands at the frame), and the times its
     // motion is sampled at (one time without blur). With _mutex held.
     GfVec2f _Shutter() const;
@@ -1142,11 +1147,21 @@ public:
     void SetBlurDefault(bool b) { _blurDefault = b; }
     void CountOwnBlur(int change) { _ownBlurOn += change; }
     bool AnyOwnBlur() const { return _ownBlurOn > 0; }
+    // PERFPLAN P13.5: the limit set of an object with these limits (0: the scene's).
+    int LimitSet(HdPunkRayLimits const &own, HdPunkRayLimits const &karma) const;
 
 private:
     std::string _BakeCamera(HdRenderIndex *index) const;  // GPUPLAN L10
     // PERFPLAN P13: the integrator's maxdepth and limits per bounce type.
     std::string _DepthParameters();
+    HdPunkRayLimits _ResolveLimits(HdPunkRayLimits const &own, HdPunkRayLimits const &karma) const;
+    // PERFPLAN P13.5: the scene's limits, whether objects' Karma limits count (per
+    // type), and the other sets that objects have, numbered from 1. Set by
+    // _DepthParameters, before the geoms are written.
+    HdPunkRayLimits _limits{-1, -1, -1, -1, -1};
+    std::array<bool, 5> _followKarma{};
+    std::map<HdPunkRayLimits, int> _limitSets;
+    std::string _limitSetText;
     bool _notedKarmaLimits = false;
     void _Init();
     std::string _PbrtExecutable() const;

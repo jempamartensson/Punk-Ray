@@ -379,6 +379,27 @@ HdResourceRegistrySharedPtr HdPunkRayRenderDelegate::GetResourceRegistry() const
     return registry;
 }
 
+HdPunkRayLimits HdPunkRayRenderDelegate::_ResolveLimits(HdPunkRayLimits const &own,
+                                                        HdPunkRayLimits const &karma) const
+{
+    HdPunkRayLimits l = _limits;
+    for (size_t t = 0; t < l.size(); ++t) {
+        if (own[t] >= 0)
+            l[t] = own[t];
+        else if (_followKarma[t] && karma[t] >= 0)
+            l[t] = karma[t];
+    }
+    return l;
+}
+
+int HdPunkRayRenderDelegate::LimitSet(HdPunkRayLimits const &own, HdPunkRayLimits const &karma) const
+{
+    if (_limitSets.empty())
+        return 0;
+    auto it = _limitSets.find(_ResolveLimits(own, karma));
+    return it == _limitSets.end() ? 0 : it->second;
+}
+
 std::string HdPunkRayRenderDelegate::_DepthParameters()
 {
     // Karma's property, its default, the vertices one such bounce takes (a
@@ -400,33 +421,69 @@ std::string HdPunkRayRenderDelegate::_DepthParameters()
         {TfToken("karma:object:ssslimit"), 1, 2, HdPunkRaySettingsTokens->maxSSS, "sss"}};
     const bool karma = GetSetting<bool>(HdPunkRaySettingsTokens->useKarmaLimits, false);
     int depth = std::max(1, GetSetting<int>(HdPunkRaySettingsTokens->maxDepth, 5));
-    // The longest path the limits allow, with direct light where it ends (on
-    // skin that takes the walk's two vertices).
-    float longest = 2;
     bool authored = false;
     std::string limits;
-    std::map<std::string, int> objects;  // "property" -> objects with another value
-    std::string firstObject;
-    for (const Limit &t : types) {
+    for (size_t i = 0; i < _limits.size(); ++i) {
+        const Limit &t = types[i];
         authored |= !GetRenderSetting(t.karma).IsEmpty();
         float limit = GetSetting<float>(t.setting, -1.f);
-        if (karma && limit < 0) {
+        _followKarma[i] = karma && limit < 0;
+        if (_followKarma[i])
             limit = std::max(0.f, GetSetting<float>(t.karma, t.karmaDefault));
-            std::lock_guard<std::mutex> lock(_registryMutex);
-            for (HdPunkRayGeom *g : _geoms)
-                if (const float own = g->KarmaLimit(t.karma); own >= 0 && own != limit) {
-                    if (firstObject.empty())
-                        firstObject = g->GeomId().GetString();
-                    ++objects[t.karma.GetString()];
-                }
-        }
+        _limits[i] = limit >= 0 ? limit : -1.f;
         if (limit >= 0) {
             char s[64];
             snprintf(s, sizeof(s), " \"float punkraymax%s\" %.9g", t.pbrt, limit);
             limits += s;
         }
-        longest += t.vertices * std::ceil(std::max(0.f, limit));
     }
+    // PERFPLAN P13.5: objects with limits of their own. Sorted by value, so the
+    // numbers don't depend on the order objects came in.
+    _limitSets.clear();
+    int volumes = 0;
+    std::string firstVolume;
+    {
+        std::lock_guard<std::mutex> lock(_registryMutex);
+        for (HdPunkRayGeom *g : _geoms) {
+            HdPunkRayLimits own, theirs;
+            g->OwnLimits(&own, &theirs);
+            const HdPunkRayLimits l = _ResolveLimits(own, theirs);
+            if (l == _limits)
+                continue;
+            if (dynamic_cast<HdPunkRayVolume *>(g)) {
+                const std::string id = g->GeomId().GetString();
+                if (!volumes++ || id < firstVolume)
+                    firstVolume = id;
+            } else
+                _limitSets[l] = 0;
+        }
+    }
+    _limitSetText.clear();
+    // The longest path the limits allow, with direct light where it ends (on
+    // skin that takes the walk's two vertices).
+    float longest = 0;
+    auto pathLength = [&](HdPunkRayLimits const &l) {
+        float n = 2;
+        for (size_t i = 0; i < l.size(); ++i)
+            n += types[i].vertices * std::ceil(std::max(0.f, l[i]));
+        longest = std::max(longest, n);
+    };
+    pathLength(_limits);
+    int set = 0;
+    for (auto &kv : _limitSets) {
+        kv.second = ++set;
+        pathLength(kv.first);
+        for (float v : kv.first) {
+            char s[32];
+            snprintf(s, sizeof(s), " %.9g", v);
+            _limitSetText += s;
+        }
+    }
+    if (set > 0)
+        limits += " \"float punkraylimitsets\" [" + _limitSetText + " ]";
+    if (volumes > 0)
+        PUNKRAY_WARN("hdPunkRay: volumes with ray limits of their own use the scene's instead (%d; "
+                     "first %s).", volumes, firstVolume.c_str());
     if (!karma) {
         if (authored && !_notedKarmaLimits) {
             _notedKarmaLimits = true;
@@ -438,13 +495,6 @@ std::string HdPunkRayRenderDelegate::_DepthParameters()
         // Houdini's viewport sends every setting, authored or not.)
         if (depth == 5)
             depth = std::max(depth, (int)std::min(longest, 256.f));
-        if (!objects.empty()) {
-            std::string what;
-            for (auto const &kv : objects)
-                what += (what.empty() ? "" : ", ") + kv.first + " on " + std::to_string(kv.second);
-            PUNKRAY_WARN("hdPunkRay: objects with ray limits of their own use the scene's instead "
-                         "(%s; first %s).", what.c_str(), firstObject.c_str());
-        }
         static const TfToken colorTok("karma:object:limitcolor");
         const VtValue color = GetRenderSetting(colorTok);
         if ((color.IsHolding<GfVec3f>() && color.UncheckedGet<GfVec3f>() != GfVec3f(0)) ||
@@ -2027,7 +2077,7 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
                 char b[64];
                 const GfVec2f sh = GetShutter();
                 snprintf(b, sizeof(b), "%.9g %.9g %d|", sh[0], sh[1], int(GetBlurDefault()));
-                common += b;
+                common += b + _limitSetText + "|";
                 for (TfToken const &t : renderTags)
                     common += t.GetString() + ",";
                 common += "|";
