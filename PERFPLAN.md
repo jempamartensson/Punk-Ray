@@ -829,8 +829,11 @@ with / without:
 | shaderballs | 1.28 / 1.25x | 1.47 / 1.61x | 1.38 / 1.42x | 1.29 / 1.44x |
 
 With it the average gains about 2%, the worst areas lose about 5%. Not worth the extra code and sums.
-- *Hair isn't settled:* 1.34x on average with it. The run without it (1.11x) was on a disturbed
-  machine (uniform sampling took 106 s instead of 80 s); the repeat was stopped.
+- *Hair, timed again after the decision (both builds in one session):* with / without 1.35 / 1.08x average,
+  1.76 / 1.44x worst areas, denoised 1.65 / 1.52x and 2.04 / 1.60x. The cost clearly helps hair. Over all eight
+  scenes it then gives +5% on the average, -2% in the worst areas, and about even after denoising
+  (+0.4%, -0.8%). Back to Jens. (Uniform took 93 and 86 s against 80 s before, so the machine wasn't
+  quite quiet; the first, disturbed run had 1.11x.)
 - The "without" columns are what the renderer now does. Rock still loses, so it stays off by default.
 
 **P4 results (2026-12-14, pbrt patch 173).** Delegate settings `pbrt:adaptiveSampling` (off) and
@@ -845,7 +848,7 @@ With it the average gains about 2%, the worst areas lose about 5%. Not worth the
   delegate uses zsobol, where it wins.
 - *Brightness:* skin gets about 0.12% darker at 64 spp (8 seeds, against the references: CPU -0.12 +- 0.04%,
   uniform -0.01%; wavefront -0.12 +- 0.03%, uniform -0.03%). What the halves don't remove, as in P4.0b.
-- *Open:* hair's timing; the settings in Houdini's interface and viewport; one GPU page fault on
+- *Open:* the path-depth cost, after hair's timing; the settings in Houdini's interface and viewport; one GPU page fault on
   2026-12-13 in a plain rock render, not seen again in 35 repeats or in these runs.
 
 ## P5. Path guiding (Open PGL) — design first
@@ -2699,8 +2702,37 @@ vertices, as today. Delegate: `pbrt:maxDiffuse` and so on.
   authored non-black `limitcolor` gets a warning.
 
 **5. Limits per object.** P13 proper has one set for the scene. An object with its own gets a
-warning naming it. Per object (P13.5) would put a small index to a table of limit sets on each
-shape, as link masks have; only if scenes need it.
+warning naming it. Per object: P13.5, asked for by Jens 2026-12-14.
+
+**5b. P13.5 design (2026-12-14), not built.** Measured first (Karma CPU 22.0.508,
+`tests/bounces/karma_objects.py`): the diffuse 0.5 sphere with the light inside, cut into the half the
+camera sees (S) and the other (U), each with its own diffuse limit. Every point sees half of each, so
+each possible rule has an exact value (relative to limit 0 everywhere):
+
+| S, U | Karma | each surface its own | first object's | smallest so far |
+|---|---|---|---|---|
+| 3, 3 | 1.8744 | 1.8750 | 1.8750 | 1.8750 |
+| 3, 0 | 1.8744 | 1.6562 | 1.8750 | 1.6562 |
+| 1, 3 | 1.4997 | 1.6562 | 1.5000 | 1.5000 |
+| 2, 1 | 1.7496 | 1.6250 | 1.7500 | 1.6250 |
+
+- **The first object a camera path hits sets the limits for the whole path.** Also when it is a mirror
+  or a pane of glass: the sphere seen in a mirror follows the mirror's diffuse limit (mirror 3, sphere
+  0: 1.8701 = both 3; mirror 0, sphere 3: 1.0000).
+- So an object's limit says how much light arrives where the camera *sees* it, not what it passes on to
+  its neighbours. We do the same.
+- **Building it:** no check per hit. `PunkRayBounceLimits` becomes a table (set 0 = the scene's), a shape has
+  an index into it (`"integer punkraylimitset"`), and the path's state is made at its first surface instead of
+  at the camera: volpath, path recorder, wavefront/GPU (the hit's set, at depth 0 only). An unset type
+  in a set is the scene's. Fractions use the same hash, so equal sets give equal images.
+- Objects: `primvars:pbrt:maxDiffuse`, `maxReflection`, `maxRefraction`, `maxVolume`, `maxSSS`; Karma's
+  `karma:object:*limit` with `pbrt:useKarmaLimits` on, as for the scene. `maxDepth` stays the scene's, and
+  grows to the largest set while it is 5. The "limits of their own" warning goes.
+- **Open, to measure while building:** smoke in front of an object (scattering before any surface), and
+  objects whose limit varies per instance.
+- **Checks:** the table above within 0.5%; all objects with the scene's own limits = byte-identical to none;
+  no limits = byte-identical to patch 173 on the 80 scenes; volpath = wavefront = GPU; GPU time within 1%.
+- About 1-1.5 days.
 
 **6. The loss AOV, `punkray:limitLoss`.** When it is requested, paths go on past the limit and what
 they find goes to this AOV instead of the beauty. It is the light the limits removed, measured:
@@ -2742,7 +2774,7 @@ without limits must stay within 1%, otherwise it goes into its own kernel varian
 | P13.2 | Wavefront and GPU, path recorder, timing: **built 2026-12-12** | 1 |
 | P13.3 | Karma's volume/SSS counting measured; delegate, Houdini UI, Karma mapping: **built 2026-12-12** | 0.5-1 |
 | P13.4 | `punkray:limitLoss`: **built 2026-12-12** (the total) | 0.5-1 |
-| P13.5 | Per object, only if wanted | 1-1.5 |
+| P13.5 | Per object: designed 2026-12-14 (5b) | 1-1.5 |
 
 **P13.2 results** (2026-12-12). Limits off, 80 scenes at full float: volpath and GPU byte-identical,
 CPU wavefront 60 of 80. The other 20 are rounding (the compiler fuses multiply-adds differently):
@@ -3156,5 +3188,5 @@ hashes.)
   to noisy pixels is worth 1.25-2.1x render time on seven of eight showcase scenes and survives OIDN;
   rock loses. Needs half-buffers, or it darkens skin by 0.6%. Table in P4 ("P4.0b trial").
 - **2026-12-14, P4 adaptive sampling (pbrt patch 173).** Off by default. At equal GPU time 1.2-1.5x on
-  five of seven showcase scenes, pyro even, rock 0.87x (hair not settled); worst areas 1.5-2.1x except
+  five of eight showcase scenes, pyro even, hair 1.08x, rock 0.87x; worst areas 1.5-2.1x except
   rock. Costing volume steps and path depth was tried and removed. "P4 results" in P4.
