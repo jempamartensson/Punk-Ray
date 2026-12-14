@@ -14,13 +14,7 @@
                         "priority": 0,
                         "displayName": "Implicit surfaces to meshes for Punk Ray"
                     },
-                    "HdPunkRay_ProceduralSceneIndexPlugin": {
-                        "bases": ["HdSceneIndexPlugin"],
-                        "loadWithRenderer": "Punk Ray",
-                        "priority": 0,
-                        "displayName": "Deferred Punk Post procedurals for Punk Ray"
-                    },
-                    "HdPunkRay_LightLinkingSceneIndexPlugin": {
+@PUNKRAY_PROCEDURAL_PLUGIN@                    "HdPunkRay_LightLinkingSceneIndexPlugin": {
                         "bases": ["HdSceneIndexPlugin"],
                         "loadWithRenderer": "Punk Ray",
                         "priority": 0,

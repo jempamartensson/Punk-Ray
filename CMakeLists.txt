@@ -126,6 +126,18 @@ if(PUNKPOST_SOURCE AND PUNKRAY_FLAVOR STREQUAL "houdini")
   add_subdirectory(${PUNKPOST_SOURCE} punkpost EXCLUDE_FROM_ALL)
   target_link_libraries(hdPunkRay PRIVATE punkGraphHydra punkGraphUsd)
   target_compile_definitions(hdPunkRay PRIVATE PUNKRAY_HAS_PUNKGRAPH=1)
+  # Its scene index plugin's plugInfo.json entry: only when the code is built in,
+  # else USD reports a plugin without a TfType registration.
+  set(PUNKRAY_PROCEDURAL_PLUGIN [=[
+                    "HdPunkRay_ProceduralSceneIndexPlugin": {
+                        "bases": ["HdSceneIndexPlugin"],
+                        "loadWithRenderer": "Punk Ray",
+                        "priority": 0,
+                        "displayName": "Deferred Punk Post procedurals for Punk Ray"
+                    },
+]=])
+else()
+  set(PUNKRAY_PROCEDURAL_PLUGIN "")
 endif()
 
 # punkray_vdb2nvdb: OpenVDB -> NanoVDB for volumes (Houdini flavor; it's a
