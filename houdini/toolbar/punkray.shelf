@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<shelfDocument>
+  <toolshelf name="punkray" label="Punk Ray">
+    <memberTool name="punkray_update_lop_parms"/>
+  </toolshelf>
+
+  <tool name="punkray_update_lop_parms" label="Update Punk Ray Parameters" icon="BUTTONS_reload">
+    <helpText><![CDATA[Gives the nodes in this LOP network the latest pbrt: parameters (Render Settings, lights, cameras, Render Geometry Settings). Values, expressions and Set / Do Nothing choices stay.
+
+Ctrl-click: only the selected nodes.]]></helpText>
+    <script scriptType="python"><![CDATA[import punkray_houdini
+punkray_houdini.update_lop_parms_tool(kwargs)]]></script>
+  </tool>
+</shelfDocument>

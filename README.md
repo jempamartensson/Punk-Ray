@@ -71,6 +71,10 @@ against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the gene
   Settings LOP (`pbrt:*` attributes on the RenderSettings prim, used by the viewport and husk)
   and pbrt settings to the viewport's display options; `UsdRenderers.json` names it in the
   renderer menu.
+  Nodes made before an update keep the parameters they had: the shelf tool **Update Punk Ray
+  Parameters** (shelf Punk Ray, from `toolbar/`) gives the Render Settings, light, camera and Render
+  Geometry Settings LOPs of the current network the new ones; values stay. Ctrl-click: only the
+  selected nodes.
 - **Blender 5.3:** install `blender/hydra_punkray` as an add-on (its `plugin` folder points at
   the Blender build) and choose **Hydra pbrt** as the render engine.
 

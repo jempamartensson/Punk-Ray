@@ -165,6 +165,7 @@ if(PUNKRAY_FLAVOR STREQUAL "houdini")
   install(FILES houdini/UsdRenderers.json DESTINATION .)
   install(DIRECTORY houdini/soho DESTINATION .)
   install(DIRECTORY houdini/scripts DESTINATION .)
+  install(DIRECTORY houdini/toolbar DESTINATION .)
   # Punk Ray's own MaterialX nodes as VOPs (tools/make_punkray_vops.py), GPUPLAN L12.1.
   install(DIRECTORY houdini/otls DESTINATION .)
   install(DIRECTORY houdini/python3.13libs DESTINATION .)  # husk verbose callback (L11.1)
