@@ -239,6 +239,9 @@ void HdPunkRayRenderDelegate::_Init()
             _settingsMap[key] = def;
     };
     add("Pixel Samples", HdPunkRaySettingsTokens->pixelSamples, VtValue(256));
+    // PERFPLAN P4: Pixel Samples is the average; noisy pixels get up to 4x.
+    add("Adaptive Sampling", HdPunkRaySettingsTokens->adaptiveSampling, VtValue(false));
+    add("Adaptive Minimum Samples", HdPunkRaySettingsTokens->adaptiveMinSamples, VtValue(32));
     // GPUPLAN L16: render limits and checkpoints (batch renders).
     add("Time Limit (s, 0 = none)", HdPunkRaySettingsTokens->timeLimit, VtValue(0.f));
     add("CPU Hours Limit (0 = none)", HdPunkRaySettingsTokens->cpuHoursLimit, VtValue(0.f));
@@ -1734,6 +1737,21 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     // render stops: samples 0..n-1 are the same whatever the target, so a
     // render continued to more samples equals one rendered there at once.
     int samplerSpp = GetSpp();
+    // PERFPLAN P4: adaptive sampling. The sampler's samples are the most one pixel
+    // can get: 4x the average, up to a power of two (each half of them is then a
+    // stratified block). pbrt warns where it can't adapt (guiding, other integrators).
+    bool adaptive = GetSetting<bool>(HdPunkRaySettingsTokens->adaptiveSampling, false);
+    if (adaptive && (!recordPaths.empty() || !bakeCamera.empty())) {
+        PUNKRAY_WARN("hdPunkRay: pbrt:adaptiveSampling doesn't work with %s: sampling "
+                     "uniformly.", recordPaths.empty() ? "texture baking" : "path recordings");
+        adaptive = false;
+    }
+    if (adaptive) {
+        int most = 1;
+        while (most < 65536 && most < 4 * int64_t(samplerSpp))
+            most *= 2;
+        samplerSpp = std::max(samplerSpp, most);
+    }
     if (!checkpoint.empty()) {
         int seq = 65536;
         while (seq < samplerSpp)
@@ -2088,10 +2106,17 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     {
         // GPUPLAN L16: limits and checkpoint on the Film line.
         std::string params;
-        if (!checkpoint.empty() || timeLimit > 0 || cpuHours > 0) {
+        if (adaptive || !checkpoint.empty() || timeLimit > 0 || cpuHours > 0) {
             char b[256];
             snprintf(b, sizeof(b), " \"integer punkrayspptarget\" %d", GetSpp());
             params += b;
+            if (adaptive) {
+                snprintf(b, sizeof(b),
+                         " \"bool punkrayadaptive\" true \"integer punkrayadaptivemin\" %d",
+                         std::max(8, GetSetting<int>(
+                                         HdPunkRaySettingsTokens->adaptiveMinSamples, 32)));
+                params += b;
+            }
             if (timeLimit > 0) {
                 snprintf(b, sizeof(b), " \"float punkraytimelimit\" %.9g", timeLimit);
                 params += b;

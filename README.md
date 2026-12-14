@@ -109,6 +109,12 @@ hit; default off; the viewport shows the noisy image while it refines; refractio
 glass gets blurred, since the guides come from the glass surface),
 `pbrt:splatIntensity` (multiplies Gaussian splat radiance, default 1).
 
+Adaptive sampling: with `pbrt:adaptiveSampling` (default off) the samples go where the noise is.
+`pbrt:pixelSamples` becomes the average over the image; every pixel gets `pbrt:adaptiveMinSamples`
+(32) and at most 4 times the average, rounded up to a power of two (no such limit with a checkpoint).
+It works with `volpath`, the CPU wavefront and on the GPU; path guiding, path caches, bakes and the other
+integrators sample uniformly and say so.
+
 Render limits and checkpoints (batch renders: husk, not the viewport): `pbrt:timeLimit`
 (seconds) and `pbrt:cpuHoursLimit` (pbrt's process CPU time, all threads) stop the render
 before the next pass would go past them; `pbrt:pixelSamples` stays the sample limit. The image

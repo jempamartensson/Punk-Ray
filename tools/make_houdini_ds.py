@@ -24,6 +24,13 @@ outdir = os.path.join(here, '..', 'houdini', 'soho', 'parameters')
 SETTINGS = [
     ('pbrt:pixelSamples', 'Pixel Samples', 'int', 256, (1, 4096), 'Sampling',
      'Samples per pixel; the render stops there (the viewport refines progressively).'),
+    ('pbrt:adaptiveSampling', 'Adaptive Sampling', 'bool', False, None, 'Sampling',
+     'Spend the samples where the noise is: Pixel Samples becomes the average, and a pixel gets '
+     'between the minimum and 4 times the average (a power of two; no such limit with a '
+     'checkpoint). volpath and the GPU, not with path guiding, path recordings or bakes.'),
+    ('pbrt:adaptiveMinSamples', 'Adaptive Minimum Samples', 'int', 32, (8, 512), 'Sampling',
+     'Samples every pixel gets before the noise decides. Raise it when small bright details are '
+     'missed.'),
     ('pbrt:timeLimit', 'Time Limit (s)', 'float', 0.0, (0, 86400), 'Sampling',
      'Batch renders (husk) stop when the next pass would go past this many seconds, counted over '
      'every session of the frame when it resumes from a checkpoint; the image has the samples '

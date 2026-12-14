@@ -773,6 +773,81 @@ worst areas = 95th percentile of 8x8 blocks. Stopping decided by the other half 
 - References: two independent ones of 2048 spp, error = mean of (image - ref1)(image - ref2), so
   their noise cancels. Subtracting one reference's estimated noise went wrong on the noisy scenes.
 
+**P4 measurements before building (2026-12-13).**
+- *Small GPU passes are slow:* the same paths in 32-34 passes instead of one take 3.3x (rock) and 7.1x
+  (pyro) the time; 2-5 ms per pass at 5,000 paths. So passes stay full: several samples of a pixel in one
+  pass, next to each other, added to the film by one thread in index order.
+- *Rock's loss after OIDN is small:* 0.83x is about 4% more error, on the flattest denoised curve
+  of the set. Larger minimum, cap 2x and smoother maps don't change it, and cost the others.
+- *The cost term matters* (average gain with / without: pyro 2.09 / 1.34x, transmission 1.92 / 1.49x)
+  but measured time would make renders unrepeatable. 1 + mean path depth gives 1.44x and 1.72x
+  (cloud 1.35x, nested 1.25x, rock 0.92x). It misses the steps through a volume: pyro has more to gain.
+
+**P4 design (2026-12-13).**
+- *Parameters:* film `"bool punkrayadaptive"`, off by default; the average is L16's
+  `punkrayspptarget`, the sampler's `pixelsamples` is the most one pixel can get;
+  `"integer punkrayadaptivemin"` (32) is the uniform start.
+- *Halves:* half A takes the sampler's indices [0, max/2), B [max/2, max): each a prefix of its
+  own stratified block. The film gets every sample (previews work as before); a second film of the same
+  layout gets B's. At the end film = the equal mean of the two halves, for every weighted sum (beauty,
+  alpha, guides, AOVs, light groups), so AOVs still add up to the beauty. Statistics AOVs stay sums.
+- *Rounds:* after the start, rounds end at fixed average counts (+1/8, at least 8), whatever the target.
+  Each round's samples go where sigma / (n sqrt(Y)) is largest (every sample counts the same, see
+  below), sigma from the other half (5x5 smoothed, 3x3 dilated), counts in steps of 4. Planned on the host from sums over samples in index
+  order: the same on any number of threads, and after a resume.
+- *Checkpoints:* L16's, with half B and the statistics in the trailer P5.3 added. A uniform
+  checkpoint doesn't continue as adaptive, or the other way round.
+- *Integrators:* volpath, CPU wavefront, GPU. Not with path guiding, the path recorder, bakes.
+- *Steps:* P4.1 pbrt, three modes; P4.2 checks (off = byte-identical; threads and resume
+  identical; brightness against uniform; gain at equal real time on the eight scenes);
+  P4.3 delegate setting, Houdini parameter, docs.
+
+**P4 tried and removed: counting volume steps in the cost (2026-12-14).** The work of a sample was
+1 + depth + c x (steps through volumes), to catch what depth misses in pyro and cloud. GPU, 256 spp on
+average, gain at equal real time (average error; worst areas):
+
+| scene | c = 0 | c = 0.0625 | c = 0.125 |
+|---|---|---|---|
+| pyro | 1.00x; 1.85x | 0.81x; 1.68x | 0.84x; 1.64x |
+| cloud | 1.63x; 2.12x | 1.34x; 2.13x | 1.30x; 2.13x |
+| skin | 1.30x; 1.43x | 1.22x; 1.21x | 1.15x; 1.08x |
+
+It predicted the time well, but the average gain fell in all three. It's out of the code.
+
+**P4 tried and removed: path depth in the cost (2026-12-14, Jens).** Work of a sample = 1 + mean path
+depth, against every sample counting the same. GPU, 256 spp on average, gain at equal real time,
+with / without:
+
+| scene | average | worst areas | denoised average | denoised worst areas |
+|---|---|---|---|---|
+| pyro | 0.99 / 0.98x | 1.83 / 1.87x | 1.56 / 1.52x | 2.30 / 2.19x |
+| cloud | 1.64 / 1.47x | 2.13 / 2.07x | 1.69 / 1.52x | 2.13 / 2.07x |
+| skin | 1.30 / 1.29x | 1.43 / 1.49x | 1.38 / 1.39x | 1.52 / 1.61x |
+| transmission | 1.34 / 1.27x | 1.59 / 1.71x | 1.49 / 1.30x | 1.73 / 1.61x |
+| nested glass | 1.17 / 1.18x | 1.47 / 1.62x | 1.17 / 1.45x | 1.18 / 1.51x |
+| rock | 0.83 / 0.87x | 0.85 / 0.93x | 0.69 / 0.74x | 0.73 / 0.76x |
+| shaderballs | 1.28 / 1.25x | 1.47 / 1.61x | 1.38 / 1.42x | 1.29 / 1.44x |
+
+With it the average gains about 2%, the worst areas lose about 5%. Not worth the extra code and sums.
+- *Hair isn't settled:* 1.34x on average with it. The run without it (1.11x) was on a disturbed
+  machine (uniform sampling took 106 s instead of 80 s); the repeat was stopped.
+- The "without" columns are what the renderer now does. Rock still loses, so it stays off by default.
+
+**P4 results (2026-12-14, pbrt patch 173).** Delegate settings `pbrt:adaptiveSampling` (off) and
+`pbrt:adaptiveMinSamples` (32), in Houdini's parameter files. Gains: the "without" columns above.
+- *Off changes nothing:* section 4's 80 scenes are bit-identical to patch 172 in the three modes (full
+  floats, 8 spp); Typhoon's classes unchanged; pbrt_test 503 CPU, 504 GPU; husk tests pass. GPU time
+  against 172 (median of 5): cycles_scene -1.0%, volume_scene +0.8%.
+- *On:* the same image on 5 and all threads and after a resume (`tests/adaptive/run.sh`); through husk on
+  three devices (`tests/adaptive/husk.sh`). On that small test scene over 16 seeds the error is 0.93x
+  uniform's at 64 spp and 0.84x at 256, worst areas 0.71x and 0.61x.
+- *With pbrt's independent sampler it can lose:* on the same scene 1.18x the error at 256 spp. The
+  delegate uses zsobol, where it wins.
+- *Brightness:* skin gets about 0.12% darker at 64 spp (8 seeds, against the references: CPU -0.12 +- 0.04%,
+  uniform -0.01%; wavefront -0.12 +- 0.03%, uniform -0.03%). What the halves don't remove, as in P4.0b.
+- *Open:* hair's timing; the settings in Houdini's interface and viewport; one GPU page fault on
+  2026-12-13 in a plain rock render, not seen again in 35 repeats or in these runs.
+
 ## P5. Path guiding (Open PGL) — design first
 
 Goal: converge difficult light (interiors lit through gaps, caustics, volumes lit from inside
@@ -3080,3 +3155,6 @@ hashes.)
 - **2026-12-13, P4.0b trial of adaptive sampling at equal time (no renderer change).** Moving samples
   to noisy pixels is worth 1.25-2.1x render time on seven of eight showcase scenes and survives OIDN;
   rock loses. Needs half-buffers, or it darkens skin by 0.6%. Table in P4 ("P4.0b trial").
+- **2026-12-14, P4 adaptive sampling (pbrt patch 173).** Off by default. At equal GPU time 1.2-1.5x on
+  five of seven showcase scenes, pyro even, rock 0.87x (hair not settled); worst areas 1.5-2.1x except
+  rock. Costing volume steps and path depth was tried and removed. "P4 results" in P4.

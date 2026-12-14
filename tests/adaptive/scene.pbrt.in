@@ -1,0 +1,26 @@
+LookAt 0 1.2 -4  0 0.5 0  0 1 0
+Camera "perspective" "float fov" 40
+Sampler "zsobol" "integer pixelsamples" MOST
+Integrator "INTEGRATOR" "integer maxdepth" 5
+Film "rgb" "string filename" "OUT" "integer xresolution" 160 "integer yresolution" 120
+   "string punkraycheckpoint" "CKPT" "bool punkrayresume" RESUME "integer punkrayspptarget" SPP
+   EXTRA "bool punkraydenoiseaux" true
+   "string punkrayaovs" ["punkray:variance" "punkray:sampleCount"]
+WorldBegin
+LightSource "infinite" "rgb L" [0.4 0.5 0.7]
+AttributeBegin
+  AreaLightSource "diffuse" "blackbody L" 3000 "float scale" 8
+  Translate 1 2.5 -0.5
+  Shape "sphere" "float radius" 0.25
+AttributeEnd
+Material "dielectric" "float eta" 1.5
+AttributeBegin
+  Translate -0.5 0.5 0
+  Shape "sphere" "float radius" 0.5
+AttributeEnd
+Material "diffuse" "rgb reflectance" [0.6 0.5 0.4]
+AttributeBegin
+  Translate 0.6 0.4 0.4
+  Shape "sphere" "float radius" 0.4
+AttributeEnd
+Shape "bilinearmesh" "point3 P" [-5 0 -5  5 0 -5  -5 0 5  5 0 5]

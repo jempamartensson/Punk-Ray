@@ -35,6 +35,57 @@
     }
 
     parm {
+        name    "xn__pbrtadaptiveSampling_control_mmb"
+        label   "Adaptive Sampling"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtadaptiveSampling_l8a"
+        label   "Adaptive Sampling"
+        type    toggle
+        size    1
+        default { 0 }
+        help    "Spend the samples where the noise is: Pixel Samples becomes the average, and a pixel gets between the minimum and 4 times the average (a power of two; no such limit with a checkpoint). volpath and the GPU, not with path guiding, path recordings or bakes."
+        parmtag { "spare_category" "Sampling" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__pbrtadaptiveSampling_control_mmb == block } { xn__pbrtadaptiveSampling_control_mmb == none }"
+    }
+
+    parm {
+        name    "xn__pbrtadaptiveMinSamples_control_vpb"
+        label   "Adaptive Minimum Samples"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'int')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtadaptiveMinSamples_ucb"
+        label   "Adaptive Minimum Samples"
+        type    integer
+        size    1
+        default { 32 }
+        range   { 8 512 }
+        help    "Samples every pixel gets before the noise decides. Raise it when small bright details are missed."
+        parmtag { "spare_category" "Sampling" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "int" }
+        disablewhen "{ xn__pbrtadaptiveMinSamples_control_vpb == block } { xn__pbrtadaptiveMinSamples_control_vpb == none }"
+    }
+
+    parm {
         name    "xn__pbrttimeLimit_control_79a"
         label   "Time Limit (s)"
         type    string

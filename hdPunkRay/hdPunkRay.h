@@ -49,6 +49,8 @@ PXR_NAMESPACE_OPEN_SCOPE
 
 #define HDPUNKRAY_SETTINGS_TOKENS                  \
     ((pixelSamples, "pbrt:pixelSamples"))       \
+    ((adaptiveSampling, "pbrt:adaptiveSampling")) \
+    ((adaptiveMinSamples, "pbrt:adaptiveMinSamples")) \
     ((timeLimit, "pbrt:timeLimit"))             \
     ((cpuHoursLimit, "pbrt:cpuHoursLimit"))     \
     ((checkpoint, "pbrt:checkpoint"))           \
