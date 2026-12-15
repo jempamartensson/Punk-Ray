@@ -1,0 +1,836 @@
+From 4257a62a733ff675bd9481a255fe877de165cd19 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 15 Dec 2026 17:01:09 +0100
+Subject: [PATCH 181/181] Punk Ray: prims added and removed keep the world
+ (patch 181)
+
+A commit that adds or removes prims no longer builds the world again.
+
+- Shapes are matched by id between the kept world and the new
+  description. Removed shapes leave a null root in their top-level
+  slot; added shapes take new slots, and the root lists grow (top-level
+  BVH, Embree, HIPRT).
+- Object ordinals are stable across commits, so adding or deleting one
+  object no longer renumbers the rest.
+- Free objects (in-place shapes without nesting, media, area lights or
+  splats; materials without a normal map; textures that aren't
+  displaced) write only to their own bytes, not to the world key.
+- New PunkRayAddCPUTexture and PunkRayAddCPUMaterial make objects that
+  the kept world doesn't have yet. Materials are checked against the
+  launched wavefront kernels.
+- Every reason a world is built again is logged at verbose level.
+- ChunkEdits test: prims added and removed expect "shapes".
+
+shaderballs replay, whole commit: add 0.241 -> 0.009 s (CPU wavefront),
+0.994 -> 0.024 s (GPU); remove 0.240 -> 0.102 s (CPU, Embree group
+rebuild), 1.111 -> 0.017 s (GPU). Final images pixel-identical to a full
+rebuild on both devices. Regression images identical to patch 180.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8Z7RfS7RjAozVPttKm
+---
+ src/pbrt/cpu/punkrayembree.cpp   |   5 +
+ src/pbrt/cpu/render.cpp          |  48 +++++
+ src/pbrt/cpu/render.h            |  10 +
+ src/pbrt/punkrayapi.cpp          | 323 ++++++++++++++++++++++++++-----
+ src/pbrt/punkrayapi_test.cpp     |  15 +-
+ src/pbrt/wavefront/aggregate.cpp |   2 +
+ 6 files changed, 350 insertions(+), 53 deletions(-)
+
+diff --git a/src/pbrt/cpu/punkrayembree.cpp b/src/pbrt/cpu/punkrayembree.cpp
+index d8ca7b6..1f43a84 100644
+--- a/src/pbrt/cpu/punkrayembree.cpp
++++ b/src/pbrt/cpu/punkrayembree.cpp
+@@ -938,6 +938,11 @@ void EmbreeAggregate::PunkRayReplaceShapes(const std::vector<Primitive> &shapeRo
+     PunkRayEmbreeScene *s = scene;
+     std::set<const PunkRayEmbreeScene *> dropped;
+     bool regroup = false;
++    // PERFPLAN P1.9: added shapes, in geometries of their own.
++    if (k->alone.size() < shapeRoots.size()) {
++        k->alone.resize(shapeRoots.size(), 1);
++        k->shapeGeoms.resize(shapeRoots.size());
++    }
+     for (int index : changed) {
+         if (!k->alone.at(index)) {
+             k->alone[index] = 1;
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index ea14bb7..8d08eb4 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -374,6 +374,52 @@ PunkRayMadeTexture PunkRayMakeCPUTexture(PunkRayCPUWorld *world, const std::stri
+     return made;
+ }
+ 
++bool PunkRayAddCPUTexture(PunkRayCPUWorld *world, const std::string &name, bool spectrum,
++                          const std::string &type, const ParameterDictionary &params,
++                          const Transform &renderFromTexture, const FileLoc *loc,
++                          Allocator alloc) {
++    NamedTextures &t = world->textures;
++    if (t.floatTextures.count(name) || t.albedoSpectrumTextures.count(name))
++        return false;
++    TextureParameterDictionary texDict(&params, &t);
++    if (!spectrum) {
++        FloatTexture f =
++            FloatTexture::Create(type, renderFromTexture, texDict, loc, alloc, Options->useGPU);
++        if (!f)
++            return false;
++        t.floatTextures[name] = f;
++        return true;
++    }
++    std::map<std::string, SpectrumTexture> *maps[3] = {
++        &t.albedoSpectrumTextures, &t.unboundedSpectrumTextures,
++        &t.illuminantSpectrumTextures};
++    const SpectrumType types[3] = {SpectrumType::Albedo, SpectrumType::Unbounded,
++                                   SpectrumType::Illuminant};
++    SpectrumTexture made[3];
++    for (int i = 0; i < 3; ++i) {
++        made[i] = SpectrumTexture::Create(type, renderFromTexture, texDict, types[i], loc,
++                                          alloc, Options->useGPU);
++        if (!made[i])
++            return false;
++    }
++    for (int i = 0; i < 3; ++i)
++        (*maps[i])[name] = made[i];
++    return true;
++}
++
++Material PunkRayAddCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
++                               const ParameterDictionary &params, const FileLoc *loc,
++                               Allocator alloc) {
++    if (world->namedMaterials.count(name))
++        return nullptr;
++    TextureParameterDictionary texDict(&params, &world->textures);
++    Material made = Material::Create(params.GetOneString("type", ""), texDict, nullptr,
++                                     world->namedMaterials, loc, alloc);
++    if (made)
++        world->namedMaterials[name] = made;
++    return made;
++}
++
+ void PunkRayReplaceCPUTexture(PunkRayCPUWorld *world, const std::string &name,
+                               const PunkRayMadeTexture &made) {
+     CHECK(made.ok);
+@@ -434,6 +480,8 @@ void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
+     CHECK(world->accelParams);
+     std::vector<int> changed;
+     for (const auto &[index, root] : roots) {
++        if (index >= int(world->shapeRoots.size()))  // PERFPLAN P1.9: an added shape
++            world->shapeRoots.resize(index + 1);
+         world->shapeRoots.at(index) = root;
+         changed.push_back(index);
+     }
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index e1402fd..40c71ad 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -104,6 +104,16 @@ PunkRayMadeTexture PunkRayMakeCPUTexture(PunkRayCPUWorld *world, const std::stri
+                                          const FileLoc *loc, Allocator alloc);
+ void PunkRayReplaceCPUTexture(PunkRayCPUWorld *world, const std::string &name,
+                               const PunkRayMadeTexture &made);
++// Punk Ray (PERFPLAN P1.9): a texture or named material the world doesn't
++// have yet made as those (a material without a normal map) and added to it
++// under `name`, in alloc; false / nullptr when it can't be.
++bool PunkRayAddCPUTexture(PunkRayCPUWorld *world, const std::string &name, bool spectrum,
++                          const std::string &type, const ParameterDictionary &params,
++                          const Transform &renderFromTexture, const FileLoc *loc,
++                          Allocator alloc);
++Material PunkRayAddCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
++                               const ParameterDictionary &params, const FileLoc *loc,
++                               Allocator alloc);
+ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+                                 const std::string &type, const ParameterDictionary &params,
+                                 const FileLoc *loc, Allocator alloc);
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index c1f9b29..42b0a36 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -55,6 +55,10 @@ static void PunkRayLap(const char *what, std::chrono::steady_clock::time_point *
+                 std::chrono::duration<double>(now - *t).count());
+     *t = now;
+ }
++// PERFPLAN P1.9: why a kept world was built again (--log-level verbose).
++static void PunkRayDeclined(const char *why) {
++    LOG_VERBOSE("Punk Ray: the world is built again: %s", why);
++}
+ // PERFPLAN P10.6: a product cache of its own kept under its cap.
+ static void PunkRayTrimProducts(const std::string &dir, uint64_t maxBytes) {
+     const PunkRayTrimReport r = PunkRayTrimProductCache(dir, maxBytes);
+@@ -413,6 +417,16 @@ struct Scene::Impl {
+             std::shared_ptr<LightMemory> mem;
+         };
+         std::map<int64_t, Promoted> promoted;
++        // PERFPLAN P1.9: each shape's id by position (a removal moves the
++        // later ones: the maps above are keyed again), the number of
++        // top-level shape slots (an added shape takes a new one; a removed
++        // one's stays, empty), and what removed shapes leave until the next
++        // top level no longer uses them.
++        std::vector<uint64_t> shapeIds;
++        int slots = 0;
++        std::vector<int> removedSlots;
++        std::vector<std::shared_ptr<LightMemory>> removedMem;
++        std::vector<uint64_t> removedOwners;
+         // The lights of either kind of world.
+         pbrt::PunkRayCPUWorld *Lights() const {
+             return cpu ? cpu : wavefront ? pbrt::PunkRayWavefrontLights(wavefront) : nullptr;
+@@ -470,18 +484,21 @@ struct Scene::Impl {
+     // world (Reset, new ids) that matches the kept one in all but its lights
+     // names its textures, materials and media as the kept world does.
+     // Ordinals() fills the positions; a build or WriteText calls it first.
++    // PERFPLAN P1.9: a position is kept from its object's first build on
++    // (a deletion moves none of the others; a new object takes the next one
++    // of its kind), and Reset numbers again from 0.
+     mutable std::unordered_map<uint64_t, int64_t> ordinal;
++    mutable int64_t nextOrdinal[4] = {};
+     void Ordinals() const {
+-        ordinal.clear();
+-        auto number = [&](const auto &objects) {
+-            int64_t i = 0;
++        auto number = [&](const auto &objects, int64_t &next) {
+             for (const auto &entry : objects)
+-                ordinal[entry.first] = i++;
++                if (ordinal.emplace(entry.first, next).second)
++                    ++next;
+         };
+-        number(textures);
+-        number(materials);
+-        number(media);
+-        number(prototypes);
++        number(textures, nextOrdinal[0]);
++        number(materials, nextOrdinal[1]);
++        number(media, nextOrdinal[2]);
++        number(prototypes, nextOrdinal[3]);
+     }
+     int64_t Ord(uint64_t id) const {
+         auto it = ordinal.find(id);
+@@ -566,6 +583,8 @@ struct Scene::Impl {
+         // what follows).
+         std::map<int64_t, std::string> media;
+         std::map<int64_t, size_t> mediumXformAt;
++        // PERFPLAN P1.9: every shape's id, by position.
++        std::vector<uint64_t> shapeIds;
+     };
+     WorldDesc Describe() const;
+     // SCENEAPI step 13b: Describe's bytes of each object, kept between
+@@ -638,9 +657,14 @@ struct Scene::Impl {
+     std::vector<int64_t> areaChanged;  // CanKeepWorld's, for LightsBuild
+     std::set<int64_t> materialsChanged;  // likewise
+     std::set<int64_t> texturesChanged;   // likewise
++    std::set<int64_t> materialsAdded, texturesAdded;  // likewise (PERFPLAN P1.9)
+     std::set<int64_t> mediaChanged;      // likewise (PERFPLAN P1.7)
+     std::set<int64_t> shapesChanged;     // likewise
++    // PERFPLAN P1.9: of those, the shapes added; MatchShapes, for CanKeepWorld.
++    std::set<int64_t> shapesAdded;
++    bool MatchShapes(const WorldDesc &desc);
+     size_t shapesRefit = 0;  // PERFPLAN P1.6: of those, deformations refit
++    size_t shapesRemoved = 0;  // PERFPLAN P1.9: ShapesBuild's, for the report
+     bool lightsChanged = false;           // LightsBuild's, for the report
+     // A shape whose area lights FullBuild records for updates in place: a
+     // static top-level shape (not in a prototype, at most one key).
+@@ -1058,6 +1082,7 @@ void Scene::Impl::FreeWorld(bool recycle) {
+     std::map<int64_t, std::shared_ptr<LightMemory>> shapeMem = std::move(world->shapeMem);
+     for (auto &[ord, pr] : world->promoted)
+         shapeMem[-1 - ord] = std::move(pr.mem);
++    std::vector<std::shared_ptr<LightMemory>> removedMem = std::move(world->removedMem);
+     lightMem.push_back(std::move(world->topMem));
+     world.reset();
+     pbrt::PunkRayLap("free world: scene and world objects", &lap);
+@@ -1066,6 +1091,7 @@ void Scene::Impl::FreeWorld(bool recycle) {
+     for (LightMemory &m : lightMem)
+         m.Free();
+     shapeMem.clear();
++    removedMem.clear();
+     pbrt::PunkRayLap("free world: light, material, texture, shape memory", &lap);
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (gpuWorldSet) {
+@@ -1384,24 +1410,31 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         k.s += it->second.key;
+         return &it->second;
+     };
++    // PERFPLAN P1.9: a texture or material made in place (not displacing,
++    // no normal map) leaves nothing in the key (its type is in its own bytes:
++    // made again as another class, the world is built again), so one can be
++    // added or removed on a kept world. The others are counted.
+     const bool texturesAll = all || displaced != cache.displaced;
+-    k.U64(textures.size());
++    int64_t keyed = 0;
+     for (const auto &[id, t] : textures) {
+         if (const DescPiece *c = reuse(id, texturesAll)) {
++            keyed += !c->key.empty();
+             if (c->hasOwn)
+                 desc.textures[Ord(id)] = c->own;
+             continue;
+         }
+         DescPiece piece;
+         const size_t at = k.s.size();
+-        k.U64(t.spectrum);
+-        k.Str(t.type);
+         if (displaced.count(id)) {
++            k.U64(t.spectrum);
++            k.Str(t.type);
+             params(t.params);
+             k.Xform(t.xform);
+         } else {
+             KeyWriter a;
+             std::swap(a, k);
++            k.U64(t.spectrum);
++            k.Str(t.type);
+             params(t.params);
+             k.Xform(t.xform);
+             std::swap(a, k);
+@@ -1410,32 +1443,39 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             desc.textures[Ord(id)] = std::move(a.s);
+         }
+         piece.key = k.s.substr(at);
++        keyed += !piece.key.empty();
+         cache.pieces[id] = std::move(piece);
+     }
++    k.U64(keyed);
+     cache.displaced = displaced;
+-    k.U64(materials.size());
++    keyed = 0;
+     for (const auto &[id, m] : materials) {
+         if (const DescPiece *c = reuse(id, all)) {
++            keyed += !c->key.empty();
+             if (c->hasOwn)
+                 desc.materials[Ord(id)] = c->own;
+             continue;
+         }
+         DescPiece piece;
+         const size_t at = k.s.size();
+-        k.Str(m.type);
+         // PERFPLAN P1.4: a material's parameters go to desc.materials (made
+         // again in place), but its normal map (loaded with the scene) and
+         // those of "interface" (no material).
+         if (m.type.empty() || m.type == "interface" || m.type == "none") {
++            k.Str(m.type);
+             params(m.params);
+         } else {
+             Params normal;
+             for (const Params::Entry &e : m.params.entries)
+                 if (e.name == "normalmap")
+                     normal.entries.push_back(e);
+-            params(normal);
++            if (!normal.entries.empty()) {
++                k.Str(m.type);
++                params(normal);
++            }
+             KeyWriter a;
+             std::swap(a, k);
++            k.Str(m.type);
+             params(m.params);
+             std::swap(a, k);
+             piece.own = a.s;
+@@ -1443,8 +1483,10 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             desc.materials[Ord(id)] = std::move(a.s);
+         }
+         piece.key = k.s.substr(at);
++        keyed += !piece.key.empty();
+         cache.pieces[id] = std::move(piece);
+     }
++    k.U64(keyed);
+     k.U64(media.size());
+     for (const auto &[id, m] : media) {
+         if (const DescPiece *c = reuse(id, all)) {
+@@ -1477,12 +1519,18 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+     for (const auto &[id, p] : prototypes)
+         for (ShapeHandle s : p.shapes)
+             inPrototype.insert(s.id);
+-    std::unordered_map<uint64_t, int64_t> shapeOrd;
+-    k.U64(shapes.size());
++    // PERFPLAN P1.9: a free shape (made again alone, and nothing else in the
++    // world depends on it: no nesting, media, emission or splats) leaves
++    // nothing in the key, so one can be added or removed on a kept world. The
++    // others are counted and named by their position among themselves.
++    std::unordered_map<uint64_t, int64_t> keyedOrd;
++    int64_t n = -1;
+     for (const auto &[id, sh] : shapes) {
+-        int64_t n = int64_t(shapeOrd.size());
+-        shapeOrd[id] = n;
++        ++n;
++        desc.shapeIds.push_back(id);
+         if (const DescPiece *c = reuse(id, all)) {
++            if (!c->key.empty())
++                keyedOrd[id] = int64_t(keyedOrd.size());
+             if (c->hasArea)
+                 (*area)[n] = c->area;
+             if (c->hasOwn) {
+@@ -1497,7 +1545,6 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         // the key keeps that it is one, and whether it sets a dielectric
+         // priority (any shape that does changes how the others nest).
+         const bool inPlace = ShapeInPlace(sh, inPrototype.count(id) > 0);
+-        k.U64(inPlace);
+         KeyWriter whole;
+         if (inPlace) {
+             // Also its type (splats emit) and whether it has media (wavefront
+@@ -1506,13 +1553,20 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             for (const Params::Entry &e : sh.params.entries)
+                 nest |= e.name == "punkraydielectricpriority" && !e.ints.empty() &&
+                         e.ints[0] >= 0;
+-            k.U64(nest);
+-            k.Str(sh.type);
+-            k.U64(bool(sh.binding.inside) || bool(sh.binding.outside));
+-            k.U64(sh.binding.areaLight.has_value());  // and its kind
+-            k.Str(sh.binding.areaLightType);
++            const bool inMedia = bool(sh.binding.inside) || bool(sh.binding.outside);
++            const bool free = !nest && !inMedia && !sh.binding.areaLight &&
++                              sh.type != "punkraygaussians";
++            if (!free) {
++                k.U64(inPlace);
++                k.U64(nest);
++                k.Str(sh.type);
++                k.U64(inMedia);
++                k.U64(sh.binding.areaLight.has_value());  // and its kind
++                k.Str(sh.binding.areaLightType);
++            }
+             std::swap(whole, k);
+-        }
++        } else
++            k.U64(inPlace);
+         k.Str(sh.type);
+         std::vector<size_t> shapeGeom;
+         if (inPlace)
+@@ -1559,13 +1613,16 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             piece.hasArea = true;
+         }
+         piece.key = k.s.substr(at);
++        if (!piece.key.empty())
++            keyedOrd[id] = int64_t(keyedOrd.size());
+         cache.pieces[id] = std::move(piece);
+     }
++    k.U64(keyedOrd.size());
+     k.U64(prototypes.size());
+     for (const auto &[id, p] : prototypes) {
+         k.U64(p.shapes.size());
+         for (ShapeHandle s : p.shapes)
+-            k.I64(shapeOrd.count(s.id) ? shapeOrd.at(s.id) : -1);
++            k.I64(keyedOrd.count(s.id) ? keyedOrd.at(s.id) : -1);
+     }
+     k.U64(instances.size());
+     for (const auto &[id, in] : instances) {
+@@ -1599,55 +1656,154 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+     return desc;
+ }
+ 
++// Why a kept world can't take a commit (the verbose log): false.
++static bool Declined(const char *why) {
++    pbrt::PunkRayDeclined(why);
++    return false;
++}
++
++// PERFPLAN P1.9: the kept world's shapes matched to the described ones by id.
++// Free shapes (Describe) may have come (each takes a new top-level slot) or
++// gone (ShapesBuild empties its slot); the world's per-shape maps are keyed
++// by the new positions. A world described again with new ids (Reset) is
++// matched by position, as before. False, with the world unchanged, when a
++// shape that isn't made again alone came or went (the key may not see a
++// shape with nesting, media or splats traded for another one like it: those
++// are made alone, and the key keeps what they change in the world).
++bool Scene::Impl::MatchShapes(const WorldDesc &desc) {
++    shapesAdded.clear();
++    World &w = *world;
++    if (desc.shapeIds == w.shapeIds)
++        return true;
++    std::unordered_map<uint64_t, int64_t> now;
++    for (size_t i = 0; i < desc.shapeIds.size(); ++i)
++        now[desc.shapeIds[i]] = int64_t(i);
++    std::vector<int64_t> to(w.shapeIds.size(), -1);
++    std::vector<char> kept(desc.shapeIds.size(), 0);
++    bool any = false;
++    for (size_t o = 0; o < w.shapeIds.size(); ++o)
++        if (auto it = now.find(w.shapeIds[o]); it != now.end()) {
++            to[o] = it->second;
++            kept[it->second] = 1;
++            any = true;
++        }
++    if (!any) {  // new ids (Reset): by position
++        if (desc.shapeIds.size() != w.shapeIds.size())
++            return Declined("shapes with new ids, and not as many");
++        w.shapeIds = desc.shapeIds;
++        return true;
++    }
++    for (size_t o = 0; o < to.size(); ++o)
++        if (to[o] < 0 && (!w.shapeBytes.count(o) || w.area.count(o) || w.areaShapeIndex.count(o)))
++            return Declined("a removed shape wasn't made again alone");
++    for (size_t n = 0; n < kept.size(); ++n)
++        if (!kept[n] && (!desc.shapes.count(n) || desc.area.count(n)))
++            return Declined("an added shape can't be made again alone");
++    for (size_t o = 0; o < to.size(); ++o) {
++        if (to[o] >= 0)
++            continue;
++        if (auto s = w.shapeIndex.find(o); s != w.shapeIndex.end())
++            w.removedSlots.push_back(s->second);
++        if (auto m = w.shapeMem.find(o); m != w.shapeMem.end())
++            w.removedMem.push_back(m->second);
++        if (auto p = w.promoted.find(o); p != w.promoted.end())
++            w.removedMem.push_back(p->second.mem);
++        if (auto t = w.shapeOwner.find(o); t != w.shapeOwner.end())
++            w.removedOwners.push_back(t->second);
++    }
++    auto rekey = [&](auto &m) {
++        std::remove_reference_t<decltype(m)> out;
++        for (auto &[o, v] : m)
++            if (to[o] >= 0)
++                out.emplace(to[o], std::move(v));
++        m = std::move(out);
++    };
++    rekey(w.area);
++    rekey(w.areaShapeIndex);
++    rekey(w.shapeBytes);
++    rekey(w.shapeIndex);
++    rekey(w.shapeMem);
++    rekey(w.shapeOwner);
++    rekey(w.shapeXformAt);
++    rekey(w.shapeGeomAt);
++    rekey(w.promoted);
++    std::set<int64_t> own;
++    for (int64_t o : w.ownMeshes)
++        if (to[o] >= 0)
++            own.insert(to[o]);
++    w.ownMeshes = std::move(own);
++    for (size_t n = 0; n < kept.size(); ++n)
++        if (!kept[n]) {
++            shapesAdded.insert(n);
++            w.shapeIndex[n] = w.slots++;
++        }
++    w.shapeIds = desc.shapeIds;
++    return true;
++}
++
+ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+     if (!world || !world->Lights() || desc.key != world->key)
+-        return false;
++        return Declined("its key changed (settings, or an object that isn't edited in place)");
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     // Not with the L2 arena: the host's copy of the world isn't the GPU's.
+     if (pbrt::Options->useGPU && pbrt::CUDATrackedMemoryResource::singleton.ArenaActive())
+-        return false;
++        return Declined("the GPU's L2 arena");
+ #endif
++    if (!MatchShapes(desc))
++        return false;  // (MatchShapes said why)
++    // PERFPLAN P1.9: new textures and materials are made in place too (the
++    // key saw none that couldn't be); removed ones stay in the world, unused.
+     texturesChanged.clear();
++    texturesAdded.clear();
+     for (const auto &[ord, bytes] : desc.textures) {
+         auto it = world->textureBytes.find(ord);
+-        if (it == world->textureBytes.end())
+-            return false;
++        if (it == world->textureBytes.end()) {
++            texturesAdded.insert(ord);
++            continue;
++        }
+         if (it->second != bytes)
+             texturesChanged.insert(ord);
+     }
+     shapesChanged.clear();
+     for (const auto &[ord, bytes] : desc.shapes) {
++        if (shapesAdded.count(ord)) {
++            shapesChanged.insert(ord);
++            continue;
++        }
+         auto it = world->shapeBytes.find(ord);
+         if (it == world->shapeBytes.end())
+-            return false;
++            return Declined("a shape came or went");
+         if (it->second != bytes) {
+             // An emitter's lights are made again in place (DiffuseAreaLights).
+             if (desc.area.count(ord)) {
+                 auto index = world->areaShapeIndex.find(ord);
+                 if (index == world->areaShapeIndex.end() ||
+                     pbrt::PunkRayCPUAreaLightCount(world->Lights(), index->second) < 0)
+-                    return false;
++                    return Declined("an emitter's lights can't be made again in place");
+             }
+             shapesChanged.insert(ord);
+         }
+     }
+-    if (!shapesChanged.empty() &&
++    if ((!shapesChanged.empty() || !world->removedSlots.empty()) &&
+         !(world->cpu ? pbrt::PunkRayCPUKeepsShapes(world->cpu)
+                      : pbrt::PunkRayWavefrontKeepsShapes(world->wavefront)))
+-        return false;
++        return Declined("its accelerator doesn't keep shapes");
+     mediaChanged.clear();
+     for (const auto &[ord, bytes] : desc.media) {
+         auto it = world->mediaBytes.find(ord);
+         if (it == world->mediaBytes.end())
+-            return false;
++            return Declined("a medium came or went");
+         if (it->second != bytes)
+             mediaChanged.insert(ord);
+     }
+     materialsChanged.clear();
++    materialsAdded.clear();
+     for (const auto &[ord, bytes] : desc.materials) {
+         auto it = world->materialBytes.find(ord);
+-        if (it == world->materialBytes.end())
+-            return false;
++        if (it == world->materialBytes.end()) {
++            materialsAdded.insert(ord);
++            continue;
++        }
+         if (it->second != bytes)
+             materialsChanged.insert(ord);
+     }
+@@ -1656,8 +1812,10 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+     const bool records =
+         world->wavefront && pbrt::PunkRayWavefrontRecords(world->wavefront);
+     if (records && !(texturesChanged.empty() && materialsChanged.empty() &&
+-                     mediaChanged.empty() && shapesChanged.empty()))
+-        return false;
++                     texturesAdded.empty() && materialsAdded.empty() &&
++                     mediaChanged.empty() && shapesChanged.empty() &&
++                     world->removedSlots.empty()))
++        return Declined("a path recorder's world");
+     const std::map<int64_t, std::string> noArea;
+     const std::map<int64_t, std::string> &area = records ? noArea : desc.area;
+     // The area lights whose parameters changed, made again in place (at most
+@@ -1667,15 +1825,15 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+     for (const auto &[ord, bytes] : area) {
+         auto it = world->area.find(ord);
+         if (it == world->area.end())
+-            return false;
++            return Declined("an area light came or went");
+         if (it->second == bytes)
+             continue;
+         auto index = world->areaShapeIndex.find(ord);
+         if (index == world->areaShapeIndex.end())
+-            return false;
++            return Declined("an area light's shape has no index");
+         const int64_t n = pbrt::PunkRayCPUAreaLightCount(world->Lights(), index->second);
+         if (n < 0 || (triangles += n) > 100000)
+-            return false;
++            return Declined("area lights of over 100k triangles changed");
+         areaChanged.push_back(ord);
+     }
+     // The kept world's render origin, as a camera move keeps it; Reset
+@@ -1684,7 +1842,7 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+     if (!worldFromRender)
+         worldFromRender = world->worldFromRender;
+     if (worldFromRender->GetMatrix() != world->worldFromRender.GetMatrix())
+-        return false;
++        return Declined("the render origin changed");
+     pbrt::punkrayWorldFromRender = *worldFromRender;
+     return true;
+ }
+@@ -1732,6 +1890,42 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+     // place (made textures don't point to each other: references resolve to
+     // the world's objects, which they replace in place).
+     bool fits = true;
++    // PERFPLAN P1.9: new textures and materials, made into the world first
++    // (those made again and new shapes may use them).
++    std::vector<std::pair<int64_t, LightMemory>> addedTexs, addedMtls;
++    for (const auto &[id, tx] : textures) {
++        if (!fits)
++            break;
++        const int64_t ord = Ord(id);
++        if (!texturesAdded.count(ord))
++            continue;
++        LightMemory m;
++        pbrt::Allocator alloc = m.Begin();
++        ParameterDictionary dict = Dict(tx.params);
++        fits = pbrt::PunkRayAddCPUTexture(lw, TextureName(id), tx.spectrum, tx.type, dict,
++                                          RenderFromObject(tx.xform).startTransform, &apiLoc,
++                                          alloc);
++        dict.FreeParameters();
++        m.End();
++        addedTexs.emplace_back(ord, std::move(m));
++    }
++    for (const auto &[id, mt] : materials) {
++        if (!fits)
++            break;
++        const int64_t ord = Ord(id);
++        if (!materialsAdded.count(ord))
++            continue;
++        LightMemory m;
++        pbrt::Allocator alloc = m.Begin();
++        ParameterDictionary dict = Dict(mt.params, mt.type);
++        pbrt::Material made =
++            pbrt::PunkRayAddCPUMaterial(lw, MaterialName(id), dict, &apiLoc, alloc);
++        dict.FreeParameters();
++        m.End();
++        fits = made && (!world->wavefront ||
++                        pbrt::PunkRayWavefrontMaterialFits(world->wavefront, made));
++        addedMtls.emplace_back(ord, std::move(m));
++    }
+     std::vector<std::tuple<int64_t, std::string, pbrt::PunkRayMadeTexture, LightMemory>> texs;
+     for (const auto &[id, tx] : textures) {
+         if (!fits)
+@@ -1809,7 +2003,19 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+             std::get<3>(t).Free();
+         for (MadeMedium &mm : meds)
+             mm.m.Free();
+-        return false;
++        for (auto &a : {&addedTexs, &addedMtls})
++            for (auto &[ord, m] : *a)
++                m.Free();
++        return Declined(fits ? "the wavefront integrator can't take the lights"
++                             : "a texture, material or medium can't be made in place");
++    }
++    for (auto &[ord, m] : addedTexs) {
++        world->textureMem[ord] = std::move(m);
++        world->textureBytes[ord] = desc.textures.at(ord);
++    }
++    for (auto &[ord, m] : addedMtls) {
++        world->materialMem[ord] = std::move(m);
++        world->materialBytes[ord] = desc.materials.at(ord);
+     }
+     for (MadeMedium &mm : meds) {
+         if (mm.made) {
+@@ -1897,7 +2103,8 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     // emitter's new lights are moved into its lights once every shape was
+     // made; false, with the world unchanged by this, when an emitter's number
+     // of lights changed (the caller builds the world again).
+-    if (shapesChanged.empty())
++    shapesRemoved = world->removedSlots.size();
++    if (shapesChanged.empty() && world->removedSlots.empty())
+         return true;
+     // PERFPLAN P1.5b: a move (the shape's bytes unchanged up to its transform;
+     // not an emitter) promotes the shape to an instance: made once in object
+@@ -2104,13 +2311,16 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     }
+     // The refit roots (the same: the top level over their new bounds).
+     roots.insert(roots.end(), refitRoots.begin(), refitRoots.end());
++    // PERFPLAN P1.9: removed shapes' slots, empty.
++    for (int slot : world->removedSlots)
++        roots.push_back({slot, nullptr});
+     m->End();
+     for (std::optional<pbrt::SceneEntity> &a : areaEntities)
+         if (a)
+             a->parameters.FreeParameters();
+     pbrt::PunkRayLap("shapes: made again", &lap);
+     if (std::find(ok.begin(), ok.end(), 0) != ok.end())
+-        return false;  // (m is freed with the last reference)
++        return Declined("an emitter's number of lights changed");  // (m is freed with the last reference)
+     for (size_t i = 0; i < entities.size(); ++i)
+         if (areaEntities[i])
+             pbrt::PunkRayInstallCPUAreaLights(lw, world->areaShapeIndex.at(ords[i]), made[i]);
+@@ -2135,6 +2345,12 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     }
+     world->topMem.Free();
+     world->topMem = std::move(top);
++    // PERFPLAN P1.9: what the removed shapes left, out of the world now.
++    for (uint64_t t : world->removedOwners)
++        pbrt::PunkGraphReleaseOwner(t);
++    world->removedOwners.clear();
++    world->removedMem.clear();
++    world->removedSlots.clear();
+     for (int64_t o : ords) {
+         world->promoted.erase(o);  // made again in render space
+         world->shapeMem[o] = m;    // the previous remake's, if its last
+@@ -2187,6 +2403,7 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+     w.shapeBytes = std::move(desc.shapes);
+     w.shapeXformAt = std::move(desc.shapeXformAt);
+     w.shapeGeomAt = std::move(desc.shapeGeomAt);
++    w.shapeIds = std::move(desc.shapeIds);
+     w.lightMem.resize(w.lightBytes.size());
+     w.worldFromRender = *worldFromRender;
+     w.nonAreaLights = lights.size();
+@@ -2284,6 +2501,7 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+         AddInstances(w, name, x.worldFromObject.data(), x.worldFromObject.size(), x.times,
+                      Params(), &uses);
+     }
++    w.slots = int(topShapes.size());  // PERFPLAN P1.9
+     for (pbrt::AnimatedShapeSceneEntity &a : topAnimated)
+         scene.AddAnimatedShape(std::move(a));
+     for (const auto &[id, in] : instances) {
+@@ -2784,6 +3002,7 @@ Status Scene::deleteObject(uint64_t id) {
+         return {};
+     }
+     impl->kinds.erase(it);
++    impl->ordinal.erase(id);
+     impl->Changed();
+     return {};
+ }
+@@ -2791,6 +3010,8 @@ Status Scene::deleteObject(uint64_t id) {
+ Status Scene::Reset() {
+     Impl &d = *impl;
+     d.kinds.clear();
++    d.ordinal.clear();  // PERFPLAN P1.9: numbered again from 0
++    std::fill(std::begin(d.nextOrdinal), std::end(d.nextOrdinal), int64_t(0));
+     d.buffers.clear();
+     d.textures.clear();
+     d.materials.clear();
+@@ -2924,19 +3145,21 @@ Status Scene::commit(CommitReport *report) {
+         if (impl->world && timed("commit: compare", impl->CanKeepWorld(desc)) &&
+             timed("commit: lights, materials, textures", impl->LightsBuild(desc)) &&
+             timed("commit: shapes", impl->ShapesBuild(desc))) {
+-            if (!impl->shapesChanged.empty())
++            if (!impl->shapesChanged.empty() || impl->shapesRemoved)
+                 r.rebuilt.push_back("shapes");
+             if (impl->shapesRefit)
+                 r.rebuilt.push_back("refit");  // PERFPLAN P1.6
+-            if (!impl->texturesChanged.empty())
++            if (!impl->texturesChanged.empty() || !impl->texturesAdded.empty())
+                 r.rebuilt.push_back("textures");
+-            if (!impl->materialsChanged.empty())
++            if (!impl->materialsChanged.empty() || !impl->materialsAdded.empty())
+                 r.rebuilt.push_back("materials");
+             if (!impl->mediaChanged.empty())
+                 r.rebuilt.push_back("media");  // PERFPLAN P1.7
+             if (impl->lightsChanged ||
+                 (impl->materialsChanged.empty() && impl->texturesChanged.empty() &&
+-                 impl->shapesChanged.empty() && impl->mediaChanged.empty()))
++                 impl->materialsAdded.empty() && impl->texturesAdded.empty() &&
++                 impl->shapesChanged.empty() && !impl->shapesRemoved &&
++                 impl->mediaChanged.empty()))
+                 r.rebuilt.push_back("lights");
+             full = false;
+             // The film starts over with the kept world's next render: the
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index d6fed44..119bfc9 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -3613,7 +3613,7 @@ Camera "perspective" "float fov" 45
+                  "vscale\" 4 \"rgb tex1\" [0.8 0.2 0.1] \"rgb tex2\" [0.1 0.3 0.8]\n"
+                  "Texture \"checks\" \"spectrum\" \"scale\" \"texture tex\" \"checks2\" \"float scale\" 1\n");
+          },
+-         4, 0, 2, 0, 0, "world", false},
++         4, 0, 2, 0, 0, "shapes", false},
+         {"box becomes a sphere",
+          [&] {
+              set("geo/box",
+@@ -3621,7 +3621,7 @@ Camera "perspective" "float fov" 45
+                  "Attribute \"shape\" \"integer punkrayprimid\" 3\nShape \"sphere\" \"float radius\" "
+                  "0.4\nAttributeEnd\n");
+          },
+-         5, 0, 1, 0, 0, "world", false},
++         5, 0, 1, 0, 0, "shapes", false},
+         {"sky gone", [&] { drop("light/sky"); }, 5, 0, 0, 0, 1, "world", false},
+         {"a second ball",
+          [&] {
+@@ -3629,7 +3629,16 @@ Camera "perspective" "float fov" 45
+                  "AttributeBegin\nTranslate 0 0.8 -1\nMaterial \"diffuse\"\nAttribute \"shape\" "
+                  "\"integer punkrayprimid\" 4\nShape \"sphere\" \"float radius\" 0.3\nAttributeEnd\n");
+          },
+-         5, 0, 0, 1, 0, "world", false},
++         5, 0, 0, 1, 0, "shapes", false},
++        // PERFPLAN P1.9: a shape (and its material) removed on the kept world.
++        {"the second ball gone", [&] { drop("geo/ball2"); }, 5, 0, 0, 0, 1, "shapes", false},
++        // One before others (theirs are keyed again by position).
++        {"a third ball", [&] {
++             set("geo/ball3",
++                 "AttributeBegin\nTranslate 0.4 0.9 -0.5\nMaterial \"conductor\"\nAttribute \"shape\" "
++                 "\"integer punkrayprimid\" 5\nShape \"sphere\" \"float radius\" 0.25\nAttributeEnd\n");
++         }, 5, 0, 0, 1, 0, "shapes", false},
++        {"the first ball gone", [&] { drop("geo/ball"); }, 5, 0, 0, 0, 1, "shapes", false},
+     };
+     // The kept scene's images first (pbrt's mesh tables are per process: one
+     // live Scene at a time), then a cold build of each step's chunks.
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index a56083e..ca6f262 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -199,6 +199,8 @@ void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primiti
+     CHECK(punkrayAccelParams);
+     std::vector<int> changed;
+     for (const auto &[index, root] : roots) {
++        if (index >= int(punkrayShapeRoots.size()))  // PERFPLAN P1.9: an added shape
++            punkrayShapeRoots.resize(index + 1);
+         punkrayShapeRoots.at(index) = root;
+         changed.push_back(index);
+     }
+-- 
+2.43.0
+

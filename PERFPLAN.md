@@ -252,6 +252,41 @@ complete, tested step.
     and through the delegate in hython). Open: CHECK failures and errors during a render
     still end the process; the stream still goes through a socket in-process (buffers of 64
     KiB and more as memfds; direct calls if it ever measures as a cost).
+- **P1.9 Prims added and removed on a kept world** (2026-12-15, patch 181).
+  - Every Hydra prim add or remove rebuilt the world: shapes, materials and textures were
+    named by position (a removal moved every later one) and all of them were in the world key.
+    The delegate also creates a material with each new prim and deletes it with the prim.
+  - Shapes are matched by id (`MatchShapes`): the world's per-shape maps are keyed again by the
+    new positions, an added shape takes a new top-level slot, a removed one's slot is emptied
+    (pbrt's BVH, Embree and HIPRT already skip empty roots; the CPU, wavefront and Embree root
+    lists grow). A Reset (TextScene's Replace: new ids) still matches by position.
+  - Textures, materials, media and prototypes keep their number from their first build on
+    (Reset numbers again from 0), so a deletion renames nothing.
+  - "Free" objects leave nothing in the world key: a shape made again alone without nesting,
+    media, emission or splats; a texture that doesn't displace; a material without a normal
+    map (not interface/none). Their type is in their own bytes: made again as another class,
+    the world is built again (as before). New textures and materials are made into the kept
+    world first (`PunkRayAddCPUTexture`, `PunkRayAddCPUMaterial`); on wavefront worlds a new
+    material must fit the launched kernels (`PunkRayWavefrontMaterialFits`). Removed ones stay
+    in the world, unused, until the next full build.
+  - `--log-level verbose` names why a commit built the world again ("the world is built
+    again: ...").
+  - shaderballs (the edit stream, a stand-in dome image), whole commit:
+
+    | | CPU wavefront | GPU |
+    |---|---|---|
+    | prim added | 0.241 -> 0.009 s | 0.994 -> 0.024 s |
+    | prim removed | 0.240 -> 0.102 s | 1.111 -> 0.017 s |
+
+    Final images pixel-identical to a full rebuild's on both. The CPU removal is Embree
+    rebuilding its group of never-edited shapes (the removed one was in it; a shape's first
+    edit costs that once).
+  - Tests: PunkRayAPI.ChunkEdits adds a ball, removes one at the end and one before others,
+    and remakes two chunks, all in place now (against cold builds; volpath, CPU wavefront,
+    GPU).
+  - Still built again: emitters, splats, shapes with nesting or media, instances and
+    prototypes, motion-blurred shapes, normal-mapped materials, displacement textures, the
+    L2 arena (device memory), path recorder worlds.
 
 **Checks for every step:**
 - an edit vs a cold render of the edited scene: CPU volpath bit-identical apart from L4 B's
@@ -1847,7 +1882,8 @@ Open, found on the way (not from patch 180: the same with recycling off and the 
 and DeferredProceduralEdits(Wavefront) (every edit a full rebuild); managed memory and CPU pass all
 45. Device mode was last checked in full at patch 117, before procedurals (145).
 
-Next: in-place prim add/remove (both devices), then the rest of the GPU world build (~0.19 s).
+Next: in-place prim add/remove (both devices): done, P1.9 (patch 181). Then the rest of the GPU
+world build (~0.19 s).
 
 **Design, if the gate passes.**
 
