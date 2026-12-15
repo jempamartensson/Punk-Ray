@@ -1,0 +1,529 @@
+From 7986baebfc3653fd6c0e220ccad08ed2049913d9 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 29 Nov 2026 14:15:40 +0100
+Subject: [PATCH 058/183] 3D Gaussian splats as semi-transparent emitters (for
+ hdPbrt, GPUPLAN L5)
+
+Shape "hdpbrtgaussians" reads a binary splat file (positions, quaternions,
+scales, opacities, SH up to degree 3). Each splat is a primitive bounded by
+its 3-sigma ellipsoid; a ray stops at its peak response with probability
+alpha = min(0.99, opacity exp(-q/2)), hashed from the ray and the splat, so
+the nearest accepted splat is 3DGS's front-to-back blend in expectation and
+shadow rays see prod(1 - alpha). Hits carry the SH radiance (display sRGB
+decoded, Bradford-adapted to the working space) and end the path in volpath
+and wavefront (CPU and HIP); scenes with only splats need no lights.
+
+CUDATrackedMemoryResource::do_deallocate fails with a message for pointers it
+didn't allocate instead of erasing end().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XKZMC22kChKNShgBw
+---
+ src/pbrt/base/shape.h             |   4 +-
+ src/pbrt/cpu/integrators.cpp      |  14 +++
+ src/pbrt/gpu/memory.cpp           |   6 +-
+ src/pbrt/interaction.h            |   4 +
+ src/pbrt/shapes.cpp               | 128 +++++++++++++++++++++++++-
+ src/pbrt/shapes.h                 | 147 ++++++++++++++++++++++++++++++
+ src/pbrt/wavefront/aggregate.cpp  |  19 ++++
+ src/pbrt/wavefront/aggregate.h    |   5 +
+ src/pbrt/wavefront/integrator.cpp |   6 ++
+ 9 files changed, 330 insertions(+), 3 deletions(-)
+
+diff --git a/src/pbrt/base/shape.h b/src/pbrt/base/shape.h
+index 678a11a..0e6522e 100644
+--- a/src/pbrt/base/shape.h
++++ b/src/pbrt/base/shape.h
+@@ -23,6 +23,7 @@ class Curve;
+ class Sphere;
+ class Cylinder;
+ class Disk;
++class HdPbrtGaussian;
+ 
+ struct ShapeSample;
+ struct ShapeIntersection;
+@@ -30,7 +31,8 @@ struct ShapeSampleContext;
+ 
+ // Shape Definition
+ class Shape
+-    : public TaggedPointer<Sphere, Cylinder, Disk, Triangle, BilinearPatch, Curve> {
++    : public TaggedPointer<Sphere, Cylinder, Disk, Triangle, BilinearPatch, Curve,
++                           HdPbrtGaussian> {
+   public:
+     // Shape Interface
+     using TaggedPointer::TaggedPointer;
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 778358f..f664a6f 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1227,6 +1227,20 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             break;
+         }
+         SurfaceInteraction &isect = si->intr;
++        // hdPbrt (GPUPLAN L5): a Gaussian splat is emission only: add its
++        // radiance (never light-sampled, so no MIS) and end the path.
++        if (isect.hdpbrtSplatCS) {
++            if (depth == 0 && visibleSurf)
++                *visibleSurf = VisibleSurface(
++                    isect,
++                    RGBAlbedoSpectrum(*isect.hdpbrtSplatCS,
++                                      Clamp(isect.hdpbrtSplatRGB, 0, 1)).Sample(lambda),
++                    lambda);
++            L += beta * RGBIlluminantSpectrum(*isect.hdpbrtSplatCS, isect.hdpbrtSplatRGB)
++                            .Sample(lambda) /
++                 HdPbrtMisAverage(r_u, lambda);
++            break;
++        }
+         SampledSpectrum Le = isect.Le(-ray.d, lambda);
+         if (Le && depth > 0 && isect.areaLight &&
+             !HdPbrtLit(Light(isect.areaLight), prevLinkMask))
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index 92c1be9..ee5f385 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -47,7 +47,11 @@ void CUDATrackedMemoryResource::do_deallocate(void *p, size_t size, size_t align
+ 
+     std::lock_guard<std::mutex> lock(mutex);
+     auto iter = allocations.find(p);
+-    DCHECK(iter != allocations.end());
++    // hdPbrt: a pointer this resource didn't allocate (or freed twice) made
++    // erase(end()) crash at random; say who did it instead.
++    if (iter == allocations.end())
++        LOG_FATAL("CUDATrackedMemoryResource: freeing %p (%d bytes), not allocated here",
++                  p, size);
+     allocations.erase(iter);
+     bytesAllocated -= size;
+ }
+diff --git a/src/pbrt/interaction.h b/src/pbrt/interaction.h
+index 06dd3f0..89dddbd 100644
+--- a/src/pbrt/interaction.h
++++ b/src/pbrt/interaction.h
+@@ -272,6 +272,10 @@ class SurfaceInteraction : public Interaction {
+     // hdPbrt: on hits of an instanced emitter, the triangle index within its
+     // emissive shape (the instance's mesh light's pdf needs it).
+     int hdpbrtEmitterTri = -1;
++    // hdPbrt (GPUPLAN L5): a Gaussian splat hit: emission only (radiance in
++    // hdpbrtSplatCS, the working space); integrators add it and end the path.
++    const RGBColorSpace *hdpbrtSplatCS = nullptr;
++    RGB hdpbrtSplatRGB;
+     Material material;
+     Light areaLight;
+     Vector3f dpdx, dpdy;
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index b12d30d..a977942 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -12,6 +12,7 @@
+ #include <pbrt/options.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/util/check.h>
++#include <pbrt/util/color.h>
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/file.h>
+ #include <pbrt/util/float.h>
+@@ -21,12 +22,16 @@
+ #include <pbrt/util/lowdiscrepancy.h>
+ #include <pbrt/util/math.h>
+ #include <pbrt/util/memory.h>
++#include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/sampling.h>
+ #include <pbrt/util/splines.h>
+ #include <pbrt/util/stats.h>
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstring>
+ 
+ namespace pbrt {
+ 
+@@ -1413,6 +1418,125 @@ STAT_COUNTER("Geometry/Cylinders", nCylinders);
+ STAT_COUNTER("Geometry/Disks", nDisks);
+ STAT_COUNTER("Geometry/Triangles added from displacement mapping", displacedTrisDelta);
+ 
++// hdPbrt (GPUPLAN L5): "string filename" names a little-endian splat file:
++// "HDPBRTGS" (8 bytes), uint32 version (1), uint32 count N, uint32 SH degree D,
++// then float32 arrays: positions 3N, orientations 4N (quaternion x y z w),
++// scales 3N (standard deviations), opacities N (0-1), SH coefficients
++// 3 N (D+1)^2 (per splat, DC first, as UsdVol's
++// radiance:sphericalHarmonicsCoefficients). "float scale" multiplies the
++// radiance (default 1).
++std::atomic<bool> hdpbrtSceneHasSplats{false};
++
++pstd::vector<Shape> HdPbrtGaussian::Create(const Transform *renderFromObject,
++                                           const ParameterDictionary &parameters,
++                                           const FileLoc *loc, Allocator alloc) {
++    std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));
++    if (filename.empty())
++        ErrorExit(loc, "hdpbrtgaussians: \"string filename\" is required.");
++    FILE *f = fopen(filename.c_str(), "rb");
++    if (!f)
++        ErrorExit(loc, "%s: %s", filename, strerror(errno));
++    char magic[8];
++    uint32_t header[3];
++    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "HDPBRTGS", 8) != 0 ||
++        fread(header, 4, 3, f) != 3 || header[0] != 1)
++        ErrorExit(loc, "%s: not an hdPbrt splat file (version 1).", filename);
++    const size_t n = header[1];
++    const int degree = int(header[2]);
++    if (degree < 0 || degree > 3)
++        ErrorExit(loc, "%s: SH degree %d (0-3 supported).", filename, degree);
++    const int nCoeffs = (degree + 1) * (degree + 1);
++    std::vector<float> pos(3 * n), quat(4 * n), scl(3 * n), opa(n),
++        sh(3 * n * nCoeffs);
++    for (std::vector<float> *a : {&pos, &quat, &scl, &opa, &sh})
++        if (fread(a->data(), sizeof(float), a->size(), f) != a->size())
++            ErrorExit(loc, "%s: file too short for %d splats.", filename, int(n));
++    fclose(f);
++
++    HdPbrtGaussianCloud *c = alloc.new_object<HdPbrtGaussianCloud>();
++    c->n = int(n);
++    c->shDegree = degree;
++    c->nCoeffs = nCoeffs;
++    c->colorSpace = parameters.ColorSpace();
++    // As area lights: radiance rgb in the working space is RGBIlluminantSpectrum
++    // scaled to 1 nit for the illuminant.
++    c->scale = parameters.GetOneFloat("scale", 1.f) /
++               SpectrumToPhotometric(&c->colorSpace->illuminant);
++    // Display sRGB -> working space with Bradford adaptation of the white
++    // (sRGB's D65 white stays white, e.g. ACEScg's ACES white).
++    {
++        const RGBColorSpace &srgb = *RGBColorSpace::sRGB;
++        c->workFromSRGB = c->colorSpace->RGBFromXYZ * WhiteBalance(srgb.w, c->colorSpace->w) *
++                          srgb.XYZFromRGB;
++    }
++    const SquareMatrix<4> &m = renderFromObject->GetMatrix();
++    SquareMatrix<3> L;
++    for (int i = 0; i < 3; ++i)
++        for (int j = 0; j < 3; ++j)
++            L[i][j] = m[i][j];
++    pstd::optional<SquareMatrix<3>> Linv = Inverse(L);
++    if (!Linv)
++        ErrorExit(loc, "hdpbrtgaussians: singular transform.");
++    c->dirFromRender = *Linv;
++    c->mean = alloc.allocate_object<Point3f>(n);
++    c->whiten = alloc.allocate_object<SquareMatrix<3>>(n);
++    c->extent = alloc.allocate_object<Vector3f>(n);
++    c->opacity = alloc.allocate_object<Float>(n);
++    c->sh = alloc.allocate_object<Float>(sh.size());
++    std::copy(sh.begin(), sh.end(), c->sh);
++
++    std::atomic<int> degenerate{0};
++    ParallelFor(0, int64_t(n), [&](int64_t i0, int64_t i1) {
++        for (int64_t i = i0; i < i1; ++i) {
++            c->mean[i] = (*renderFromObject)(Point3f(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]));
++            c->opacity[i] = Clamp(opa[i], 0, 1);
++            Float x = quat[4 * i], y = quat[4 * i + 1], z = quat[4 * i + 2],
++                  w = quat[4 * i + 3];
++            Float len = std::sqrt(x * x + y * y + z * z + w * w);
++            if (len > 0) {
++                x /= len; y /= len; z /= len; w /= len;
++            } else {
++                x = y = z = 0; w = 1;
++            }
++            SquareMatrix<3> R(1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
++                              2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
++                              2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y));
++            SquareMatrix<3> S;
++            for (int k = 0; k < 3; ++k)
++                S[k][k] = std::max<Float>(std::abs(scl[3 * i + k]), 1e-7f);
++            SquareMatrix<3> B = L * R * S;  // unit Gaussian -> render space
++            pstd::optional<SquareMatrix<3>> W = Inverse(B);
++            if (!W) {
++                ++degenerate;
++                c->whiten[i] = SquareMatrix<3>();
++                c->opacity[i] = 0;
++                c->extent[i] = Vector3f(0, 0, 0);
++                continue;
++            }
++            c->whiten[i] = *W;
++            Vector3f e;
++            for (int k = 0; k < 3; ++k)
++                e[k] = 3 * std::sqrt(Sqr(B[k][0]) + Sqr(B[k][1]) + Sqr(B[k][2]));
++            c->extent[i] = e;
++        }
++    });
++    if (degenerate > 0)
++        Warning(loc, "%s: %d degenerate splats ignored.", filename, int(degenerate));
++
++    hdpbrtSceneHasSplats = true;
++    pstd::vector<Shape> shapes(n, alloc);
++    HdPbrtGaussian *g = alloc.allocate_object<HdPbrtGaussian>(n);
++    for (size_t i = 0; i < n; ++i) {
++        alloc.construct(&g[i], c, int(i));
++        shapes[i] = &g[i];
++    }
++    return shapes;
++}
++
++std::string HdPbrtGaussian::ToString() const {
++    return StringPrintf("[ HdPbrtGaussian index: %d of %d ]", index, cloud->n);
++}
++
+ pstd::vector<Shape> Shape::Create(
+     const std::string &name, const Transform *renderFromObject,
+     const Transform *objectFromRender, bool reverseOrientation,
+@@ -1420,7 +1544,9 @@ pstd::vector<Shape> Shape::Create(
+     const std::map<std::string, FloatTexture> &floatTextures, const FileLoc *loc,
+     Allocator alloc) {
+     pstd::vector<Shape> shapes(alloc);
+-    if (name == "sphere") {
++    if (name == "hdpbrtgaussians")
++        shapes = HdPbrtGaussian::Create(renderFromObject, parameters, loc, alloc);
++    else if (name == "sphere") {
+         shapes = {Sphere::Create(renderFromObject, objectFromRender, reverseOrientation,
+                                  parameters, loc, alloc)};
+         ++nSpheres;
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 17bb71b..205319b 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -11,6 +11,8 @@
+ #include <pbrt/interaction.h>
+ #include <pbrt/ray.h>
+ #include <pbrt/util/buffercache.h>
++#include <pbrt/util/colorspace.h>
++#include <pbrt/util/hash.h>
+ #include <pbrt/util/mesh.h>
+ #include <pbrt/util/pstd.h>
+ #include <pbrt/util/sampling.h>
+@@ -18,6 +20,7 @@
+ #include <pbrt/util/vecmath.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <vector>
+@@ -1614,6 +1617,150 @@ class BilinearPatch {
+     static constexpr Float MinSphericalSampleArea = 1e-4;
+ };
+ 
++// hdPbrt (GPUPLAN L5): 3D Gaussian splats (UsdVolParticleField3DGaussianSplat)
++// as semi-transparent emitters. A ray meets splat i with response
++// alpha = min(0.99, opacity * exp(-q/2)), q the smallest squared Mahalanobis
++// distance along the ray (3DGS cuts at 3 sigma and alpha < 1/255), and stops
++// there with probability alpha (hashed from the ray and the splat, so tests
++// are repeatable): the nearest accepted splat is 3DGS's front-to-back alpha
++// blend in expectation, and shadow rays get prod(1 - alpha). The hit carries
++// the splat's radiance (SH of the view direction + 0.5, clamped to [0, 1],
++// display sRGB decoded to the working space, times "float scale") and no BSDF.
++struct HdPbrtGaussianCloud {
++    int n = 0, shDegree = 0, nCoeffs = 1;
++    Point3f *mean = nullptr;          // render space
++    SquareMatrix<3> *whiten = nullptr; // render space -> unit Gaussian space
++    Vector3f *extent = nullptr;       // 3 sigma half-size of the bounds
++    Float *opacity = nullptr;
++    Float *sh = nullptr;              // 3 * nCoeffs per splat, DC first
++    SquareMatrix<3> dirFromRender;    // view directions into the capture's frame
++    SquareMatrix<3> workFromSRGB;
++    Float scale = 1;
++    const RGBColorSpace *colorSpace = nullptr;
++};
++
++// Set when a scene creates splats (they emit, so a scene may have no lights).
++extern std::atomic<bool> hdpbrtSceneHasSplats;
++
++class HdPbrtGaussian {
++  public:
++    static pstd::vector<Shape> Create(const Transform *renderFromObject,
++                                      const ParameterDictionary &parameters,
++                                      const FileLoc *loc, Allocator alloc);
++    HdPbrtGaussian(const HdPbrtGaussianCloud *cloud, int index)
++        : cloud(cloud), index(index) {}
++
++    std::string ToString() const;
++
++    PBRT_CPU_GPU Bounds3f Bounds() const {
++        return Bounds3f(cloud->mean[index] - cloud->extent[index],
++                        cloud->mean[index] + cloud->extent[index]);
++    }
++    PBRT_CPU_GPU DirectionCone NormalBounds() const { return DirectionCone::EntireSphere(); }
++
++    PBRT_CPU_GPU bool Hit(const Ray &ray, Float tMax, Float *tHit) const {
++        const SquareMatrix<3> &W = cloud->whiten[index];
++        Vector3f o = Mul<Vector3f>(W, ray.o - cloud->mean[index]);
++        Vector3f d = Mul<Vector3f>(W, ray.d);
++        Float a = Dot(d, d);
++        if (!(a > 0))
++            return false;
++        Float t = -Dot(o, d) / a;
++        if (!(t > 0) || t >= tMax)
++            return false;
++        Vector3f v = o + t * d;
++        Float q = Dot(v, v);
++        if (q > 9)
++            return false;
++        Float alpha = std::min<Float>(0.99f, cloud->opacity[index] * std::exp(-0.5f * q));
++        if (alpha < 1.f / 255.f)
++            return false;
++        if (HashFloat(ray.o, ray.d, index) >= alpha)
++            return false;
++        *tHit = t;
++        return true;
++    }
++
++    PBRT_CPU_GPU bool IntersectP(const Ray &ray, Float tMax = Infinity) const {
++        Float t;
++        return Hit(ray, tMax, &t);
++    }
++
++    PBRT_CPU_GPU pstd::optional<ShapeIntersection> Intersect(const Ray &ray,
++                                                            Float tMax = Infinity) const {
++        Float t;
++        if (!Hit(ray, tMax, &t))
++            return {};
++        Vector3f w = -Normalize(ray.d);
++        Vector3f dpdu, dpdv;
++        CoordinateSystem(w, &dpdu, &dpdv);
++        SurfaceInteraction si(Point3fi(ray(t)), Point2f(0, 0), w, dpdu, dpdv, Normal3f(),
++                              Normal3f(), ray.time, false);
++        if (Dot(si.n, w) < 0)
++            si.n = si.shading.n = -si.n;
++        si.hdpbrtSplatCS = cloud->colorSpace;
++        si.hdpbrtSplatRGB = Radiance(ray.d);
++        return ShapeIntersection{si, t};
++    }
++
++    // The splat's radiance seen along direction d (render space).
++    PBRT_CPU_GPU RGB Radiance(Vector3f d) const {
++        const Float *c = cloud->sh + size_t(3) * cloud->nCoeffs * index;
++        Vector3f v = Normalize(Mul<Vector3f>(cloud->dirFromRender, d));
++        const Float x = v.x, y = v.y, z = v.z;
++        // Coefficient weights as 3DGS and OpenUSD's hdParticleField.
++        Float b[16];
++        int n = cloud->nCoeffs;
++        b[0] = 0.28209479177387814f;
++        if (n > 1) {
++            b[1] = -0.4886025119029199f * y;
++            b[2] = 0.4886025119029199f * z;
++            b[3] = -0.4886025119029199f * x;
++        }
++        if (n > 4) {
++            Float xx = x * x, yy = y * y, zz = z * z;
++            b[4] = 1.0925484305920792f * x * y;
++            b[5] = -1.0925484305920792f * y * z;
++            b[6] = 0.31539156525252005f * (2 * zz - xx - yy);
++            b[7] = -1.0925484305920792f * x * z;
++            b[8] = 0.5462742152960396f * (xx - yy);
++            if (n > 9) {
++                b[9] = -0.5900435899266435f * y * (3 * xx - yy);
++                b[10] = 2.890611442640554f * x * y * z;
++                b[11] = -0.4570457994644658f * y * (4 * zz - xx - yy);
++                b[12] = 0.3731763325901154f * z * (2 * zz - 3 * xx - 3 * yy);
++                b[13] = -0.4570457994644658f * x * (4 * zz - xx - yy);
++                b[14] = 1.445305721320277f * z * (xx - yy);
++                b[15] = -0.5900435899266435f * x * (xx - 3 * yy);
++            }
++        }
++        RGB rgb(0.5f, 0.5f, 0.5f);
++        for (int k = 0; k < n; ++k)
++            for (int ch = 0; ch < 3; ++ch)
++                rgb[ch] += b[k] * c[3 * k + ch];
++        for (int ch = 0; ch < 3; ++ch) {
++            Float e = Clamp(rgb[ch], 0, 1);  // display sRGB, decoded
++            rgb[ch] = e <= 0.04045f ? e / 12.92f : std::pow((e + 0.055f) / 1.055f, 2.4f);
++        }
++        RGB out = Mul<RGB>(cloud->workFromSRGB, rgb);
++        return cloud->scale * ClampZero(out);
++    }
++
++    PBRT_CPU_GPU Float Area() const { return 1; }
++    // Splats aren't lights: never sampled.
++    PBRT_CPU_GPU pstd::optional<ShapeSample> Sample(Point2f u) const { return {}; }
++    PBRT_CPU_GPU Float PDF(const Interaction &) const { return 0; }
++    PBRT_CPU_GPU pstd::optional<ShapeSample> Sample(const ShapeSampleContext &ctx,
++                                                   Point2f u) const {
++        return {};
++    }
++    PBRT_CPU_GPU Float PDF(const ShapeSampleContext &ctx, Vector3f wi) const { return 0; }
++
++  private:
++    const HdPbrtGaussianCloud *cloud;
++    int index;
++};
++
+ PBRT_CPU_GPU inline Bounds3f Shape::Bounds() const {
+     auto bounds = [&](auto ptr) { return ptr->Bounds(); };
+     return Dispatch(bounds);
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 2feb142..47aa579 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -89,6 +89,8 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                                     RayQueue *nextRayQueue) const {
+     // _CPUAggregate::IntersectClosest()_ method implementation
+     const HdPbrtTracer aggregate = Tracer();
++    SOA<PixelSampleState> *splatPixels = hdpbrtPixelState;
++    const bool splatVisibleSurface = hdpbrtVisibleSurface;
+     HdPbrtForQueued(
+         "Trace closest hits", maxRays,
+         PBRT_CPU_GPU_LAMBDA() { return rayQueue->Size(); },
+@@ -100,6 +102,23 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                 return;
+             }
+             pstd::optional<ShapeIntersection> si = aggregate.Intersect(r.ray, Infinity);
++            // hdPbrt (GPUPLAN L5): a Gaussian splat (outside media) is emission
++            // only, as in volpath: add it (never light-sampled: no MIS), end.
++            if (si && si->intr.hdpbrtSplatCS && !r.ray.medium && splatPixels) {
++                const SurfaceInteraction &in = si->intr;
++                SampledSpectrum Le =
++                    RGBIlluminantSpectrum(*in.hdpbrtSplatCS, in.hdpbrtSplatRGB).Sample(r.lambda);
++                SampledSpectrum L = splatPixels->L[r.pixelIndex];
++                L += r.beta * Le / HdPbrtMisAverage(r.r_u, r.lambda);
++                splatPixels->L[r.pixelIndex] = L;
++                if (r.depth == 0 && splatVisibleSurface)
++                    splatPixels->visibleSurface[r.pixelIndex] = VisibleSurface(
++                        in,
++                        RGBAlbedoSpectrum(*in.hdpbrtSplatCS, Clamp(in.hdpbrtSplatRGB, 0, 1))
++                            .Sample(r.lambda),
++                        r.lambda);
++                return;
++            }
+             if (!si)
+                 EnqueueWorkAfterMiss(r, mediumSampleQueue, escapedRayQueue);
+             else
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index cb32d86..59b4ee5 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -61,6 +61,11 @@ class CPUAggregate : public WavefrontAggregate {
+     // hdPbrt (patch 27): the scene has thin walls (or a MixMaterial that may
+     // pick one): shadow rays then need the closest-hit walk, not IntersectP.
+     bool hdpbrtThinWalls = false;
++    // hdPbrt (GPUPLAN L5): Gaussian splat hits add their radiance to the
++    // pixel and end the path in IntersectClosest (no queue): the integrator's
++    // pixel state, and whether the film records the first hit.
++    SOA<PixelSampleState> *hdpbrtPixelState = nullptr;
++    bool hdpbrtVisibleSurface = false;
+ 
+     void IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                           EscapedRayQueue *escapedRayQueue,
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index eb0bf25..30a2f69 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -182,6 +182,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     bool haveLights = !allLights.empty();
+     for (const auto &m : media)
+         haveLights |= m.second.IsEmissive();
++    haveLights |= hdpbrtSceneHasSplats.load();  // hdPbrt (L5): splats emit
+     if (!haveLights)
+         ErrorExit("No light sources specified");
+ 
+@@ -252,6 +253,11 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+                 scanlinesPerPass);
+ 
+     pixelSampleState = SOA<PixelSampleState>(maxQueueSize, alloc);
++    // hdPbrt (GPUPLAN L5): splat hits write the pixel state directly.
++    if (CPUAggregate *ca = dynamic_cast<CPUAggregate *>(aggregate)) {
++        ca->hdpbrtPixelState = &pixelSampleState;
++        ca->hdpbrtVisibleSurface = initializeVisibleSurface;
++    }
+ 
+     rayQueues[0] = alloc.new_object<RayQueue>(maxQueueSize, alloc);
+     rayQueues[1] = alloc.new_object<RayQueue>(maxQueueSize, alloc);
+-- 
+2.43.0
+

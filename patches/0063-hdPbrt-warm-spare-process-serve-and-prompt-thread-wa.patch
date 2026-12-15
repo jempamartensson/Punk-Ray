@@ -1,0 +1,293 @@
+From 08ed01cfd2a438e05b64c30c1a9962855ea94b7b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 30 Nov 2026 08:03:16 +0100
+Subject: [PATCH 063/183] hdPbrt: warm spare process (--serve) and prompt
+ thread wake-ups (GPUPLAN L4 A)
+
+--serve initializes (tables, threads, GPU context, HIPRT build kernels) and
+waits for "<log file><TAB><scene file>" on stdin, then renders that scene;
+the display connection is made only then. The progress-bar and display
+threads wait on a condition variable, so a render no longer ends with up to
+250 ms of sleep (an empty CPU render: 0.25 s -> under 10 ms).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cmd/pbrt.cpp              | 53 ++++++++++++++++++++++++++++++
+ src/pbrt/gpu/hiprt.cpp             | 42 +++++++++++++++++++++++
+ src/pbrt/gpu/hiprt.h               |  5 +++
+ src/pbrt/util/display.cpp          | 20 +++++++++--
+ src/pbrt/util/progressreporter.cpp | 13 ++++++--
+ src/pbrt/util/progressreporter.h   |  6 ++++
+ 6 files changed, 134 insertions(+), 5 deletions(-)
+
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index b3e50eb..8458a89 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -20,7 +20,14 @@
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/string.h>
++#include <pbrt/util/display.h>
+ #include <pbrt/wavefront/wavefront.h>
++#if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
++#include <pbrt/gpu/hiprt.h>
++#endif
++
++#include <fcntl.h>
++#include <iostream>
+ 
+ #include <string>
+ #include <thread>
+@@ -83,6 +90,8 @@ Rendering options:
+   --stats                       Print various statistics after rendering completes.
+   --spp <n>                     Override number of pixel samples specified in scene
+                                 description file.
++  --serve                       hdPbrt: initialize, then read "<log file><TAB><scene file>"
++                                from stdin and render that (a warm spare process).
+   --wavefront                   Use wavefront volumetric path integrator.
+   --write-partial-images        Periodically write the current image to disk, rather
+                                 than waiting for the end of rendering. Default: disabled.
+@@ -119,6 +128,7 @@ int main(int argc, char *argv[]) {
+     std::string logLevel = "error";
+     std::string renderCoordSys = "cameraworld";
+     bool format = false, toPly = false;
++    bool serve = false;  // hdPbrt (GPUPLAN L4 A)
+ 
+     // Process command-line arguments
+     for (auto iter = args.begin(); iter != args.end(); ++iter) {
+@@ -205,6 +215,7 @@ int main(int argc, char *argv[]) {
+             ParseArg(&iter, args.end(), "quiet", &options.quiet, onError) ||
+             ParseArg(&iter, args.end(), "render-coord-sys", &renderCoordSys, onError) ||
+             ParseArg(&iter, args.end(), "seed", &options.seed, onError) ||
++            ParseArg(&iter, args.end(), "serve", &serve, onError) ||
+             ParseArg(&iter, args.end(), "spp", &options.pixelSamples, onError) ||
+             ParseArg(&iter, args.end(), "stats", &options.printStatistics, onError) ||
+             ParseArg(&iter, args.end(), "toply", &toPly, onError) ||
+@@ -293,9 +304,51 @@ int main(int argc, char *argv[]) {
+         }).detach();
+     }
+ 
++    // hdPbrt (GPUPLAN L4 A): --serve starts a warm spare. Everything up to the
++    // scene (process, tables, threads, GPU context, HIPRT build kernels) is
++    // done ahead; the display connection waits for the scene, so a spare
++    // never talks to the delegate's display server while another render does.
++    std::string serveDisplay;
++    if (serve) {
++        if (format || toPly || options.upgrade || !filenames.empty())
++            ErrorExit("--serve takes its scene from stdin and renders it.");
++        serveDisplay = options.displayServer;
++        options.displayServer.clear();
++    }
++
+     // Initialize pbrt
+     InitPBRT(options);
+ 
++    if (serve) {
++#if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
++        if (Options->useGPU)
++            HdPbrtHiprtWarmUp();
++#endif
++        fflush(stdout);
++        std::string line;
++        if (!std::getline(std::cin, line))
++            return 0;  // the delegate went away or dropped the spare
++        size_t tab = line.find('\t');
++        if (tab == std::string::npos || tab + 1 >= line.size())
++            ErrorExit("--serve: expected \"<log file><TAB><scene file>\", got \"%s\".",
++                      line);
++        // The delegate has copied this spare's log so far into the new one.
++        std::string logFile = line.substr(0, tab);
++        int fd = open(logFile.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++        if (fd >= 0) {
++            fflush(stdout);
++            fflush(stderr);
++            dup2(fd, 1);
++            dup2(fd, 2);
++            close(fd);
++        }
++        filenames.push_back(line.substr(tab + 1));
++        if (!serveDisplay.empty()) {
++            Options->displayServer = serveDisplay;
++            ConnectToDisplayServer(serveDisplay);
++        }
++    }
++
+     if (format || toPly || options.upgrade) {
+         FormattingParserTarget formattingTarget(toPly, options.upgrade);
+         ParseFiles(&formattingTarget, filenames);
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index a2176ad..4c1c76d 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -128,6 +128,48 @@ static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput
+     return geom;
+ }
+ 
++void HdPbrtHiprtWarmUp() {
++    if (const char *e = getenv("HDPBRT_HIPRT"); e && std::string(e) == "0")
++        return;
++    hiprtContext context = HiprtContext();
++    hiprtFloat3 v[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
++    hiprtInt3 t = {0, 1, 2};
++    float box[8] = {0, 0, 0, 0, 1, 1, 1, 0};
++    void *dV, *dT, *dB;
++    GPU_CHECK(gpuMalloc(&dV, sizeof(v)));
++    GPU_CHECK(gpuMalloc(&dT, sizeof(t)));
++    GPU_CHECK(gpuMalloc(&dB, sizeof(box)));
++    GPU_CHECK(gpuMemcpy(dV, v, sizeof(v), gpuMemcpyHostToDevice));
++    GPU_CHECK(gpuMemcpy(dT, &t, sizeof(t), gpuMemcpyHostToDevice));
++    GPU_CHECK(gpuMemcpy(dB, box, sizeof(box), gpuMemcpyHostToDevice));
++    hiprtTriangleMeshPrimitive mesh;
++    mesh.triangleCount = 1;
++    mesh.triangleStride = sizeof(hiprtInt3);
++    mesh.triangleIndices = dT;
++    mesh.vertexCount = 3;
++    mesh.vertexStride = sizeof(hiprtFloat3);
++    mesh.vertices = dV;
++    hiprtGeometryBuildInput tri;
++    tri.type = hiprtPrimitiveTypeTriangleMesh;
++    tri.primitive.triangleMesh = mesh;
++    tri.geomType = 0;
++    hiprtGeometry g0 = BuildGeometry(context, tri);
++    hiprtAABBListPrimitive list;
++    list.aabbs = dB;
++    list.aabbCount = 1;
++    list.aabbStride = sizeof(box);
++    hiprtGeometryBuildInput aabb;
++    aabb.type = hiprtPrimitiveTypeAABBList;
++    aabb.primitive.aabbList = list;
++    aabb.geomType = 0;
++    hiprtGeometry g1 = BuildGeometry(context, aabb);
++    HIPRT_CHECK(hiprtDestroyGeometry(context, g0));
++    HIPRT_CHECK(hiprtDestroyGeometry(context, g1));
++    GPU_CHECK(gpuFree(dV));
++    GPU_CHECK(gpuFree(dT));
++    GPU_CHECK(gpuFree(dB));
++}
++
+ // A top-level primitive HIPRT can intersect as a hardware triangle: a static,
+ // alpha-free Triangle (GeometricPrimitive or SimplePrimitive).
+ static bool HardwareTriangle(Primitive prim, Point3f v[3]) {
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index 601d2d8..6e1021f 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -126,6 +126,11 @@ struct HiprtAccel {
+ // HIPRT is disabled (HDPBRT_HIPRT=0) or there is nothing to trace.
+ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n);
+ 
++// GPUPLAN L4 A (pbrt --serve): creates the HIPRT context and builds (then
++// frees) a one-triangle and a one-box geometry, so the build kernels are
++// loaded before a scene arrives.
++void HdPbrtHiprtWarmUp();
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_GPU_HIP && PBRT_HIPRT
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index 3a366b3..968e69d 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -13,6 +13,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <mutex>
+ #include <thread>
+ 
+@@ -413,9 +414,20 @@ static std::vector<DisplayItem> dynamicItems;
+ 
+ static IPCChannel *channel;
+ 
++// hdPbrt: DisconnectFromDisplayServer wakes the thread instead of waiting out
++// its sleep (up to 250 ms at the end of every render).
++static std::mutex exitMutex;
++static std::condition_variable exitCondition;
++
+ static void updateDynamicItems() {
+     while (!exitThread) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++        {
++            std::unique_lock<std::mutex> lock(exitMutex);
++            exitCondition.wait_for(lock, std::chrono::milliseconds(250),
++                                   []() { return exitThread.load(); });
++        }
++        if (exitThread)
++            break;
+ 
+         std::lock_guard<std::mutex> lock(mutex);
+         for (auto &item : dynamicItems)
+@@ -441,7 +453,11 @@ void ConnectToDisplayServer(const std::string &host) {
+ 
+ void DisconnectFromDisplayServer() {
+     if (updateThread.get_id() != std::thread::id()) {
+-        exitThread = true;
++        {
++            std::lock_guard<std::mutex> lock(exitMutex);
++            exitThread = true;
++        }
++        exitCondition.notify_all();
+         updateThread.join();
+         updateThread = std::thread();
+         exitThread = false;
+diff --git a/src/pbrt/util/progressreporter.cpp b/src/pbrt/util/progressreporter.cpp
+index 98b1f31..9af3223 100644
+--- a/src/pbrt/util/progressreporter.cpp
++++ b/src/pbrt/util/progressreporter.cpp
+@@ -98,8 +98,11 @@ void ProgressReporter::printBar() {
+     while (!reallyExit) {
+         if (exitThread)
+             reallyExit = true;
+-        else
+-            std::this_thread::sleep_for(sleepDuration);
++        else {
++            std::unique_lock<std::mutex> lock(exitMutex);
++            exitCondition.wait_for(lock, sleepDuration,
++                                   [this]() { return exitThread.load(); });
++        }
+ 
+         // Periodically increase sleepDuration to reduce overhead of
+         // updates.
+@@ -171,7 +174,11 @@ void ProgressReporter::Done() {
+         finishTime = ElapsedSeconds();
+         if (exitThread.compare_exchange_strong(fa, true)) {
+             workDone = totalWork;
+-            exitThread = true;
++            {
++                std::lock_guard<std::mutex> lock(exitMutex);
++                exitThread = true;
++            }
++            exitCondition.notify_all();
+             if (updateThread.joinable())
+                 updateThread.join();
+             printf("\n");
+diff --git a/src/pbrt/util/progressreporter.h b/src/pbrt/util/progressreporter.h
+index 4696e77..b253e79 100644
+--- a/src/pbrt/util/progressreporter.h
++++ b/src/pbrt/util/progressreporter.h
+@@ -11,7 +11,9 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdint>
++#include <mutex>
+ #include <string>
+ #include <thread>
+ 
+@@ -67,6 +69,10 @@ class ProgressReporter {
+     std::atomic<int64_t> workDone;
+     std::atomic<bool> exitThread;
+     std::thread updateThread;
++    // hdPbrt: Done() wakes the update thread instead of waiting out its sleep
++    // (up to 250 ms at the end of every render).
++    std::mutex exitMutex;
++    std::condition_variable exitCondition;
+     pstd::optional<float> finishTime;
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-- 
+2.43.0
+

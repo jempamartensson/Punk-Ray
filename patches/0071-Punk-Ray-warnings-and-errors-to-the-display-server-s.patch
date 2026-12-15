@@ -1,0 +1,96 @@
+From 63e897216a9f36eaabe50a63b554039598a478a2 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 1 Dec 2026 08:24:36 +0100
+Subject: [PATCH 071/183] Punk Ray: warnings and errors to the display server's
+ problem list
+
+GPUPLAN L11.3. Warning, Error and ErrorExit also report the message as
+the "problems" stat (unique lines, at most 20); ErrorExit's disconnect
+sends it before pbrt exits, so the delegate can show why a render failed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YgfPRdXwCTrMevaAK
+---
+ src/pbrt/util/display.cpp | 17 +++++++++++++++++
+ src/pbrt/util/display.h   |  3 +++
+ src/pbrt/util/error.cpp   |  3 +++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index 594f0d4..3be32c2 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -17,6 +17,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <map>
++#include <set>
+ #include <mutex>
+ #include <thread>
+ 
+@@ -441,6 +442,22 @@ void PunkRayDisplayStage(const std::string &stage) {
+     PunkRayDisplayStat("stage", stage);
+ }
+ 
++void PunkRayDisplayProblem(const char *kind, const std::string &message) {
++    if (!statsEnabled)
++        return;
++    std::string line = std::string(kind) + ": " + message;
++    std::replace(line.begin(), line.end(), '\n', ' ');
++    std::lock_guard<std::mutex> lock(statsMutex);
++    static std::set<std::string> seen;
++    if (seen.size() >= 20 || !seen.insert(line).second)
++        return;
++    std::string &v = stats["problems"];
++    if (!v.empty())
++        v += '\n';
++    v += line;
++    ++statsVersion;
++}
++
+ static void SendStats(IPCChannel &ipcChannel) {
+     if (!statsEnabled)
+         return;
+diff --git a/src/pbrt/util/display.h b/src/pbrt/util/display.h
+index 001368a..0a49f84 100644
+--- a/src/pbrt/util/display.h
++++ b/src/pbrt/util/display.h
+@@ -31,6 +31,9 @@ bool PunkRayDisplayStatsEnabled();
+ void PunkRayDisplayStat(const std::string &key, const std::string &value);
+ // The render's current stage ("Loading scene", "Building scene", "Rendering", ...).
+ void PunkRayDisplayStage(const std::string &stage);
++// GPUPLAN L11.3: a warning or error for the delegate's problem list ("problems":
++// unique "<kind>: <message>" lines, newline-separated, at most 20).
++void PunkRayDisplayProblem(const char *kind, const std::string &message);
+ 
+ void DisplayStatic(
+     std::string title, Point2i resolution, std::vector<std::string> channelNames,
+diff --git a/src/pbrt/util/error.cpp b/src/pbrt/util/error.cpp
+index 5dfb199..dcc81b3 100644
+--- a/src/pbrt/util/error.cpp
++++ b/src/pbrt/util/error.cpp
+@@ -55,18 +55,21 @@ static void processError(const char *errorType, const FileLoc *loc, const char *
+ }
+ 
+ void Warning(const FileLoc *loc, const char *message) {
++    PunkRayDisplayProblem("warning", message);  // Punk Ray (GPUPLAN L11.3)
+     if (quiet)
+         return;
+     processError("Warning", loc, message);
+ }
+ 
+ void Error(const FileLoc *loc, const char *message) {
++    PunkRayDisplayProblem("error", message);
+     if (quiet)
+         return;
+     processError("Error", loc, message);
+ }
+ 
+ void ErrorExit(const FileLoc *loc, const char *message) {
++    PunkRayDisplayProblem("error", message);  // sent by the disconnect below
+     processError("Error", loc, message);
+     DisconnectFromDisplayServer();
+ #ifdef PBRT_IS_OSX
+-- 
+2.43.0
+

@@ -1,0 +1,179 @@
+From 11a6d161731f94b8084f4f081499b9df224301ae Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 30 Nov 2026 11:10:09 +0100
+Subject: [PATCH 065/183] Punk Ray: binaries punkray, punkray-hip,
+ punkray-sycl, punkray-imgtool (RENAMEPLAN R1)
+
+The executables are renamed (CMake targets stay pbrt_exe and imgtool).
+The banner names Punk Ray, the pbrt-v4 commit it is based on and pbrt's
+authors, keeping pbrt's copyright and licence lines; --version prints it
+and exits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8VxiwRLpSSYekv87hJ
+---
+ CMakeLists.txt           |  8 +++++---
+ src/pbrt/cmd/imgtool.cpp | 14 +++++++-------
+ src/pbrt/cmd/pbrt.cpp    | 31 +++++++++++++++++++++++--------
+ 3 files changed, 35 insertions(+), 18 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4f38d80..3e9fc65 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1141,11 +1141,11 @@ target_include_directories (pbrt_exe PRIVATE src src/ext)
+ target_link_libraries (pbrt_exe PRIVATE ${ALL_PBRT_LIBS} pbrt_opt pbrt_warnings)
+ 
+ if (PBRT_SYCL_ENABLED)
+-  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME pbrt-sycl)
++  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME punkray-sycl)
+ elseif (PBRT_HIP_ENABLED)
+-  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME pbrt-hip)
++  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME punkray-hip)
+ else ()
+-  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME pbrt)
++  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME punkray)
+ endif ()
+ 
+ add_sanitizers (pbrt_exe)
+@@ -1157,6 +1157,8 @@ set_property (TARGET pbrt_exe PROPERTY FOLDER "cmd")
+ 
+ add_executable (imgtool src/pbrt/cmd/imgtool.cpp)
+ add_executable (pbrt::imgtool ALIAS imgtool)
++# Punk Ray: punkray-imgtool, so it is never confused with a stock pbrt install on PATH.
++set_target_properties (imgtool PROPERTIES OUTPUT_NAME punkray-imgtool)
+ 
+ add_library (sky_lib STATIC src/ext/skymodel/ArHosekSkyModel.c)
+ set_property (TARGET sky_lib PROPERTY FOLDER "ext")
+diff --git a/src/pbrt/cmd/imgtool.cpp b/src/pbrt/cmd/imgtool.cpp
+index 8a828de..6fc8e74 100644
+--- a/src/pbrt/cmd/imgtool.cpp
++++ b/src/pbrt/cmd/imgtool.cpp
+@@ -252,14 +252,14 @@ static void usage(const char *cmd, const char *msg = nullptr, ...) {
+     if (msg != nullptr) {
+         va_list args;
+         va_start(args, msg);
+-        fprintf(stderr, "imgtool %s: ", cmd);
++        fprintf(stderr, "punkray-imgtool %s: ", cmd);
+         vfprintf(stderr, msg, args);
+         fprintf(stderr, "\n\n");
+     }
+ 
+     auto iter = commandUsage.find(cmd);
+     CHECK(iter != commandUsage.end());
+-    fprintf(stderr, "usage: imgtool %s\n\n", iter->second.usage.c_str());
++    fprintf(stderr, "usage: punkray-imgtool %s\n\n", iter->second.usage.c_str());
+     if (!iter->second.options.empty())
+         fprintf(stderr, "options:%s\n", iter->second.options.c_str());
+ 
+@@ -267,12 +267,12 @@ static void usage(const char *cmd, const char *msg = nullptr, ...) {
+ }
+ 
+ void help() {
+-    fprintf(stderr, "usage: imgtool <command> [options]\n\n");
++    fprintf(stderr, "usage: punkray-imgtool <command> [options]\n\n");
+     fprintf(stderr, "where <command> is:\n\n");
+     for (const auto &cmd : commandUsage)
+         fprintf(stderr, "%s: %s\n\n", cmd.first.c_str(), cmd.second.description.c_str());
+     fprintf(stderr, "\n");
+-    fprintf(stderr, "\"imgtool help <command>\" provides detailed information "
++    fprintf(stderr, "\"punkray-imgtool help <command>\" provides detailed information "
+                     "about <command>.\n");
+ }
+ 
+@@ -284,11 +284,11 @@ int help(std::vector<std::string> args) {
+     for (std::string cmd : args) {
+         auto iter = commandUsage.find(cmd);
+         if (iter == commandUsage.end()) {
+-            fprintf(stderr, "imgtool help: command \"%s\" not known.\n", cmd.c_str());
++            fprintf(stderr, "punkray-imgtool help: command \"%s\" not known.\n", cmd.c_str());
+             help();
+             return 1;
+         } else {
+-            fprintf(stderr, "usage: imgtool %s\n\n", iter->second.usage.c_str());
++            fprintf(stderr, "usage: punkray-imgtool %s\n\n", iter->second.usage.c_str());
+             fprintf(stderr, "options:%s\n", iter->second.options.c_str());
+         }
+     }
+@@ -2595,7 +2595,7 @@ int main(int argc, char *argv[]) {
+           GrayLevel[4 a]]]
+         */
+     } else {
+-        fprintf(stderr, "imgtool: unknown command \"%s\".\n", cmd.c_str());
++        fprintf(stderr, "punkray-imgtool: unknown command \"%s\".\n", cmd.c_str());
+         help();
+         CleanupPBRT();
+         return 1;
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 2db08c3..22843f5 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -47,12 +47,28 @@
+ 
+ using namespace pbrt;
+ 
++// Punk Ray: the upstream pbrt-v4 commit the fork is based on.
++static constexpr const char *kPbrtBaseCommit = "20e41fd";
++
++static void PrintBanner(FILE *f) {
++    fprintf(f, "Punk Ray (built %s at %s), based on pbrt-v4 (%s) by Matt Pharr, "
++               "Wenzel Jakob and Greg Humphreys\n",
++            __DATE__, __TIME__, kPbrtBaseCommit);
++#ifdef PBRT_DEBUG_BUILD
++    fprintf(f, "*** DEBUG BUILD ***\n");
++#endif
++    fprintf(f, "pbrt is Copyright (c)1998-2021 Matt Pharr, Wenzel Jakob, and Greg Humphreys.\n");
++    fprintf(f, "The source code to pbrt (but *not* the book contents) is covered "
++               "by the Apache 2.0 License.\n");
++    fprintf(f, "See the file LICENSE.txt for the conditions of the license.\n");
++}
++
+ static void usage(const std::string &msg = {}) {
+     if (!msg.empty())
+-        fprintf(stderr, "pbrt: %s\n\n", msg.c_str());
++        fprintf(stderr, "punkray: %s\n\n", msg.c_str());
+ 
+     fprintf(stderr,
+-            R"(usage: pbrt [<options>] <filename.pbrt...>
++            R"(usage: punkray [<options>] <filename.pbrt...>
+ 
+ Rendering options:
+   --cropwindow <x0,x1,y0,y1>    Specify an image crop window w.r.t. [0,1]^2.
+@@ -80,6 +96,7 @@ Rendering options:
+ #endif
+             R"(
+   --help                        Print this help text.
++  --version                     Print the version banner and exit.
+   --interactive                 Enable interactive rendering mode.
+   --mse-reference-image         Filename for reference image to use for MSE computation.
+   --mse-reference-out           File to write MSE error vs spp results.
+@@ -496,6 +513,9 @@ int main(int argc, char *argv[]) {
+         } else if (*iter == "--help" || *iter == "-help" || *iter == "-h") {
+             usage();
+             return 0;
++        } else if (*iter == "--version" || *iter == "-version") {
++            PrintBanner(stdout);
++            return 0;
+         } else {
+             usage(StringPrintf("argument \"%s\" unknown", *iter));
+             return 1;
+@@ -504,15 +524,10 @@ int main(int argc, char *argv[]) {
+ 
+     // Print welcome banner
+     if (!options.quiet && !format && !toPly && !options.upgrade) {
+-        printf("pbrt version 4 (built %s at %s)\n", __DATE__, __TIME__);
+ #ifdef PBRT_DEBUG_BUILD
+         LOG_VERBOSE("Running debug build");
+-        printf("*** DEBUG BUILD ***\n");
+ #endif
+-        printf("Copyright (c)1998-2021 Matt Pharr, Wenzel Jakob, and Greg Humphreys.\n");
+-        printf("The source code to pbrt (but *not* the book contents) is covered "
+-               "by the Apache 2.0 License.\n");
+-        printf("See the file LICENSE.txt for the conditions of the license.\n");
++        PrintBanner(stdout);
+         fflush(stdout);
+     }
+ 
+-- 
+2.43.0
+

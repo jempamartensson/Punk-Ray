@@ -1,0 +1,532 @@
+From 1b2b684daba088a39650adf39dc243856258c665 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 09:02:59 +0100
+Subject: [PATCH 095/183] Punk Ray: image textures kept across worlds (PERFPLAN
+ P1.1)
+
+ImageTextureBase's MIPMaps outlive a world in process memory
+(PunkRayProcessAllocator) while the file's modification time and size
+are unchanged; a changed file is loaded again. At a world's end, entries
+the world didn't use are evicted, oldest first, while the cache is over
+PUNKRAY_TEXTURE_CACHE_MB (default a quarter of the RAM; 0 keeps none).
+With the L2 GPU arena (--gpu-memory device) they stay per world.
+
+Gamma color encodings are made in process memory (kept images point to
+them), and an Image's channel names use the image's allocator (they were
+in the default one: freed with a world under a kept image).
+
+A light edit on the textured shader ball: pbrt's world 1.0 s -> 0.16 s
+(CPU), 1.1 s -> 0.47 s (GPU).
+
+Tests: PunkRayAPI.TextureCache (reuse, reload on change, eviction);
+FreedWorlds' tracked-GPU bound 1 -> 4 MB (the live world's per-thread
+GPUVisibleNew buffers vary by a MiB).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cpu/render.cpp      |   2 +-
+ src/pbrt/gpu/memory.h        |  21 ++++++
+ src/pbrt/punkrayapi_test.cpp | 105 +++++++++++++++++++++++++++++-
+ src/pbrt/textures.cpp        | 122 ++++++++++++++++++++++++++++++++++-
+ src/pbrt/textures.h          |  54 ++++++++++------
+ src/pbrt/util/color.cpp      |  13 ++--
+ src/pbrt/util/image.cpp      |  12 ++--
+ 7 files changed, 290 insertions(+), 39 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 40ee5f7..fe5cee7 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -165,7 +165,7 @@ void RenderCPU(BasicScene &parsedScene) {
+     LOG_VERBOSE("Memory used after rendering: %s", GetCurrentRSS());
+ 
+     PtexTextureBase::ReportStats();
+-    ImageTextureBase::ClearCache();
++    ImageTextureBase::EndWorld();
+ }
+ 
+ // Punk Ray (GPUPLAN L4 B)
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index 96958a0..8f3178a 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -122,6 +122,27 @@ inline Allocator GPUVisibleAllocator() {
+     return {};
+ }
+ 
++// Punk Ray (PERFPLAN P1.1): memory that outlives worlds (caches kept across
++// them): new/delete on the CPU, CUDATrackedMemoryResource::ProcessResource on
++// GPU runs (GPU-visible, in no world's capture set, outside the L2 arena).
++inline Allocator PunkRayProcessAllocator() {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU)
++        return Allocator(CUDATrackedMemoryResource::ProcessResource());
++#endif
++    return Allocator(pstd::pmr::new_delete_resource());
++}
++
++// Whether caches may keep GPU-visible data across worlds: not with the L2
++// arena (--gpu-memory device), where scene data belongs in the arena.
++inline bool PunkRayCacheAcrossWorlds() {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU)
++        return !CUDATrackedMemoryResource::singleton.ArenaActive();
++#endif
++    return true;
++}
++
+ // Objects GPU kernels dereference (primitives, BVHs): managed memory on GPU
+ // runs, the default allocator otherwise.
+ // Objects come from per-thread monotonic buffers over that memory (one
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 8d50e2b..9f25842 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -15,13 +15,14 @@
+ #include <pbrt/punkrayremote.h>
+ #include <pbrt/punkraytrace.h>
+ #include <pbrt/scene.h>
++#include <pbrt/textures.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/mesh.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
++#include <pbrt/gpu/memory.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/backend.h>
+-#include <pbrt/gpu/memory.h>
+ #include <pbrt/gpu/util.h>
+ #endif
+ 
+@@ -1310,7 +1311,9 @@ Shape "sphere" "float radius" 0.5
+                         wavefront ? "wf" : "vp", i + 1, rssMB(), gpuMB(), deviceMB());
+         }
+         const double after = rssMB(), gpuAfter = gpuMB(), devAfter = deviceMB();
+-        EXPECT_LT(gpuAfter - gpuBefore, 1.0)
++        // 4 MB: the live world holds one 1 MiB GPUVisibleNew buffer per
++        // thread that made objects, which varies by a MiB or two per world.
++        EXPECT_LT(gpuAfter - gpuBefore, 4.0)
+             << "GPU tracked memory " << gpuBefore << " -> " << gpuAfter << " MB";
+         EXPECT_LT(devAfter - devBefore, 16.0)
+             << "GPU device memory " << devBefore << " -> " << devAfter << " MB";
+@@ -1335,6 +1338,104 @@ Shape "sphere" "float radius" 0.5
+     std::filesystem::remove_all(dir);
+ }
+ 
++// PERFPLAN P1.1: image textures outlive worlds while their file is unchanged
++// (a second world loads nothing); a changed file is loaded again; over the
++// budget, textures the last world didn't use are evicted.
++TEST(PunkRayAPI, TextureCache) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_texcache_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    auto writeImage = [&](const std::string &name, float v) {
++        Image img(PixelFormat::Float, {64, 64}, {"R", "G", "B"});
++        for (int y = 0; y < 64; ++y)
++            for (int x = 0; x < 64; ++x)
++                for (int c = 0; c < 3; ++c)
++                    img.SetChannel({x, y}, c, ((x / 8 + y / 8 + c) % 2) * v);
++        ASSERT_TRUE(img.Write(dir + "/" + name));
++    };
++    // Distinct modification times (the stamp is checked, not the contents).
++    auto touch = [&](const std::string &name, int seconds) {
++        std::filesystem::last_write_time(
++            dir + "/" + name,
++            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(seconds));
++    };
++    writeImage("a.pfm", 0.8f);
++    writeImage("b.pfm", 0.5f);
++
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(scene)) << st.message;
++    auto render = [&](const std::string &tex, const std::string &image) {
++        Options->imageFile = image;
++        ASSERT_TRUE(scene->Reset().ok);
++        std::string text = R"(
++Film "rgb" "integer xresolution" 16 "integer yresolution" 16 "string filename" "@IMG@"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 2
++Transform [1 0 0 0  0 1 0 0  0 0 -1 0  0 0 5 1]
++Camera "perspective" "float fov" 40
++WorldBegin
++LightSource "distant" "point3 to" [0.1 -1 0.2] "rgb L" [3 3 3]
++Texture "img" "spectrum" "imagemap" "string filename" "@DIR@/@TEX@"
++Material "diffuse" "texture reflectance" "img"
++Shape "sphere" "float radius" 1
++)";
++        text = ReplaceAll(ReplaceAll(ReplaceAll(text, "@IMG@", image), "@DIR@", dir), "@TEX@",
++                          tex);
++        api::SceneBuilder b(*scene, "srgb");
++        api::Status s = b.Read(text);
++        ASSERT_TRUE(s.ok) << s.message;
++        ASSERT_TRUE(b.Finish().ok);
++        ASSERT_TRUE(scene->Commit().ok);
++        ASSERT_TRUE(scene->Render(nullptr).ok);
++        EXPECT_TRUE(scene->Wait().ok);
++    };
++    std::string why;
++    // With the L2 arena (--gpu-memory device) every world loads its own.
++    const bool kept = PunkRayCacheAcrossWorlds();
++    const int loads0 = ImageTextureBase::PunkRayTextureLoads();
++    render("a.pfm", dir + "/a1.pfm");
++    EXPECT_EQ(loads0 + 1, ImageTextureBase::PunkRayTextureLoads());
++    render("a.pfm", dir + "/a2.pfm");
++    EXPECT_EQ(loads0 + (kept ? 1 : 2), ImageTextureBase::PunkRayTextureLoads())
++        << "loaded again";
++    EXPECT_TRUE(SameImage(dir + "/a1.pfm", dir + "/a2.pfm", &why)) << why;
++
++    // Changed file: loaded again, a different image; restored: the first one.
++    writeImage("a.pfm", 0.3f);
++    touch("a.pfm", 10);
++    render("a.pfm", dir + "/a3.pfm");
++    EXPECT_EQ(loads0 + (kept ? 2 : 3), ImageTextureBase::PunkRayTextureLoads());
++    EXPECT_FALSE(SameImage(dir + "/a1.pfm", dir + "/a3.pfm", &why)) << "stale texture";
++    writeImage("a.pfm", 0.8f);
++    touch("a.pfm", 20);
++    render("a.pfm", dir + "/a4.pfm");
++    EXPECT_EQ(loads0 + (kept ? 3 : 4), ImageTextureBase::PunkRayTextureLoads());
++    EXPECT_TRUE(SameImage(dir + "/a1.pfm", dir + "/a4.pfm", &why)) << why;
++
++    // Budget 1 byte: a world with b only evicts a when it ends (the next
++    // build), so a loads again; b, used by the world just ended, stays.
++    // (Not with the L2 arena: nothing is kept across worlds there.)
++    if (kept) {
++        ImageTextureBase::PunkRaySetTextureCacheBudget(1);
++        render("b.pfm", dir + "/b1.pfm");
++        EXPECT_EQ(loads0 + 4, ImageTextureBase::PunkRayTextureLoads());
++        render("b.pfm", dir + "/b2.pfm");  // ends the b world: a goes, b stays
++        EXPECT_EQ(loads0 + 4, ImageTextureBase::PunkRayTextureLoads());
++        render("a.pfm", dir + "/a5.pfm");
++        EXPECT_EQ(loads0 + 5, ImageTextureBase::PunkRayTextureLoads()) << "a not evicted";
++        EXPECT_TRUE(SameImage(dir + "/a1.pfm", dir + "/a5.pfm", &why)) << why;
++        ImageTextureBase::PunkRaySetTextureCacheBudget(-1);
++    }
++    scene.reset();
++    punkrayWorldFromRender.reset();
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
+ TEST(PunkRayAPI, BuilderErrors) {
+     auto fails = [](const char *text, const char *expect) {
+         std::ostringstream sink;
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index a633053..59259d7 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -9,6 +9,13 @@
+ #include <pbrt/util/memory.h>
+ #include <pbrt/textures.h>
+ 
++#include <pbrt/gpu/memory.h>
++
++#include <filesystem>
++#ifdef PBRT_IS_LINUX
++#include <unistd.h>
++#endif
++
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/util.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+@@ -414,10 +421,119 @@ std::string TexInfo::ToString() const {
+ }
+ 
+ std::mutex ImageTextureBase::textureCacheMutex;
+-std::map<TexInfo, MIPMap *> ImageTextureBase::textureCache;
+-// Punk Ray (P1.1): the MIPMaps are made with a world's allocator.
++std::map<TexInfo, ImageTextureBase::CacheEntry> ImageTextureBase::textureCache;
++std::atomic<int> ImageTextureBase::textureLoads{0};
++std::atomic<int64_t> ImageTextureBase::budgetOverride{-1};
+ static const bool textureCacheRegistered =
+-    (PunkRayRegisterWorldCache([] { ImageTextureBase::ClearCache(); }), true);
++    (PunkRayRegisterWorldCache([] { ImageTextureBase::EndWorld(); }), true);
++
++// The file's modification time (ns) and size; 0, 0 if it can't be read.
++static void PunkRayFileStamp(const std::string &filename, int64_t *mtime,
++                             uint64_t *size) {
++    std::error_code ec;
++    auto t = std::filesystem::last_write_time(filename, ec);
++    *mtime = ec ? 0 : int64_t(t.time_since_epoch().count());
++    uintmax_t s = std::filesystem::file_size(filename, ec);
++    *size = ec ? 0 : uint64_t(s);
++}
++
++size_t ImageTextureBase::CacheBudget() {
++    if (budgetOverride.load() >= 0)
++        return size_t(budgetOverride.load());
++    static const size_t budget = []() -> size_t {
++        if (const char *e = getenv("PUNKRAY_TEXTURE_CACHE_MB"))
++            return size_t(std::max(0L, atol(e))) << 20;
++#ifdef PBRT_IS_LINUX
++        return size_t(sysconf(_SC_PHYS_PAGES)) * size_t(sysconf(_SC_PAGESIZE)) / 4;
++#else
++        return size_t(4) << 30;
++#endif
++    }();
++    return budget;
++}
++
++MIPMap *ImageTextureBase::CachedMIPMap(const TexInfo &texInfo, Allocator alloc) {
++    int64_t mtime = 0;
++    uint64_t fileSize = 0;
++    PunkRayFileStamp(texInfo.filename, &mtime, &fileSize);
++    const bool keep = PunkRayCacheAcrossWorlds() && CacheBudget() > 0;
++    const int world = PunkRayWorldGeneration();
++    std::unique_lock<std::mutex> lock(textureCacheMutex);
++    if (auto iter = textureCache.find(texInfo); iter != textureCache.end()) {
++        CacheEntry &e = iter->second;
++        if (e.mtime == mtime && e.fileSize == fileSize) {
++            e.lastWorld = world;
++            return e.mipmap;
++        }
++        // The file changed: load it again. (Kept entries are only in use by
++        // the world that's being built, and only if it already used this one.)
++        LOG_VERBOSE("%s changed: reloading the texture", texInfo.filename);
++        if (e.process)
++            PunkRayProcessAllocator().delete_object(e.mipmap);
++        textureCache.erase(iter);
++    }
++    lock.unlock();
++
++    // Create _MIPMap_ for _filename_ and add to texture cache
++    Allocator mipAlloc = keep ? PunkRayProcessAllocator() : alloc;
++    ++textureLoads;
++    MIPMap *mipmap =
++        MIPMap::CreateFromFile(texInfo.filename, texInfo.filterOptions, texInfo.wrapMode,
++                               texInfo.encoding, mipAlloc, texInfo.colorSpace);
++    size_t bytes = 0;
++    for (int i = 0; i < mipmap->Levels(); ++i)
++        bytes += mipmap->GetLevel(i).BytesUsed();
++
++    lock.lock();
++    if (auto iter = textureCache.find(texInfo); iter != textureCache.end()) {
++        // Another thread loaded it meanwhile: use that one.
++        if (keep)
++            PunkRayProcessAllocator().delete_object(mipmap);
++        iter->second.lastWorld = world;
++        return iter->second.mipmap;
++    }
++    textureCache[texInfo] = CacheEntry{mipmap, keep, mtime, fileSize, bytes, world};
++    return mipmap;
++}
++
++size_t ImageTextureBase::PunkRayTextureCacheBytes() {
++    std::lock_guard<std::mutex> lock(textureCacheMutex);
++    size_t total = 0;
++    for (const auto &[info, e] : textureCache)
++        if (e.process)
++            total += e.bytes;
++    return total;
++}
++
++void ImageTextureBase::EndWorld() {
++    std::lock_guard<std::mutex> lock(textureCacheMutex);
++    // Entries in the world's memory go with it.
++    size_t total = 0;
++    for (auto iter = textureCache.begin(); iter != textureCache.end();) {
++        if (!iter->second.process)
++            iter = textureCache.erase(iter);
++        else {
++            total += iter->second.bytes;
++            ++iter;
++        }
++    }
++    // Over the budget: entries this world didn't use go, oldest first.
++    const size_t budget = CacheBudget();
++    const int world = PunkRayWorldGeneration();
++    while (total > budget) {
++        auto oldest = textureCache.end();
++        for (auto iter = textureCache.begin(); iter != textureCache.end(); ++iter)
++            if (iter->second.lastWorld < world &&
++                (oldest == textureCache.end() ||
++                 iter->second.lastWorld < oldest->second.lastWorld))
++                oldest = iter;
++        if (oldest == textureCache.end())
++            break;  // all in use by this world
++        total -= oldest->second.bytes;
++        PunkRayProcessAllocator().delete_object(oldest->second.mipmap);
++        textureCache.erase(oldest);
++    }
++}
+ 
+ FloatImageTexture *FloatImageTexture::Create(const Transform &renderFromTexture,
+                                              const TextureParameterDictionary &parameters,
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index c9e52f9..900f0f1 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -33,6 +33,7 @@
+ #include <pbrt/util/transform.h>
+ #include <pbrt/util/vecmath.h>
+ 
++#include <atomic>
+ #include <initializer_list>
+ #include <map>
+ #include <mutex>
+@@ -891,28 +892,21 @@ class ImageTextureBase {
+                      bool invert, ColorEncoding encoding, Allocator alloc,
+                      const RGBColorSpace *colorSpace = nullptr)
+         : mapping(mapping), filename(filename), scale(scale), invert(invert) {
+-        // Get _MIPMap_ from texture cache if present
+-        TexInfo texInfo(filename, filterOptions, wrapMode, encoding, colorSpace);
+-        std::unique_lock<std::mutex> lock(textureCacheMutex);
+-        if (auto iter = textureCache.find(texInfo); iter != textureCache.end()) {
+-            mipmap = iter->second;
+-            return;
+-        }
+-        lock.unlock();
+-
+-        // Create _MIPMap_ for _filename_ and add to texture cache
+-        mipmap =
+-            MIPMap::CreateFromFile(filename, filterOptions, wrapMode, encoding, alloc,
+-                                   colorSpace);
+-        lock.lock();
+-        // This is actually ok, but if it hits, it means we've wastefully
+-        // loaded this texture. (Note that in that case, should just return
+-        // the one that's already in there and not replace it.)
+-        CHECK(textureCache.find(texInfo) == textureCache.end());
+-        textureCache[texInfo] = mipmap;
++        // Get _MIPMap_ from texture cache if present (Punk Ray: see
++        // CachedMIPMap)
++        mipmap = CachedMIPMap(TexInfo(filename, filterOptions, wrapMode, encoding,
++                                      colorSpace),
++                              alloc);
+     }
+ 
+-    static void ClearCache() { textureCache.clear(); }
++    // Punk Ray (PERFPLAN P1.1): the end of a world (the world-cache registry):
++    // drops MIPMaps in the world's memory, evicts kept ones over the budget.
++    static void EndWorld();
++    // MIPMaps made from files so far (tests).
++    static int PunkRayTextureLoads() { return textureLoads.load(); }
++    // Overrides the cache budget in bytes (tests; < 0: the default).
++    static void PunkRaySetTextureCacheBudget(int64_t bytes) { budgetOverride = bytes; }
++    static size_t PunkRayTextureCacheBytes();
+ 
+     void MultiplyScale(Float s) { scale *= s; }
+ 
+@@ -926,8 +920,26 @@ class ImageTextureBase {
+ 
+   private:
+     // ImageTextureBase Private Members
++    // Punk Ray (PERFPLAN P1.1): MIPMaps outlive worlds in process memory
++    // (PunkRayProcessAllocator) while their file is unchanged (modification
++    // time and size, checked at each lookup). Entries the last world didn't
++    // use are evicted, oldest first, while the cache is over its budget
++    // (PUNKRAY_TEXTURE_CACHE_MB, default a quarter of the RAM; 0: none kept).
++    // With the L2 GPU arena they stay per world, in the world's memory.
++    struct CacheEntry {
++        MIPMap *mipmap;
++        bool process;  // in process memory, kept across worlds
++        int64_t mtime;
++        uint64_t fileSize;
++        size_t bytes;
++        int lastWorld;  // PunkRayWorldGeneration of its last use
++    };
++    static MIPMap *CachedMIPMap(const TexInfo &texInfo, Allocator alloc);
++    static std::atomic<int> textureLoads;
++    static std::atomic<int64_t> budgetOverride;
++    static size_t CacheBudget();
+     static std::mutex textureCacheMutex;
+-    static std::map<TexInfo, MIPMap *> textureCache;
++    static std::map<TexInfo, CacheEntry> textureCache;
+ };
+ 
+ // FloatImageTexture Definition
+diff --git a/src/pbrt/util/color.cpp b/src/pbrt/util/color.cpp
+index aefab66..48db1a6 100644
+--- a/src/pbrt/util/color.cpp
++++ b/src/pbrt/util/color.cpp
+@@ -5,6 +5,8 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/color.h>
++
++#include <pbrt/gpu/memory.h>
+ #include <pbrt/util/memory.h>
+ 
+ #include <pbrt/options.h>
+@@ -251,13 +253,6 @@ const ColorEncoding ColorEncoding::Get(const std::string &name, Allocator alloc)
+     else {
+         static std::map<float, ColorEncoding> cache;
+         static std::mutex mutex;
+-        // Punk Ray (P1.1): the encodings are made with a world's allocator.
+-        static const bool registered = (PunkRayRegisterWorldCache([] {
+-                                            std::lock_guard<std::mutex> lock(mutex);
+-                                            cache.clear();
+-                                        }),
+-                                        true);
+-        (void)registered;
+ 
+         std::vector<std::string> params = SplitStringsFromWhitespace(name);
+         if (params.size() != 2 || params[0] != "gamma")
+@@ -271,7 +266,9 @@ const ColorEncoding ColorEncoding::Get(const std::string &name, Allocator alloc)
+         if (iter != cache.end())
+             return iter->second;
+ 
+-        ColorEncoding enc = alloc.new_object<GammaColorEncoding>(gamma);
++        // Punk Ray (P1.1): the process's memory, not `alloc` (a world's):
++        // images kept across worlds (the texture cache) point to them.
++        ColorEncoding enc = PunkRayProcessAllocator().new_object<GammaColorEncoding>(gamma);
+         cache[gamma] = enc;
+         LOG_VERBOSE("Added ColorEncoding %s for gamma %f -> %s", name, gamma, enc);
+         return enc;
+diff --git a/src/pbrt/util/image.cpp b/src/pbrt/util/image.cpp
+index 22b489e..134d583 100644
+--- a/src/pbrt/util/image.cpp
++++ b/src/pbrt/util/image.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: image channel names in the
++//   image's allocator.
+ 
+ #include <pbrt/util/image.h>
+ 
+@@ -387,7 +389,9 @@ Image::Image(PixelFormat format, Point2i resolution,
+              Allocator alloc)
+     : format(format),
+       resolution(resolution),
+-      channelNames(channels.begin(), channels.end()),
++      // Punk Ray (PERFPLAN P1.1): the names in the image's allocator too (they
++      // were in the default one: freed with a world under a kept image).
++      channelNames(channels.begin(), channels.end(), alloc),
+       encoding(encoding),
+       p8(alloc),
+       p16(alloc),
+@@ -462,7 +466,7 @@ Image::Image(pstd::vector<uint8_t> p8c, Point2i resolution,
+              pstd::span<const std::string> channels, ColorEncoding encoding)
+     : format(PixelFormat::U256),
+       resolution(resolution),
+-      channelNames(channels.begin(), channels.end()),
++      channelNames(channels.begin(), channels.end(), p8c.get_allocator()),
+       encoding(encoding),
+       p8(std::move(p8c)) {
+     CHECK_EQ(p8.size(), NChannels() * resolution[0] * resolution[1]);
+@@ -472,7 +476,7 @@ Image::Image(pstd::vector<Half> p16c, Point2i resolution,
+              pstd::span<const std::string> channels)
+     : format(PixelFormat::Half),
+       resolution(resolution),
+-      channelNames(channels.begin(), channels.end()),
++      channelNames(channels.begin(), channels.end(), p16c.get_allocator()),
+       p16(std::move(p16c)) {
+     CHECK_EQ(p16.size(), NChannels() * resolution[0] * resolution[1]);
+     CHECK(Is16Bit(format));
+@@ -482,7 +486,7 @@ Image::Image(pstd::vector<float> p32c, Point2i resolution,
+              pstd::span<const std::string> channels)
+     : format(PixelFormat::Float),
+       resolution(resolution),
+-      channelNames(channels.begin(), channels.end()),
++      channelNames(channels.begin(), channels.end(), p32c.get_allocator()),
+       p32(std::move(p32c)) {
+     CHECK_EQ(p32.size(), NChannels() * resolution[0] * resolution[1]);
+     CHECK(Is32Bit(format));
+-- 
+2.43.0
+

@@ -1,0 +1,1364 @@
+From 22162bac4bff1269810029fb3308a94669c1d136 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 14 Dec 2026 15:04:52 +0100
+Subject: [PATCH 174/183] Punk Ray: adaptive sampling (patch 173)
+
+PERFPLAN P4, off by default. Film "bool punkrayadaptive", "integer punkrayadaptivemin" (32): after a
+uniform start, rounds of samples go to the pixels where they lower the error most. punkrayspptarget is
+the average, the sampler's pixelsamples the most one pixel gets. Each half of a pixel's samples gets its
+count from the other half's noise, so pixels that miss a bright path don't stop early. The same image on
+any number of threads and after a resume. volpath, the CPU wavefront and the GPU; path guiding, path
+recordings, bakes and the other integrators warn and sample uniformly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                    |   2 +
+ src/pbrt/cpu/integrators.cpp      |  67 +++++++-
+ src/pbrt/cpu/integrators.h        |   6 +
+ src/pbrt/film.cpp                 | 103 +++++++++++-
+ src/pbrt/film.h                   |  31 +++-
+ src/pbrt/punkrayadaptive.cpp      | 230 +++++++++++++++++++++++++++
+ src/pbrt/punkrayadaptive.h        | 101 ++++++++++++
+ src/pbrt/punkrayadaptive_test.cpp | 255 ++++++++++++++++++++++++++++++
+ src/pbrt/punkraylimits.cpp        |   4 +-
+ src/pbrt/punkraylimits.h          |   3 +-
+ src/pbrt/wavefront/camera.cpp     |   9 +-
+ src/pbrt/wavefront/film.cpp       |  93 ++++++-----
+ src/pbrt/wavefront/integrator.cpp |  76 ++++++++-
+ src/pbrt/wavefront/integrator.h   |  13 +-
+ src/pbrt/wavefront/samples.cpp    |   4 +-
+ 15 files changed, 937 insertions(+), 60 deletions(-)
+ create mode 100644 src/pbrt/punkrayadaptive.cpp
+ create mode 100644 src/pbrt/punkrayadaptive.h
+ create mode 100644 src/pbrt/punkrayadaptive_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d282e45..63f0b18 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -644,6 +644,7 @@ set (PBRT_SOURCE
+   src/pbrt/punkraytrace.cpp
+   src/pbrt/punkrayremote.cpp
+   src/pbrt/punkraylimits.cpp
++  src/pbrt/punkrayadaptive.cpp
+   src/pbrt/punkraypaths.cpp
+   src/pbrt/punkraysnapshot.cpp
+   src/pbrt/ray.cpp
+@@ -1408,6 +1409,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/lightsamplers_test.cpp
+   src/pbrt/media_test.cpp
+   src/pbrt/parser_test.cpp
++  src/pbrt/punkrayadaptive_test.cpp
+   src/pbrt/punkrayapi_test.cpp
+   src/pbrt/samplers_test.cpp
+   src/pbrt/shapes_test.cpp
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 2b54a3e..ab96e28 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -133,8 +133,24 @@ void ImageTileIntegrator::Render() {
+     // Punk Ray (GPUPLAN L16): limits, and the samples a checkpoint brought.
+     PunkRayLimiter limiter(camera.GetFilm(), spp);
+     spp = limiter.Target();
+-    // PERFPLAN P5.3: the guiding field travels with the checkpoint.
+-    if (limiter.Active()) {
++    // PERFPLAN P4: adaptive sampling. (A half's samples are the sampler's own.)
++    punkrayAdaptive.reset();
++    if (PunkRayCanAdapt() && !camera.Is<PunkRayBakeCamera>())
++        punkrayAdaptive = PunkRayAdaptive::Create(
++            camera.GetFilm(), samplerPrototype.SamplesPerPixel(), spp, Allocator());
++    else if (const PunkRayLimits *l = camera.GetFilm().Is<RGBFilm>()
++                                          ? camera.GetFilm().Cast<RGBFilm>()->GetPunkRayLimits()
++                                          : nullptr;
++             l && l->adaptive)
++        Warning("Punk Ray: adaptive sampling doesn't work with this integrator, path guiding "
++                "or bakes: sampling uniformly.");
++    if (punkrayAdaptive) {
++        if (limiter.Start() > 0 && !punkrayAdaptive->Load(limiter.IntegratorState()))
++            ErrorExit("Punk Ray: the checkpoint was made with other adaptive sampling settings "
++                      "(the most samples or the minimum): delete it to start again.");
++        limiter.SetIntegratorState([this]() { return punkrayAdaptive->Save(); });
++    } else if (limiter.Active()) {
++        // PERFPLAN P5.3: the guiding field travels with the checkpoint.
+         PunkRayLoadState(limiter.IntegratorState(), limiter.Start());
+         limiter.SetIntegratorState([this]() { return PunkRaySaveState(); });
+     }
+@@ -251,9 +267,16 @@ void ImageTileIntegrator::Render() {
+     // Render image in waves
+     while (waveStart < spp) {
+         waveEnd = PunkRayClipWave(waveStart, waveEnd);  // Punk Ray (PERFPLAN P5)
+-        waveEnd = limiter.Clip(waveStart, waveEnd);  // Punk Ray (L16)
+-        if (waveEnd == waveStart)
++        if (punkrayAdaptive)
++            waveEnd = punkrayAdaptive->RoundEnd(waveStart, spp);
++        waveEnd = limiter.Clip(waveStart, waveEnd, bool(punkrayAdaptive));  // Punk Ray (L16)
++        if (waveEnd <= waveStart)
+             break;
++        if (punkrayAdaptive && !punkrayAdaptive->Plan(waveStart, waveEnd)) {
++            waveStart = spp;  // no pixel has noise, or room, left
++            progress.Done();
++            break;
++        }
+         // Render current wave's image tiles in parallel
+         ParallelFor2D(pixelBounds, [&](Bounds2i tileBounds) {
+             if (PunkRayRenderCancelled())  // Punk Ray (L4 B)
+@@ -267,6 +290,22 @@ void ImageTileIntegrator::Render() {
+             for (Point2i pPixel : tileBounds) {
+                 StatsReportPixelStart(pPixel);
+                 threadPixel = pPixel;
++                // PERFPLAN P4: the round's samples of each half.
++                for (int h = 0; punkrayAdaptive && h < 2; ++h) {
++                    const PunkRayAdaptive::Span span = punkrayAdaptive->Spans(pPixel)[h];
++                    const int first = h * punkrayAdaptive->View().halfStart + span.first;
++                    for (int i = first; i < first + span.count; ++i) {
++                        threadSampleIndex = i;
++                        PunkRayGuiding::SetPathKey(pPixel, i);
++                        sampler.StartPixelSample(pPixel, i);
++                        EvaluatePixelSample(pPixel, i, sampler, scratchBuffer);
++                        scratchBuffer.Reset();
++                    }
++                }
++                if (punkrayAdaptive) {
++                    StatsReportPixelEnd(pPixel);
++                    continue;
++                }
+                 // Render samples in pixel _pPixel_
+                 for (int sampleIndex = waveStart; sampleIndex < waveEnd; ++sampleIndex) {
+                     threadSampleIndex = sampleIndex;
+@@ -293,8 +332,10 @@ void ImageTileIntegrator::Render() {
+         waveEnd = std::min(spp, waveEnd + nextWaveSize);
+         if (!referenceImage)
+             nextWaveSize = std::min(2 * nextWaveSize, 64);
+-        if (waveStart == spp)
++        if (waveStart >= spp)
+             progress.Done();
++        if (punkrayAdaptive)  // (its halves are merged once, below)
++            continue;
+ 
+         // Optionally write current image to disk
+         if (waveStart == spp || Options->writePartialImages || referenceImage) {
+@@ -323,6 +364,10 @@ void ImageTileIntegrator::Render() {
+     // Punk Ray (GPUPLAN L16): a limit stopped it, or the checkpoint already
+     // had the samples: the image at the samples reached, and the checkpoint.
+     if (!PunkRayRenderCancelled() && limiter.Active()) {
++        if (punkrayAdaptive) {  // PERFPLAN P4: the checkpoint has the halves
++            limiter.Finish(waveStart);
++            punkrayAdaptive->Merge();
++        }
+         if (!punkrayWritten && waveStart > 0) {
+             progress.Done();
+             ImageMetadata metadata;
+@@ -331,8 +376,10 @@ void ImageTileIntegrator::Render() {
+             camera.InitMetadata(&metadata);
+             camera.GetFilm().WriteImage(metadata, 1.0f / waveStart);
+         }
+-        limiter.Finish(waveStart);
++        if (!punkrayAdaptive)
++            limiter.Finish(waveStart);
+     }
++    punkrayAdaptive.reset();
+ 
+     if (mseOutFile)
+         fclose(mseOutFile);
+@@ -454,8 +501,12 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+ 			             .c_str());
+     }
+     // Add camera ray's contribution to image
+-    camera.GetFilm().AddSample(pPixel, L, lambda, &visibleSurface,
+-                               cameraSample.filterWeight);
++    if (punkrayAdaptive)  // PERFPLAN P4
++        punkrayAdaptive->View().Add(pPixel, sampleIndex, L, lambda, &visibleSurface,
++                                    cameraSample.filterWeight);
++    else
++        camera.GetFilm().AddSample(pPixel, L, lambda, &visibleSurface,
++                                   cameraSample.filterWeight);
+ }
+ 
+ // Integrator Utility Functions
+diff --git a/src/pbrt/cpu/integrators.h b/src/pbrt/cpu/integrators.h
+index acd5dd8..1cf540c 100644
+--- a/src/pbrt/cpu/integrators.h
++++ b/src/pbrt/cpu/integrators.h
+@@ -7,6 +7,8 @@
+ 
+ #include <pbrt/pbrt.h>
+ 
++#include <pbrt/punkrayadaptive.h>
++
+ #include <pbrt/base/camera.h>
+ #include <pbrt/base/sampler.h>
+ #include <pbrt/bsdf.h>
+@@ -98,11 +100,14 @@ class ImageTileIntegrator : public Integrator {
+     // PERFPLAN P5.3: state kept in L16 checkpoints (the guiding field).
+     virtual std::string PunkRaySaveState() { return {}; }
+     virtual void PunkRayLoadState(const std::string &state, int startSamples) {}
++    // PERFPLAN P4: whether samples may be spread unevenly over the pixels.
++    virtual bool PunkRayCanAdapt() const { return false; }
+ 
+   protected:
+     // ImageTileIntegrator Protected Members
+     Camera camera;
+     Sampler samplerPrototype;
++    std::shared_ptr<PunkRayAdaptive> punkrayAdaptive;  // while rendering (P4)
+ };
+ 
+ // RayIntegrator Definition
+@@ -296,6 +301,7 @@ class VolPathIntegrator : public RayIntegrator {
+     void PunkRayWaveDone(int waveStart, int waveEnd) override;
+     std::string PunkRaySaveState() override;
+     void PunkRayLoadState(const std::string &state, int startSamples) override;
++    bool PunkRayCanAdapt() const override { return !guidingParams.enabled; }
+ 
+     static std::unique_ptr<VolPathIntegrator> Create(
+         const ParameterDictionary &parameters, Camera camera, Sampler sampler,
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 03fff29..e86e98f 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -1165,7 +1165,8 @@ bool RGBFilm::PunkRaySaveCheckpoint(const std::string &path,
+     PunkRayCheckpointWriter w;
+     w.bytes.append(kPunkRayCheckpointMagic, sizeof(kPunkRayCheckpointMagic));
+     w.PutString(PunkRayFilmLayout(pixelBounds, sizeof(Pixel), writeDepth, writeIds,
+-                                  writeAlpha, writeDenoiseAux, nAovs, aovStride, aovName));
++                                  writeAlpha, writeDenoiseAux, nAovs, aovStride, aovName) +
++                (punkrayAdaptive ? " adaptive" : ""));
+     w.PutString(punkrayLimits ? punkrayLimits->sceneHash : std::string());
+     w.Put(int32_t(state.samples));
+     w.Put(state.wallSeconds);
+@@ -1214,7 +1215,8 @@ bool RGBFilm::PunkRayLoadCheckpoint(const std::string &path, PunkRayCheckpointSt
+     }
+     const std::string layout = r.GetString();
+     if (layout != PunkRayFilmLayout(pixelBounds, sizeof(Pixel), writeDepth, writeIds,
+-                                    writeAlpha, writeDenoiseAux, nAovs, aovStride, aovName)) {
++                                    writeAlpha, writeDenoiseAux, nAovs, aovStride, aovName) +
++                      (punkrayAdaptive ? " adaptive" : "")) {
+         *why = "the image size, AOVs or film settings changed";
+         return false;
+     }
+@@ -1253,6 +1255,99 @@ bool RGBFilm::PunkRayLoadCheckpoint(const std::string &path, PunkRayCheckpointSt
+     return true;
+ }
+ 
++// Punk Ray (PERFPLAN P4): see film.h.
++RGBFilm *RGBFilm::PunkRayNewLayoutCopy(Allocator alloc) const {
++    FilmBaseParameters p(fullResolution, pixelBounds, filter, diagonal * 1000.f, sensor,
++                         std::string());
++    RGBFilm *f = alloc.new_object<RGBFilm>(p, colorSpace, maxComponentValue, writeFP16, alloc);
++    f->writeDepth = writeDepth;
++    f->writeIds = writeIds;
++    f->writeAlpha = writeAlpha;
++    f->cameraFromRender = cameraFromRender;
++    if (writeDenoiseAux)
++        f->EnableDenoiseAux(cameraFromRender, alloc);
++    f->nAovs = nAovs;
++    f->aovStride = aovStride;
++    f->aovOutStride = aovOutStride;
++    for (int i = 0; i < nAovs; ++i) {
++        f->aovKind[i] = aovKind[i];
++        f->aovOffset[i] = aovOffset[i];
++        f->aovOut[i] = aovOut[i];
++        f->aovMask[i] = aovMask[i];
++    }
++    f->worldFromRender = worldFromRender;
++    f->luminance = luminance;
++    if (aovStride > 0) {
++        const size_t n = size_t(pixelBounds.Area()) * aovStride;
++        f->aovSum = alloc.allocate_object<float>(n);
++        std::fill(f->aovSum, f->aovSum + n, 0.f);
++    }
++    return f;
++}
++
++void RGBFilm::PunkRayDeleteLayoutCopy(RGBFilm *f, Allocator alloc) {
++    if (!f)
++        return;
++    if (f->aovSum)
++        alloc.deallocate_object(f->aovSum, size_t(f->pixelBounds.Area()) * f->aovStride);
++    alloc.delete_object(f);
++}
++
++void RGBFilm::PunkRayAppendSums(std::string *bytes) const {
++    const size_t n = size_t(pixelBounds.Area());
++    bytes->append(reinterpret_cast<const char *>(pixels.begin()), n * sizeof(Pixel));
++    if (writeDenoiseAux)
++        bytes->append(reinterpret_cast<const char *>(aux.begin()), n * sizeof(AuxPixel));
++    if (aovStride > 0)
++        bytes->append(reinterpret_cast<const char *>(aovSum), n * aovStride * sizeof(float));
++}
++
++bool RGBFilm::PunkRayTakeSums(const char *bytes, size_t size) {
++    const size_t n = size_t(pixelBounds.Area()), np = n * sizeof(Pixel),
++                 nx = writeDenoiseAux ? n * sizeof(AuxPixel) : 0,
++                 na = n * aovStride * sizeof(float);
++    if (size != np + nx + na)
++        return false;
++    memcpy(static_cast<void *>(pixels.begin()), bytes, np);
++    if (nx)
++        memcpy(static_cast<void *>(aux.begin()), bytes + np, nx);
++    if (na)
++        memcpy(aovSum, bytes + np + nx, na);
++    return true;
++}
++
++void RGBFilm::PunkRayMergeHalves(const RGBFilm &half) {
++    ParallelFor2D(pixelBounds, [&](Point2i p) {
++        Pixel &a = pixels[p];
++        const Pixel &b = half.pixels[p];
++        const double wb = b.weightSum, wa = a.weightSum - wb;
++        if (!(wa > 0) || !(wb > 0) || wa == wb)
++            return;
++        // Each half's mean counts half; the weight sum stays.
++        const double ca = .5 * a.weightSum / wa, cb = .5 * a.weightSum / wb;
++        auto merge = [&](auto &all, double h) { all = ca * (all - h) + cb * h; };
++        for (int c = 0; c < 3; ++c)
++            merge(a.rgbSum[c], b.rgbSum[c]);
++        merge(a.alphaSum, b.alphaSum);
++        if (writeDenoiseAux)
++            for (int c = 0; c < 3; ++c) {
++                merge(aux[p].albedoSum[c], half.aux[p].albedoSum[c]);
++                merge(aux[p].normalSum[c], half.aux[p].normalSum[c]);
++            }
++        for (int i = 0; i < nAovs; ++i) {
++            // The statistics over all samples stay sums.
++            if (aovKind[i] == AovPathDepth || aovKind[i] == AovNaN ||
++                aovKind[i] == AovVariance || aovKind[i] == AovSampleCount ||
++                aovKind[i] == AovTime)
++                continue;
++            const int end = i + 1 < nAovs ? aovOffset[i + 1] : aovStride;
++            const size_t at = AovPixel(p) * aovStride;
++            for (int c = aovOffset[i]; c < end; ++c)
++                merge(aovSum[at + c], half.aovSum[at + c]);
++        }
++    });
++}
++
+ RGBFilm *RGBFilm::Create(const ParameterDictionary &parameters, Float exposureTime,
+                          Filter filter, const RGBColorSpace *colorSpace,
+                          const FileLoc *loc, Allocator alloc) {
+@@ -1794,9 +1889,11 @@ Film Film::Create(const std::string &name, const ParameterDictionary &parameters
+             std::max<Float>(0, parameters.GetOneFloat("punkraycputimelimit", 0));
+         limits.interval =
+             std::max<Float>(0, parameters.GetOneFloat("punkraycheckpointinterval", 0));
++        limits.adaptive = parameters.GetOneBool("punkrayadaptive", false);
++        limits.adaptiveMin = parameters.GetOneInt("punkrayadaptivemin", 32);
+         limits.sceneHash = parameters.GetOneString("punkrayscenehash", "");
+         if (!limits.checkpoint.empty() || limits.sppTarget > 0 || limits.timeLimit > 0 ||
+-            limits.cpuTimeLimit > 0)
++            limits.cpuTimeLimit > 0 || limits.adaptive)
+             rgbFilm->SetPunkRayLimits(new PunkRayLimits(limits));
+         film = rgbFilm;
+     }
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index f148986..6d25297 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -477,6 +477,8 @@ struct PunkRayLimits {
+     int sppTarget = 0;       // samples per pixel to reach (0: the sampler's)
+     double timeLimit = 0;    // wall seconds over all sessions (0: none)
+     double cpuTimeLimit = 0; // process CPU seconds over all sessions (0: none)
++    bool adaptive = false;   // PERFPLAN P4: sppTarget is the average, the sampler's the most
++    int adaptiveMin = 32;    // samples every pixel gets first
+     double interval = 0;     // seconds between checkpoints while rendering (0: end only)
+     std::string sceneHash;   // from the delegate: a checkpoint of another scene is ignored
+ };
+@@ -687,7 +689,33 @@ class RGBFilm : public FilmBase {
+     void SetPunkRayOcclusion(const PunkRayOcclusionParams &p) { ocParams = p; }
+ 
+     // Punk Ray (GPUPLAN L16)
+-    void SetPunkRayLimits(PunkRayLimits *l) { punkrayLimits = l; }
++    void SetPunkRayLimits(PunkRayLimits *l) {
++        punkrayLimits = l;
++        punkrayAdaptive = l && l->adaptive;
++        if (punkrayAdaptive)
++            luminance = colorSpace->LuminanceVector();
++    }
++    // PERFPLAN P4: adaptive sampling (punkrayadaptive.h). An empty film with
++    // the same sums, for half of the samples; the sums as bytes; and this film
++    // (all samples) as the equal mean of that half and the rest.
++    RGBFilm *PunkRayNewLayoutCopy(Allocator alloc) const;
++    static void PunkRayDeleteLayoutCopy(RGBFilm *film, Allocator alloc);
++    void PunkRayAppendSums(std::string *bytes) const;
++    bool PunkRayTakeSums(const char *bytes, size_t size);
++    void PunkRayMergeHalves(const RGBFilm &half);
++    // The luminance AddSample adds (its NaN and clamping rules), unweighted.
++    PBRT_CPU_GPU
++    Float PunkRaySampleY(const SampledSpectrum &L, const SampledWavelengths &lambda) const {
++        RGB rgb = sensor->ToSensorRGB(L, lambda);
++        if (IsNaN(rgb.r) || IsNaN(rgb.g) || IsNaN(rgb.b) || IsInf(rgb.r) || IsInf(rgb.g) ||
++            IsInf(rgb.b))
++            return 0;
++        Float m = std::max(rgb.r, std::max(rgb.g, rgb.b));
++        if (m > maxComponentValue)
++            rgb *= maxComponentValue / m;
++        RGB out = outputRGBFromSensorRGB * rgb;
++        return luminance.r * out.r + luminance.g * out.g + luminance.b * out.b;
++    }
+     const PunkRayLimits *GetPunkRayLimits() const { return punkrayLimits; }
+     // Writes the film's sums (temp file + rename). False on an I/O error.
+     bool PunkRaySaveCheckpoint(const std::string &path,
+@@ -995,6 +1023,7 @@ class RGBFilm : public FilmBase {
+     RGB luminance;  // output RGB -> Y
+     float *aovSum = nullptr;  // aovStride floats per pixel
+     PunkRayLimits *punkrayLimits = nullptr;  // GPUPLAN L16
++    bool punkrayAdaptive = false;            // PERFPLAN P4
+     Transform worldFromRender;
+     PBRT_CPU_GPU
+     size_t AovPixel(Point2i p) const {
+diff --git a/src/pbrt/punkrayadaptive.cpp b/src/pbrt/punkrayadaptive.cpp
+new file mode 100644
+index 0000000..4e78b36
+--- /dev/null
++++ b/src/pbrt/punkrayadaptive.cpp
+@@ -0,0 +1,230 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/punkrayadaptive.h>
++
++#include <pbrt/util/error.h>
++#include <pbrt/util/parallel.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++
++namespace pbrt {
++
++std::unique_ptr<PunkRayAdaptive> PunkRayAdaptive::Create(Film f, int maxSpp, int target,
++                                                         Allocator alloc) {
++    RGBFilm *film = f.CastOrNullptr<RGBFilm>();
++    const PunkRayLimits *limits = film ? film->GetPunkRayLimits() : nullptr;
++    if (!limits || !limits->adaptive)
++        return nullptr;
++    if (maxSpp < 4 || target >= maxSpp) {
++        Warning("Punk Ray: adaptive sampling needs a sampler with more samples (%d) than the "
++                "average to reach (%d, \"punkrayspptarget\"): sampling uniformly.",
++                maxSpp, target);
++        return nullptr;
++    }
++    std::unique_ptr<PunkRayAdaptive> a(new PunkRayAdaptive(alloc));
++    a->halfMax = maxSpp / 2;
++    a->minSpp = std::min(std::max(8, limits->adaptiveMin) & ~1, 2 * a->halfMax);
++    PunkRayAdaptiveView &v = a->view;
++    v.film = film;
++    v.half = film->PunkRayNewLayoutCopy(alloc);
++    v.halfStart = a->halfMax;
++    v.bounds = film->PixelBounds();
++    const size_t n = 2 * size_t(v.bounds.Area());
++    v.stats = alloc.allocate_object<PunkRayAdaptiveView::Stat>(n);
++    for (size_t i = 0; i < n; ++i)
++        alloc.construct(&v.stats[i]);
++    a->spans.resize(n);
++    return a;
++}
++
++PunkRayAdaptive::~PunkRayAdaptive() {
++    RGBFilm::PunkRayDeleteLayoutCopy(view.half, alloc);
++    alloc.deallocate_object(view.stats, 2 * size_t(view.bounds.Area()));
++}
++
++int PunkRayAdaptive::RoundEnd(int s, int target) const {
++    target = std::min((target + 1) & ~1, 2 * halfMax);
++    const int end = s < minSpp ? std::min(std::max(2, 2 * s), minSpp)
++                               : s + (std::max(8, s / 8) & ~1);
++    return std::min(end, target);
++}
++
++// Where half h's samples lower the squared error (in display space, roughly
++// luminance / sqrt(luminance)) most per sample, times the count: a pixel
++// needs score / threshold samples. 5x5 means of the sums, then the largest of
++// 3x3, so a lone noisy pixel doesn't stop its neighbours early.
++void PunkRayAdaptive::Scores(int h, std::vector<float> *score) const {
++    const int w = view.bounds.pMax.x - view.bounds.pMin.x,
++              ht = view.bounds.pMax.y - view.bounds.pMin.y;
++    const size_t n = size_t(w) * ht;
++    std::vector<float> mean(n), var(n), raw(n);
++    std::vector<double> rowSum(ht);
++    ParallelFor(0, ht, [&](int64_t y) {
++        double sum = 0;
++        for (size_t i = y * w; i < size_t(y + 1) * w; ++i) {
++            const PunkRayAdaptiveView::Stat &s = view.stats[2 * i + h];
++            const double c = std::max(s.n, 1), m = s.y / c;
++            mean[i] = m;
++            var[i] = s.n > 1 ? std::max(0., s.y2 / c - m * m) * c / (c - 1) : 0.;
++            sum += m;
++        }
++        rowSum[y] = sum;
++    });
++    double all = 0;
++    for (double r : rowSum)
++        all += r;
++    // Dark pixels count as 1% of the image's mean, whatever the exposure.
++    const double floorY = std::max(1e-20, .01 * all / n);
++    ParallelFor(0, ht, [&](int64_t y) {
++        for (int x = 0; x < w; ++x) {
++            double m = 0, v = 0;
++            int k = 0;
++            for (int yy = std::max<int>(0, y - 2); yy <= std::min<int>(ht - 1, y + 2); ++yy)
++                for (int xx = std::max(0, x - 2); xx <= std::min(w - 1, x + 2); ++xx, ++k) {
++                    const size_t i = size_t(yy) * w + xx;
++                    m += mean[i];
++                    v += var[i];
++                }
++            raw[y * w + x] = std::sqrt(v / (std::max(m / k, floorY) * k));
++        }
++    });
++    score->resize(n);
++    ParallelFor(0, ht, [&](int64_t y) {
++        for (int x = 0; x < w; ++x) {
++            float m = 0;
++            for (int yy = std::max<int>(0, y - 1); yy <= std::min<int>(ht - 1, y + 1); ++yy)
++                for (int xx = std::max(0, x - 1); xx <= std::min(w - 1, x + 1); ++xx)
++                    m = std::max(m, raw[size_t(yy) * w + xx]);
++            (*score)[y * w + x] = m;
++        }
++    });
++}
++
++bool PunkRayAdaptive::Plan(int s, int end) {
++    cursor = 0;
++    cursorDone = 0;
++    const int w = view.bounds.pMax.x - view.bounds.pMin.x,
++              ht = view.bounds.pMax.y - view.bounds.pMin.y;
++    if (s < minSpp) {
++        ParallelFor(0, ht, [&](int64_t y) {
++            for (size_t i = 2 * size_t(y) * w; i < 2 * size_t(y + 1) * w; ++i)
++                spans[i] = Span{s / 2, (end - s) / 2};
++        });
++        return end > s;
++    }
++    std::vector<float> score[2];
++    for (int h = 0; h < 2; ++h)
++        Scores(h, &score[h]);
++    // Each half's new count at a threshold: from the other half's score, in
++    // steps of 4 (whole strata), never below what it has.
++    auto count = [&](size_t i, int h, double inverse) {
++        const double want = score[1 - h][i] * inverse;
++        const int n = view.stats[2 * i + h].n;
++        const int c = want >= halfMax ? halfMax : std::min(halfMax, (int(std::ceil(want)) + 3) & ~3);
++        return std::max(c, n);
++    };
++    std::vector<int64_t> row(ht);
++    auto total = [&](double inverse) {  // (integers: any thread count)
++        ParallelFor(0, ht, [&](int64_t y) {
++            int64_t t = 0;
++            for (size_t i = y * w; i < size_t(y + 1) * w; ++i)
++                t += count(i, 0, inverse) + count(i, 1, inverse);
++            row[y] = t;
++        });
++        int64_t t = 0;
++        for (int64_t r : row)
++            t += r;
++        return t;
++    };
++    const int64_t budget = int64_t(end) * w * ht, have = total(0);
++    float top = 0;
++    for (int h = 0; h < 2; ++h)
++        for (float v : score[h])
++            top = std::max(top, v);
++    if (!(top > 0) || have >= budget)
++        return false;
++    // The threshold (as its inverse) whose counts just fit the budget.
++    double lo = 0, hi = 1 / double(top);
++    for (int i = 0; i < 200 && total(hi) <= budget; ++i) {
++        lo = hi;
++        hi *= 2;
++    }
++    for (int i = 0; i < 30; ++i) {
++        const double mid = .5 * (lo + hi);
++        (total(mid) <= budget ? lo : hi) = mid;
++    }
++    std::atomic<bool> any{false};
++    ParallelFor(0, ht, [&](int64_t y) {
++        bool some = false;
++        for (size_t i = y * w; i < size_t(y + 1) * w; ++i)
++            for (int h = 0; h < 2; ++h) {
++                const int n = view.stats[2 * i + h].n;
++                spans[2 * i + h] = Span{n, count(i, h, lo) - n};
++                some |= spans[2 * i + h].count > 0;
++            }
++        if (some)
++            any = true;
++    });
++    return any;
++}
++
++int PunkRayAdaptive::FillPass(Point2i *pixels, int *samples, int max, int *runStart,
++                              int *nRuns) {
++    const int w = view.bounds.pMax.x - view.bounds.pMin.x;
++    int k = 0, runs = 0;
++    size_t runPixel = spans.size();
++    while (cursor < spans.size() && k < max) {
++        const Span &s = spans[cursor];
++        const int take = std::min(s.count - cursorDone, max - k);
++        const size_t i = cursor / 2;
++        const Point2i p(view.bounds.pMin.x + int(i % w), view.bounds.pMin.y + int(i / w));
++        const int first = int(cursor & 1) * halfMax + s.first + cursorDone;
++        if (take > 0 && i != runPixel) {
++            runPixel = i;
++            runStart[runs++] = k;
++        }
++        for (int j = 0; j < take; ++j, ++k) {
++            pixels[k] = p;
++            samples[k] = first + j;
++        }
++        cursorDone += take;
++        if (cursorDone == s.count) {
++            ++cursor;
++            cursorDone = 0;
++        }
++    }
++    runStart[runs] = k;
++    *nRuns = runs;
++    return k;
++}
++
++static constexpr char kAdaptiveTag[8] = {'A', 'D', 'P', 'T', '0', '0', '0', '1'};
++
++std::string PunkRayAdaptive::Save() const {
++    std::string b(kAdaptiveTag, sizeof(kAdaptiveTag));
++    const int32_t v[2] = {halfMax, minSpp};
++    b.append(reinterpret_cast<const char *>(v), sizeof(v));
++    b.append(reinterpret_cast<const char *>(view.stats), spans.size() * sizeof(view.stats[0]));
++    view.half->PunkRayAppendSums(&b);
++    return b;
++}
++
++bool PunkRayAdaptive::Load(const std::string &b) {
++    const int32_t v[2] = {halfMax, minSpp};
++    const size_t head = sizeof(kAdaptiveTag) + sizeof(v),
++                 ns = spans.size() * sizeof(view.stats[0]);
++    if (b.size() < head + ns || memcmp(b.data(), kAdaptiveTag, sizeof(kAdaptiveTag)) != 0 ||
++        memcmp(b.data() + sizeof(kAdaptiveTag), v, sizeof(v)) != 0 ||
++        !view.half->PunkRayTakeSums(b.data() + head + ns, b.size() - head - ns))
++        return false;
++    memcpy(static_cast<void *>(view.stats), b.data() + head, ns);
++    return true;
++}
++
++void PunkRayAdaptive::Merge() { view.film->PunkRayMergeHalves(*view.half); }
++
++}  // namespace pbrt
+diff --git a/src/pbrt/punkrayadaptive.h b/src/pbrt/punkrayadaptive.h
+new file mode 100644
+index 0000000..c45c822
+--- /dev/null
++++ b/src/pbrt/punkrayadaptive.h
+@@ -0,0 +1,101 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (PERFPLAN P4): adaptive sampling. After a uniform start, rounds of
++// samples go to the pixels where they lower the image's error most. A pixel's
++// samples are two halves with their own sampler indices, and each half's
++// count follows from the noise of the other one: a pixel that hasn't met a
++// bright path yet would otherwise stop early and stay too dark.
++
++#ifndef PBRT_PUNKRAYADAPTIVE_H
++#define PBRT_PUNKRAYADAPTIVE_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/film.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++// What the integrators (CPU and GPU) need to add a sample.
++struct PunkRayAdaptiveView {
++    struct Stat {
++        float y = 0, y2 = 0;
++        int n = 0;
++    };
++    RGBFilm *film = nullptr, *half = nullptr;  // every sample; half B's
++    Stat *stats = nullptr;                     // [2 * pixel + half]
++    int halfStart = 0;                         // B's first sampler index
++    Bounds2i bounds;
++
++    PBRT_CPU_GPU
++    size_t Index(Point2i p) const {
++        return size_t(p.y - bounds.pMin.y) * (bounds.pMax.x - bounds.pMin.x) +
++               (p.x - bounds.pMin.x);
++    }
++    // One thread at a time per pixel, in index order within each half.
++    PBRT_CPU_GPU
++    void Add(Point2i p, int sampleIndex, const SampledSpectrum &L,
++             const SampledWavelengths &lambda, const VisibleSurface *vs, Float weight) const {
++        film->AddSample(p, L, lambda, vs, weight);
++        const int h = sampleIndex >= halfStart ? 1 : 0;
++        if (h)
++            half->AddSample(p, L, lambda, vs, weight);
++        Stat &s = stats[2 * Index(p) + h];
++        const Float y = film->PunkRaySampleY(L, lambda);
++        s.y += y;
++        s.y2 += y * y;
++        ++s.n;
++    }
++};
++
++class PunkRayAdaptive {
++  public:
++    // Null when the film doesn't ask for it, or (with a warning) when the
++    // sampler has no room above the target. maxSpp: the sampler's samples.
++    static std::unique_ptr<PunkRayAdaptive> Create(Film film, int maxSpp, int target,
++                                                   Allocator alloc);
++    ~PunkRayAdaptive();
++
++    const PunkRayAdaptiveView &View() const { return view; }
++    // The average count (even) where the round that starts at s ends; the
++    // same for every target up to that target.
++    int RoundEnd(int s, int target) const;
++    // Plans the round [s, end): false when no pixel takes more samples. The
++    // previous round's samples must be in (GPU: waited for).
++    bool Plan(int s, int end);
++    // The planned sampler indices of a pixel's half: [first, first + count).
++    struct Span {
++        int first = 0, count = 0;
++    };
++    const Span *Spans(Point2i p) const { return &spans[2 * view.Index(p)]; }
++    // Wavefront: the next items of the round, at most max (0: it is done). A
++    // pixel's items are neighbours, in the order to add them: runs, whose
++    // starts (and the end) go to runStart, nRuns + 1 of them.
++    int FillPass(Point2i *pixels, int *samples, int max, int *runStart, int *nRuns);
++
++    // Half B and the statistics, for a checkpoint; Load is false when the
++    // bytes don't fit this film.
++    std::string Save() const;
++    bool Load(const std::string &bytes);
++    // The film becomes the equal mean of its halves (after the checkpoint).
++    void Merge();
++
++  private:
++    explicit PunkRayAdaptive(Allocator alloc) : alloc(alloc) {}
++    void Scores(int h, std::vector<float> *score) const;
++
++    PunkRayAdaptiveView view;
++    Allocator alloc;
++    int halfMax = 0, minSpp = 0;
++    std::vector<Span> spans;
++    size_t cursor = 0;  // FillPass: the span, and the items of it done
++    int cursorDone = 0;
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_PUNKRAYADAPTIVE_H
+diff --git a/src/pbrt/punkrayadaptive_test.cpp b/src/pbrt/punkrayadaptive_test.cpp
+new file mode 100644
+index 0000000..6b6ee20
+--- /dev/null
++++ b/src/pbrt/punkrayadaptive_test.cpp
+@@ -0,0 +1,255 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <gtest/gtest.h>
++
++#include <pbrt/film.h>
++#include <pbrt/filters.h>
++#include <pbrt/pbrt.h>
++#include <pbrt/punkrayadaptive.h>
++#include <pbrt/util/colorspace.h>
++#include <pbrt/util/image.h>
++#include <pbrt/util/rng.h>
++#include <pbrt/util/spectrum.h>
++
++#include <functional>
++#include <memory>
++#include <string>
++#include <vector>
++
++using namespace pbrt;
++
++namespace {
++
++// A film that asks for adaptive sampling, and its sampler for radiance values.
++struct AdaptiveFilm {
++    AdaptiveFilm(Point2i res, int minSpp = 8) : filter(Vector2f(0.5, 0.5)) {
++        FilmBaseParameters fp(res, Bounds2i(Point2i(0, 0), res), &filter, 1.,
++                              PixelSensor::CreateDefault(), "test.exr");
++        film = std::make_unique<RGBFilm>(fp, RGBColorSpace::sRGB, Infinity, false);
++        limits.adaptive = true;
++        limits.adaptiveMin = minSpp;
++        film->SetPunkRayLimits(&limits);
++    }
++    // Adds the planned round; value(pixel, sampler index) is the radiance.
++    void Round(PunkRayAdaptive *a, const std::function<Float(Point2i, int)> &value) {
++        for (Point2i p : film->PixelBounds())
++            for (int h = 0; h < 2; ++h) {
++                const PunkRayAdaptive::Span s = a->Spans(p)[h];
++                for (int i = 0; i < s.count; ++i) {
++                    const int index = h * a->View().halfStart + s.first + i;
++                    SampledWavelengths lambda = film->SampleWavelengths(0.5f);
++                    a->View().Add(p, index, SampledSpectrum(value(p, index)), lambda, nullptr,
++                                  1);
++                }
++            }
++    }
++    int Count(const PunkRayAdaptive &a, Point2i p, int h) const {
++        return a.View().stats[2 * a.View().Index(p) + h].n;
++    }
++
++    BoxFilter filter;
++    PunkRayLimits limits;
++    std::unique_ptr<RGBFilm> film;
++};
++
++// Repeatable noise around 1 with the given strength.
++Float Noise(Point2i p, int index, Float strength) {
++    RNG rng(Hash(p, index));
++    return 1 + strength * (2 * rng.Uniform<Float>() - 1);
++}
++
++}  // namespace
++
++TEST(PunkRayAdaptive, NeedsRoomAboveTheAverage) {
++    AdaptiveFilm f(Point2i(4, 4));
++    EXPECT_TRUE(PunkRayAdaptive::Create(f.film.get(), 64, 32, Allocator()) != nullptr);
++    EXPECT_TRUE(PunkRayAdaptive::Create(f.film.get(), 64, 64, Allocator()) == nullptr);
++    f.film->SetPunkRayLimits(nullptr);
++    EXPECT_TRUE(PunkRayAdaptive::Create(f.film.get(), 64, 32, Allocator()) == nullptr);
++}
++
++// A resumed render with a larger target must go through the same rounds.
++TEST(PunkRayAdaptive, RoundsDontDependOnTheTarget) {
++    AdaptiveFilm f(Point2i(4, 4), 32);
++    auto a = PunkRayAdaptive::Create(f.film.get(), 1024, 512, Allocator());
++    ASSERT_TRUE(a != nullptr);
++    auto ends = [&](int target) {
++        std::vector<int> r;
++        for (int s = 0; s < target && r.size() < 1000;) {
++            const int e = a->RoundEnd(s, target);
++            EXPECT_GT(e, s);
++            EXPECT_EQ(0, e % 2);
++            r.push_back(s = e);
++        }
++        return r;
++    };
++    const std::vector<int> all = ends(512);
++    EXPECT_EQ(512, all.back());
++    for (int target : {40, 100, 256}) {
++        const std::vector<int> some = ends(target);
++        EXPECT_EQ(target, some.back());
++        for (size_t i = 0; i + 1 < some.size(); ++i)
++            EXPECT_EQ(all[i], some[i]);
++    }
++}
++
++TEST(PunkRayAdaptive, SamplesGoToTheNoise) {
++    const Point2i res(24, 16);
++    AdaptiveFilm f(res);
++    auto a = PunkRayAdaptive::Create(f.film.get(), 256, 32, Allocator());
++    ASSERT_TRUE(a != nullptr);
++    auto value = [](Point2i p, int i) { return Noise(p, i, p.x < 12 ? 0.05f : 0.8f); };
++    for (int s = 0; s < 32;) {
++        const int end = a->RoundEnd(s, 32);
++        ASSERT_TRUE(a->Plan(s, end));
++        f.Round(a.get(), value);
++        s = end;
++        int64_t total = 0;
++        for (Point2i p : f.film->PixelBounds())
++            for (int h = 0; h < 2; ++h) {
++                total += f.Count(*a, p, h);
++                EXPECT_LE(f.Count(*a, p, h), 128);
++                EXPECT_GE(f.Count(*a, p, h), std::min(end, 8) / 2);
++            }
++        EXPECT_LE(total, int64_t(end) * res.x * res.y);
++        // Steps of 4 per half: what is left over is less than one per half.
++        EXPECT_GT(total, int64_t(end - 8) * res.x * res.y);
++    }
++    int64_t quiet = 0, noisy = 0;
++    for (Point2i p : f.film->PixelBounds())  // (away from the smoothed border)
++        (p.x < 8 ? quiet : p.x >= 16 ? noisy : quiet) +=
++            p.x < 8 || p.x >= 16 ? f.Count(*a, p, 0) + f.Count(*a, p, 1) : 0;
++    EXPECT_GT(noisy, 3 * quiet);
++}
++
++// Each half's count follows from the noise of the other one.
++TEST(PunkRayAdaptive, AHalfDoesntDecideItsOwnCount) {
++    AdaptiveFilm f(Point2i(8, 8));
++    auto a = PunkRayAdaptive::Create(f.film.get(), 256, 64, Allocator());
++    ASSERT_TRUE(a != nullptr);
++    // Only half B has noise.
++    auto value = [&](Point2i p, int i) { return i < 128 ? 1.f : Noise(p, i, 0.8f); };
++    for (int s = 0; s < 8;) {
++        const int end = a->RoundEnd(s, 64);
++        ASSERT_TRUE(a->Plan(s, end));
++        f.Round(a.get(), value);
++        s = end;
++    }
++    ASSERT_TRUE(a->Plan(8, 16));
++    int more[2] = {0, 0};
++    for (Point2i p : f.film->PixelBounds())
++        for (int h = 0; h < 2; ++h)
++            more[h] += a->Spans(p)[h].count;
++    EXPECT_GT(more[0], 0);
++    EXPECT_EQ(0, more[1]);
++}
++
++TEST(PunkRayAdaptive, StopsWithoutNoise) {
++    AdaptiveFilm f(Point2i(8, 8));
++    auto a = PunkRayAdaptive::Create(f.film.get(), 256, 64, Allocator());
++    ASSERT_TRUE(a != nullptr);
++    int s = 0;
++    for (; s < 8; s = a->RoundEnd(s, 64)) {
++        ASSERT_TRUE(a->Plan(s, a->RoundEnd(s, 64)));
++        f.Round(a.get(), [](Point2i, int) { return 0.f; });
++    }
++    EXPECT_FALSE(a->Plan(s, a->RoundEnd(s, 64)));
++}
++
++// The wavefront's passes hold the same samples as the CPU's spans, whatever
++// the pass size, with each pixel's neighbours in one run.
++TEST(PunkRayAdaptive, PassesCoverTheRound) {
++    AdaptiveFilm f(Point2i(9, 7));
++    auto a = PunkRayAdaptive::Create(f.film.get(), 256, 64, Allocator());
++    ASSERT_TRUE(a != nullptr);
++    auto value = [](Point2i p, int i) { return Noise(p, i, 0.1f * p.x); };
++    int s = 0;
++    for (; s < 8; s = a->RoundEnd(s, 64)) {
++        ASSERT_TRUE(a->Plan(s, a->RoundEnd(s, 64)));
++        f.Round(a.get(), value);
++    }
++    for (int max : {1, 7, 64, 100000}) {
++        ASSERT_TRUE(a->Plan(s, a->RoundEnd(s, 64)));
++        std::vector<std::vector<int>> want(9 * 7), got(9 * 7);
++        for (Point2i p : f.film->PixelBounds())
++            for (int h = 0; h < 2; ++h)
++                for (int i = 0; i < a->Spans(p)[h].count; ++i)
++                    want[a->View().Index(p)].push_back(h * 128 + a->Spans(p)[h].first + i);
++        std::vector<Point2i> pixels(max);
++        std::vector<int> samples(max), runStart(size_t(max) + 1);
++        for (int n, runs; (n = a->FillPass(pixels.data(), samples.data(), max,
++                                           runStart.data(), &runs)) > 0;) {
++            ASSERT_LE(n, max);
++            EXPECT_EQ(0, runStart[0]);
++            EXPECT_EQ(n, runStart[runs]);
++            std::vector<int> seen(9 * 7, 0);
++            for (int r = 0; r < runs; ++r) {
++                const Point2i p = pixels[runStart[r]];
++                EXPECT_EQ(1, ++seen[a->View().Index(p)]);  // one thread per pixel
++                for (int k = runStart[r]; k < runStart[r + 1]; ++k) {
++                    EXPECT_EQ(p, pixels[k]);
++                    got[a->View().Index(p)].push_back(samples[k]);
++                }
++            }
++        }
++        EXPECT_EQ(want, got) << "passes of " << max;
++    }
++}
++
++// The image is the equal mean of the halves' means, however uneven their counts.
++TEST(PunkRayAdaptive, MergeWeighsTheHalvesEqually) {
++    AdaptiveFilm f(Point2i(2, 1));
++    auto a = PunkRayAdaptive::Create(f.film.get(), 64, 32, Allocator());
++    ASSERT_TRUE(a != nullptr);
++    SampledWavelengths lambda = f.film->SampleWavelengths(0.5f);
++    auto add = [&](Point2i p, int index, Float v) {
++        a->View().Add(p, index, SampledSpectrum(v), lambda, nullptr, 1);
++    };
++    // Pixel 0: 12 samples of 1 in A, 4 of 3 in B. Pixel 1: 8 samples of 2.
++    for (int i = 0; i < 12; ++i)
++        add(Point2i(0, 0), i, 1);
++    for (int i = 0; i < 4; ++i)
++        add(Point2i(0, 0), 32 + i, 3);
++    for (int i = 0; i < 4; ++i) {
++        add(Point2i(1, 0), i, 2);
++        add(Point2i(1, 0), 32 + i, 2);
++    }
++    a->Merge();
++    ImageMetadata metadata;
++    Image image = f.film->GetImage(&metadata, 1);
++    for (int c = 0; c < 3; ++c) {
++        const Float want = image.GetChannel(Point2i(1, 0), c);
++        EXPECT_NEAR(want, image.GetChannel(Point2i(0, 0), c), 1e-4f * std::abs(want));
++    }
++}
++
++TEST(PunkRayAdaptive, CheckpointRoundTrip) {
++    AdaptiveFilm f(Point2i(8, 8)), g(Point2i(8, 8)), other(Point2i(8, 8), 16),
++        smaller(Point2i(8, 7));
++    auto a = PunkRayAdaptive::Create(f.film.get(), 256, 64, Allocator());
++    auto value = [](Point2i p, int i) { return Noise(p, i, 0.1f * p.x); };
++    int s = 0;
++    for (; s < 24; s = a->RoundEnd(s, 64)) {
++        ASSERT_TRUE(a->Plan(s, a->RoundEnd(s, 64)));
++        f.Round(a.get(), value);
++    }
++    const std::string bytes = a->Save();
++    auto b = PunkRayAdaptive::Create(g.film.get(), 256, 64, Allocator());
++    ASSERT_TRUE(b->Load(bytes));
++    EXPECT_EQ(bytes, b->Save());
++    // The next round is the same one.
++    ASSERT_TRUE(a->Plan(s, a->RoundEnd(s, 64)));
++    ASSERT_TRUE(b->Plan(s, b->RoundEnd(s, 64)));
++    for (Point2i p : f.film->PixelBounds())
++        for (int h = 0; h < 2; ++h) {
++            EXPECT_EQ(a->Spans(p)[h].first, b->Spans(p)[h].first);
++            EXPECT_EQ(a->Spans(p)[h].count, b->Spans(p)[h].count);
++        }
++    // Other settings or another image size: refused.
++    EXPECT_FALSE(PunkRayAdaptive::Create(g.film.get(), 512, 64, Allocator())->Load(bytes));
++    EXPECT_FALSE(PunkRayAdaptive::Create(other.film.get(), 256, 64, Allocator())->Load(bytes));
++    EXPECT_FALSE(
++        PunkRayAdaptive::Create(smaller.film.get(), 256, 64, Allocator())->Load(bytes));
++    EXPECT_FALSE(b->Load(std::string()));
++}
+diff --git a/src/pbrt/punkraylimits.cpp b/src/pbrt/punkraylimits.cpp
+index d203592..5734082 100644
+--- a/src/pbrt/punkraylimits.cpp
++++ b/src/pbrt/punkraylimits.cpp
+@@ -94,7 +94,7 @@ bool PunkRayLimiter::Timed() const {
+                       (limits->interval > 0 && !limits->checkpoint.empty()));
+ }
+ 
+-int PunkRayLimiter::Clip(int s, int want) {
++int PunkRayLimiter::Clip(int s, int want, bool whole) {
+     if (!limits || want <= s)
+         return want;
+     int end = want;
+@@ -109,6 +109,8 @@ int PunkRayLimiter::Clip(int s, int want) {
+             n = left > 0 ? int(std::min<double>(want - s, std::floor(left / perSample))) : 0;
+         if (s == 0)
+             n = std::max(n, 1);  // an empty film isn't an image: one sample always goes
++        if (whole && s + n < want)
++            n = s == 0 || (perSample <= 0 && left > 0) ? want - s : 0;
+         if (s + n < end) {
+             end = s + n;
+             if (n == 0)
+diff --git a/src/pbrt/punkraylimits.h b/src/pbrt/punkraylimits.h
+index c0f1dd5..0269518 100644
+--- a/src/pbrt/punkraylimits.h
++++ b/src/pbrt/punkraylimits.h
+@@ -40,7 +40,8 @@ class PunkRayLimiter {
+ 
+     // Before a wave of samples [s, want): the end that fits the time limits;
+     // s when none does (stop).
+-    int Clip(int s, int want);
++    // whole: the wave runs to want or not at all (adaptive rounds).
++    int Clip(int s, int want, bool whole = false);
+     // After a wave that reached `end` samples: timing, and the interval checkpoint.
+     void WaveDone(int end);
+     // After the render (not when cancelled): the final checkpoint and the
+diff --git a/src/pbrt/wavefront/camera.cpp b/src/pbrt/wavefront/camera.cpp
+index 29568d7..4eeedb5 100644
+--- a/src/pbrt/wavefront/camera.cpp
++++ b/src/pbrt/wavefront/camera.cpp
+@@ -40,6 +40,13 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+             int xResolution = pixelBounds.pMax.x - pixelBounds.pMin.x;
+             Point2i pPixel(pixelBounds.pMin.x + pixelIndex % xResolution,
+                            y0 + pixelIndex / xResolution);
++            int pixelSample = sampleIndex;
++            if (punkrayItemSample) {  // Punk Ray (PERFPLAN P4)
++                const bool used = pixelIndex < punkrayPassItems;
++                pPixel = used ? punkrayItemPixel[pixelIndex]
++                              : pixelBounds.pMin - Vector2i(1, 1);
++                pixelSample = used ? punkrayItemSample[pixelIndex] : 0;
++            }
+             pixelSampleState.pPixel[pixelIndex] = pPixel;
+ 
+             // Test pixel coordinates against pixel bounds
+@@ -48,7 +55,7 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+ 
+             // Initialize _Sampler_ for current pixel and sample
+             ConcreteSampler pixelSampler = *sampler.Cast<ConcreteSampler>();
+-            pixelSampler.StartPixelSample(pPixel, sampleIndex, 0);
++            pixelSampler.StartPixelSample(pPixel, pixelSample, 0);
+ 
+             // Sample wavelengths for ray path
+             Float lu = pixelSampler.Get1D();
+diff --git a/src/pbrt/wavefront/film.cpp b/src/pbrt/wavefront/film.cpp
+index dc66f02..0c291e8 100644
+--- a/src/pbrt/wavefront/film.cpp
++++ b/src/pbrt/wavefront/film.cpp
+@@ -10,53 +10,68 @@
+ namespace pbrt {
+ 
+ // WavefrontPathIntegrator Film Methods
+-void WavefrontPathIntegrator::UpdateFilm() {
++void WavefrontPathIntegrator::UpdateFilm(int items) {
+     ParallelFor(
+-        "Update film", maxQueueSize, PBRT_CPU_GPU_LAMBDA(int pixelIndex) {
++        "Update film", items, PBRT_CPU_GPU_LAMBDA(int pixelIndex) {
++            // Punk Ray (PERFPLAN P4): an adaptive pass goes by runs: one thread
++            // adds all samples of a pixel, in order.
++            int runEnd = 0;
++            if (punkrayItemSample) {
++                runEnd = punkrayRunStart[pixelIndex + 1];
++                pixelIndex = punkrayRunStart[pixelIndex];
++            }
+             // Check pixel against film bounds
+             Point2i pPixel = pixelSampleState.pPixel[pixelIndex];
+             if (!InsideExclusive(pPixel, film.PixelBounds()))
+                 return;
++            do {
++                // Compute final weighted radiance value
++                SampledSpectrum Lw = SampledSpectrum(pixelSampleState.L[pixelIndex]) *
++                                     pixelSampleState.cameraRayWeight[pixelIndex];
+ 
+-            // Compute final weighted radiance value
+-            SampledSpectrum Lw = SampledSpectrum(pixelSampleState.L[pixelIndex]) *
+-                                 pixelSampleState.cameraRayWeight[pixelIndex];
+-
+-            PBRT_DBG("Adding Lw %f %f %f %f at pixel (%d, %d)\n", Lw[0], Lw[1], Lw[2],
+-                     Lw[3], pPixel.x, pPixel.y);
+-            // Provide sample radiance value to film
+-            SampledWavelengths lambda = pixelSampleState.lambda[pixelIndex];
+-            Float filterWeight = pixelSampleState.filterWeight[pixelIndex];
+-            if (initializeVisibleSurface) {
+-                // Call _Film::AddSample()_ with _VisibleSurface_ for pixel sample
+-                VisibleSurface visibleSurface =
+-                    pixelSampleState.visibleSurface[pixelIndex];
+-                // Punk Ray (GPUPLAN L15.3): light-path buckets, weighted like L.
+-                SampledSpectrum lpe[PunkRayLpeBuckets];
+-                SampledSpectrum groups[PunkRayGroupAovs::kMax];  // PERFPLAN P11
+-                if (punkrayLpe) {
+-                    const SampledSpectrum wt = pixelSampleState.cameraRayWeight[pixelIndex];
+-                    PunkRayLpeState &s = punkrayLpe[pixelIndex];
+-                    SampledSpectrum *g = PunkRayGroupSums(pixelIndex);
+-                    s.AddShadowRays(pixelSampleState.L[pixelIndex], g, &punkrayGroupAovs);
+-                    for (int k = 0; k < PunkRayLpeBuckets; ++k)
+-                        lpe[k] = s.bucket[k] * wt;
+-                    visibleSurface.punkrayLpe = lpe;
+-                    if (g) {
+-                        for (int j = 0; j < punkrayGroupAovs.n; ++j)
+-                            groups[j] = g[j] * wt;
+-                        visibleSurface.punkrayGroups = groups;
++                PBRT_DBG("Adding Lw %f %f %f %f at pixel (%d, %d)\n", Lw[0], Lw[1], Lw[2],
++                         Lw[3], pPixel.x, pPixel.y);
++                // Provide sample radiance value to film
++                SampledWavelengths lambda = pixelSampleState.lambda[pixelIndex];
++                Float filterWeight = pixelSampleState.filterWeight[pixelIndex];
++                auto add = [&](const VisibleSurface *vs, const SampledSpectrum &L) {
++                    if (punkrayItemSample)  // PERFPLAN P4
++                        punkrayAdaptiveView.Add(pPixel, punkrayItemSample[pixelIndex], L, lambda,
++                                                vs, filterWeight);
++                    else
++                        film.AddSample(pPixel, L, lambda, vs, filterWeight);
++                };
++                if (initializeVisibleSurface) {
++                    // Call _Film::AddSample()_ with _VisibleSurface_ for pixel sample
++                    VisibleSurface visibleSurface =
++                        pixelSampleState.visibleSurface[pixelIndex];
++                    // Punk Ray (GPUPLAN L15.3): light-path buckets, weighted like L.
++                    SampledSpectrum lpe[PunkRayLpeBuckets];
++                    SampledSpectrum groups[PunkRayGroupAovs::kMax];  // PERFPLAN P11
++                    if (punkrayLpe) {
++                        const SampledSpectrum wt = pixelSampleState.cameraRayWeight[pixelIndex];
++                        PunkRayLpeState &s = punkrayLpe[pixelIndex];
++                        SampledSpectrum *g = PunkRayGroupSums(pixelIndex);
++                        s.AddShadowRays(pixelSampleState.L[pixelIndex], g, &punkrayGroupAovs);
++                        for (int k = 0; k < PunkRayLpeBuckets; ++k)
++                            lpe[k] = s.bucket[k] * wt;
++                        visibleSurface.punkrayLpe = lpe;
++                        if (g) {
++                            for (int j = 0; j < punkrayGroupAovs.n; ++j)
++                                groups[j] = g[j] * wt;
++                            visibleSurface.punkrayGroups = groups;
++                        }
+                     }
+-                }
+-                // Punk Ray (GPUPLAN L10.2)
+-                if (punkrayOcclusion && punkrayOcclusion[pixelIndex].set == 2)
+-                    visibleSurface.punkrayOcclusion = punkrayOcclusion[pixelIndex].value;
+-                if (punkrayLimitLoss)  // PERFPLAN P13.4: light past the limits
+-                    Lw -= lpe[PunkRayLpeLimitLoss];
+-                film.AddSample(pPixel, Lw, lambda, &visibleSurface, filterWeight);
++                    // Punk Ray (GPUPLAN L10.2)
++                    if (punkrayOcclusion && punkrayOcclusion[pixelIndex].set == 2)
++                        visibleSurface.punkrayOcclusion = punkrayOcclusion[pixelIndex].value;
++                    if (punkrayLimitLoss)  // PERFPLAN P13.4: light past the limits
++                        Lw -= lpe[PunkRayLpeLimitLoss];
++                    add(&visibleSurface, Lw);
+ 
+-            } else
+-                film.AddSample(pPixel, Lw, lambda, nullptr, filterWeight);
++                } else
++                    add(nullptr, Lw);
++            } while (++pixelIndex < runEnd);
+         });
+ }
+ 
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index e06fa99..43e7389 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -615,6 +615,34 @@ Float WavefrontPathIntegrator::Render() {
+             lastSampleIndex = firstSampleIndex + 1;
+     }
+ 
++    // Punk Ray (PERFPLAN P4): adaptive sampling.
++    std::unique_ptr<PunkRayAdaptive> adaptive;
++    int punkrayPassRuns = 0;
++    Allocator adaptiveAlloc(memoryResource);
++    if (gui || punkrayLog || !Options->debugStart.empty() || camera.Is<PunkRayBakeCamera>()) {
++        const RGBFilm *f = film.CastOrNullptr<RGBFilm>();
++        if (f && f->GetPunkRayLimits() && f->GetPunkRayLimits()->adaptive)
++            Warning("Punk Ray: adaptive sampling doesn't work with --interactive, --debugstart, "
++                    "the path recorder or bakes: sampling uniformly.");
++    } else
++        adaptive = PunkRayAdaptive::Create(film, samplesPerPixel, lastSampleIndex, adaptiveAlloc);
++    if (adaptive) {
++        if (firstSampleIndex > 0 && !adaptive->Load(limiter.IntegratorState()))
++            ErrorExit("Punk Ray: the checkpoint was made with other adaptive sampling settings "
++                      "(the most samples or the minimum): delete it to start again.");
++        limiter.SetIntegratorState([&]() {
++#ifdef PBRT_BUILD_GPU_RENDERER
++            if (Options->useGPU)
++                GPUWait();
++#endif
++            return adaptive->Save();
++        });
++        punkrayItemPixel = adaptiveAlloc.allocate_object<Point2i>(maxQueueSize);
++        punkrayItemSample = adaptiveAlloc.allocate_object<int>(maxQueueSize);
++        punkrayRunStart = adaptiveAlloc.allocate_object<int>(size_t(maxQueueSize) + 1);
++        punkrayAdaptiveView = adaptive->View();
++    }
++
+     ProgressReporter progress(lastSampleIndex - firstSampleIndex, "Rendering",
+                               Options->quiet || Options->interactive, Options->useGPU);
+     for (int sampleIndex = firstSampleIndex; sampleIndex < lastSampleIndex || gui;
+@@ -631,16 +659,41 @@ Float WavefrontPathIntegrator::Render() {
+ 
+         // Keep running the outer for loop but don't take more samples if
+         // the GUI is being used so that the user can move the camera, etc.
+-        if (sampleIndex < lastSampleIndex && !gui &&
++        int punkrayRoundEnd = sampleIndex + 1;
++        if (adaptive) {
++            punkrayRoundEnd = adaptive->RoundEnd(sampleIndex, lastSampleIndex);
++            if (limiter.Clip(sampleIndex, punkrayRoundEnd, true) == sampleIndex)
++                break;
++#ifdef PBRT_BUILD_GPU_RENDERER
++            if (Options->useGPU)
++                GPUWait();  // the last round's samples
++#endif
++            if (!adaptive->Plan(sampleIndex, punkrayRoundEnd)) {
++                punkrayReached = lastSampleIndex;  // no pixel has noise, or room, left
++                break;
++            }
++        } else if (sampleIndex < lastSampleIndex && !gui &&
+             limiter.Clip(sampleIndex, sampleIndex + 1) == sampleIndex)
+             break;  // Punk Ray (L16): a time limit
+         if (sampleIndex < lastSampleIndex) {
+             // Render image for sample _sampleIndex_
+             LOG_VERBOSE("Starting to submit work for sample %d", sampleIndex);
+-            for (int y0 = pixelBounds.pMin.y; y0 < pixelBounds.pMax.y;
++            for (int y0 = pixelBounds.pMin.y; adaptive || y0 < pixelBounds.pMax.y;
+                  y0 += scanlinesPerPass) {
+                 if (PunkRayRenderCancelled())  // Punk Ray (L4 B)
+                     break;
++                if (adaptive) {  // the round's next items, instead of scanlines
++#ifdef PBRT_BUILD_GPU_RENDERER
++                    if (Options->useGPU)
++                        GPUWait();  // the last pass is done with them
++#endif
++                    punkrayPassItems = adaptive->FillPass(punkrayItemPixel, punkrayItemSample,
++                                                          maxQueueSize, punkrayRunStart,
++                                                          &punkrayPassRuns);
++                    if (punkrayPassItems == 0)
++                        break;
++                    y0 = pixelBounds.pMin.y;
++                }
+                 // Generate camera rays for current scanline range
+                 RayQueue *cameraRayQueue = CurrentRayQueue(0);
+                 Do(
+@@ -762,7 +815,7 @@ Float WavefrontPathIntegrator::Render() {
+ 
+                 if (punkrayLog)
+                     PunkRayRecordPass();
+-                UpdateFilm();
++                UpdateFilm(adaptive ? punkrayPassRuns : maxQueueSize);
+             }
+ 
+             // Copy updated film pixels to buffer for the display server.
+@@ -773,7 +826,11 @@ Float WavefrontPathIntegrator::Render() {
+                 UpdateDisplayRGBFromFilm(pixelBounds);
+ #endif
+ 
+-            progress.Update();
++            if (adaptive) {  // the loop's increment goes to the next round
++                progress.Update(punkrayRoundEnd - sampleIndex);
++                sampleIndex = punkrayRoundEnd - 1;
++            } else
++                progress.Update();
+             if (!PunkRayRenderCancelled()) {  // Punk Ray (L16)
+ #ifdef PBRT_BUILD_GPU_RENDERER
+                 if (Options->useGPU && limiter.Timed())
+@@ -837,6 +894,17 @@ Float WavefrontPathIntegrator::Render() {
+         PunkRayRecordFinish(punkrayReached);
+     if (!PunkRayRenderCancelled())
+         limiter.Finish(punkrayReached);  // Punk Ray (L16)
++    if (adaptive) {  // PERFPLAN P4: after the checkpoint, which has the halves
++        if (!PunkRayRenderCancelled())
++            adaptive->Merge();
++        adaptiveAlloc.deallocate_object(punkrayItemPixel, maxQueueSize);
++        adaptiveAlloc.deallocate_object(punkrayItemSample, maxQueueSize);
++        punkrayItemPixel = nullptr;
++        punkrayItemSample = nullptr;
++        adaptiveAlloc.deallocate_object(punkrayRunStart, size_t(maxQueueSize) + 1);
++        punkrayRunStart = nullptr;
++        punkrayAdaptiveView = {};
++    }
+ 
+     // Shut down display server thread, if active
+     StopDisplayThread();
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index c1af75a..3674688 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -10,6 +10,8 @@
+ 
+ #include <pbrt/pbrt.h>
+ 
++#include <pbrt/punkrayadaptive.h>
++
+ #include <pbrt/base/bxdf.h>
+ #include <pbrt/base/camera.h>
+ #include <pbrt/base/film.h>
+@@ -112,7 +114,8 @@ class WavefrontPathIntegrator {
+     void EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQueue, Transform movingFromCamera,
+                                  int wavefrontDepth);
+ 
+-    void UpdateFilm();
++    // items: the items of the pass, or its runs (PERFPLAN P4).
++    void UpdateFilm(int items);
+ 
+     // Punk Ray (PERFPLAN P14): the path recorder (wavefront/punkrayrecord.cpp);
+     // punkrayLog is null when not recording.
+@@ -258,6 +261,14 @@ class WavefrontPathIntegrator {
+ 
+     int scanlinesPerPass, maxQueueSize;
+ 
++    // Punk Ray (PERFPLAN P4): adaptive sampling, while rendering: the pixel and
++    // sampler index of each item of a pass (punkrayPassItems of them).
++    Point2i *punkrayItemPixel = nullptr;
++    int *punkrayItemSample = nullptr;
++    int punkrayPassItems = 0;
++    int *punkrayRunStart = nullptr;  // the runs of one pixel's items, and the end
++    PunkRayAdaptiveView punkrayAdaptiveView;
++
+     SOA<PixelSampleState> pixelSampleState;
+     // Punk Ray (GPUPLAN L15.3): light-path state per pixel sample, when the
+     // film has light-path AOVs (else nullptr).
+diff --git a/src/pbrt/wavefront/samples.cpp b/src/pbrt/wavefront/samples.cpp
+index cf2a3ac..57ece01 100644
+--- a/src/pbrt/wavefront/samples.cpp
++++ b/src/pbrt/wavefront/samples.cpp
+@@ -49,7 +49,9 @@ void WavefrontPathIntegrator::GenerateRaySamples(int wavefrontDepth, int sampleI
+             // Initialize _Sampler_ for pixel, sample index, and dimension
+             ConcreteSampler pixelSampler = *sampler.Cast<ConcreteSampler>();
+             Point2i pPixel = pixelSampleState.pPixel[w.pixelIndex];
+-            pixelSampler.StartPixelSample(pPixel, sampleIndex, dimension);
++            pixelSampler.StartPixelSample(
++                pPixel, punkrayItemSample ? punkrayItemSample[w.pixelIndex] : sampleIndex,
++                dimension);
+ 
+             // Initialize _RaySamples_ structure with sample values
+             RaySamples rs;
+-- 
+2.43.0
+

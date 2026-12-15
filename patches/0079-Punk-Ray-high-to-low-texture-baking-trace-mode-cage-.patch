@@ -1,0 +1,2031 @@
+From bf8a7a608c0f73fb0e718b95e4dd6b55fd3635d0 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 1 Dec 2026 21:08:25 +0100
+Subject: [PATCH 079/183] Punk Ray: high-to-low texture baking (trace mode,
+ cage, MikkTSpace bake maps)
+
+punkraybake "string mode" "trace": rays along the low normal (or cage line)
+probe both ways for the nearest high surface and restart just outside it
+(volpath, and a wavefront aggregate pass). Film AOVs punkray:bakeNt/bakeVd/
+bakeVdt/bakeDs against per-texel low-mesh frames with MikkTSpace tangents
+(src/ext/mikktspace, Cycles' Apache-2.0 copy).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YgfPRdXwCTrMevaAK
+---
+ CMakeLists.txt                             |   1 +
+ src/ext/mikktspace/README.md               |   6 +
+ src/ext/mikktspace/mikk_atomic_hash_set.hh | 185 +++++
+ src/ext/mikktspace/mikk_float3.hh          | 120 +++
+ src/ext/mikktspace/mikk_util.hh            | 165 ++++
+ src/ext/mikktspace/mikktspace.hh           | 837 +++++++++++++++++++++
+ src/pbrt/cameras.cpp                       | 134 +++-
+ src/pbrt/cameras.h                         |  34 +-
+ src/pbrt/cpu/integrators.cpp               |  31 +
+ src/pbrt/film.cpp                          |   6 +-
+ src/pbrt/film.h                            |  56 +-
+ src/pbrt/punkraybake.h                     |   9 +
+ src/pbrt/util/punkraymikk.cpp              |  77 ++
+ src/pbrt/util/punkraymikk.h                |  25 +
+ src/pbrt/wavefront/aggregate.cpp           |  40 +
+ src/pbrt/wavefront/aggregate.h             |   3 +
+ src/pbrt/wavefront/integrator.cpp          |   8 +
+ src/pbrt/wavefront/integrator.h            |   6 +
+ 18 files changed, 1735 insertions(+), 8 deletions(-)
+ create mode 100644 src/ext/mikktspace/README.md
+ create mode 100644 src/ext/mikktspace/mikk_atomic_hash_set.hh
+ create mode 100644 src/ext/mikktspace/mikk_float3.hh
+ create mode 100644 src/ext/mikktspace/mikk_util.hh
+ create mode 100644 src/ext/mikktspace/mikktspace.hh
+ create mode 100644 src/pbrt/util/punkraymikk.cpp
+ create mode 100644 src/pbrt/util/punkraymikk.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 86a6dbe..f822c29 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -731,6 +731,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/memory.cpp
+   src/pbrt/util/punkraygraph.cpp
+   src/pbrt/util/mesh.cpp
++  src/pbrt/util/punkraymikk.cpp
+   src/pbrt/util/mipmap.cpp
+   src/pbrt/util/noise.cpp
+   src/pbrt/util/parallel.cpp
+diff --git a/src/ext/mikktspace/README.md b/src/ext/mikktspace/README.md
+new file mode 100644
+index 0000000..7c68b8b
+--- /dev/null
++++ b/src/ext/mikktspace/README.md
+@@ -0,0 +1,6 @@
++# MikkTSpace
++
++Header-only MikkTSpace (Morten S. Mikkelsen 2011; C++ port by the Blender
++Authors 2022), Apache-2.0, copied unchanged from Cycles' `third_party/mikktspace`.
++Punk Ray uses it for the texture baking camera's tangent frames (GPUPLAN L10.3),
++from `src/pbrt/util/punkraymikk.cpp` only: `mikk_util.hh` defines a `uint` macro.
+diff --git a/src/ext/mikktspace/mikk_atomic_hash_set.hh b/src/ext/mikktspace/mikk_atomic_hash_set.hh
+new file mode 100644
+index 0000000..bf68a8b
+--- /dev/null
++++ b/src/ext/mikktspace/mikk_atomic_hash_set.hh
+@@ -0,0 +1,185 @@
++/* SPDX-FileCopyrightText: 2012-2021 Meta Platforms, Inc. and affiliates.
++ * SPDX-FileCopyrightText: 2022 Blender Authors
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/* Simplified version of Folly's AtomicHashArray
++ * (https://github.com/facebook/folly/blob/main/folly/AtomicHashArray.h).
++ *
++ * Notable changes:
++ * - Standalone and header-only.
++ * - Behaves like a set, not like a map: There's no value type anymore, only keys.
++ * - Capacity check logic have been removed, the code assumes you know the required size in
++ * advance.
++ * - Custom allocator support has been removed.
++ * - Erase has been removed.
++ * - Find has been removed.
++ */
++
++/** \file
++ * \ingroup mikktspace
++ */
++
++#pragma once
++
++#ifdef _MSC_VER
++#  include <intrin.h>
++#endif
++
++#include <atomic>
++#include <cassert>
++#include <type_traits>
++#include <vector>
++
++namespace mikk {
++
++struct AtomicHashSetLinearProbeFcn {
++  size_t operator()(size_t idx, size_t /* numProbes */, size_t capacity) const
++  {
++    idx += 1;  // linear probing
++
++    // Avoid modulus because it's slow
++    return LIKELY(idx < capacity) ? idx : (idx - capacity);
++  }
++};
++
++struct AtomicHashSetQuadraticProbeFcn {
++  size_t operator()(size_t idx, size_t numProbes, size_t capacity) const
++  {
++    idx += numProbes;  // quadratic probing
++
++    // Avoid modulus because it's slow
++    return LIKELY(idx < capacity) ? idx : (idx - capacity);
++  }
++};
++
++template<class KeyT,
++         bool isAtomic,
++         class KeyHash = std::hash<KeyT>,
++         class KeyEqual = std::equal_to<KeyT>,
++         class ProbeFcn = AtomicHashSetLinearProbeFcn>
++class AtomicHashSet {
++  static_assert((std::is_convertible_v<KeyT, int32_t> || std::is_convertible_v<KeyT, int64_t> ||
++                 std::is_convertible_v<KeyT, const void *>),
++                "You are trying to use AtomicHashSet with disallowed key "
++                "types.  You must use atomically compare-and-swappable integer "
++                "keys, or a different container class.");
++
++ public:
++  const size_t capacity_;
++  const KeyT kEmptyKey_;
++
++  KeyHash hasher_;
++  KeyEqual equalityChecker_;
++
++ private:
++  size_t kAnchorMask_;
++  /* When using a single thread, we can avoid overhead by not bothering with atomic cells. */
++  using cell_type = std::conditional_t<isAtomic, std::atomic<KeyT>, KeyT>;
++  std::vector<cell_type> cells_;
++
++ public:
++  struct Config {
++    KeyT emptyKey = (KeyT)-1;
++    double maxLoadFactor = 0.8;
++    double growthFactor = -1;
++    size_t capacity = 0;  // if positive, overrides maxLoadFactor
++
++    //  Cannot have constexpr ctor because some compilers rightly complain.
++    Config() = default;
++  };
++
++  /* Instead of a mess of arguments, we take a max size and a Config struct to
++   * simulate named ctor parameters.  The Config struct has sensible defaults
++   * for everything, but is overloaded - if you specify a positive capacity,
++   * that will be used directly instead of computing it based on maxLoadFactor.
++   */
++  AtomicHashSet(size_t maxSize,
++                KeyHash hasher = KeyHash(),
++                KeyEqual equalityChecker = KeyEqual(),
++                const Config &c = Config())
++      : capacity_(size_t(double(maxSize) / c.maxLoadFactor) + 1),
++        kEmptyKey_(c.emptyKey),
++        hasher_(hasher),
++        equalityChecker_(equalityChecker),
++        cells_(capacity_)
++  {
++    /* Get next power of two. Could be done more effiently with builtin_clz, but this is not
++     * performance-critical. */
++    kAnchorMask_ = 1;
++    while (kAnchorMask_ < capacity_) {
++      kAnchorMask_ *= 2;
++    }
++    /* Get mask for lower bits. */
++    kAnchorMask_ -= 1;
++
++    /* Not great, but the best we can do to support both atomic and non-atomic cells
++     * since std::atomic doesn't have a copy constructor so cells_(capacity_, kEmptyKey_)
++     * in the initializer list won't work. */
++    std::fill((KeyT *)cells_.data(), (KeyT *)cells_.data() + capacity_, kEmptyKey_);
++  }
++
++  AtomicHashSet(const AtomicHashSet &) = delete;
++  AtomicHashSet &operator=(const AtomicHashSet &) = delete;
++
++  ~AtomicHashSet() = default;
++
++  /* Sequential specialization. */
++  bool tryUpdateCell(KeyT *cell, KeyT &existingKey, KeyT newKey)
++  {
++    if (*cell == existingKey) {
++      *cell = newKey;
++      return true;
++    }
++    existingKey = *cell;
++    return false;
++  }
++
++  /* Atomic specialization. */
++  bool tryUpdateCell(std::atomic<KeyT> *cell, KeyT &existingKey, KeyT newKey)
++  {
++    return cell->compare_exchange_strong(existingKey, newKey, std::memory_order_acq_rel);
++  }
++
++  std::pair<KeyT, bool> emplace(KeyT key)
++  {
++    size_t idx = keyToAnchorIdx(key);
++    size_t numProbes = 0;
++    for (;;) {
++      cell_type *cell = &cells_[idx];
++      KeyT existingKey = kEmptyKey_;
++      /* Try to replace empty cell with our key. */
++      if (tryUpdateCell(cell, existingKey, key)) {
++        /* Cell was empty, we're done. */
++        return std::make_pair(key, true);
++      }
++
++      /* Cell was not empty, check if the existing key is equal. */
++      if (equalityChecker_(existingKey, key)) {
++        /* Found equal element, we're done. */
++        return std::make_pair(existingKey, false);
++      }
++
++      /* Continue to next cell according to probe strategy. */
++      ++numProbes;
++      if (UNLIKELY(numProbes >= capacity_)) {
++        // probed every cell...fail
++        assert(false);
++        return std::make_pair(kEmptyKey_, false);
++      }
++
++      idx = ProbeFcn()(idx, numProbes, capacity_);
++    }
++  }
++
++ private:
++  size_t keyToAnchorIdx(const KeyT k) const
++  {
++    const size_t hashVal = hasher_(k);
++    const size_t probe = hashVal & kAnchorMask_;
++    return LIKELY(probe < capacity_) ? probe : hashVal % capacity_;
++  }
++
++};  // AtomicHashSet
++
++}  // namespace mikk
+diff --git a/src/ext/mikktspace/mikk_float3.hh b/src/ext/mikktspace/mikk_float3.hh
+new file mode 100644
+index 0000000..ca627f4
+--- /dev/null
++++ b/src/ext/mikktspace/mikk_float3.hh
+@@ -0,0 +1,120 @@
++/* SPDX-FileCopyrightText: 2020-2023 Blender Authors
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/** \file
++ * \ingroup mikktspace
++ */
++
++#pragma once
++
++#include <cmath>
++
++namespace mikk {
++
++struct float3 {
++  float x, y, z;
++
++  float3() = default;
++
++  float3(const float *ptr) : x{ptr[0]}, y{ptr[1]}, z{ptr[2]} {}
++
++  float3(const float (*ptr)[3]) : float3((const float *)ptr) {}
++
++  explicit float3(float value) : x(value), y(value), z(value) {}
++
++  explicit float3(int value) : x((float)value), y((float)value), z((float)value) {}
++
++  float3(float x_, float y_, float z_) : x{x_}, y{y_}, z{z_} {}
++
++  static float3 zero()
++  {
++    return {0.0f, 0.0f, 0.0f};
++  }
++
++  friend float3 operator*(const float3 &a, float b)
++  {
++    return {a.x * b, a.y * b, a.z * b};
++  }
++
++  friend float3 operator*(float b, const float3 &a)
++  {
++    return {a.x * b, a.y * b, a.z * b};
++  }
++
++  friend float3 operator-(const float3 &a, const float3 &b)
++  {
++    return {a.x - b.x, a.y - b.y, a.z - b.z};
++  }
++
++  friend float3 operator-(const float3 &a)
++  {
++    return {-a.x, -a.y, -a.z};
++  }
++
++  friend bool operator==(const float3 &a, const float3 &b)
++  {
++    return a.x == b.x && a.y == b.y && a.z == b.z;
++  }
++
++  float length_squared() const
++  {
++    return x * x + y * y + z * z;
++  }
++
++  float length() const
++  {
++    return sqrtf(length_squared());
++  }
++
++  static float distance(const float3 &a, const float3 &b)
++  {
++    return (a - b).length();
++  }
++
++  friend float3 operator+(const float3 &a, const float3 &b)
++  {
++    return {a.x + b.x, a.y + b.y, a.z + b.z};
++  }
++
++  void operator+=(const float3 &b)
++  {
++    this->x += b.x;
++    this->y += b.y;
++    this->z += b.z;
++  }
++
++  friend float3 operator*(const float3 &a, const float3 &b)
++  {
++    return {a.x * b.x, a.y * b.y, a.z * b.z};
++  }
++
++  float3 normalize() const
++  {
++    const float len = length();
++    return (len != 0.0f) ? *this * (1.0f / len) : *this;
++  }
++
++  float reduce_add() const
++  {
++    return x + y + z;
++  }
++};
++
++inline float dot(const float3 &a, const float3 &b)
++{
++  return a.x * b.x + a.y * b.y + a.z * b.z;
++}
++
++inline float distance(const float3 &a, const float3 &b)
++{
++  return float3::distance(a, b);
++}
++
++/* Projects v onto the surface with normal n. */
++inline float3 project(const float3 &n, const float3 &v)
++{
++  return (v - n * dot(n, v)).normalize();
++}
++
++}  // namespace mikk
+diff --git a/src/ext/mikktspace/mikk_util.hh b/src/ext/mikktspace/mikk_util.hh
+new file mode 100644
+index 0000000..6a7844b
+--- /dev/null
++++ b/src/ext/mikktspace/mikk_util.hh
+@@ -0,0 +1,165 @@
++/* SPDX-FileCopyrightText: 2022-2023 Blender Authors
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/** \file
++ * \ingroup mikktspace
++ */
++
++#pragma once
++
++#include <cassert>
++#include <cfloat>
++#include <cmath>
++#include <vector>
++
++#ifndef M_PI_F
++#  define M_PI_F (3.1415926535897932f) /* pi */
++#endif
++
++#ifndef uint
++#  define uint uint32_t
++#endif
++
++namespace mikk {
++
++inline bool not_zero(const float fX)
++{
++  return fabsf(fX) > FLT_MIN;
++}
++
++/* Helpers for (un)packing a 2-bit vertex index and a 30-bit face index to one integer. */
++static uint pack_index(const uint face, const uint vert)
++{
++  assert((vert & 0x3) == vert);
++  return (face << 2) | (vert & 0x3);
++}
++
++static void unpack_index(uint &face, uint &vert, const uint indexIn)
++{
++  vert = indexIn & 0x3;
++  face = indexIn >> 2;
++}
++
++/* From intern/cycles/util/math_fast.h */
++inline float fast_acosf(float x)
++{
++  const float f = fabsf(x);
++  /* clamp and crush denormals. */
++  const float m = (f < 1.0f) ? 1.0f - (1.0f - f) : 1.0f;
++  /* Based on http://www.pouet.net/topic.php?which=9132&page=2
++   * 85% accurate (ULP 0)
++   * Examined 2130706434 values of acos:
++   *   15.2000597 avg ULP diff, 4492 max ULP, 4.51803e-05 max error // without "denormal crush"
++   * Examined 2130706434 values of acos:
++   *   15.2007108 avg ULP diff, 4492 max ULP, 4.51803e-05 max error // with "denormal crush"
++   */
++  const float a = sqrtf(1.0f - m) *
++                  (1.5707963267f + m * (-0.213300989f + m * (0.077980478f + m * -0.02164095f)));
++  return x < 0 ? M_PI_F - a : a;
++}
++
++static uint rotl(uint x, uint k)
++{
++  return (x << k) | (x >> (32 - k));
++}
++
++static uint hash_uint3(uint kx, uint ky, uint kz)
++{
++  uint a, b, c;
++  a = b = c = 0xdeadbeef + (2 << 2) + 13;
++
++  c += kz;
++  b += ky;
++  a += kx;
++
++  c = (c ^ b) - rotl(b, 14);
++  a = (a ^ c) - rotl(c, 11);
++  b = (b ^ a) - rotl(a, 25);
++  c = (c ^ b) - rotl(b, 16);
++
++  return c;
++}
++
++static uint hash_uint3_fast(const uint x, const uint y, const uint z)
++{
++  return (x * 73856093) ^ (y * 19349663) ^ (z * 83492791);
++}
++
++static uint float_as_uint(const float v)
++{
++  return *((uint *)(&v));
++}
++
++static float uint_as_float(const uint v)
++{
++  return *((float *)(&v));
++}
++
++static uint hash_float3_fast(const float x, const float y, const float z)
++{
++  return hash_uint3_fast(float_as_uint(x), float_as_uint(y), float_as_uint(z));
++}
++
++static uint hash_float3x3(const float3 &x, const float3 &y, const float3 &z)
++{
++  return hash_uint3(hash_float3_fast(x.x, x.y, x.z),
++                    hash_float3_fast(y.x, y.y, y.z),
++                    hash_float3_fast(z.x, z.y, z.z));
++}
++
++template<typename T, typename KeyGetter>
++void radixsort(std::vector<T> &data, std::vector<T> &data2, KeyGetter getKey)
++{
++  using key_t = decltype(getKey(data[0]));
++  constexpr size_t datasize = sizeof(key_t);
++  static_assert(datasize % 2 == 0);
++  static_assert(std::is_integral_v<key_t>);
++
++  uint bins[datasize][257] = {{0}};
++
++  /* Count number of elements per bin. */
++  for (const T &item : data) {
++    key_t key = getKey(item);
++    for (uint pass = 0; pass < datasize; pass++) {
++      bins[pass][((key >> (8 * pass)) & 0xff) + 1]++;
++    }
++  }
++
++  /* Compute prefix sum to find position of each bin in the sorted array. */
++  for (uint pass = 0; pass < datasize; pass++) {
++    for (uint i = 2; i < 256; i++) {
++      bins[pass][i] += bins[pass][i - 1];
++    }
++  }
++
++  int shift = 0;
++  for (uint pass = 0; pass < datasize; pass++, shift += 8) {
++    /* Insert the elements in their correct location based on their bin. */
++    for (const T &item : data) {
++      uint pos = bins[pass][(getKey(item) >> shift) & 0xff]++;
++      data2[pos] = item;
++    }
++
++    /* Swap arrays. */
++    std::swap(data, data2);
++  }
++}
++
++static void float_add_atomic(float *val, float add)
++{
++  /* Hacky, but atomic floats are only supported from C++20 onward.
++   * This works in practice since `std::atomic<uint32_t>` is really just an `uint32_t` in memory,
++   * so this cast lets us do a 32-bit CAS operation (which is used to build the atomic float
++   * operation) without needing any external libraries or compiler-specific builtins. */
++  std::atomic<uint32_t> *atomic_val = reinterpret_cast<std::atomic<uint32_t> *>(val);
++  for (;;) {
++    uint32_t old_v = atomic_val->load();
++    uint32_t new_v = float_as_uint(uint_as_float(old_v) + add);
++    if (atomic_val->compare_exchange_weak(old_v, new_v)) {
++      return;
++    }
++  }
++}
++
++}  // namespace mikk
+diff --git a/src/ext/mikktspace/mikktspace.hh b/src/ext/mikktspace/mikktspace.hh
+new file mode 100644
+index 0000000..d722695
+--- /dev/null
++++ b/src/ext/mikktspace/mikktspace.hh
+@@ -0,0 +1,837 @@
++/* SPDX-FileCopyrightText: 2011 Morten S. Mikkelsen
++ * SPDX-FileCopyrightText: 2022 Blender Authors
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/** \file
++ * \ingroup mikktspace
++ */
++
++#include <algorithm>
++#include <cassert>
++#include <unordered_map>
++
++#ifdef WITH_TBB
++#  include <tbb/parallel_for.h>
++#endif
++
++#include "mikk_atomic_hash_set.hh"
++#include "mikk_float3.hh"
++#include "mikk_util.hh"
++
++namespace mikk {
++
++static constexpr uint UNSET_ENTRY = 0xffffffffu;
++
++template<typename Mesh> class Mikktspace {
++  struct Triangle {
++    /* Stores neighboring triangle for group assignment. */
++    std::array<uint, 3> neighbor;
++    /* Stores assigned group of each vertex. */
++    std::array<uint, 3> group;
++    /* Stores vertex indices that make up the triangle. */
++    std::array<uint, 3> vertices;
++
++    /* Computed face tangent, will be accumulated into group. */
++    float3 tangent;
++
++    /* Index of the face that this triangle belongs to. */
++    uint faceIdx;
++    /* Index of the first of this triangle's vertices' TSpaces. */
++    uint tSpaceIdx;
++
++    /* Stores mapping from this triangle's vertices to the original
++     * face's vertices (relevant for quads). */
++    std::array<uint8_t, 3> faceVertex;
++
++    // flags
++    bool markDegenerate : 1;
++    bool quadOneDegenTri : 1;
++    bool groupWithAny : 1;
++    bool orientPreserving : 1;
++
++    Triangle(uint faceIdx_, uint tSpaceIdx_)
++        : tangent{0.0f},
++          faceIdx{faceIdx_},
++          tSpaceIdx{tSpaceIdx_},
++          markDegenerate{false},
++          quadOneDegenTri{false},
++          groupWithAny{true},
++          orientPreserving{false}
++    {
++      neighbor.fill(UNSET_ENTRY);
++      group.fill(UNSET_ENTRY);
++    }
++
++    void setVertices(uint8_t i0, uint8_t i1, uint8_t i2)
++    {
++      faceVertex[0] = i0;
++      faceVertex[1] = i1;
++      faceVertex[2] = i2;
++      vertices[0] = pack_index(faceIdx, i0);
++      vertices[1] = pack_index(faceIdx, i1);
++      vertices[2] = pack_index(faceIdx, i2);
++    }
++  };
++
++  struct Group {
++    float3 tangent;
++    uint vertexRepresentative;
++    bool orientPreserving;
++
++    Group(uint vertexRepresentative_, bool orientPreserving_)
++        : tangent{0.0f},
++          vertexRepresentative{vertexRepresentative_},
++          orientPreserving{orientPreserving_}
++    {
++    }
++
++    void normalizeTSpace()
++    {
++      tangent = tangent.normalize();
++    }
++
++    void accumulateTSpaceAtomic(float3 v_tangent)
++    {
++      float_add_atomic(&tangent.x, v_tangent.x);
++      float_add_atomic(&tangent.y, v_tangent.y);
++      float_add_atomic(&tangent.z, v_tangent.z);
++    }
++
++    void accumulateTSpace(float3 v_tangent)
++    {
++      tangent += v_tangent;
++    }
++  };
++
++  struct TSpace {
++    float3 tangent = float3(1.0f, 0.0f, 0.0f);
++    uint counter = 0;
++    bool orientPreserving = false;
++
++    void accumulateGroup(const Group &group)
++    {
++      assert(counter < 2);
++
++      if (counter == 0) {
++        tangent = group.tangent;
++      }
++      else if (tangent == group.tangent) {
++        // this if is important. Due to floating point precision
++        // averaging when ts0==ts1 will cause a slight difference
++        // which results in tangent space splits later on, so do nothing
++      }
++      else {
++        tangent = (tangent + group.tangent).normalize();
++      }
++
++      counter++;
++      orientPreserving = group.orientPreserving;
++    }
++  };
++
++  Mesh &mesh;
++
++  std::vector<Triangle> triangles;
++  std::vector<TSpace> tSpaces;
++  std::vector<Group> groups;
++
++  uint nrTSpaces, nrFaces, nrTriangles, totalTriangles;
++
++  int nrThreads;
++  bool isParallel;
++
++ public:
++  Mikktspace(Mesh &mesh_) : mesh(mesh_) {}
++
++  void genTangSpace()
++  {
++    nrFaces = uint(mesh.GetNumFaces());
++
++#ifdef WITH_TBB
++    nrThreads = tbb::this_task_arena::max_concurrency();
++    isParallel = (nrThreads > 1) && (nrFaces > 10000);
++#else
++    nrThreads = 1;
++    isParallel = false;
++#endif
++
++    // make an initial triangle --> face index list
++    generateInitialVerticesIndexList();
++
++    if (nrTriangles == 0) {
++      return;
++    }
++
++    // make a welded index list of identical positions and attributes (pos, norm, texc)
++    generateSharedVerticesIndexList();
++
++    // mark all triangle pairs that belong to a quad with only one
++    // good triangle. These need special treatment in degenEpilogue().
++    // Additionally, move all good triangles to the start of
++    // triangles[] without changing order and
++    // put the degenerate triangles last.
++    degenPrologue();
++
++    if (nrTriangles == 0) {
++      // No point in building tangents if there are no non-degenerate triangles, so just zero them
++      tSpaces.resize(nrTSpaces);
++    }
++    else {
++      // evaluate triangle level attributes and neighbor list
++      initTriangle();
++
++      // match up edge pairs
++      buildNeighbors();
++
++      // based on the 4 rules, identify groups based on connectivity
++      build4RuleGroups();
++
++      // make tspaces, each group is split up into subgroups.
++      // Finally a tangent space is made for every resulting subgroup
++      generateTSpaces();
++
++      // degenerate quads with one good triangle will be fixed by copying a space from
++      // the good triangle to the coinciding vertex.
++      // all other degenerate triangles will just copy a space from any good triangle
++      // with the same welded index in vertices[].
++      degenEpilogue();
++    }
++
++    uint index = 0;
++    for (uint f = 0; f < nrFaces; f++) {
++      const uint verts = mesh.GetNumVerticesOfFace(f);
++      if (verts != 3 && verts != 4) {
++        continue;
++      }
++
++      // set data
++      for (uint i = 0; i < verts; i++) {
++        const TSpace &tSpace = tSpaces[index++];
++        mesh.SetTangentSpace(f, i, tSpace.tangent, tSpace.orientPreserving);
++      }
++    }
++  }
++
++ protected:
++  template<typename F> void runParallel(uint start, uint end, F func)
++  {
++#ifdef WITH_TBB
++    if (isParallel) {
++      tbb::parallel_for(start, end, func);
++    }
++    else
++#endif
++    {
++      for (uint i = start; i < end; i++) {
++        func(i);
++      }
++    }
++  }
++
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++
++  float3 getPosition(uint vertexID)
++  {
++    uint f, v;
++    unpack_index(f, v, vertexID);
++    return mesh.GetPosition(f, v);
++  }
++
++  float3 getNormal(uint vertexID)
++  {
++    uint f, v;
++    unpack_index(f, v, vertexID);
++    return mesh.GetNormal(f, v);
++  }
++
++  float3 getTexCoord(uint vertexID)
++  {
++    uint f, v;
++    unpack_index(f, v, vertexID);
++    return mesh.GetTexCoord(f, v);
++  }
++
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++
++  void generateInitialVerticesIndexList()
++  {
++    nrTriangles = 0;
++    for (uint f = 0; f < nrFaces; f++) {
++      const uint verts = mesh.GetNumVerticesOfFace(f);
++      if (verts == 3) {
++        nrTriangles += 1;
++      }
++      else if (verts == 4) {
++        nrTriangles += 2;
++      }
++    }
++
++    triangles.reserve(nrTriangles);
++
++    nrTSpaces = 0;
++    for (uint f = 0; f < nrFaces; f++) {
++      const uint verts = mesh.GetNumVerticesOfFace(f);
++      if (verts != 3 && verts != 4) {
++        continue;
++      }
++
++      uint tA = uint(triangles.size());
++      triangles.emplace_back(f, nrTSpaces);
++      Triangle &triA = triangles[tA];
++
++      if (verts == 3) {
++        triA.setVertices(0, 1, 2);
++      }
++      else {
++        uint tB = uint(triangles.size());
++        triangles.emplace_back(f, nrTSpaces);
++        Triangle &triB = triangles[tB];
++
++        // need an order independent way to evaluate
++        // tspace on quads. This is done by splitting
++        // along the shortest diagonal.
++        float distSQ_02 = (mesh.GetTexCoord(f, 2) - mesh.GetTexCoord(f, 0)).length_squared();
++        float distSQ_13 = (mesh.GetTexCoord(f, 3) - mesh.GetTexCoord(f, 1)).length_squared();
++        bool quadDiagIs_02;
++        if (distSQ_02 != distSQ_13) {
++          quadDiagIs_02 = (distSQ_02 < distSQ_13);
++        }
++        else {
++          distSQ_02 = (mesh.GetPosition(f, 2) - mesh.GetPosition(f, 0)).length_squared();
++          distSQ_13 = (mesh.GetPosition(f, 3) - mesh.GetPosition(f, 1)).length_squared();
++          quadDiagIs_02 = !(distSQ_13 < distSQ_02);
++        }
++
++        if (quadDiagIs_02) {
++          triA.setVertices(0, 1, 2);
++          triB.setVertices(0, 2, 3);
++        }
++        else {
++          triA.setVertices(0, 1, 3);
++          triB.setVertices(1, 2, 3);
++        }
++      }
++
++      nrTSpaces += verts;
++    }
++  }
++
++  struct VertexHash {
++    Mikktspace<Mesh> *mikk;
++    uint operator()(const uint &k) const
++    {
++      return hash_float3x3(mikk->getPosition(k), mikk->getNormal(k), mikk->getTexCoord(k));
++    }
++  };
++
++  struct VertexEqual {
++    Mikktspace<Mesh> *mikk;
++    bool operator()(const uint &kA, const uint &kB) const
++    {
++      return mikk->getTexCoord(kA) == mikk->getTexCoord(kB) &&
++             mikk->getNormal(kA) == mikk->getNormal(kB) &&
++             mikk->getPosition(kA) == mikk->getPosition(kB);
++    }
++  };
++
++  /* Merge identical vertices.
++   * To find vertices with identical position, normal and texcoord, we calculate a hash of the 9
++   * values. Then, by sorting based on that hash, identical elements (having identical hashes) will
++   * be moved next to each other. Since there might be hash collisions, the elements of each block
++   * are then compared with each other and duplicates are merged.
++   */
++  template<bool isAtomic> void generateSharedVerticesIndexList_impl()
++  {
++    uint numVertices = nrTriangles * 3;
++    AtomicHashSet<uint, isAtomic, VertexHash, VertexEqual> set(numVertices, {this}, {this});
++    runParallel(0u, nrTriangles, [&](uint t) {
++      for (uint i = 0; i < 3; i++) {
++        auto res = set.emplace(triangles[t].vertices[i]);
++        if (!res.second) {
++          triangles[t].vertices[i] = res.first;
++        }
++      }
++    });
++  }
++  void generateSharedVerticesIndexList()
++  {
++    if (isParallel) {
++      generateSharedVerticesIndexList_impl<true>();
++    }
++    else {
++      generateSharedVerticesIndexList_impl<false>();
++    }
++  }
++
++  /////////////////////////////////////////////////////////////////////////////////////////////
++  /////////////////////////////////// Degenerate triangles ////////////////////////////////////
++
++  void degenPrologue()
++  {
++    // Mark all degenerate triangles
++    totalTriangles = nrTriangles;
++    std::atomic<uint> degenTriangles(0);
++    runParallel(0u, totalTriangles, [&](uint t) {
++      const float3 p0 = getPosition(triangles[t].vertices[0]);
++      const float3 p1 = getPosition(triangles[t].vertices[1]);
++      const float3 p2 = getPosition(triangles[t].vertices[2]);
++      if (p0 == p1 || p0 == p2 || p1 == p2)  // degenerate
++      {
++        triangles[t].markDegenerate = true;
++        degenTriangles.fetch_add(1);
++      }
++    });
++    nrTriangles -= degenTriangles.load();
++
++    if (totalTriangles == nrTriangles) {
++      return;
++    }
++
++    // locate quads with only one good triangle
++    runParallel(0u, totalTriangles - 1, [&](uint t) {
++      Triangle &triangleA = triangles[t], &triangleB = triangles[t + 1];
++      if (triangleA.faceIdx != triangleB.faceIdx) {
++        /* Individual triangle, skip. */
++        return;
++      }
++      if (triangleA.markDegenerate != triangleB.markDegenerate) {
++        triangleA.quadOneDegenTri = true;
++        triangleB.quadOneDegenTri = true;
++      }
++    });
++
++    std::stable_partition(triangles.begin(), triangles.end(), [](const Triangle &tri) {
++      return !tri.markDegenerate;
++    });
++  }
++
++  void degenEpilogue()
++  {
++    if (nrTriangles == totalTriangles) {
++      return;
++    }
++
++    std::unordered_map<uint, uint> goodTriangleMap;
++    for (uint t = 0; t < nrTriangles; t++) {
++      for (uint i = 0; i < 3; i++) {
++        goodTriangleMap.emplace(triangles[t].vertices[i], pack_index(t, i));
++      }
++    }
++
++    // deal with degenerate triangles
++    // punishment for degenerate triangles is O(nrTriangles) extra memory.
++    for (uint t = nrTriangles; t < totalTriangles; t++) {
++      // degenerate triangles on a quad with one good triangle are skipped
++      // here but processed in the next loop
++      if (triangles[t].quadOneDegenTri) {
++        continue;
++      }
++
++      for (uint i = 0; i < 3; i++) {
++        const auto entry = goodTriangleMap.find(triangles[t].vertices[i]);
++        if (entry == goodTriangleMap.end()) {
++          // Matching vertex from good triangle is not found.
++          continue;
++        }
++
++        uint tSrc, iSrc;
++        unpack_index(tSrc, iSrc, entry->second);
++        const uint iSrcVert = triangles[tSrc].faceVertex[iSrc];
++        const uint iSrcOffs = triangles[tSrc].tSpaceIdx;
++        const uint iDstVert = triangles[t].faceVertex[i];
++        const uint iDstOffs = triangles[t].tSpaceIdx;
++        // copy tspace
++        tSpaces[iDstOffs + iDstVert] = tSpaces[iSrcOffs + iSrcVert];
++      }
++    }
++
++    // deal with degenerate quads with one good triangle
++    for (uint t = 0; t < nrTriangles; t++) {
++      // this triangle belongs to a quad where the
++      // other triangle is degenerate
++      if (!triangles[t].quadOneDegenTri) {
++        continue;
++      }
++      uint vertFlag = (1u << triangles[t].faceVertex[0]) | (1u << triangles[t].faceVertex[1]) |
++                      (1u << triangles[t].faceVertex[2]);
++      uint missingFaceVertex = 0;
++      if ((vertFlag & 2) == 0) {
++        missingFaceVertex = 1;
++      }
++      else if ((vertFlag & 4) == 0) {
++        missingFaceVertex = 2;
++      }
++      else if ((vertFlag & 8) == 0) {
++        missingFaceVertex = 3;
++      }
++
++      uint faceIdx = triangles[t].faceIdx;
++      float3 dstP = mesh.GetPosition(faceIdx, missingFaceVertex);
++      bool found = false;
++      for (uint i = 0; i < 3; i++) {
++        const uint faceVertex = triangles[t].faceVertex[i];
++        const float3 srcP = mesh.GetPosition(faceIdx, faceVertex);
++        if (srcP == dstP) {
++          const uint offset = triangles[t].tSpaceIdx;
++          tSpaces[offset + missingFaceVertex] = tSpaces[offset + faceVertex];
++          found = true;
++          break;
++        }
++      }
++      assert(found);
++      (void)found;
++    }
++  }
++
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++
++  // returns the texture area times 2
++  float calcTexArea(uint tri)
++  {
++    const float3 t1 = getTexCoord(triangles[tri].vertices[0]);
++    const float3 t2 = getTexCoord(triangles[tri].vertices[1]);
++    const float3 t3 = getTexCoord(triangles[tri].vertices[2]);
++
++    const float t21x = t2.x - t1.x;
++    const float t21y = t2.y - t1.y;
++    const float t31x = t3.x - t1.x;
++    const float t31y = t3.y - t1.y;
++
++    const float signedAreaSTx2 = t21x * t31y - t21y * t31x;
++    return fabsf(signedAreaSTx2);
++  }
++
++  void initTriangle()
++  {
++    // triangles[f].iFlag is cleared in generateInitialVerticesIndexList()
++    // which is called before this function.
++
++    // evaluate first order derivatives
++    runParallel(0u, nrTriangles, [&](uint t) {
++      Triangle &triangle = triangles[t];
++
++      // initial values
++      const float3 v1 = getPosition(triangle.vertices[0]);
++      const float3 v2 = getPosition(triangle.vertices[1]);
++      const float3 v3 = getPosition(triangle.vertices[2]);
++      const float3 t1 = getTexCoord(triangle.vertices[0]);
++      const float3 t2 = getTexCoord(triangle.vertices[1]);
++      const float3 t3 = getTexCoord(triangle.vertices[2]);
++
++      const float t21x = t2.x - t1.x;
++      const float t21y = t2.y - t1.y;
++      const float t31x = t3.x - t1.x;
++      const float t31y = t3.y - t1.y;
++      const float3 d1 = v2 - v1, d2 = v3 - v1;
++
++      const float signedAreaSTx2 = t21x * t31y - t21y * t31x;
++      const float3 vOs = (t31y * d1) - (t21y * d2);   // eq 18
++      const float3 vOt = (-t31x * d1) + (t21x * d2);  // eq 19
++
++      triangle.orientPreserving = (signedAreaSTx2 > 0);
++
++      if (not_zero(signedAreaSTx2)) {
++        const float lenOs2 = vOs.length_squared();
++        const float lenOt2 = vOt.length_squared();
++        const float fS = triangle.orientPreserving ? 1.0f : (-1.0f);
++        if (not_zero(lenOs2)) {
++          triangle.tangent = vOs * (fS / sqrtf(lenOs2));
++        }
++
++        // if this is a good triangle
++        if (not_zero(lenOs2) && not_zero(lenOt2)) {
++          triangle.groupWithAny = false;
++        }
++      }
++    });
++
++    // force otherwise healthy quads to a fixed orientation
++    runParallel(0u, nrTriangles - 1, [&](uint t) {
++      Triangle &triangleA = triangles[t], &triangleB = triangles[t + 1];
++      if (triangleA.faceIdx != triangleB.faceIdx) {
++        // this is not a quad
++        return;
++      }
++
++      // bad triangles should already have been removed by
++      // degenPrologue(), but just in case check that neither are degenerate
++      if (!(triangleA.markDegenerate || triangleB.markDegenerate)) {
++        // if this happens the quad has extremely bad mapping!!
++        if (triangleA.orientPreserving != triangleB.orientPreserving) {
++          bool chooseOrientFirstTri = false;
++          if (triangleB.groupWithAny) {
++            chooseOrientFirstTri = true;
++          }
++          else if (calcTexArea(t) >= calcTexArea(t + 1)) {
++            chooseOrientFirstTri = true;
++          }
++
++          // force match
++          const uint t0 = chooseOrientFirstTri ? t : (t + 1);
++          const uint t1 = chooseOrientFirstTri ? (t + 1) : t;
++          triangles[t1].orientPreserving = triangles[t0].orientPreserving;
++        }
++      }
++    });
++  }
++
++  /////////////////////////////////////////////////////////////////////////////////////////////
++  /////////////////////////////////////////// Edges ///////////////////////////////////////////
++
++  struct NeighborShard {
++    struct Entry {
++      Entry(uint32_t key_, uint data_) : key(key_), data(data_) {}
++      uint key, data;
++    };
++    std::vector<Entry> entries;
++
++    NeighborShard(size_t capacity)
++    {
++      entries.reserve(capacity);
++    }
++
++    void buildNeighbors(Mikktspace<Mesh> *mikk)
++    {
++      /* Entries are added by iterating over t, so by using a stable sort,
++       * we don't have to compare based on t as well. */
++      {
++        std::vector<Entry> tempEntries(entries.size(), {0, 0});
++        radixsort(entries, tempEntries, [](const Entry &e) { return e.key; });
++      }
++
++      for (uint i = 0; i < entries.size(); i++) {
++        const Entry &a = entries[i];
++        uint tA, iA;
++        unpack_index(tA, iA, a.data);
++        Mikktspace<Mesh>::Triangle &triA = mikk->triangles[tA];
++
++        if (triA.neighbor[iA] != UNSET_ENTRY) {
++          continue;
++        }
++
++        uint i0A = triA.vertices[iA], i1A = triA.vertices[(iA != 2) ? (iA + 1) : 0];
++        for (uint j = i + 1; j < entries.size(); j++) {
++          const Entry &b = entries[j];
++          uint tB, iB;
++          unpack_index(tB, iB, b.data);
++          Mikktspace<Mesh>::Triangle &triB = mikk->triangles[tB];
++
++          if (b.key != a.key) {
++            break;
++          }
++
++          if (triB.neighbor[iB] != UNSET_ENTRY) {
++            continue;
++          }
++
++          uint i1B = triB.vertices[iB], i0B = triB.vertices[(iB != 2) ? (iB + 1) : 0];
++          if (i0A == i0B && i1A == i1B) {
++            triA.neighbor[iA] = tB;
++            triB.neighbor[iB] = tA;
++            break;
++          }
++        }
++      }
++    }
++  };
++
++  void buildNeighbors()
++  {
++    /* In order to parallelize the processing, we divide the vertices into shards.
++     * Since only vertex pairs with the same key will be checked, we can process
++     * shards independently as long as we ensure that all vertices with the same
++     * key go into the same shard.
++     * This is done by hashing the key to get the shard index of each vertex.
++     */
++    // TODO: Two-step filling that first counts and then fills? Could be parallel then.
++    uint targetNrShards = isParallel ? uint(4 * nrThreads) : 1;
++    uint nrShards = 1, hashShift = 32;
++    while (nrShards < targetNrShards) {
++      nrShards *= 2;
++      hashShift -= 1;
++    }
++
++    /* Reserve 25% extra to account for variation due to hashing. */
++    size_t reserveSize = size_t(double(3 * nrTriangles) * 1.25 / nrShards);
++    std::vector<NeighborShard> shards(nrShards, {reserveSize});
++
++    for (uint t = 0; t < nrTriangles; t++) {
++      Triangle &triangle = triangles[t];
++      for (uint i = 0; i < 3; i++) {
++        const uint i0 = triangle.vertices[i];
++        const uint i1 = triangle.vertices[(i != 2) ? (i + 1) : 0];
++        const uint high = std::max(i0, i1), low = std::min(i0, i1);
++        const uint hash = hash_uint3(high, low, 0);
++        /* TODO: Reusing the hash here means less hash space inside each shard.
++         * Computing a second hash with a different seed it probably not worth it? */
++        const uint shard = isParallel ? (hash >> hashShift) : 0;
++        shards[shard].entries.emplace_back(hash, pack_index(t, i));
++      }
++    }
++
++    runParallel(0u, nrShards, [&](uint s) { shards[s].buildNeighbors(this); });
++  }
++
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++
++  void assignRecur(const uint t, uint groupId)
++  {
++    if (t == UNSET_ENTRY) {
++      return;
++    }
++
++    Triangle &triangle = triangles[t];
++    Group &group = groups[groupId];
++
++    // track down vertex
++    const uint vertRep = group.vertexRepresentative;
++    uint i = 3;
++    if (triangle.vertices[0] == vertRep) {
++      i = 0;
++    }
++    else if (triangle.vertices[1] == vertRep) {
++      i = 1;
++    }
++    else if (triangle.vertices[2] == vertRep) {
++      i = 2;
++    }
++    assert(i < 3);
++
++    // early out
++    if (triangle.group[i] != UNSET_ENTRY) {
++      return;
++    }
++
++    if (triangle.groupWithAny) {
++      // first to group with a group-with-anything triangle
++      // determines its orientation.
++      // This is the only existing order dependency in the code!!
++      if (triangle.group[0] == UNSET_ENTRY && triangle.group[1] == UNSET_ENTRY &&
++          triangle.group[2] == UNSET_ENTRY)
++      {
++        triangle.orientPreserving = group.orientPreserving;
++      }
++    }
++
++    if (triangle.orientPreserving != group.orientPreserving) {
++      return;
++    }
++
++    triangle.group[i] = groupId;
++
++    const uint t_L = triangle.neighbor[i];
++    const uint t_R = triangle.neighbor[i > 0 ? (i - 1) : 2];
++    assignRecur(t_L, groupId);
++    assignRecur(t_R, groupId);
++  }
++
++  void build4RuleGroups()
++  {
++    /* NOTE: This could be parallelized by grouping all [t, i] pairs into
++     * shards by hash(triangles[t].vertices[i]). This way, each shard can be processed
++     * independently and in parallel.
++     * However, the `groupWithAny` logic needs special handling (e.g. lock a mutex when
++     * encountering a `groupWithAny` triangle, then sort it out, then unlock and proceed). */
++    for (uint t = 0; t < nrTriangles; t++) {
++      Triangle &triangle = triangles[t];
++      for (uint i = 0; i < 3; i++) {
++        // if not assigned to a group
++        if (triangle.groupWithAny || triangle.group[i] != UNSET_ENTRY) {
++          continue;
++        }
++
++        const uint newGroupId = uint(groups.size());
++        triangle.group[i] = newGroupId;
++
++        groups.emplace_back(triangle.vertices[i], bool(triangle.orientPreserving));
++
++        const uint t_L = triangle.neighbor[i];
++        const uint t_R = triangle.neighbor[i > 0 ? (i - 1) : 2];
++        assignRecur(t_L, newGroupId);
++        assignRecur(t_R, newGroupId);
++      }
++    }
++  }
++
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++  ///////////////////////////////////////////////////////////////////////////////////////////////////
++
++  template<bool atomic> void accumulateTSpaces(uint t)
++  {
++    const Triangle &triangle = triangles[t];
++    // only valid triangles get to add their contribution
++    if (triangle.groupWithAny) {
++      return;
++    }
++
++    /* TODO: Vectorize?
++     * Also: Could add special case for flat shading, when all normals are equal half of the fCos
++     * projections and two of the three tangent projections are unnecessary. */
++    std::array<float3, 3> n, p;
++    for (uint i = 0; i < 3; i++) {
++      n[i] = getNormal(triangle.vertices[i]);
++      p[i] = getPosition(triangle.vertices[i]);
++    }
++
++    std::array<float, 3> fCos = {dot(project(n[0], p[1] - p[0]), project(n[0], p[2] - p[0])),
++                                 dot(project(n[1], p[2] - p[1]), project(n[1], p[0] - p[1])),
++                                 dot(project(n[2], p[0] - p[2]), project(n[2], p[1] - p[2]))};
++
++    for (uint i = 0; i < 3; i++) {
++      uint groupId = triangle.group[i];
++      if (groupId != UNSET_ENTRY) {
++        float3 tangent = project(n[i], triangle.tangent) *
++                         fast_acosf(std::clamp(fCos[i], -1.0f, 1.0f));
++        if constexpr (atomic) {
++          groups[groupId].accumulateTSpaceAtomic(tangent);
++        }
++        else {
++          groups[groupId].accumulateTSpace(tangent);
++        }
++      }
++    }
++  }
++
++  void generateTSpaces()
++  {
++    if (isParallel) {
++      runParallel(0u, nrTriangles, [&](uint t) { accumulateTSpaces<true>(t); });
++    }
++    else {
++      for (uint t = 0; t < nrTriangles; t++) {
++        accumulateTSpaces<false>(t);
++      }
++    }
++
++    /* TODO: Worth parallelizing? Probably not. */
++    for (Group &group : groups) {
++      group.normalizeTSpace();
++    }
++
++    tSpaces.resize(nrTSpaces);
++
++    for (uint t = 0; t < nrTriangles; t++) {
++      Triangle &triangle = triangles[t];
++      for (uint i = 0; i < 3; i++) {
++        uint groupId = triangle.group[i];
++        if (groupId == UNSET_ENTRY) {
++          continue;
++        }
++        const Group group = groups[groupId];
++        assert(triangle.orientPreserving == group.orientPreserving);
++
++        // output tspace
++        const uint offset = triangle.tSpaceIdx;
++        const uint faceVertex = triangle.faceVertex[i];
++        tSpaces[offset + faceVertex].accumulateGroup(group);
++      }
++    }
++  }
++};
++
++}  // namespace mikk
+diff --git a/src/pbrt/cameras.cpp b/src/pbrt/cameras.cpp
+index 2b46e4f..f296107 100644
+--- a/src/pbrt/cameras.cpp
++++ b/src/pbrt/cameras.cpp
+@@ -17,6 +17,7 @@
+ #include <pbrt/paramdict.h>
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/mesh.h>
++#include <pbrt/util/punkraymikk.h>
+ #include <pbrt/util/file.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/lowdiscrepancy.h>
+@@ -710,7 +711,8 @@ PunkRayBakeCamera::PunkRayBakeCamera(CameraBaseParameters baseParameters,
+                                      pstd::vector<Point3f> p, pstd::vector<Normal3f> n,
+                                      pstd::vector<Point2f> uv, pstd::vector<int> indices,
+                                      pstd::vector<int> texelStart,
+-                                     pstd::vector<int> texelTris, Point2f uvOrigin, Float bias)
++                                     pstd::vector<int> texelTris, Point2f uvOrigin, Float bias,
++                                     bool trace, Float traceMax, pstd::vector<Point3f> cage)
+     : CameraBase(baseParameters),
+       p(std::move(p)),
+       n(std::move(n)),
+@@ -719,7 +721,10 @@ PunkRayBakeCamera::PunkRayBakeCamera(CameraBaseParameters baseParameters,
+       texelStart(std::move(texelStart)),
+       texelTris(std::move(texelTris)),
+       uvOrigin(uvOrigin),
+-      bias(bias) {
++      bias(bias),
++      trace(trace),
++      traceMax(traceMax),
++      cage(std::move(cage)) {
+     FindMinimumDifferentials(this);
+     // No ray along the film's diagonal (sparse uvs): keep the differentials finite.
+     for (Vector3f *v : {&minPosDifferentialX, &minPosDifferentialY, &minDirDifferentialX,
+@@ -777,6 +782,18 @@ PBRT_CPU_GPU pstd::optional<CameraRay> PunkRayBakeCamera::GenerateRay(
+     if (LengthSquared(nHit) == 0)
+         return {};
+     Vector3f d = -Normalize(Vector3f(nHit));
++    if (trace) {
++        // GPUPLAN L10.3: the line to search (PunkRayRetarget), from the cage
++        // towards the low point when there is one.
++        if (!cage.empty()) {
++            const Point3f c = b[0] * cage[3 * best] +
++                              (b[1] * cage[3 * best + 1] + b[2] * Vector3f(cage[3 * best + 2]));
++            const Vector3f toLow = pHit - c;
++            if (LengthSquared(toLow) > 0)
++                d = Normalize(toLow);
++        }
++        return CameraRay{Ray(pHit, d, SampleTime(sample.time), medium)};
++    }
+     Ray ray(pHit - bias * d, d, SampleTime(sample.time), medium);
+     return CameraRay{ray};
+ }
+@@ -886,11 +903,120 @@ PunkRayBakeCamera *PunkRayBakeCamera::Create(const ParameterDictionary &paramete
+     else
+         LOG_VERBOSE("punkraybake: %d of %d texels covered", covered, res.x * res.y);
+ 
++    // GPUPLAN L10.3: high-to-low.
++    const std::string mode = parameters.GetOneString("mode", "single");
++    if (mode != "single" && mode != "trace")
++        Error(loc, "punkraybake: mode \"%s\" unknown; using \"single\".", mode);
++    const bool trace = mode == "trace";
++    Float traceMax = parameters.GetOneFloat("tracemax", -1.f);
++    if (!(traceMax > 0) || traceMax >= 1e16f)
++        traceMax = Infinity;
++    pstd::vector<Point3f> cage(alloc);
++    if (std::string cageFile = ResolveFilename(parameters.GetOneString("cagefilename", ""));
++        trace && !cageFile.empty()) {
++        TriQuadMesh cm = TriQuadMesh::ReadPLY(cageFile);
++        cm.ConvertToOnlyTriangles();
++        Transform worldFromCage;
++        std::vector<Float> cx = parameters.GetFloatArray("cagexform");
++        if (cx.size() == 16)
++            worldFromCage = Transform(Transpose(SquareMatrix<4>(pstd::MakeConstSpan(cx))));
++        const Transform renderFromCage = cameraTransform.RenderFromWorld() * worldFromCage;
++        if (cm.triIndices.size() != indices.size())
++            Error(loc, "%s: the cage has %d triangles, the low mesh %d; tracing along the "
++                  "low mesh's normals.", cageFile, int(cm.triIndices.size() / 3),
++                  int(indices.size() / 3));
++        else
++            for (int i : cm.triIndices)
++                cage.push_back(renderFromCage(cm.p[i]));
++    }
++
++    // GPUPLAN L10.3: the low mesh's frame at each texel centre (MikkTSpace
++    // tangents), for the film's tangent-space bake AOVs.
++    if (RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsBakeFrames()) {
++        std::vector<float> pf, nf, uvf;
++        for (Point3f q : p)
++            pf.insert(pf.end(), {float(q.x), float(q.y), float(q.z)});
++        for (Normal3f q : n)
++            nf.insert(nf.end(), {float(q.x), float(q.y), float(q.z)});
++        for (Point2f q : uv)
++            uvf.insert(uvf.end(), {float(q.x), float(q.y)});
++        std::vector<int> idx(indices.begin(), indices.end());
++        const std::vector<float> tan = PunkRayMikkTangents(pf, nf, uvf, idx);
++        const Transform worldFromRender = cameraTransform.WorldFromRender();
++        PunkRayBakeFrame *frames = alloc.allocate_object<PunkRayBakeFrame>(nTexels);
++        ParallelFor(0, res.y, [&](int64_t y) {
++            for (int x = 0; x < res.x; ++x) {
++                const size_t texel = size_t(y) * res.x + x;
++                PunkRayBakeFrame &f = frames[texel];
++                f = PunkRayBakeFrame{Point3f(), Normal3f(0, 0, 0), Vector3f(), Vector3f()};
++                const Point2f st(uvOrigin.x + (x + 0.5f) / res.x,
++                                 uvOrigin.y + 1 - (y + 0.5f) / res.y);
++                // The triangle containing the centre, else the nearest of the
++                // texel's (clamped onto it).
++                int best = -1;
++                Float bestOut = Infinity, b[3] = {0, 0, 0};
++                for (int k = texelStart[texel]; k < texelStart[texel + 1] && bestOut > 0; ++k) {
++                    const int t = texelTris[k];
++                    const Point2f a = uv[indices[3 * t]], c1 = uv[indices[3 * t + 1]],
++                                  c2 = uv[indices[3 * t + 2]];
++                    const Vector2f e1 = c1 - a, e2 = c2 - a, d = st - a;
++                    const Float det = e1.x * e2.y - e1.y * e2.x;
++                    if (det == 0)
++                        continue;
++                    const Float b1 = (d.x * e2.y - d.y * e2.x) / det;
++                    const Float b2 = (e1.x * d.y - e1.y * d.x) / det;
++                    const Float b0 = 1 - b1 - b2;
++                    const Float out = std::max<Float>({0.f, -b0, -b1, -b2});
++                    if (out < bestOut) {
++                        bestOut = out;
++                        best = t;
++                        b[0] = b0, b[1] = b1, b[2] = b2;
++                    }
++                }
++                if (best < 0)
++                    continue;
++                Float sum = 0;
++                for (Float &bi : b)
++                    sum += (bi = std::max<Float>(bi, 0));
++                for (Float &bi : b)
++                    bi /= sum;
++                const int v[3] = {indices[3 * best], indices[3 * best + 1],
++                                  indices[3 * best + 2]};
++                Point3f q = b[0] * p[v[0]] + (b[1] * p[v[1]] + b[2] * Vector3f(p[v[2]]));
++                Normal3f nn = n.empty()
++                                  ? Normal3f(Cross(p[v[1]] - p[v[0]], p[v[2]] - p[v[0]]))
++                                  : b[0] * n[v[0]] + b[1] * n[v[1]] + b[2] * n[v[2]];
++                if (LengthSquared(nn) == 0)
++                    continue;
++                nn = Normalize(nn);
++                Vector3f tt(0, 0, 0);
++                Float sign = 0;
++                for (int c = 0; c < 3; ++c) {
++                    const float *tc = &tan[4 * (3 * best + c)];
++                    tt += b[c] * Vector3f(tc[0], tc[1], tc[2]);
++                    sign += b[c] * tc[3];
++                }
++                tt -= Dot(tt, Vector3f(nn)) * Vector3f(nn);
++                if (LengthSquared(tt) == 0) {
++                    Vector3f unused;
++                    CoordinateSystem(nn, &tt, &unused);
++                }
++                tt = Normalize(tt);
++                const Vector3f bb = (sign < 0 ? -1.f : 1.f) * Cross(Vector3f(nn), tt);
++                f.p = worldFromRender(q);
++                f.n = Normalize(worldFromRender(nn));
++                f.t = Normalize(worldFromRender(tt));
++                f.b = Normalize(worldFromRender(bb));
++            }
++        });
++        rf->SetPunkRayBakeFrames(frames);
++    }
++
+     return alloc.new_object<PunkRayBakeCamera>(cameraBaseParameters, std::move(p),
+                                                std::move(n), std::move(uv),
+                                                std::move(indices), std::move(texelStart),
+-                                               std::move(texelTris),
+-                                               uvOrigin, bias);
++                                               std::move(texelTris), uvOrigin, bias, trace,
++                                               traceMax, std::move(cage));
+ }
+ 
+ std::string PunkRayBakeCamera::ToString() const {
+diff --git a/src/pbrt/cameras.h b/src/pbrt/cameras.h
+index 52f6262..7668732 100644
+--- a/src/pbrt/cameras.h
++++ b/src/pbrt/cameras.h
+@@ -481,7 +481,8 @@ class PunkRayBakeCamera : public CameraBase {
+                       pstd::vector<Normal3f> n, pstd::vector<Point2f> uv,
+                       pstd::vector<int> indices, pstd::vector<int> texelStart,
+                       pstd::vector<int> texelTris,
+-                      Point2f uvOrigin, Float bias);
++                      Point2f uvOrigin, Float bias, bool trace, Float traceMax,
++                      pstd::vector<Point3f> cage);
+ 
+     static PunkRayBakeCamera *Create(const ParameterDictionary &parameters,
+                                      const CameraTransform &cameraTransform, Film film,
+@@ -498,6 +499,34 @@ class PunkRayBakeCamera : public CameraBase {
+         return CameraBase::GenerateRayDifferential(this, sample, lambda);
+     }
+ 
++    // GPUPLAN L10.3, "string mode" "trace" (Karma's high-to-low bake): the
++    // high meshes are found along the low mesh's normal, or with a cage
++    // ("string cagefilename", "float cagexform": a mesh with the low mesh's
++    // faces, Karma's "cagetopology") along the line from the cage's matching
++    // point through the low point. GenerateRay's ray
++    // then starts at the low point P going along -N, and the integrator calls
++    // PunkRayRetarget with closest(ray, tMax) = distance to the nearest
++    // surface (Infinity: none). It probes outward and inward (each probe
++    // starting bias behind P, so a high surface lying on the low one is
++    // found), takes the nearer hit within "float tracemax" and moves the ray
++    // to just outside it, still along -N: the integrator sees the high
++    // surface from outside. False when neither probe hits.
++    PBRT_CPU_GPU
++    bool PunkRayTrace() const { return trace; }
++    template <typename F>
++    PBRT_CPU_GPU bool PunkRayRetarget(Ray *ray, F closest) const {
++        const Point3f o = ray->o;
++        const Vector3f nrm = -ray->d;
++        const Float tOut = closest(Ray(o - bias * nrm, nrm, ray->time), traceMax + bias);
++        const Float tIn = closest(Ray(o + bias * nrm, -nrm, ray->time), traceMax + bias);
++        const Float sOut = tOut - bias, sIn = tIn - bias;  // distances from P
++        if (IsInf(tOut) && IsInf(tIn))
++            return false;
++        const Float s = sOut <= sIn ? sOut : -sIn;  // signed, along N
++        ray->o = o + (s + bias) * nrm;
++        return true;
++    }
++
+     PBRT_CPU_GPU
+     SampledSpectrum We(const Ray &ray, SampledWavelengths &lambda,
+                        Point2f *pRaster2 = nullptr) const {
+@@ -530,6 +559,9 @@ class PunkRayBakeCamera : public CameraBase {
+     pstd::vector<int> texelStart, texelTris;
+     Point2f uvOrigin;  // the tile's lower-left uv
+     Float bias;
++    bool trace;
++    Float traceMax;
++    pstd::vector<Point3f> cage;  // render space, per triangle corner (empty: none)
+ };
+ 
+ // ExitPupilSample Definition
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 05459cd..7e4c7ca 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -51,6 +51,23 @@
+ 
+ namespace pbrt {
+ 
++// Punk Ray (GPUPLAN L10.3): distance along r to the nearest surface with a
++// material (USD lights' interface shapes are passed), Infinity if none.
++static Float PunkRayClosestSurface(const Integrator &integrator, Ray r, Float tMax) {
++    Float travelled = 0;
++    for (int i = 0; i < 16 && travelled < tMax; ++i) {
++        pstd::optional<ShapeIntersection> si = integrator.Intersect(r, tMax - travelled);
++        if (!si)
++            return Infinity;
++        const Float t = si->tHit * Length(r.d);
++        if (si->intr.material)
++            return travelled + t;
++        travelled += t;
++        r = si->intr.SpawnRay(r.d);
++    }
++    return Infinity;
++}
++
+ // Punk Ray (GPUPLAN L10.2): punkray:occlusion at a path's first hit.
+ static void PunkRayFillOcclusion(const Integrator &integrator, Camera camera,
+                                  const SurfaceInteraction &isect, VisibleSurface *vs) {
+@@ -317,6 +334,20 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+     // Generate camera ray for current sample
+     pstd::optional<CameraRayDifferential> cameraRay =
+         camera.GenerateRayDifferential(cameraSample, lambda);
++    // Punk Ray (GPUPLAN L10.3): a high-to-low bake finds the high surface first.
++    if (const PunkRayBakeCamera *bc = camera.CastOrNullptr<PunkRayBakeCamera>();
++        cameraRay && bc && bc->PunkRayTrace()) {
++        const Point3f o0 = cameraRay->ray.o;
++        if (!bc->PunkRayRetarget(&cameraRay->ray, [&](const Ray &r, Float tMax) {
++                return PunkRayClosestSurface(*this, r, tMax);
++            }))
++            cameraRay.reset();
++        else if (cameraRay->ray.hasDifferentials) {
++            const Vector3f delta = cameraRay->ray.o - o0;
++            cameraRay->ray.rxOrigin += delta;
++            cameraRay->ray.ryOrigin += delta;
++        }
++    }
+ 
+     // Trace _cameraRay_ if valid
+     SampledSpectrum L(0.);
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 09d8ea1..84f886a 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -903,7 +903,9 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names,
+         {"albedo", AovAlbedo, 3, 3}, {"uv", AovUV, 2, 2},
+         {"punkray:pathDepth", AovPathDepth, 2, 1}, {"punkray:nan", AovNaN, 2, 1},
+         {"punkray:variance", AovVariance, 3, 1}, {"punkray:sampleCount", AovSampleCount, 1, 1},
+-        {"punkray:time", AovTime, 1, 1}, {"punkray:occlusion", AovOcclusion, 1, 1}};
++        {"punkray:time", AovTime, 1, 1}, {"punkray:occlusion", AovOcclusion, 1, 1},
++        {"punkray:bakeNt", AovBakeNt, 7, 3}, {"punkray:bakeVd", AovBakeVd, 7, 3},
++        {"punkray:bakeVdt", AovBakeVdt, 7, 3}, {"punkray:bakeDs", AovBakeDs, 7, 1}};
+     for (const std::string &name : names) {
+         int k = -1, l = -1;
+         for (int i = 0; i < int(sizeof(known) / sizeof(known[0])); ++i)
+@@ -929,6 +931,8 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names,
+         const int n = l >= 0 ? 3 : known[k].n, out = l >= 0 ? 3 : known[k].out;
+         aovKind[nAovs] = kind;
+         wantsOcclusion |= kind == AovOcclusion;
++        wantsBakeFrames |= kind == AovBakeNt || kind == AovBakeVd || kind == AovBakeVdt ||
++                           kind == AovBakeDs;
+         aovMask[nAovs] = l >= 0 ? lpe[l].mask : 0u;
+         lpeMask |= aovMask[nAovs];
+         aovOffset[nAovs] = aovStride;
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 8859603..1c96dd0 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -508,6 +508,18 @@ class RGBFilm : public FilmBase {
+                     if (hit)
+                         d[0] += weight * vs.punkrayOcclusion;
+                     break;
++                case AovBakeNt: case AovBakeVd: case AovBakeVdt: case AovBakeDs:
++                    // [P sum, N sum, hit weight], world space
++                    if (hit) {
++                        Point3f q = worldFromRender(vs.p);
++                        Normal3f n = worldFromRender(vs.ns);
++                        if (LengthSquared(n) > 0)
++                            n = Normalize(n);
++                        d[0] += weight * q.x; d[1] += weight * q.y; d[2] += weight * q.z;
++                        d[3] += weight * n.x; d[4] += weight * n.y; d[5] += weight * n.z;
++                        d[6] += weight;
++                    }
++                    break;
+                 case AovUV:
+                     if (hit) {
+                         d[0] += weight * vs.uv[0]; d[1] += weight * vs.uv[1];
+@@ -569,6 +581,10 @@ class RGBFilm : public FilmBase {
+     PBRT_CPU_GPU
+     const PunkRayOcclusionParams &PunkRayOcclusionSettings() const { return ocParams; }
+     void SetPunkRayOcclusion(const PunkRayOcclusionParams &p) { ocParams = p; }
++    // GPUPLAN L10.3: tangent-space bake AOVs (punkray:bakeNt, bakeVd, bakeVdt,
++    // bakeDs) need the bake camera's per-texel low-mesh frames.
++    bool PunkRayWantsBakeFrames() const { return wantsBakeFrames; }
++    void SetPunkRayBakeFrames(const PunkRayBakeFrame *f) { bakeFrames = f; }
+     bool PunkRayHasAov(const char *name) const {
+         for (int i = 0; i < nAovs; ++i)
+             if (strcmp(aovName[i], name) == 0)
+@@ -595,6 +611,40 @@ class RGBFilm : public FilmBase {
+             case AovOcclusion:
+                 out[o++] = w == 0 ? 0.f : float(d[0] / w);
+                 break;
++            case AovBakeNt: case AovBakeVd: case AovBakeVdt: case AovBakeDs: {
++                // The high hit's mean point and normal against the low mesh's
++                // frame at the texel centre; premultiplied by the hits' share
++                // like the other AOVs.
++                const int nOut = aovKind[i] == AovBakeDs ? 1 : 3;
++                const Point2i res = FullResolution();
++                const PunkRayBakeFrame *f =
++                    bakeFrames && p.x >= 0 && p.y >= 0 && p.x < res.x && p.y < res.y
++                        ? &bakeFrames[size_t(p.y) * res.x + p.x]
++                        : nullptr;
++                if (!f || w == 0 || d[6] == 0 || LengthSquared(f->n) == 0) {
++                    for (int c = 0; c < nOut; ++c)
++                        out[o++] = 0.f;
++                    break;
++                }
++                const Float cov = d[6] / w;
++                const Vector3f P(d[0] / d[6], d[1] / d[6], d[2] / d[6]);
++                Vector3f v;
++                if (aovKind[i] == AovBakeNt) {
++                    v = Vector3f(d[3], d[4], d[5]);
++                    if (LengthSquared(v) > 0)
++                        v = Normalize(v);
++                } else
++                    v = P - Vector3f(f->p);
++                if (aovKind[i] == AovBakeDs) {
++                    out[o++] = float(Length(v) * cov);
++                    break;
++                }
++                if (aovKind[i] != AovBakeVd)
++                    v = Vector3f(Dot(v, f->t), Dot(v, f->b), Dot(v, Vector3f(f->n)));
++                for (int c = 0; c < 3; ++c)
++                    out[o++] = float(v[c] * cov);
++                break;
++            }
+             case AovPathDepth: case AovNaN:
+                 out[o++] = d[1] > 0 ? d[0] / d[1] : 0.f;
+                 break;
+@@ -774,8 +824,10 @@ class RGBFilm : public FilmBase {
+     Transform cameraFromRender;
+     // Punk Ray (GPUPLAN L15.1): first-hit AOVs (see AddSample)
+     enum { AovP, AovN, AovNg, AovAlbedo, AovUV, AovPathDepth, AovNaN, AovVariance,
+-           AovSampleCount, AovTime, AovLpe, AovOcclusion };
+-    bool wantsOcclusion = false;
++           AovSampleCount, AovTime, AovLpe, AovOcclusion, AovBakeNt, AovBakeVd, AovBakeVdt,
++           AovBakeDs };
++    bool wantsOcclusion = false, wantsBakeFrames = false;
++    const PunkRayBakeFrame *bakeFrames = nullptr;
+     PunkRayOcclusionParams ocParams;
+     static constexpr int kMaxAovs = 32;
+     // AovLpe: the PunkRayLpeBucket bits each sums; lpeMask: all of them.
+diff --git a/src/pbrt/punkraybake.h b/src/pbrt/punkraybake.h
+index c8c7edb..df3b046 100644
+--- a/src/pbrt/punkraybake.h
++++ b/src/pbrt/punkraybake.h
+@@ -69,6 +69,15 @@ PBRT_CPU_GPU inline float PunkRayOcclusion(const Point3fi &pi, Normal3f n, Norma
+     return float(open) / count;
+ }
+ 
++// GPUPLAN L10.3: a bake texel's low-mesh frame at its centre, world space:
++// the point, normal and MikkTSpace tangent and bitangent (B = sign N x T).
++// n == 0: no triangle there.
++struct PunkRayBakeFrame {
++    Point3f p;
++    Normal3f n;
++    Vector3f t, b;
++};
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_PUNKRAYBAKE_H
+diff --git a/src/pbrt/util/punkraymikk.cpp b/src/pbrt/util/punkraymikk.cpp
+new file mode 100644
+index 0000000..d914d01
+--- /dev/null
++++ b/src/pbrt/util/punkraymikk.cpp
+@@ -0,0 +1,77 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Kept apart from pbrt's headers: mikktspace's mikk_util.hh defines "uint".
++#include <pbrt/util/punkraymikk.h>
++
++#include <cmath>
++#include <cstdint>
++
++#include <array>
++
++// Cycles' build defines these for its copy of mikktspace.
++#ifndef LIKELY
++#define LIKELY(x) __builtin_expect(!!(x), 1)
++#endif
++#ifndef UNLIKELY
++#define UNLIKELY(x) __builtin_expect(!!(x), 0)
++#endif
++
++#include "../../ext/mikktspace/mikktspace.hh"
++
++namespace pbrt {
++
++namespace {
++
++struct MikkMesh {
++    const std::vector<float> &p, &n, &uv;
++    const std::vector<int> &indices;
++    std::vector<float> &out;
++
++    int GetNumFaces() { return int(indices.size() / 3); }
++    int GetNumVerticesOfFace(const int) { return 3; }
++    int Vertex(int f, int v) { return indices[3 * f + v]; }
++    mikk::float3 GetPosition(const int f, const int v) {
++        const float *q = &p[3 * Vertex(f, v)];
++        return mikk::float3(q[0], q[1], q[2]);
++    }
++    mikk::float3 GetTexCoord(const int f, const int v) {
++        const float *q = &uv[2 * Vertex(f, v)];
++        return mikk::float3(q[0], q[1], 1.0f);
++    }
++    mikk::float3 GetNormal(const int f, const int v) {
++        if (!n.empty()) {
++            const float *q = &n[3 * Vertex(f, v)];
++            return mikk::float3(q[0], q[1], q[2]);
++        }
++        mikk::float3 a = GetPosition(f, 0), b = GetPosition(f, 1), c = GetPosition(f, 2);
++        mikk::float3 e1(b.x - a.x, b.y - a.y, b.z - a.z), e2(c.x - a.x, c.y - a.y, c.z - a.z);
++        mikk::float3 x(e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z,
++                       e1.x * e2.y - e1.y * e2.x);
++        float l = std::sqrt(x.x * x.x + x.y * x.y + x.z * x.z);
++        return l > 0 ? mikk::float3(x.x / l, x.y / l, x.z / l) : mikk::float3(0.f, 0.f, 1.f);
++    }
++    void SetTangentSpace(const int f, const int v, mikk::float3 t, bool orientation) {
++        float *o = &out[4 * (3 * f + v)];
++        o[0] = t.x;
++        o[1] = t.y;
++        o[2] = t.z;
++        o[3] = orientation ? 1.f : -1.f;
++    }
++};
++
++}  // namespace
++
++std::vector<float> PunkRayMikkTangents(const std::vector<float> &p,
++                                       const std::vector<float> &n,
++                                       const std::vector<float> &uv,
++                                       const std::vector<int> &indices) {
++    std::vector<float> out(4 * indices.size(), 0.f);
++    if (indices.empty() || uv.size() / 2 != p.size() / 3)
++        return out;
++    MikkMesh mesh{p, n, uv, indices, out};
++    mikk::Mikktspace<MikkMesh>(mesh).genTangSpace();
++    return out;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkraymikk.h b/src/pbrt/util/punkraymikk.h
+new file mode 100644
+index 0000000..b0d97bc
+--- /dev/null
++++ b/src/pbrt/util/punkraymikk.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (GPUPLAN L10.3): MikkTSpace tangents for a triangle mesh (the
++// reference implementation, src/ext/mikktspace), as baking tools, Karma and
++// game engines expect tangent-space normal maps to be made.
++
++#ifndef PBRT_UTIL_PUNKRAYMIKK_H
++#define PBRT_UTIL_PUNKRAYMIKK_H
++
++#include <vector>
++
++namespace pbrt {
++
++// Per triangle corner (3 * nTris), 4 floats: the unit tangent and the
++// bitangent sign (B = sign * cross(N, T)). p, n: 3 floats per vertex, uv: 2;
++// indices: 3 per triangle. Without normals (n empty) the face normals are used.
++std::vector<float> PunkRayMikkTangents(const std::vector<float> &p,
++                                       const std::vector<float> &n,
++                                       const std::vector<float> &uv,
++                                       const std::vector<int> &indices);
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYMIKK_H
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 9d70c1c..152d1a6 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -214,6 +214,46 @@ void CPUAggregate::PunkRayOcclusion(int maxItems, PunkRayOcclusionState *states,
+         });
+ }
+ 
++// Punk Ray (GPUPLAN L10.3): see WavefrontAggregate::PunkRayBakeRetarget.
++void CPUAggregate::PunkRayBakeRetarget(int maxRays, RayQueue *rayQueue,
++                                       const PunkRayBakeCamera *camera,
++                                       SOA<PixelSampleState> *pixelSampleState) const {
++    const PunkRayTracer aggregate = Tracer();
++    const Bounds3f bounds = Bounds();
++    PunkRayForQueued(
++        "Bake: rays onto the high meshes", maxRays,
++        PBRT_CPU_GPU_LAMBDA() { return rayQueue->Size(); },
++        PBRT_CPU_GPU_LAMBDA(int index) {
++            const RayWorkItem w = (*rayQueue)[index];
++            Ray ray = w.ray;
++            // Distance to the nearest surface with a material (lights'
++            // interface shapes are passed).
++            auto closest = [&](Ray r, Float tMax) -> Float {
++                Float travelled = 0;
++                for (int i = 0; i < 16 && travelled < tMax && aggregate; ++i) {
++                    pstd::optional<ShapeIntersection> si = aggregate.Intersect(r, tMax - travelled);
++                    if (!si)
++                        return Infinity;
++                    const Float t = si->tHit * Length(r.d);
++                    if (si->intr.material)
++                        return travelled + t;
++                    travelled += t;
++                    r = si->intr.SpawnRay(r.d);
++                }
++                return Infinity;
++            };
++            if (!camera->PunkRayRetarget(&ray, closest)) {
++                // Nothing to bake here: no weight, and off the scene.
++                pixelSampleState->cameraRayWeight[w.pixelIndex] = SampledSpectrum(0.f);
++                Point3f c;
++                Float radius;
++                bounds.BoundingSphere(&c, &radius);
++                ray = Ray(c + Vector3f(4 * radius + 1, 0, 0), Vector3f(1, 0, 0), ray.time);
++            }
++            rayQueue->ray[index] = ray;
++        });
++}
++
+ void CPUAggregate::IntersectOneRandom(
+     int maxRays, SubsurfaceScatterQueue *subsurfaceScatterQueue) const {
+     const PunkRayTracer aggregate = Tracer();
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index 841b6c8..bddbba9 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -88,6 +88,9 @@ class CPUAggregate : public WavefrontAggregate {
+ 
+     void PunkRayOcclusion(int maxItems, PunkRayOcclusionState *states,
+                           PunkRayOcclusionParams params) const;
++    void PunkRayBakeRetarget(int maxRays, RayQueue *rayQueue,
++                             const PunkRayBakeCamera *camera,
++                             SOA<PixelSampleState> *pixelSampleState) const;
+ 
+     void IntersectOneRandom(int maxRays,
+                             SubsurfaceScatterQueue *subsurfaceScatterQueue) const;
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 35de351..224d74d 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -468,6 +468,14 @@ Float WavefrontPathIntegrator::Render() {
+                     cameraMotion =
+                         renderFromCamera * gui->GetCameraTransform() * cameraFromRender;
+                 GenerateCameraRays(y0, cameraMotion, sampleIndex);
++                // Punk Ray (GPUPLAN L10.3): high-to-low bake.
++                if (const PunkRayBakeCamera *bc = camera.CastOrNullptr<PunkRayBakeCamera>();
++                    bc && bc->PunkRayTrace()) {
++                    HybridSync();
++                    aggregate->PunkRayBakeRetarget(maxQueueSize, CurrentRayQueue(0), bc,
++                                                   &pixelSampleState);
++                    HybridSync();
++                }
+                 Do(
+                    "Update camera ray stats",
+                    PBRT_CPU_GPU_LAMBDA() { stats->cameraRays += cameraRayQueue->Size(); });
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 0836551..10c380d 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -60,6 +60,12 @@ class WavefrontAggregate {
+     // set == 1 (value, set = 2). Aggregates without it leave them unset.
+     virtual void PunkRayOcclusion(int maxItems, PunkRayOcclusionState *states,
+                                   PunkRayOcclusionParams params) const {}
++    // GPUPLAN L10.3: a high-to-low bake's camera rays moved onto the high
++    // surfaces (PunkRayBakeCamera::PunkRayRetarget); rays that find none get
++    // weight 0 and are sent off the scene. Aggregates without it leave them.
++    virtual void PunkRayBakeRetarget(int maxRays, RayQueue *rayQueue,
++                                     const PunkRayBakeCamera *camera,
++                                     SOA<PixelSampleState> *pixelSampleState) const {}
+ };
+ 
+ // WavefrontPathIntegrator Definition
+-- 
+2.43.0
+

@@ -1,0 +1,578 @@
+From 9af2b273d08e73badc90c1a3c88001e1758bc6e2 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 29 Nov 2026 15:55:43 +0100
+Subject: [PATCH 059/183] Realistic camera: dispersion, aspherics, focus
+ tables, f-stops (for hdPbrt, GPUPLAN L6)
+
+Lens files starting with "# hdpbrt-lens 2" add per element vd= (Cauchy
+fit), sellmeier=, k= and a=A4..A16 (even aspheres, Newton on the sag), and
+"# focus <distance> <row>=<gap>" tables interpolated in 1/distance. With
+dispersion, camera rays trace the hero wavelength and terminate the others;
+exit pupils cover 400-700 nm. 4-column files read as before (same images to
+float rounding). Camera parameters hdpbrtfstop (stop size for an f-number
+from a paraxial trace), hdpbrtfocallength (warns past 5%) and
+hdpbrtnormalizeexposure (film centre as bright as a pinhole).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XKZMC22kChKNShgBw
+---
+ src/pbrt/cameras.cpp | 332 ++++++++++++++++++++++++++++++++++++++++---
+ src/pbrt/cameras.h   |  60 +++++++-
+ 2 files changed, 372 insertions(+), 20 deletions(-)
+
+diff --git a/src/pbrt/cameras.cpp b/src/pbrt/cameras.cpp
+index 6b8fb3c..0f992e0 100644
+--- a/src/pbrt/cameras.cpp
++++ b/src/pbrt/cameras.cpp
+@@ -3,6 +3,9 @@
+ // SPDX: Apache-2.0
+ 
+ #include <pbrt/cameras.h>
++#include <pbrt/util/string.h>
++
++#include <fstream>
+ 
+ #include <pbrt/base/medium.h>
+ #include <pbrt/bsdf.h>
+@@ -695,7 +698,7 @@ std::string SphericalCamera::ToString() const {
+ RealisticCamera::RealisticCamera(CameraBaseParameters baseParameters,
+                                  std::vector<Float> &lensParameters, Float focusDistance,
+                                  Float setApertureDiameter, Image apertureImage,
+-                                 Allocator alloc)
++                                 Allocator alloc, const std::vector<HdPbrtLensExtra> &extras)
+     : CameraBase(baseParameters),
+       elementInterfaces(alloc),
+       exitPupilBounds(alloc),
+@@ -728,6 +731,22 @@ RealisticCamera::RealisticCamera(CameraBaseParameters baseParameters,
+         // Add element interface to end of _elementInterfaces_
+         elementInterfaces.push_back(
+             {curvatureRadius, thickness, eta, apertureDiameter / 2});
++        // hdPbrt (L6.2/L6.3): dispersion and aspheric data of this element.
++        if (i / 4 < extras.size()) {
++            const HdPbrtLensExtra &x = extras[i / 4];
++            LensElementInterface &e = elementInterfaces.back();
++            e.abbe = x.abbe;
++            for (int k = 0; k < 6; ++k)
++                e.sellmeier[k] = x.sellmeier[k];
++            e.hasSellmeier = x.hasSellmeier;
++            e.conic = x.conic;
++            e.aspheric = x.aspheric && curvatureRadius != 0;
++            // A_2i per mm^(2i-1) -> per m^(2i-1): x 1000^(2i-1)
++            for (int j = 0; j < 7; ++j)
++                e.asph[j] = x.asph[j] * std::pow(1000.0, 3 + 2 * j);
++            if (eta != 0 && (x.abbe > 0 || x.hasSellmeier))
++                hdpbrtDispersive = true;
++        }
+     }
+ 
+     // Compute lens--film distance for given focus distance
+@@ -746,7 +765,73 @@ RealisticCamera::RealisticCamera(CameraBaseParameters baseParameters,
+     FindMinimumDifferentials(this);
+ }
+ 
+-PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromFilm(const Ray &rCamera, Ray *rOut) const {
++PBRT_CPU_GPU bool RealisticCamera::IntersectElement(const LensElementInterface &element,
++                                                    Float zVertex, const Ray &ray, Float *t,
++                                                    Normal3f *n) {
++    if (!element.aspheric)
++        return IntersectSphericalElement(element.curvatureRadius,
++                                         zVertex + element.curvatureRadius, ray, t, n);
++    // Even asphere around the vertex: z - zVertex = sag(s), s = x^2 + y^2.
++    const double c = 1.0 / element.curvatureRadius, k = element.conic;
++    auto sag = [&](double s, double *z, double *dzds) -> bool {
++        double q2 = 1 - (1 + k) * c * c * s;
++        if (q2 < 0)
++            return false;
++        double q = std::sqrt(q2);
++        *z = c * s / (1 + q);
++        *dzds = c / (1 + q) + c * s * (1 + k) * c * c / (2 * std::max(q, 1e-12) * Sqr(1 + q));
++        double sp = s;  // s^(j+1)
++        for (int j = 0; j < 7; ++j) {
++            *z += element.asph[j] * sp * s;          // A_{2j+4} s^(j+2)
++            *dzds += element.asph[j] * (j + 2) * sp;  // d/ds
++            sp *= s;
++        }
++        return true;
++    };
++    // Start from the spherical hit, or the vertex plane.
++    Float t0;
++    Normal3f n0;
++    double tt;
++    if (IntersectSphericalElement(element.curvatureRadius, zVertex + element.curvatureRadius,
++                                  ray, &t0, &n0))
++        tt = t0;
++    else if (ray.d.z != 0)
++        tt = (zVertex - ray.o.z) / ray.d.z;
++    else
++        return false;
++    const double ox = ray.o.x, oy = ray.o.y, oz = ray.o.z;
++    const double dx = ray.d.x, dy = ray.d.y, dz = ray.d.z;
++    double z, dzds;
++    bool converged = false;
++    for (int iter = 0; iter < 32; ++iter) {
++        double x = ox + tt * dx, y = oy + tt * dy;
++        double s = x * x + y * y;
++        if (!sag(s, &z, &dzds))
++            return false;
++        double g = oz + tt * dz - zVertex - z;
++        double dg = dz - dzds * 2 * (x * dx + y * dy);
++        if (dg == 0)
++            return false;
++        double step = g / dg;
++        tt -= step;
++        if (std::abs(step) < 1e-12) {
++            converged = true;
++            break;
++        }
++    }
++    if (!converged || tt < 0)
++        return false;
++    double x = ox + tt * dx, y = oy + tt * dy;
++    if (!sag(x * x + y * y, &z, &dzds))
++        return false;
++    *t = Float(tt);
++    *n = FaceForward(Normalize(Normal3f(Float(-2 * x * dzds), Float(-2 * y * dzds), 1)),
++                     -ray.d);
++    return true;
++}
++
++PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromFilm(const Ray &rCamera, Ray *rOut,
++                                                        Float lambda) const {
+     Float elementZ = 0, weight = 1;
+     // Transform _rCamera_ from camera to lens system space
+     Ray rLens(Point3f(rCamera.o.x, rCamera.o.y, -rCamera.o.z),
+@@ -768,10 +853,17 @@ PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromFilm(const Ray &rCamera, Ray
+ 
+         } else {
+             // Intersect ray with element to compute _t_ and _n_
+-            Float radius = element.curvatureRadius;
+-            Float zCenter = elementZ + element.curvatureRadius;
+-            if (!IntersectSphericalElement(radius, zCenter, rLens, &t, &n))
+-                return 0;
++            // (hdPbrt: spherical elements exactly as upstream, so 4-column
++            // lens files render bit-identically; aspheres: L6.3)
++            if (element.aspheric) {
++                if (!IntersectElement(element, elementZ, rLens, &t, &n))
++                    return 0;
++            } else {
++                Float radius = element.curvatureRadius;
++                Float zCenter = elementZ + element.curvatureRadius;
++                if (!IntersectSphericalElement(radius, zCenter, rLens, &t, &n))
++                    return 0;
++            }
+         }
+         DCHECK_GE(t, 0);
+ 
+@@ -795,9 +887,9 @@ PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromFilm(const Ray &rCamera, Ray
+         // Update ray path for element interface interaction
+         if (!isStop) {
+             Vector3f w;
+-            Float eta_i = element.eta;
++            Float eta_i = element.EtaAt(lambda);
+             Float eta_t = (i > 0 && elementInterfaces[i - 1].eta != 0)
+-                              ? elementInterfaces[i - 1].eta
++                              ? elementInterfaces[i - 1].EtaAt(lambda)
+                               : 1;
+             if (!Refract(Normalize(-rLens.d), n, eta_t / eta_i, nullptr, &w))
+                 return 0;
+@@ -876,8 +968,15 @@ Bounds2f RealisticCamera::BoundExitPupil(Float filmX0, Float filmX1) const {
+                       LensRearZ());
+ 
+         // Expand pupil bounds if ray makes it through the lens system
++        // hdPbrt (L6.2): dispersive lenses: rays of any traced wavelength.
++        auto passes = [&](const Ray &r) {
++            return TraceLensesFromFilm(r, nullptr) ||
++                   (hdpbrtDispersive && (TraceLensesFromFilm(r, nullptr, 400) ||
++                                         TraceLensesFromFilm(r, nullptr, 550) ||
++                                         TraceLensesFromFilm(r, nullptr, 700)));
++        };
+         if (!Inside(Point2f(pRear.x, pRear.y), pupilBounds) &&
+-            TraceLensesFromFilm(Ray(pFilm, pRear - pFilm), nullptr))
++            passes(Ray(pFilm, pRear - pFilm)))
+             pupilBounds = Union(pupilBounds, Point2f(pRear.x, pRear.y));
+     }
+ 
+@@ -931,7 +1030,14 @@ PBRT_CPU_GPU pstd::optional<CameraRay> RealisticCamera::GenerateRay(CameraSample
+         return {};
+     Ray rFilm(pFilm, eps->pPupil - pFilm);
+     Ray ray;
+-    Float weight = TraceLensesFromFilm(rFilm, &ray);
++    // hdPbrt (L6.2): with dispersion, the lens bends each wavelength its own
++    // way: trace the hero wavelength and drop the others.
++    Float lensLambda = 0;
++    if (hdpbrtDispersive) {
++        lambda.TerminateSecondary();
++        lensLambda = lambda[0];
++    }
++    Float weight = TraceLensesFromFilm(rFilm, &ray, lensLambda);
+     if (weight == 0)
+         return {};
+ 
+@@ -944,19 +1050,44 @@ PBRT_CPU_GPU pstd::optional<CameraRay> RealisticCamera::GenerateRay(CameraSample
+     // Compute weighting for _RealisticCamera_ ray
+     Float cosTheta = Normalize(rFilm.d).z;
+     weight *= Pow<4>(cosTheta) / (eps->pdf * Sqr(LensRearZ()));
++    weight *= hdpbrtWeightScale;  // hdPbrt (L6.5), 1 unless normalized
+ 
+     return CameraRay{ray, SampledSpectrum(weight)};
+ }
+ 
+ STAT_PERCENT("Camera/Rays vignetted by lens system", vignettedRays, totalRays);
+ 
++void RealisticCamera::HdPbrtNormalizeExposure() {
++    // Mean ray weight at the film centre over the exit pupil (pinhole = 1).
++    const int n = 256;
++    double sum = 0;
++    for (int y = 0; y < n; ++y)
++        for (int x = 0; x < n; ++x) {
++            Point2f u((x + 0.5f) / n, (y + 0.5f) / n);
++            pstd::optional<ExitPupilSample> eps = SampleExitPupil(Point2f(0, 0), u);
++            if (!eps)
++                continue;
++            Ray rFilm(Point3f(0, 0, 0), eps->pPupil - Point3f(0, 0, 0));
++            Float w = TraceLensesFromFilm(rFilm, nullptr);
++            if (w == 0)
++                continue;
++            Float cosTheta = Normalize(rFilm.d).z;
++            sum += w * Pow<4>(cosTheta) / (eps->pdf * Sqr(LensRearZ()));
++        }
++    double mean = sum / (n * n);
++    if (mean > 0)
++        hdpbrtWeightScale = Float(1 / mean);
++    LOG_VERBOSE("Realistic camera exposure normalized by %f", hdpbrtWeightScale);
++}
++
+ std::string RealisticCamera::LensElementInterface::ToString() const {
+     return StringPrintf("[ LensElementInterface curvatureRadius: %f thickness: %f "
+                         "eta: %f apertureRadius: %f ]",
+                         curvatureRadius, thickness, eta, apertureRadius);
+ }
+ 
+-PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(const Ray &rCamera, Ray *rOut) const {
++PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(const Ray &rCamera, Ray *rOut,
++                                                         Float lambda) const {
+     Float elementZ = -LensFrontZ();
+     // Transform _rCamera_ from camera to lens system space
+     const Transform LensFromCamera = Scale(1, 1, -1);
+@@ -971,6 +1102,9 @@ PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(const Ray &rCamera, Ray
+             t = (elementZ - rLens.o.z) / rLens.d.z;
+             if (t < 0)
+                 return 0;
++        } else if (element.aspheric) {
++            if (!IntersectElement(element, elementZ, rLens, &t, &n))
++                return 0;
+         } else {
+             Float radius = element.curvatureRadius;
+             Float zCenter = elementZ + element.curvatureRadius;
+@@ -991,8 +1125,9 @@ PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(const Ray &rCamera, Ray
+             Vector3f wt;
+             Float eta_i = (i == 0 || elementInterfaces[i - 1].eta == 0)
+                               ? 1
+-                              : elementInterfaces[i - 1].eta;
+-            Float eta_t = (elementInterfaces[i].eta != 0) ? elementInterfaces[i].eta : 1;
++                              : elementInterfaces[i - 1].EtaAt(lambda);
++            Float eta_t =
++                (elementInterfaces[i].eta != 0) ? elementInterfaces[i].EtaAt(lambda) : 1;
+             if (!Refract(Normalize(-rLens.d), n, eta_t / eta_i, nullptr, &wt))
+                 return 0;
+             rLens.d = wt;
+@@ -1308,7 +1443,95 @@ RealisticCamera *RealisticCamera::Create(const ParameterDictionary &parameters,
+         return nullptr;
+     }
+     // Load element data from lens description file
+-    std::vector<Float> lensParameters = ReadFloatFile(lensFile);
++    // hdPbrt (GPUPLAN L6.2/L6.3): a file starting with "# hdpbrt-lens 2" has
++    // per row "radius thickness nd aperture" (mm, as upstream) and optional
++    // "vd=<Abbe>", "sellmeier=B1,B2,B3,C1,C2,C3" (C in um^2), "k=<conic>",
++    // "a=A4,A6,...,A16" (even aspheric terms, per mm). Other files: upstream.
++    std::vector<Float> lensParameters;
++    std::vector<HdPbrtLensExtra> lensExtras;
++    struct HdPbrtFocusEntry {
++        Float invDistance;
++        std::vector<std::pair<int, Float>> gaps;
++    };
++    std::vector<HdPbrtFocusEntry> focusTable;
++    bool extended = false;
++    {
++        std::ifstream in(lensFile);
++        std::string first;
++        while (in && std::getline(in, first) && first.find_first_not_of(" \t\r") == std::string::npos)
++            ;
++        extended = first.find("hdpbrt-lens 2") != std::string::npos;
++    }
++    if (extended) {
++        std::ifstream in(lensFile);
++        std::string line;
++        int lineNo = 0;
++        while (std::getline(in, line)) {
++            ++lineNo;
++            // L6.4: "# focus <distance m | inf> <row>=<thickness mm> ...": the
++            // variable gaps at that focus distance (rows count from 0).
++            {
++                std::vector<std::string> ft;
++                for (std::string &t : SplitStringsFromWhitespace(line))
++                    if (!t.empty())
++                        ft.push_back(std::move(t));
++                if (ft.size() >= 3 && ft[0] == "#" && ft[1] == "focus") {
++                    HdPbrtFocusEntry e;
++                    e.invDistance = (ft[2] == "inf") ? 0 : 1 / Float(std::atof(ft[2].c_str()));
++                    for (size_t k = 3; k < ft.size(); ++k) {
++                        size_t eq = ft[k].find('=');
++                        if (eq == std::string::npos)
++                            ErrorExit(loc, "%s:%d: focus gap \"%s\": expected row=thickness.",
++                                      lensFile, lineNo, ft[k]);
++                        e.gaps.push_back({std::atoi(ft[k].substr(0, eq).c_str()),
++                                          Float(std::atof(ft[k].substr(eq + 1).c_str()))});
++                    }
++                    focusTable.push_back(e);
++                    continue;
++                }
++            }
++            size_t hash = line.find('#');
++            if (hash != std::string::npos)
++                line = line.substr(0, hash);
++            std::vector<std::string> tok;
++            for (std::string &t : SplitStringsFromWhitespace(line))
++                if (!t.empty())
++                    tok.push_back(std::move(t));
++            if (tok.empty())
++                continue;
++            if (tok.size() < 4)
++                ErrorExit(loc, "%s:%d: need radius thickness nd aperture.", lensFile, lineNo);
++            for (int k = 0; k < 4; ++k)
++                lensParameters.push_back(Float(std::atof(tok[k].c_str())));
++            HdPbrtLensExtra x;
++            for (size_t k = 4; k < tok.size(); ++k) {
++                size_t eq = tok[k].find('=');
++                if (eq == std::string::npos)
++                    ErrorExit(loc, "%s:%d: \"%s\": expected key=value.", lensFile, lineNo,
++                              tok[k]);
++                std::string key = tok[k].substr(0, eq), val = tok[k].substr(eq + 1);
++                std::vector<double> v = SplitStringToDoubles(val, ',');
++                if (key == "vd" && v.size() == 1)
++                    x.abbe = Float(v[0]);
++                else if (key == "sellmeier" && v.size() == 6) {
++                    for (int j = 0; j < 6; ++j)
++                        x.sellmeier[j] = Float(v[j]);
++                    x.hasSellmeier = true;
++                } else if (key == "k" && v.size() == 1) {
++                    x.conic = v[0];
++                    x.aspheric = true;
++                } else if (key == "a" && !v.empty() && v.size() <= 7) {
++                    for (size_t j = 0; j < v.size(); ++j)
++                        x.asph[j] = v[j];
++                    x.aspheric = true;
++                } else
++                    ErrorExit(loc, "%s:%d: \"%s\": unknown or malformed.", lensFile, lineNo,
++                              tok[k]);
++            }
++            lensExtras.push_back(x);
++        }
++    } else
++        lensParameters = ReadFloatFile(lensFile);
+     if (lensParameters.empty()) {
+         Error(loc, "Error reading lens specification file \"%s\".", lensFile);
+         return nullptr;
+@@ -1320,6 +1543,78 @@ RealisticCamera *RealisticCamera::Create(const ParameterDictionary &parameters,
+               lensFile, (int)lensParameters.size());
+         return nullptr;
+     }
++    const int nRows = int(lensParameters.size() / 4);
++
++    // hdPbrt (L6.4): internal focusing: gaps interpolated linearly in
++    // 1 / distance between the table's focus distances (clamped at the ends);
++    // the film distance is still found by FocusThickLens.
++    if (!focusTable.empty()) {
++        std::sort(focusTable.begin(), focusTable.end(),
++                  [](const HdPbrtFocusEntry &a, const HdPbrtFocusEntry &b) {
++                      return a.invDistance < b.invDistance;
++                  });
++        Float x = 1 / focusDistance;
++        size_t hi = 0;
++        while (hi < focusTable.size() && focusTable[hi].invDistance < x)
++            ++hi;
++        const HdPbrtFocusEntry &A = focusTable[hi == 0 ? 0 : hi - 1];
++        const HdPbrtFocusEntry &B = focusTable[std::min(hi, focusTable.size() - 1)];
++        Float w = (B.invDistance > A.invDistance)
++                      ? Clamp((x - A.invDistance) / (B.invDistance - A.invDistance), 0, 1)
++                      : 0;
++        for (const auto &g : A.gaps) {
++            if (g.first < 0 || g.first >= nRows)
++                ErrorExit(loc, "%s: focus table row %d out of range.", lensFile, g.first);
++            Float tb = g.second;
++            for (const auto &h : B.gaps)
++                if (h.first == g.first)
++                    tb = h.second;
++            lensParameters[4 * g.first + 1] = Lerp(w, g.second, tb);
++        }
++    }
++
++    // hdPbrt (L6.5): paraxial (y-nu) trace of a ray parallel to the axis, front
++    // to back: the lens's focal length, and the ratio of the stop's
++    // semi-diameter to the entrance pupil's (the ray's height at the stop).
++    Float paraxialEfl = 0, stopPerPupil = 0;
++    {
++        double y = 1, nu = 0, n = 1;
++        for (int i = 0; i < nRows; ++i) {
++            double R = lensParameters[4 * i], t = lensParameters[4 * i + 1];
++            double eta = lensParameters[4 * i + 2];
++            if (R == 0) {  // the stop
++                stopPerPupil = Float(std::abs(y));
++                eta = 1;
++            } else {
++                double n2 = eta == 0 ? 1 : eta;
++                nu -= y * (1 / R) * (n2 - n);
++                n = n2;
++            }
++            if (i + 1 < nRows)
++                y += t * nu / n;
++        }
++        if (nu != 0)
++            paraxialEfl = Float(-1 / nu);
++    }
++    if (Float fstop = parameters.GetOneFloat("hdpbrtfstop", 0); fstop > 0) {
++        if (paraxialEfl > 0 && stopPerPupil > 0) {
++            apertureDiameter = paraxialEfl / fstop * stopPerPupil;
++            // Wider than the lens opens: wide open (no clamping warning).
++            for (int i = 0; i < nRows; ++i)
++                if (lensParameters[4 * i] == 0 && apertureDiameter > lensParameters[4 * i + 3]) {
++                    LOG_VERBOSE("f/%f is wider than the lens opens: wide open", fstop);
++                    apertureDiameter = lensParameters[4 * i + 3];
++                }
++            LOG_VERBOSE("f/%f: stop diameter %f mm (focal length %f mm)", fstop,
++                        apertureDiameter, paraxialEfl);
++        } else
++            Warning(loc, "%s: can't set f/%g (focal length %g mm, no stop?).", lensFile,
++                    fstop, paraxialEfl);
++    }
++    if (Float fl = parameters.GetOneFloat("hdpbrtfocallength", 0); fl > 0 && paraxialEfl > 0 &&
++                                                                    std::abs(paraxialEfl - fl) > 0.05f * fl)
++        Warning(loc, "%s: the lens's focal length is %.1f mm; the camera's %.1f mm is ignored.",
++                lensFile, paraxialEfl, fl);
+ 
+     int builtinRes = 256;
+     auto rasterize = [&](pstd::span<const Point2f> vert) {
+@@ -1435,9 +1730,12 @@ RealisticCamera *RealisticCamera::Create(const ParameterDictionary &parameters,
+         }
+     }
+ 
+-    return alloc.new_object<RealisticCamera>(cameraBaseParameters, lensParameters,
+-                                             focusDistance, apertureDiameter,
+-                                             std::move(apertureImage), alloc);
++    RealisticCamera *camera = alloc.new_object<RealisticCamera>(
++        cameraBaseParameters, lensParameters, focusDistance, apertureDiameter,
++        std::move(apertureImage), alloc, lensExtras);
++    if (parameters.GetOneBool("hdpbrtnormalizeexposure", false))
++        camera->HdPbrtNormalizeExposure();
++    return camera;
+ }
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/cameras.h b/src/pbrt/cameras.h
+index 53ecd2e..d5586ca 100644
+--- a/src/pbrt/cameras.h
++++ b/src/pbrt/cameras.h
+@@ -463,12 +463,25 @@ struct ExitPupilSample {
+ };
+ 
+ // RealisticCamera Definition
++// hdPbrt (GPUPLAN L6.2/L6.3): per-element data of the extended lens format
++// ("# hdpbrt-lens 2"): dispersion (Abbe number or Sellmeier) and even
++// aspheric terms. Lens files without them behave exactly as upstream.
++struct HdPbrtLensExtra {
++    Float abbe = 0;                                  // vd, Cauchy fit (0: none)
++    Float sellmeier[6] = {0, 0, 0, 0, 0, 0};         // B1 B2 B3 C1 C2 C3 (um^2)
++    bool hasSellmeier = false;
++    double conic = 0;                                // k
++    double asph[7] = {0, 0, 0, 0, 0, 0, 0};          // A4..A16, per mm (file units)
++    bool aspheric = false;
++};
++
+ class RealisticCamera : public CameraBase {
+   public:
+     // RealisticCamera Public Methods
+     RealisticCamera(CameraBaseParameters baseParameters,
+                     std::vector<Float> &lensParameters, Float focusDistance,
+-                    Float apertureDiameter, Image apertureImage, Allocator alloc);
++                    Float apertureDiameter, Image apertureImage, Allocator alloc,
++                    const std::vector<HdPbrtLensExtra> &extras = {});
+ 
+     static RealisticCamera *Create(const ParameterDictionary &parameters,
+                                    const CameraTransform &cameraTransform, Film film,
+@@ -513,7 +526,33 @@ class RealisticCamera : public CameraBase {
+         Float thickness;
+         Float eta;
+         Float apertureRadius;
++        // hdPbrt (L6.2/L6.3): see HdPbrtLensExtra; asph in meters here.
++        Float abbe = 0;
++        Float sellmeier[6] = {0, 0, 0, 0, 0, 0};
++        bool hasSellmeier = false;
++        double conic = 0;
++        double asph[7] = {0, 0, 0, 0, 0, 0, 0};
++        bool aspheric = false;
+         std::string ToString() const;
++
++        // Index of refraction at wavelength lambda (nm). lambda <= 0, air or
++        // the stop (eta 0), or no dispersion data: eta itself (the nd column).
++        PBRT_CPU_GPU Float EtaAt(Float lambda) const {
++            if (lambda <= 0 || eta == 0 || (!hasSellmeier && abbe <= 0))
++                return eta;
++            Float l = lambda / 1000;  // um
++            if (hasSellmeier) {
++                Float l2 = l * l, n2 = 1;
++                for (int k = 0; k < 3; ++k)
++                    n2 += sellmeier[k] * l2 / (l2 - sellmeier[3 + k]);
++                return std::sqrt(std::max<Float>(n2, 1));
++            }
++            // Cauchy n = A + B / l^2 through nd with (nd - 1) / vd = nF - nC.
++            const Float ld = 0.58756f, lF = 0.48613f, lC = 0.65627f;
++            Float B = (eta - 1) / abbe / (1 / Sqr(lF) - 1 / Sqr(lC));
++            Float A = eta - B / Sqr(ld);
++            return A + B / Sqr(l);
++        }
+     };
+ 
+     // RealisticCamera Private Methods
+@@ -532,7 +571,14 @@ class RealisticCamera : public CameraBase {
+     Float RearElementRadius() const { return elementInterfaces.back().apertureRadius; }
+ 
+     PBRT_CPU_GPU
+-    Float TraceLensesFromFilm(const Ray &rCamera, Ray *rOut) const;
++    Float TraceLensesFromFilm(const Ray &rCamera, Ray *rOut, Float lambda = 0) const;
++
++    // hdPbrt (L6.3): element surface at vertex zVertex: pbrt's sphere, or the
++    // even asphere z = c r^2 / (1 + sqrt(1 - (1 + k) c^2 r^2)) + sum A_2i r^2i
++    // by Newton iteration from the spherical (or vertex-plane) hit.
++    PBRT_CPU_GPU
++    static bool IntersectElement(const LensElementInterface &element, Float zVertex,
++                                 const Ray &ray, Float *t, Normal3f *n);
+ 
+     PBRT_CPU_GPU
+     static bool IntersectSphericalElement(Float radius, Float zCenter, const Ray &ray,
+@@ -560,7 +606,7 @@ class RealisticCamera : public CameraBase {
+     }
+ 
+     PBRT_CPU_GPU
+-    Float TraceLensesFromScene(const Ray &rCamera, Ray *rOut) const;
++    Float TraceLensesFromScene(const Ray &rCamera, Ray *rOut, Float lambda = 0) const;
+ 
+     void DrawLensSystem() const;
+     void DrawRayPathFromFilm(const Ray &r, bool arrow, bool toOpticalIntercept) const;
+@@ -582,6 +628,14 @@ class RealisticCamera : public CameraBase {
+     pstd::vector<LensElementInterface> elementInterfaces;
+     Image apertureImage;
+     pstd::vector<Bounds2f> exitPupilBounds;
++    bool hdpbrtDispersive = false;  // some element has dispersion data (L6.2)
++    // L6.5: "bool hdpbrtnormalizeexposure": ray weights scaled so the film
++    // centre is as bright as a pinhole camera's (exposure is the camera's
++    // USD exposure, not the f-number); vignetting stays.
++    Float hdpbrtWeightScale = 1;
++  public:
++    void HdPbrtNormalizeExposure();
++  private:
+ };
+ 
+ PBRT_CPU_GPU inline pstd::optional<CameraRay> Camera::GenerateRay(CameraSample sample,
+-- 
+2.43.0
+

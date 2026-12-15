@@ -1,0 +1,77 @@
+From 222ac3f2db88432c879ade1286d67da1cc0221b7 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 29 Nov 2026 18:07:53 +0100
+Subject: [PATCH 060/183] Film-stock sensor: layer exposures from the scene
+ spectrum (for hdPbrt, GPUPLAN L7)
+
+"string sensor" "hdpbrtfilm" with "float hdpbrtfilmsensitivity" [lambda r g b]
+(a stock's layer sensitivities) and "float hdpbrtfilmilluminant" (the CCT
+the stock is balanced for): each layer is scaled so a neutral under that
+light reads its luminance (18% grey -> 0.18), raw layer exposures out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XKZMC22kChKNShgBw
+---
+ src/pbrt/film.cpp | 46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index b3a9bb7..d59f70c 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -283,6 +283,52 @@ PixelSensor *PixelSensor::Create(const ParameterDictionary &parameters,
+         hi = Clamp(hi, Lambda_min, Lambda_max);
+         return alloc.new_object<PixelSensor>(ch[0], ch[1], ch[2], colorSpace, imagingRatio,
+                                              lo, hi, alloc);
++    } else if (sensorName == "hdpbrtfilm") {
++        // hdPbrt (GPUPLAN L7.2): a film stock's three layer sensitivities,
++        // "float hdpbrtfilmsensitivity" [lambda r g b ...] (nm, linear,
++        // relative). Each layer is scaled so that a neutral surface under the
++        // stock's reference illuminant ("float hdpbrtfilmilluminant": CCT in K,
++        // < 4000 a blackbody (tungsten), else CIE daylight) reads its
++        // luminance in nits: 18% grey at the right exposure is 0.18 in every
++        // layer, which the post tool (tools/filmsim) puts on the stock's mid-grey
++        // log H. Raw layer exposures are written, no colour matrix.
++        std::vector<Float> t = parameters.GetFloatArray("hdpbrtfilmsensitivity");
++        if (t.size() < 8 || t.size() % 4 != 0)
++            ErrorExit(loc, "\"hdpbrtfilmsensitivity\" needs [lambda r g b] rows.");
++        Float cct = parameters.GetOneFloat("hdpbrtfilmilluminant", 5500);
++        DenselySampledSpectrum refIllum =
++            cct < 4000 ? DenselySampledSpectrum(alloc.new_object<BlackbodySpectrum>(cct), alloc)
++                       : Spectra::D(cct, alloc);
++        const Float refY = SpectrumToPhotometric(&refIllum);
++        Float lo = Lambda_max, hi = Lambda_min, peak = 0;
++        for (size_t i = 0; i < t.size(); i += 4)
++            peak = std::max({peak, t[i + 1], t[i + 2], t[i + 3]});
++        Spectrum ch[3];
++        for (int c = 0; c < 3; ++c) {
++            std::vector<Float> lam, val;
++            for (size_t i = 0; i < t.size(); i += 4) {
++                lam.push_back(t[i]);
++                val.push_back(std::max<Float>(t[i + 1 + c], 0));
++                if (t[i + 1 + c] > 1e-3f * peak) {
++                    lo = std::min(lo, t[i]);
++                    hi = std::max(hi, t[i]);
++                }
++            }
++            PiecewiseLinearSpectrum raw(lam, val, alloc);
++            // response of the 1-nit reference illuminant
++            Float resp = 0;
++            for (Float l = Lambda_min; l <= Lambda_max; ++l)
++                resp += refIllum(l) / refY * raw(l);
++            if (!(resp > 0))
++                ErrorExit(loc, "\"hdpbrtfilmsensitivity\": layer %d is zero.", c);
++            for (Float &v : val)
++                v /= resp;
++            ch[c] = alloc.new_object<PiecewiseLinearSpectrum>(lam, val, alloc);
++        }
++        lo = Clamp(lo, Lambda_min, Lambda_max);
++        hi = Clamp(hi, Lambda_min, Lambda_max);
++        return alloc.new_object<PixelSensor>(ch[0], ch[1], ch[2], colorSpace, imagingRatio,
++                                             lo, hi, alloc);
+     } else {
+         Spectrum r = GetNamedSpectrum(sensorName + "_r");
+         Spectrum g = GetNamedSpectrum(sensorName + "_g");
+-- 
+2.43.0
+

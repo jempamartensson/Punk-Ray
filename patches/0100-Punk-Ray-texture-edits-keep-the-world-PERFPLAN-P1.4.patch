@@ -1,0 +1,400 @@
+From d498032fe00a48bc7c3b7eb526c0f35f784a783f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 11:04:33 +0100
+Subject: [PATCH 100/183] Punk Ray: texture edits keep the world (PERFPLAN
+ P1.4)
+
+A texture's parameters and transform leave the world description (its
+kind and type stay, and textures displacement reaches stay whole: they
+are evaluated into the shapes). When only lights, materials and such
+textures changed, the world stays: each changed texture is made again
+(BasicScene::CreateTextures' way: a float texture, or a spectrum
+texture's albedo, unbounded and illuminant versions, with the world's
+textures) and moved over the old objects, which materials, lights and
+shapes point to; a texture of another class rebuilds. Same-class
+textures keep the wavefront evaluator's needs. The CommitReport says
+"textures".
+
+Delegate, textured.usda uv tiling edit at 1 spp: 0.18 s on the CPU and
+the GPU (pbrt commit ~0.01 s).
+
+Tests: LightsOnlyCommit gains texture edits (a checkerboard, an image
+texture's scale, with a material; a displacement texture rebuilds).
+TextScene's Replace edit is now a shape's (a texture edit keeps the
+world); TextureCache makes each render a new world.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cpu/render.cpp      | 59 +++++++++++++++++++++++++
+ src/pbrt/cpu/render.h        | 20 +++++++++
+ src/pbrt/punkrayapi.cpp      | 83 +++++++++++++++++++++++++++++++++---
+ src/pbrt/punkrayapi_test.cpp | 40 +++++++++++++++--
+ 4 files changed, 194 insertions(+), 8 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index e197ed1..ca55ba0 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -281,6 +281,65 @@ void PunkRayReplaceCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+     CHECK(PunkRayMoveMaterial(old, made, Material::Types()));
+ }
+ 
++// The object `made` points to moved over old's (the same class).
++template <typename P, typename... Ts>
++static bool PunkRayMoveTexture(P old, P made, TypePack<Ts...>) {
++    return ((old.template Is<Ts>() &&
++             (*old.template Cast<Ts>() = std::move(*made.template Cast<Ts>()), true)) ||
++            ...);
++}
++
++PunkRayMadeTexture PunkRayMakeCPUTexture(PunkRayCPUWorld *world, const std::string &name,
++                                         bool spectrum, const std::string &type,
++                                         const ParameterDictionary &params,
++                                         const Transform &renderFromTexture,
++                                         const FileLoc *loc, Allocator alloc) {
++    PunkRayMadeTexture made;
++    NamedTextures &t = world->textures;
++    TextureParameterDictionary texDict(&params, &t);
++    if (!spectrum) {
++        auto it = t.floatTextures.find(name);
++        if (it == t.floatTextures.end() || !it->second)
++            return made;
++        made.f = FloatTexture::Create(type, renderFromTexture, texDict, loc, alloc,
++                                      Options->useGPU);
++        made.ok = made.f && made.f.Tag() == it->second.Tag();
++        return made;
++    }
++    const std::map<std::string, SpectrumTexture> *maps[3] = {
++        &t.albedoSpectrumTextures, &t.unboundedSpectrumTextures,
++        &t.illuminantSpectrumTextures};
++    const SpectrumType types[3] = {SpectrumType::Albedo, SpectrumType::Unbounded,
++                                   SpectrumType::Illuminant};
++    made.ok = true;
++    for (int i = 0; i < 3; ++i) {
++        auto it = maps[i]->find(name);
++        if (it == maps[i]->end() || !it->second) {
++            made.ok = false;
++            break;
++        }
++        made.s[i] = SpectrumTexture::Create(type, renderFromTexture, texDict, types[i], loc,
++                                            alloc, Options->useGPU);
++        made.ok &= made.s[i] && made.s[i].Tag() == it->second.Tag();
++    }
++    return made;
++}
++
++void PunkRayReplaceCPUTexture(PunkRayCPUWorld *world, const std::string &name,
++                              const PunkRayMadeTexture &made) {
++    CHECK(made.ok);
++    NamedTextures &t = world->textures;
++    if (made.f) {
++        CHECK(PunkRayMoveTexture(t.floatTextures.at(name), made.f, FloatTexture::Types()));
++        return;
++    }
++    const std::map<std::string, SpectrumTexture> *maps[3] = {
++        &t.albedoSpectrumTextures, &t.unboundedSpectrumTextures,
++        &t.illuminantSpectrumTextures};
++    for (int i = 0; i < 3; ++i)
++        CHECK(PunkRayMoveTexture(maps[i]->at(name), made.s[i], SpectrumTexture::Types()));
++}
++
+ std::vector<Light> &PunkRayCPULights(PunkRayCPUWorld *world) {
+     return world->lights;
+ }
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index d99bb81..ca4a25b 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -10,6 +10,7 @@
+ 
+ #include <pbrt/pbrt.h>
+ 
++#include <pbrt/base/texture.h>
+ #include <pbrt/util/pstd.h>
+ 
+ #include <map>
+@@ -66,6 +67,25 @@ Material PunkRayMakeCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+                                 Allocator alloc);
+ void PunkRayReplaceCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+                                Material made);
++// Punk Ray (PERFPLAN P1.4): texture `name` made again (as
++// BasicScene::CreateTextures: a float texture, or a spectrum texture's
++// albedo, unbounded and illuminant versions) of `type` from params, with the
++// world's textures, in alloc; !ok when it can't replace the world's in place
++// (not there, or another class). PunkRayReplaceCPUTexture moves it over the
++// world's objects (materials, lights and shapes point to them).
++struct PunkRayMadeTexture {
++    bool ok = false;
++    FloatTexture f;
++    SpectrumTexture s[3];  // albedo, unbounded, illuminant
++};
++class Transform;
++PunkRayMadeTexture PunkRayMakeCPUTexture(PunkRayCPUWorld *world, const std::string &name,
++                                         bool spectrum, const std::string &type,
++                                         const ParameterDictionary &params,
++                                         const Transform &renderFromTexture,
++                                         const FileLoc *loc, Allocator alloc);
++void PunkRayReplaceCPUTexture(PunkRayCPUWorld *world, const std::string &name,
++                              const PunkRayMadeTexture &made);
+ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+                                 const std::string &type, const ParameterDictionary &params,
+                                 const FileLoc *loc, Allocator alloc);
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 090faaa..56ea229 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -343,6 +343,8 @@ struct Scene::Impl {
+         // memory of the last remake of each.
+         std::map<int64_t, std::string> materialBytes;
+         std::map<int64_t, LightMemory> materialMem;
++        std::map<int64_t, std::string> textureBytes;  // likewise
++        std::map<int64_t, LightMemory> textureMem;
+         // The lights of either kind of world.
+         pbrt::PunkRayCPUWorld *Lights() const {
+             return cpu ? cpu : wavefront ? pbrt::PunkRayWavefrontLights(wavefront) : nullptr;
+@@ -464,13 +466,15 @@ struct Scene::Impl {
+         std::string key;
+         std::map<int64_t, std::string> area;
+         std::vector<std::string> lights;
+-        // PERFPLAN P1.4: materials made again in place: parameters by position.
+-        std::map<int64_t, std::string> materials;
++        // PERFPLAN P1.4: materials and textures made again in place:
++        // parameters (textures: and transform) by position.
++        std::map<int64_t, std::string> materials, textures;
+     };
+     WorldDesc Describe() const;
+     bool CanKeepWorld(const WorldDesc &desc);
+     std::vector<int64_t> areaChanged;  // CanKeepWorld's, for LightsBuild
+     std::set<int64_t> materialsChanged;  // likewise
++    std::set<int64_t> texturesChanged;   // likewise
+     bool lightsChanged = false;           // LightsBuild's, for the report
+     // A shape whose area lights FullBuild records for updates in place: a
+     // static top-level shape (not in a prototype, at most one key).
+@@ -833,6 +837,8 @@ void Scene::Impl::FreeWorld() {
+     lightMem.push_back(std::move(world->samplerMem));
+     for (auto &[ord, m] : world->materialMem)
+         lightMem.push_back(std::move(m));
++    for (auto &[ord, m] : world->textureMem)
++        lightMem.push_back(std::move(m));
+     world.reset();
+     pbrt::PunkRayClearWorldCaches();
+     for (LightMemory &m : lightMem)
+@@ -964,12 +970,40 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         k.Str(name);
+         k.Str(value);
+     }
++    // PERFPLAN P1.4: textures' parameters and transforms go to
++    // desc.textures (made again in place), but those displacement reaches
++    // (evaluated into the shapes when they're made).
++    std::set<uint64_t> displaced;
++    std::vector<uint64_t> todo;
++    for (const auto &[id, sh] : shapes)
++        for (const Params::Entry &e : sh.params.entries)
++            if (e.name == "displacement" && e.texture)
++                todo.push_back(e.texture);
++    while (!todo.empty()) {
++        const uint64_t t = todo.back();
++        todo.pop_back();
++        if (!displaced.insert(t).second)
++            continue;
++        if (auto it = textures.find(t); it != textures.end())
++            for (const Params::Entry &e : it->second.params.entries)
++                if (e.texture)
++                    todo.push_back(e.texture);
++    }
+     k.U64(textures.size());
+     for (const auto &[id, t] : textures) {
+         k.U64(t.spectrum);
+         k.Str(t.type);
++        if (displaced.count(id)) {
++            params(t.params);
++            k.Xform(t.xform);
++            continue;
++        }
++        KeyWriter a;
++        std::swap(a, k);
+         params(t.params);
+         k.Xform(t.xform);
++        std::swap(a, k);
++        desc.textures[Ord(id)] = std::move(a.s);
+     }
+     k.U64(materials.size());
+     for (const auto &[id, m] : materials) {
+@@ -1069,6 +1103,14 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+     if (pbrt::Options->useGPU && pbrt::CUDATrackedMemoryResource::singleton.ArenaActive())
+         return false;
+ #endif
++    texturesChanged.clear();
++    for (const auto &[ord, bytes] : desc.textures) {
++        auto it = world->textureBytes.find(ord);
++        if (it == world->textureBytes.end())
++            return false;
++        if (it->second != bytes)
++            texturesChanged.insert(ord);
++    }
+     materialsChanged.clear();
+     for (const auto &[ord, bytes] : desc.materials) {
+         auto it = world->materialBytes.find(ord);
+@@ -1143,9 +1185,28 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+         e.parameters.FreeParameters();
+         m.End();
+     }
+-    // PERFPLAN P1.4: changed materials made again, not yet in place.
+-    std::vector<std::tuple<int64_t, std::string, pbrt::Material, LightMemory>> mtls;
++    // PERFPLAN P1.4: changed textures and materials made again, not yet in
++    // place (made textures don't point to each other: references resolve to
++    // the world's objects, which they replace in place).
+     bool fits = true;
++    std::vector<std::tuple<int64_t, std::string, pbrt::PunkRayMadeTexture, LightMemory>> texs;
++    for (const auto &[id, tx] : textures) {
++        if (!fits)
++            break;
++        const int64_t ord = Ord(id);
++        if (!texturesChanged.count(ord))
++            continue;
++        LightMemory m;
++        pbrt::Allocator alloc = m.Begin();
++        ParameterDictionary dict = Dict(tx.params);
++        pbrt::PunkRayMadeTexture made = pbrt::PunkRayMakeCPUTexture(
++            lw, TextureName(id), tx.spectrum, tx.type, dict,
++            RenderFromObject(tx.xform).startTransform, &apiLoc, alloc);
++        m.End();
++        fits = made.ok;
++        texs.emplace_back(ord, TextureName(id), made, std::move(m));
++    }
++    std::vector<std::tuple<int64_t, std::string, pbrt::Material, LightMemory>> mtls;
+     for (const auto &[id, mt] : materials) {
+         if (!fits)
+             break;
+@@ -1168,8 +1229,16 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+             m.Free();
+         for (auto &t : mtls)
+             std::get<3>(t).Free();
++        for (auto &t : texs)
++            std::get<3>(t).Free();
+         return false;
+     }
++    for (auto &[ord, name, made, m] : texs) {
++        pbrt::PunkRayReplaceCPUTexture(lw, name, made);
++        world->textureMem[ord].Free();  // the previous remake's
++        world->textureMem[ord] = std::move(m);
++        world->textureBytes[ord] = desc.textures.at(ord);
++    }
+     for (auto &[ord, name, made, m] : mtls) {
+         pbrt::PunkRayReplaceCPUMaterial(lw, name, made);
+         world->materialMem[ord].Free();  // the previous remake's
+@@ -1237,6 +1306,7 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+     w.area = std::move(desc.area);
+     w.lightBytes = std::move(desc.lights);
+     w.materialBytes = std::move(desc.materials);
++    w.textureBytes = std::move(desc.textures);
+     w.lightMem.resize(w.lightBytes.size());
+     w.worldFromRender = *worldFromRender;
+     w.nonAreaLights = lights.size();
+@@ -1837,9 +1907,12 @@ Status Scene::Commit(CommitReport *report) {
+         if (impl->world && impl->CanKeepWorld(desc) && impl->LightsBuild(desc)) {
+             // PERFPLAN P1.3/P1.4: only lights and materials' parameters
+             // changed (the view may have too).
++            if (!impl->texturesChanged.empty())
++                r.rebuilt.push_back("textures");
+             if (!impl->materialsChanged.empty())
+                 r.rebuilt.push_back("materials");
+-            if (impl->lightsChanged || impl->materialsChanged.empty())
++            if (impl->lightsChanged ||
++                (impl->materialsChanged.empty() && impl->texturesChanged.empty()))
+                 r.rebuilt.push_back("lights");
+             full = false;
+         }
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 5528879..e6a924b 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1164,8 +1164,9 @@ TEST(PunkRayAPI, TextScene) {
+     EXPECT_TRUE(scene->Wait().ok);
+     EXPECT_TRUE(std::filesystem::exists(dir + "/moved.pfm"));
+ 
+-    // A world edit and an integrator change need a new Scene.
+-    const std::string edited = ReplaceAll(moved, "\"float uscale\" 8", "\"float uscale\" 4");
++    // A world edit (a shape's) and an integrator change need a new Scene.
++    const std::string edited = ReplaceAll(moved, "  NamedMaterial \"red\"\n  Shape \"sphere\" \"float radius\" 0.5",
++                                          "  NamedMaterial \"red\"\n  Shape \"sphere\" \"float radius\" 0.45");
+     ASSERT_NE(edited, moved);
+     EXPECT_FALSE(ts.CanUpdate(edited));
+     EXPECT_FALSE(ts.Update(edited).ok);
+@@ -1369,9 +1370,13 @@ TEST(PunkRayAPI, TextureCache) {
+     api::Status st;
+     std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
+     ASSERT_TRUE(bool(scene)) << st.message;
++    int renders = 0;
+     auto render = [&](const std::string &tex, const std::string &image) {
+         Options->imageFile = image;
+         ASSERT_TRUE(scene->Reset().ok);
++        // Each render a new world (a texture's file alone is changed in
++        // place, PERFPLAN P1.4): the integrator's parameters differ, not the
++        // image (one light: the uniform light sampler anyway).
+         std::string text = R"(
+ Film "rgb" "integer xresolution" 16 "integer yresolution" 16 "string filename" "@IMG@"
+ Sampler "independent" "integer pixelsamples" 2
+@@ -1386,6 +1391,9 @@ Shape "sphere" "float radius" 1
+ )";
+         text = ReplaceAll(ReplaceAll(ReplaceAll(text, "@IMG@", image), "@DIR@", dir), "@TEX@",
+                           tex);
++        if (renders++ % 2)
++            text = ReplaceAll(text, "\"integer maxdepth\" 2",
++                              "\"integer maxdepth\" 2 \"string lightsampler\" \"bvh\"");
+         api::SceneBuilder b(*scene, "srgb");
+         api::Status s = b.Read(text);
+         ASSERT_TRUE(s.ok) << s.message;
+@@ -1526,6 +1534,8 @@ static void RunLightsOnly() {
+         bool sphereDiffuse = false;   // "diffuse", not "coateddiffuse"
+         bool floorPlain = false;      // the PLY's material without the texture
+         float checkScale = 6.f;
++        std::string checkColor = "0.2 0.3 0.5";
++        float imgScale = 1.f, bump = 0.05f;
+     };
+     auto sceneText = [&](const Look &l) {
+         std::string t = StringPrintf(R"(
+@@ -1588,6 +1598,22 @@ AttributeEnd
+         if (l.checkScale != 6.f)
+             t = ReplaceAll(t, "\"float uscale\" 6",
+                            StringPrintf("\"float uscale\" %f", l.checkScale));
++        if (l.checkColor != "0.2 0.3 0.5")
++            t = ReplaceAll(t, "\"rgb tex2\" [0.2 0.3 0.5]",
++                           "\"rgb tex2\" [" + l.checkColor + "]");
++        // An image texture, and a mesh displaced by a texture.
++        t += StringPrintf(R"(Texture "img" "spectrum" "imagemap" "string filename" "%s/sky.pfm"
++  "float scale" %f
++Texture "bump" "float" "constant" "float value" %f
++AttributeBegin
++  Material "diffuse" "texture reflectance" "img"
++  Translate -1.2 0.2 0.5
++  Scale 0.5 0.5 0.5
++  Shape "plymesh" "string filename" "%s/mesh.ply" "texture displacement" "bump"
++    "float edgelength" 0.5
++AttributeEnd
++)",
++                          dir.c_str(), l.imgScale, l.bump, dir.c_str());
+         if (l.domeImage)
+             t = ReplaceAll(t, StringPrintf("LightSource \"infinite\" \"rgb L\" [%f %f %f]",
+                                            l.dome, l.dome, l.dome),
+@@ -1653,7 +1679,15 @@ AttributeEnd
+         l.floorPlain = false;
+         edits.push_back({l, "materials"});  // and back
+         l.checkScale = 3.f;
+-        edits.push_back({l, "world"});  // a texture's parameter
++        edits.push_back({l, "textures"});  // a texture's parameter
++        l.checkColor = "0.6 0.1 0.1";
++        l.imgScale = 0.5f;
++        edits.push_back({l, "textures"});  // two textures, one an image
++        l.imgScale = 2.f;
++        l.sphereColor = "0.5 0.5 0.5";
++        edits.push_back({l, "textures"});  // a texture and a material
++        l.bump = 0.1f;
++        edits.push_back({l, "world"});  // a texture displacing a mesh
+         l.sphereColor = "0.3 0.3 0.8";
+         edits.push_back({l, "materials"});  // after that rebuild
+         l.sphereDiffuse = true;
+-- 
+2.43.0
+

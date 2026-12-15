@@ -1,0 +1,93 @@
+From de8c790613118057d9593f81de0df3062ea5ef41 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 2 Dec 2026 20:46:22 +0100
+Subject: [PATCH 085/183] Punk Ray: spectral tint for lights
+ (punkrayspectrumtint)
+
+"rgb punkrayspectrumtint" multiplies a point, spot, distant, diffuse area
+(without an image) or uniform infinite light's spectrum by an RGB filter
+(unbounded upsampling in the scene's color space), after the brightness
+normalization of the untinted spectrum. Punk Ray uses it for USD lights
+with a color temperature: a black body times inputs:color. A white tint,
+or none, leaves the light unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/lights.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 715c0a9..9281752 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -240,6 +240,26 @@ static Float PunkRaySpectrumNormalization(const ParameterDictionary &parameters,
+     return whitePower / SpectrumToPhotometric(white) / sPower;
+ }
+ 
++// Punk Ray: "rgb punkrayspectrumtint" multiplies a light's spectrum by an RGB
++// filter (unbounded spectral upsampling in the scene's color space) after the
++// brightness normalization, which stays the untinted spectrum's: USD's
++// inputs:color times a black body's spectrum (inputs:colorTemperature). A white
++// tint, or none, keeps the spectrum as it is. Tabulated every nanometer over
++// Lambda_min..Lambda_max.
++static Spectrum PunkRayTintSpectrum(const ParameterDictionary &parameters, Spectrum s,
++                                    const RGBColorSpace *colorSpace, Allocator alloc) {
++    std::vector<RGB> tint = parameters.GetRGBArray("punkrayspectrumtint");
++    if (tint.empty() || !s || (tint[0].r == 1 && tint[0].g == 1 && tint[0].b == 1))
++        return s;
++    RGBUnboundedSpectrum filter(*colorSpace, ClampZero(tint[0]));
++    std::vector<Float> lambda, value;
++    for (int l = int(Lambda_min); l <= int(Lambda_max); ++l) {
++        lambda.push_back(l);
++        value.push_back(s(l) * filter(l));
++    }
++    return alloc.new_object<PiecewiseLinearSpectrum>(lambda, value, alloc);
++}
++
+ PointLight *PointLight::Create(const Transform &renderFromLight, Medium medium,
+                                const ParameterDictionary &parameters,
+                                const RGBColorSpace *colorSpace, const FileLoc *loc,
+@@ -249,6 +269,7 @@ PointLight *PointLight::Create(const Transform &renderFromLight, Medium medium,
+     Float sc = parameters.GetOneFloat("scale", 1);
+ 
+     sc *= PunkRaySpectrumNormalization(parameters, I, colorSpace);
++    I = PunkRayTintSpectrum(parameters, I, colorSpace, alloc);  // Punk Ray
+ 
+     Float phi_v = parameters.GetOneFloat("power", -1);
+     if (phi_v > 0) {
+@@ -360,6 +381,7 @@ DistantLight *DistantLight::Create(const Transform &renderFromLight,
+ 
+     // Scale the light spectrum to be equivalent to 1 nit
+     sc *= PunkRaySpectrumNormalization(parameters, L, colorSpace);
++    L = PunkRayTintSpectrum(parameters, L, colorSpace, alloc);  // Punk Ray
+ 
+     // Adjust scale to meet target illuminance value
+     // Like for IBLs we measure illuminance as incident on an upward-facing
+@@ -1178,6 +1200,8 @@ DiffuseAreaLight *DiffuseAreaLight::Create(const Transform &renderFromLight,
+     // scale so that radiance is equivalent to 1 nit
+     scale *= PunkRaySpectrumNormalization(parameters, L ? L : &colorSpace->illuminant,
+                                          colorSpace);
++    if (!image)  // Punk Ray
++        L = PunkRayTintSpectrum(parameters, L, colorSpace, alloc);
+ 
+     Float phi_v = parameters.GetOneFloat("power", -1.0f);
+     if (phi_v > 0) {
+@@ -1725,6 +1749,7 @@ SpotLight *SpotLight::Create(const Transform &renderFromLight, Medium medium,
+     Transform finalRenderFromLight = renderFromLight * t;
+ 
+     sc *= PunkRaySpectrumNormalization(parameters, I, colorSpace);
++    I = PunkRayTintSpectrum(parameters, I, colorSpace, alloc);  // Punk Ray
+ 
+     Float phi_v = parameters.GetOneFloat("power", -1);
+     if (phi_v > 0) {
+@@ -1843,6 +1868,7 @@ Light Light::Create(const std::string &name, const ParameterDictionary &paramete
+ 
+             // Scale the light spectrum to be equivalent to 1 nit
+             scale *= PunkRaySpectrumNormalization(parameters, L[0], colorSpace);
++            L[0] = PunkRayTintSpectrum(parameters, L[0], colorSpace, alloc);  // Punk Ray
+ 
+             if (E_v > 0) {
+                 // If the scene specifies desired illuminance, first calculate
+-- 
+2.43.0
+

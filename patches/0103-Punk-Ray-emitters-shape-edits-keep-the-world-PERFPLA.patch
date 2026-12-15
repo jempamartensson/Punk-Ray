@@ -1,0 +1,462 @@
+From 42c02ae3db976a1a12c76032f149b486633f087a Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 14:42:40 +0100
+Subject: [PATCH 103/183] Punk Ray: emitters' shape edits keep the world
+ (PERFPLAN P1.5)
+
+A shape with a diffuse area light (no image) can be made again alone: its
+primitives point at its lights, and lights made on the new shapes are moved
+into them once every changed shape was made (their handles stay). When an
+emitter's number of lights changes, the world is built again. Shapes that
+can't nest no longer need a punkrayprimid (UsdLux lights have none).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cpu/render.cpp      |  19 ++++++
+ src/pbrt/cpu/render.h        |  10 ++++
+ src/pbrt/punkrayapi.cpp      | 112 +++++++++++++++++++++++++++--------
+ src/pbrt/punkrayapi_test.cpp |  24 ++++++--
+ src/pbrt/scene.cpp           |  58 +++++++++++++++++-
+ src/pbrt/scene.h             |  15 +++--
+ 6 files changed, 202 insertions(+), 36 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index f69ba7d..517c525 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -363,6 +363,25 @@ Primitive PunkRayMakeCPUShape(PunkRayCPUWorld *world, ShapeSceneEntity &shape) {
+                                   *world->accelParams);
+ }
+ 
++Primitive PunkRayMakeCPUShape(PunkRayCPUWorld *world, ShapeSceneEntity &shape,
++                              int shapeIndex, const SceneEntity &areaLight,
++                              std::vector<Light> *made) {
++    CHECK(world->accelParams);
++    CHECK_GE(PunkRayCPUAreaLightCount(world, shapeIndex), 0);
++    return PunkRayCreateShapeRoot(shape, world->textures, world->media, world->namedMaterials,
++                                  world->materials, *world->accelParams,
++                                  world->areaLights.at(shapeIndex), &areaLight, made);
++}
++
++void PunkRayInstallCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
++                                 const std::vector<Light> &made) {
++    // In place, as PunkRayUpdateCPUAreaLights (the lights' handles stay).
++    pstd::vector<Light> &lights = *world->areaLights.at(shapeIndex);
++    CHECK_EQ(lights.size(), made.size());
++    for (size_t i = 0; i < made.size(); ++i)
++        *lights[i].Cast<DiffuseAreaLight>() = std::move(*made[i].Cast<DiffuseAreaLight>());
++}
++
+ void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
+                              const std::vector<std::pair<int, Primitive>> &roots) {
+     CHECK(world->accelParams);
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index e4c2eca..d1a7659 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -99,9 +99,19 @@ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+ // a wavefront integrator's light world); a CPU world's roots replaced by shape
+ // index and the top level built again in the default allocator.
+ struct ShapeSceneEntity;
++struct SceneEntity;
+ class Primitive;
+ bool PunkRayCPUKeepsShapes(const PunkRayCPUWorld *world);
+ Primitive PunkRayMakeCPUShape(PunkRayCPUWorld *world, ShapeSceneEntity &shape);
++// A shape with area lights (shape.lightIndex >= 0; the world's lights of
++// shape shapeIndex, PunkRayCPUAreaLightCount >= 0): its new lights go to *made
++// (see PunkRayCreateShapeRoot), moved into the world's by
++// PunkRayInstallCPUAreaLights once every shape was made.
++Primitive PunkRayMakeCPUShape(PunkRayCPUWorld *world, ShapeSceneEntity &shape,
++                              int shapeIndex, const SceneEntity &areaLight,
++                              std::vector<Light> *made);
++void PunkRayInstallCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
++                                 const std::vector<Light> &made);
+ void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
+                              const std::vector<std::pair<int, Primitive>> &roots);
+ 
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 829e055..12a2e08 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -462,9 +462,12 @@ struct Scene::Impl {
+     pbrt::CameraSceneEntity CameraEntity() const;
+     void AddMedia(pbrt::BasicScene &scene, uint64_t only = 0) const;
+     void SetOptions(pbrt::BasicScene &scene) const;
++    // remake (PERFPLAN P1.5): an emitter's entity for PunkRayMakeCPUShape
++    // (its lights are the world's: none added to the scene).
+     void AddShape(World &w, const ShapeObj &sh,
+                   std::vector<pbrt::ShapeSceneEntity> *statics,
+-                  std::vector<pbrt::AnimatedShapeSceneEntity> *animated) const;
++                  std::vector<pbrt::AnimatedShapeSceneEntity> *animated,
++                  bool remake = false) const;
+     // count matrices: keyTimes.size() (or 1) keys per instance.
+     void AddInstances(World &w, const std::string &protoName, const Matrix4 *m,
+                       size_t count, const std::vector<Float> &keyTimes,
+@@ -505,20 +508,37 @@ struct Scene::Impl {
+         return true;
+     }
+     // PERFPLAN P1.5: a shape that can be made again alone on a kept world: a
+-    // static top-level shape without area lights, with a "punkrayprimid"
+-    // (a dielectric nesting id comes from it; without one, from a counter).
+-    static bool ShapeInPlace(const ShapeObj &sh, bool inPrototype) {
+-        if (inPrototype || sh.binding.areaLight ||
+-            sh.binding.xform.worldFromObject.size() > 1 ||
++    // static top-level shape, with a "punkrayprimid" if it can nest (a
++    // dielectric nesting id comes from it; without one, from a counter), and
++    // if it emits, an area light without an image (as AreaInPlace: its lights
++    // are made again in place).
++    bool ShapeInPlace(const ShapeObj &sh, bool inPrototype) const {
++        if (inPrototype || sh.binding.xform.worldFromObject.size() > 1 ||
+             sh.binding.xform.objectFromWorld.size() > 1)
+             return false;
+-        for (const Params::Entry &e : sh.params.entries)
+-            if (e.name == "punkrayprimid" && e.ints.size() == 1 && e.ints[0] >= 0)
+-                return true;
+-        return false;
++        if (sh.binding.areaLight)
++            for (const Params::Entry &e : sh.binding.areaLight->entries)
++                if (e.name == "filename")
++                    return false;
++        bool prim = false, priority = false;
++        for (const Params::Entry &e : sh.params.entries) {
++            prim |= e.name == "punkrayprimid" && e.ints.size() == 1 && e.ints[0] >= 0;
++            priority |= e.name == "punkraydielectricpriority" && !e.ints.empty() &&
++                        e.ints[0] >= 0;
++        }
++        if (prim)
++            return true;
++        // As PunkRayReadNest: nests with a priority or a dielectric material.
++        if (priority)
++            return false;
++        if (sh.binding.material) {
++            auto it = materials.find(sh.binding.material.id);
++            return it != materials.end() && it->second.type != "dielectric";
++        }
++        return true;  // the default material
+     }
+     bool LightsBuild(const WorldDesc &desc);
+-    void ShapesBuild(const WorldDesc &desc);
++    bool ShapesBuild(const WorldDesc &desc);
+     void FullBuild(WorldDesc desc);
+     bool ViewBuild();
+     void BeginCapture();
+@@ -755,10 +775,13 @@ void Scene::Impl::SetOptions(pbrt::BasicScene &scene) const {
+ 
+ void Scene::Impl::AddShape(World &w, const ShapeObj &sh,
+                            std::vector<pbrt::ShapeSceneEntity> *statics,
+-                           std::vector<pbrt::AnimatedShapeSceneEntity> *animated) const {
++                           std::vector<pbrt::AnimatedShapeSceneEntity> *animated,
++                           bool remake) const {
+     const ShapeBinding &b = sh.binding;
+     int lightIndex = -1;
+-    if (b.areaLight)
++    if (b.areaLight && remake)
++        lightIndex = 0;
++    else if (b.areaLight)
+         lightIndex = w.scene->AddAreaLight(
+             pbrt::SceneEntity(b.areaLightType, Dict(*b.areaLight), apiLoc));
+     const int materialIndex = b.material ? -1 : 0;  // 0: the default material
+@@ -1091,6 +1114,8 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+             k.U64(nest);
+             k.Str(sh.type);
+             k.U64(bool(sh.binding.inside) || bool(sh.binding.outside));
++            k.U64(sh.binding.areaLight.has_value());  // and its kind
++            k.Str(sh.binding.areaLightType);
+             std::swap(whole, k);
+         }
+         k.Str(sh.type);
+@@ -1171,8 +1196,16 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+         auto it = world->shapeBytes.find(ord);
+         if (it == world->shapeBytes.end())
+             return false;
+-        if (it->second != bytes)
++        if (it->second != bytes) {
++            // An emitter's lights are made again in place (DiffuseAreaLights).
++            if (desc.area.count(ord)) {
++                auto index = world->areaShapeIndex.find(ord);
++                if (index == world->areaShapeIndex.end() ||
++                    pbrt::PunkRayCPUAreaLightCount(world->Lights(), index->second) < 0)
++                    return false;
++            }
+             shapesChanged.insert(ord);
++        }
+     }
+     if (!shapesChanged.empty() &&
+         !(world->cpu ? pbrt::PunkRayCPUKeepsShapes(world->cpu)
+@@ -1361,22 +1394,31 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+     return true;
+ }
+ 
+-void Scene::Impl::ShapesBuild(const WorldDesc &desc) {
++bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     // PERFPLAN P1.5: the changed shapes made again alone, in parallel, in
+     // memory of their own (shared by those made together, freed when all of
+-    // them have been made again), then the top level over the roots.
++    // them have been made again), then the top level over the roots. An
++    // emitter's new lights are moved into its lights once every shape was
++    // made; false, with the world unchanged by this, when an emitter's number
++    // of lights changed (the caller builds the world again).
+     if (shapesChanged.empty())
+-        return;
++        return true;
+     std::vector<pbrt::ShapeSceneEntity> entities;
++    std::vector<std::optional<pbrt::SceneEntity>> areaEntities;
+     std::vector<int64_t> ords;
+     int64_t ord = 0;
+     for (const auto &[id, sh] : shapes) {
+         if (shapesChanged.count(ord)) {
+             std::vector<pbrt::AnimatedShapeSceneEntity> animated;
+             const size_t before = entities.size();
+-            AddShape(*world, sh, &entities, &animated);
++            AddShape(*world, sh, &entities, &animated, /*remake=*/true);
+             CHECK(entities.size() == before + 1 && animated.empty());
+             ords.push_back(ord);
++            if (sh.binding.areaLight)
++                areaEntities.emplace_back(pbrt::SceneEntity(
++                    sh.binding.areaLightType, Dict(*sh.binding.areaLight), apiLoc));
++            else
++                areaEntities.emplace_back();
+         }
+         ++ord;
+     }
+@@ -1386,11 +1428,31 @@ void Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     });
+     m->Begin();
+     std::vector<std::pair<int, pbrt::Primitive>> roots(entities.size());
++    std::vector<std::vector<pbrt::Light>> made(entities.size());
++    std::vector<char> ok(entities.size(), 1);
+     pbrt::PunkRayCPUWorld *lw = world->Lights();
+     pbrt::ParallelFor(0, int64_t(entities.size()), [&](int64_t i) {
+-        roots[i] = {world->shapeIndex.at(ords[i]), pbrt::PunkRayMakeCPUShape(lw, entities[i])};
++        const int index = world->shapeIndex.at(ords[i]);
++        if (!areaEntities[i]) {
++            roots[i] = {index, pbrt::PunkRayMakeCPUShape(lw, entities[i])};
++            return;
++        }
++        const int lightsIndex = world->areaShapeIndex.at(ords[i]);
++        const int64_t n = pbrt::PunkRayCPUAreaLightCount(lw, lightsIndex);
++        roots[i] = {index,
++                    pbrt::PunkRayMakeCPUShape(lw, entities[i], lightsIndex, *areaEntities[i],
++                                              &made[i])};
++        ok[i] = int64_t(made[i].size()) == n;
+     });
+     m->End();
++    for (std::optional<pbrt::SceneEntity> &a : areaEntities)
++        if (a)
++            a->parameters.FreeParameters();
++    if (std::find(ok.begin(), ok.end(), 0) != ok.end())
++        return false;  // (m is freed with the last reference)
++    for (size_t i = 0; i < entities.size(); ++i)
++        if (areaEntities[i])
++            pbrt::PunkRayInstallCPUAreaLights(lw, world->areaShapeIndex.at(ords[i]), made[i]);
+     // The top level (on wavefront worlds and HIPRT); then a wavefront world's
+     // lights see the new bounds (as LightsBuild).
+     LightMemory top;
+@@ -1414,6 +1476,7 @@ void Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+         world->shapeMem[o] = m;  // the previous remake's, if its last
+         world->shapeBytes[o] = desc.shapes.at(o);
+     }
++    return true;
+ }
+ 
+ void Scene::Impl::FullBuild(WorldDesc desc) {
+@@ -2033,11 +2096,12 @@ Status Scene::Commit(CommitReport *report) {
+     if (full) {
+         impl->Ordinals();
+         desc = impl->Describe();
+-        if (impl->world && impl->CanKeepWorld(desc) && impl->LightsBuild(desc)) {
+-            // PERFPLAN P1.3/P1.4/P1.5: only lights, materials' and textures'
+-            // parameters and shapes made again alone changed (the view may
+-            // have too).
+-            impl->ShapesBuild(desc);
++        // PERFPLAN P1.3/P1.4/P1.5: only lights, materials' and textures'
++        // parameters and shapes made again alone changed (the view may have
++        // too). When ShapesBuild declines, the world is built again (what
++        // LightsBuild changed doesn't matter then).
++        if (impl->world && impl->CanKeepWorld(desc) && impl->LightsBuild(desc) &&
++            impl->ShapesBuild(desc)) {
+             if (!impl->shapesChanged.empty())
+                 r.rebuilt.push_back("shapes");
+             if (!impl->texturesChanged.empty())
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 99f37b5..3e3496d 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1245,6 +1245,10 @@ Shape "sphere" "float radius" 0.5
+ )";
+         text = ReplaceAll(ReplaceAll(ReplaceAll(text, "@IMG@", image), "@DIR@", dir), "@S@",
+                           variant % 2 ? "0.5" : "1");
++        // A shape more or fewer each time: the world is built again (a moved
++        // shape alone would be made again in place, PERFPLAN P1.5).
++        if (variant % 2)
++            text += "Shape \"sphere\" \"float radius\" 0.1\n";
+         api::SceneBuilder b(scene, "srgb");
+         api::Status st = b.Read(text);
+         ASSERT_TRUE(st.ok) << st.message;
+@@ -1540,6 +1544,8 @@ static void RunLightsOnly() {
+         float imgScale = 1.f, bump = 0.05f;
+         float sphereRadius = 0.5f, dispX = -1.2f, glowY = 1.2f;
+         bool extraSphere = false;
++        float rectX = -1.5f;
++        bool rectThird = false;  // the rect light gets a third triangle
+     };
+     auto sceneText = [&](const Look &l) {
+         std::string t = StringPrintf(R"(
+@@ -1577,17 +1583,18 @@ AttributeEnd
+ AttributeBegin
+   Material "interface"
+   AreaLightSource "diffuse" "rgb L" [%f %f %f] "bool twosided" true
+-  Translate -1.5 2 -1
++  Translate %f 2 -1
+   Rotate 70 1 0 0
+-  Shape "trianglemesh" "point3 P" [-0.4 -0.4 0  0.4 -0.4 0  0.4 0.4 0  -0.4 0.4 0]
+-    "integer indices" [0 1 2 0 2 3]
++  Shape "trianglemesh" "point3 P" [-0.4 -0.4 0  0.4 -0.4 0  0.4 0.4 0  -0.4 0.4 0%s]
++    "integer indices" [0 1 2 0 2 3%s] "integer punkrayprimid" -1
+ AttributeEnd
+ )",
+                                      dir.c_str(), l.camX, l.sun, l.sun, l.sun, l.dome, l.dome,
+                                      l.dome, l.pointI, l.pointI, l.pointI, dir.c_str(),
+                                      l.sphereColor.c_str(), l.sphereY, l.sphereRadius,
+                                      3 * l.glow, 2 * l.glow, l.glow, l.glowY, l.rect, l.rect,
+-                                     0.8f * l.rect);
++                                     0.8f * l.rect, l.rectX, l.rectThird ? "  0 0.7 0" : "",
++                                     l.rectThird ? " 3 2 4" : "");
+         const std::string sphere =
+             StringPrintf("Material \"coateddiffuse\" \"rgb reflectance\" [%s]",
+                          l.sphereColor.c_str());
+@@ -1715,7 +1722,14 @@ AttributeEnd
+         l.sphereRadius = 0.5f;
+         edits.push_back({l, "shapes"});  // two shapes
+         l.glowY = 1.3f;
+-        edits.push_back({l, "world"});  // an emissive shape's transform
++        edits.push_back({l, "shapes"});  // an emissive shape's transform
++        l.glowY = 1.25f;
++        l.glow = 1.5f;
++        edits.push_back({l, "shapes"});  // and its light's radiance
++        l.rectX = -1.3f;
++        edits.push_back({l, "shapes"});  // an interface emitter mesh's (no prim id)
++        l.rectThird = true;
++        edits.push_back({l, "world"});  // a triangle more on it
+         l.extraSphere = true;
+         edits.push_back({l, "world"});  // a shape more
+         l.sphereY = 0.65f;
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 0fe886a..13f280c 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1854,25 +1854,77 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+                                  const std::map<std::string, Medium> &media,
+                                  const std::map<std::string, pbrt::Material> &namedMaterials,
+                                  const std::vector<pbrt::Material> &materials,
+-                                 const ParameterDictionary &accelParams) {
++                                 const ParameterDictionary &accelParams,
++                                 const pstd::vector<Light> *areaLights,
++                                 const SceneEntity *areaLight, std::vector<Light> *made) {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     Allocator alloc = Options->useGPU ? Allocator(&CUDATrackedMemoryResource::singleton)
+                                       : Allocator();
+ #else
+     Allocator alloc;
+ #endif
+-    CHECK_EQ(sh.lightIndex, -1);
++    CHECK_EQ(sh.lightIndex >= 0, areaLights != nullptr);
+     pstd::vector<pbrt::Shape> shapes =
+         Shape::Create(sh.name, sh.renderFromObject, sh.objectFromRender,
+                       sh.reverseOrientation, sh.parameters, textures.ShapeFloatTextures(),
+                       &sh.loc, alloc);
++    if (areaLights) {
++        // As CreateLights (getAlphaTexture, makeAreaLights), on these shapes.
++        made->clear();
++        FloatTexture alphaTex = nullptr;
++        std::string alphaTexName = sh.parameters.GetTexture("alpha");
++        if (!alphaTexName.empty()) {
++            auto iter = textures.floatTextures.find(alphaTexName);
++            if (iter == textures.floatTextures.end())
++                ErrorExit(&sh.loc, "%s: couldn't find float texture for \"alpha\" parameter.",
++                          alphaTexName);
++            if (!Options->useGPU || BasicTextureEvaluator().CanEvaluate({iter->second}, {}))
++                alphaTex = iter->second;
++        } else if (Float alpha = sh.parameters.GetOneFloat("alpha", 1.f); alpha < 1.f)
++            alphaTex = alloc.new_object<FloatConstantTexture>(alpha);
++        auto findMedium = [&media](const std::string &s, const FileLoc *loc) -> Medium {
++            if (s.empty())
++                return nullptr;
++            auto iter = media.find(s);
++            if (iter == media.end())
++                ErrorExit(loc, "%s: medium not defined", s);
++            return iter->second;
++        };
++        MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
++                           findMedium(sh.outsideMedium, &sh.loc));
++        SpectrumTexture ltex;
++        if (std::string t = areaLight->parameters.GetOneString("punkrayltexture", "");
++            !t.empty()) {
++            auto it = textures.illuminantSpectrumTextures.find(t);
++            if (it == textures.illuminantSpectrumTextures.end())
++                ErrorExit(&areaLight->loc, "%s: no such spectrum texture.", t);
++            ltex = it->second;
++        }
++        bool same = shapes.size() == areaLights->size();
++        for (size_t j = 0; same && j < shapes.size(); ++j) {
++            Light area =
++                Light::CreateArea(areaLight->name, areaLight->parameters, *sh.renderFromObject,
++                                  mi, shapes[j], alphaTex, &areaLight->loc, alloc);
++            same = area && area.Is<DiffuseAreaLight>() &&
++                   (*areaLights)[j].Is<DiffuseAreaLight>();
++            if (same && ltex)
++                area.Cast<DiffuseAreaLight>()->SetPunkRayTexture(ltex);
++            made->push_back(area);
++        }
++        if (!same) {
++            made->clear();
++            sh.parameters.FreeParameters();
++            sh = ShapeSceneEntity();
++            return nullptr;
++        }
++    }
+     std::vector<Primitive> prims;
+     if (shapes.empty()) {
+         sh.parameters.FreeParameters();
+         sh = ShapeSceneEntity();
+         return nullptr;
+     }
+-    PunkRayShapePrimitives(sh, shapes, nullptr, textures, media, namedMaterials, materials,
++    PunkRayShapePrimitives(sh, shapes, areaLights, textures, media, namedMaterials, materials,
+                            alloc, &prims);
+     if (prims.size() == 1)
+         return prims[0];
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index 86c1742..17a9fe6 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -290,14 +290,21 @@ struct TransformSet {
+ };
+ 
+ // BasicScene Definition
+-// Punk Ray (PERFPLAN P1.5): see BasicScene::punkrayKeepShapes. A shape without
+-// area lights; allocates from the default resource (managed memory on GPU
+-// runs). Frees the entity's parameters.
++// Punk Ray (PERFPLAN P1.5): see BasicScene::punkrayKeepShapes. Allocates from
++// the default resource (managed memory on GPU runs). Frees the entity's
++// parameters. A shape with area lights (sh.lightIndex >= 0) gives areaLights,
++// its lights (DiffuseAreaLights), and areaLight, the light's entity: the
++// primitives point at those lights, and *made gets the lights for the new
++// shapes (as CreateLights makes them) for the caller to move into them; when
++// their number or kind differs, *made is cleared and the root is null.
+ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &textures,
+                                  const std::map<std::string, Medium> &media,
+                                  const std::map<std::string, Material> &namedMaterials,
+                                  const std::vector<Material> &materials,
+-                                 const ParameterDictionary &accelParams);
++                                 const ParameterDictionary &accelParams,
++                                 const pstd::vector<Light> *areaLights = nullptr,
++                                 const SceneEntity *areaLight = nullptr,
++                                 std::vector<Light> *made = nullptr);
+ Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
+                                 const std::vector<Primitive> &otherRoots,
+                                 const ParameterDictionary &accelParams);
+-- 
+2.43.0
+

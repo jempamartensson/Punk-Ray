@@ -1,0 +1,860 @@
+From e72174ad22560c3646ced465a178bebb824e54e1 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 2 Dec 2026 00:06:33 +0100
+Subject: [PATCH 081/183] Punk Ray: point reads and VDB volume sampling
+ textures (L12)
+
+punkraypointread: Karma's Point Read (kma_pcread) over a point file
+written by the delegate. A kd-tree with a bounded k-nearest search
+(usable in GPU kernels), Karma's falloff (smooth rolloff, linear
+falloff, per-point radius) and its five blend modes.
+
+punkrayvolumesample: samples a NanoVDB float or vector grid, nearest or
+trilinear, with a default outside the active voxels.
+
+Both take the lookup position in render, world or object space (an
+object-space P primvar), so they follow the prim when it moves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YgfPRdXwCTrMevaAK
+---
+ CMakeLists.txt                  |   1 +
+ src/pbrt/base/texture.h         |  10 +-
+ src/pbrt/textures.cpp           | 157 +++++++++++++++++++++
+ src/pbrt/textures.h             | 195 +++++++++++++++++++++++++++
+ src/pbrt/util/punkraypoints.cpp | 119 ++++++++++++++++
+ src/pbrt/util/punkraypoints.h   | 232 ++++++++++++++++++++++++++++++++
+ 6 files changed, 712 insertions(+), 2 deletions(-)
+ create mode 100644 src/pbrt/util/punkraypoints.cpp
+ create mode 100644 src/pbrt/util/punkraypoints.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f822c29..ab0788f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -732,6 +732,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/punkraygraph.cpp
+   src/pbrt/util/mesh.cpp
+   src/pbrt/util/punkraymikk.cpp
++  src/pbrt/util/punkraypoints.cpp
+   src/pbrt/util/mipmap.cpp
+   src/pbrt/util/noise.cpp
+   src/pbrt/util/parallel.cpp
+diff --git a/src/pbrt/base/texture.h b/src/pbrt/base/texture.h
+index fda1e0e..af4c109 100644
+--- a/src/pbrt/base/texture.h
++++ b/src/pbrt/base/texture.h
+@@ -32,6 +32,8 @@ class FloatScaledTexture;
+ class WindyTexture;
+ class WrinkledTexture;
+ class FloatPunkRayPrimvarTexture;
++class FloatPunkRayPointReadTexture;
++class FloatPunkRayVolumeSampleTexture;
+ 
+ // FloatTexture Definition
+ class FloatTexture
+@@ -40,7 +42,8 @@ class FloatTexture
+           FloatDirectionMixTexture, FloatScaledTexture, FloatConstantTexture,
+           FloatBilerpTexture, FloatCheckerboardTexture, FloatDotsTexture, FBmTexture,
+           FloatPtexTexture, GPUFloatPtexTexture, WindyTexture, WrinkledTexture,
+-          FloatPunkRayPrimvarTexture
++          FloatPunkRayPrimvarTexture, FloatPunkRayPointReadTexture,
++          FloatPunkRayVolumeSampleTexture
+ 
+           > {
+   public:
+@@ -69,6 +72,8 @@ class SpectrumMixTexture;
+ class SpectrumDirectionMixTexture;
+ class SpectrumDotsTexture;
+ class SpectrumPunkRayPrimvarTexture;
++class SpectrumPunkRayPointReadTexture;
++class SpectrumPunkRayVolumeSampleTexture;
+ class SpectrumPtexTexture;
+ class GPUSpectrumPtexTexture;
+ class SpectrumScaledTexture;
+@@ -80,7 +85,8 @@ class SpectrumTexture
+           SpectrumDirectionMixTexture, SpectrumScaledTexture, SpectrumConstantTexture,
+           SpectrumBilerpTexture, SpectrumCheckerboardTexture, MarbleTexture,
+           SpectrumDotsTexture, SpectrumPtexTexture, GPUSpectrumPtexTexture,
+-          SpectrumPunkRayPrimvarTexture
++          SpectrumPunkRayPrimvarTexture, SpectrumPunkRayPointReadTexture,
++          SpectrumPunkRayVolumeSampleTexture
+ 
+           > {
+   public:
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 9453bdd..74c3ebe 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -12,6 +12,7 @@
+ #include <pbrt/gpu/util.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/interaction.h>
++#include <pbrt/media.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/util/color.h>
+ #include <pbrt/util/colorspace.h>
+@@ -22,7 +23,12 @@
+ #include <pbrt/util/splines.h>
+ #include <pbrt/util/stats.h>
+ 
++#include <nanovdb/NanoVDB.h>
++#define NANOVDB_USE_ZIP 1
++#include <nanovdb/util/IO.h>
++
+ #include <algorithm>
++#include <map>
+ #include <mutex>
+ 
+ #include <Ptexture.h>
+@@ -1542,6 +1548,146 @@ std::string SpectrumPunkRayPrimvarTexture::ToString() const {
+     return StringPrintf("[ SpectrumPunkRayPrimvarTexture id: %d default: %s ]", id, def);
+ }
+ 
++// Punk Ray shading lookups (GPUPLAN L12)
++PunkRayShadePosition PunkRayShadePosition::Create(const Transform &renderFromTexture,
++                                                  const TextureParameterDictionary &parameters,
++                                                  const FileLoc *loc) {
++    PunkRayShadePosition r;
++    r.textureFromRender = Inverse(renderFromTexture);
++    const std::string source = parameters.GetOneString("source", "space");
++    std::vector<Float> c = parameters.GetFloatArray("position");
++    if (c.size() >= 3)
++        r.constant = Point3f(c[0], c[1], c[2]);
++    if (source == "primvar") {
++        r.source = Source::Primvar;
++        r.primvarId = PunkRayPrimvarId(parameters.GetOneString("primvar", "P"));
++    } else if (source == "constant")
++        r.source = Source::Constant;
++    else if (source != "space")
++        ErrorExit(loc, "unknown \"source\" \"%s\" (space, primvar, constant).", source);
++    return r;
++}
++
++static PunkRayPointRead PunkRayPointReadParams(const Transform &renderFromTexture,
++                                               const TextureParameterDictionary &parameters,
++                                               const FileLoc *loc, Allocator alloc) {
++    PunkRayPointRead r;
++    const std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));
++    if (filename.empty())
++        ErrorExit(loc, "punkraypointread: \"string filename\" is required.");
++    r.cloud = PunkRayPointCloud::Get(filename, alloc);
++    PunkRayPointQuery &q = r.query;
++    q.radius = parameters.GetOneFloat("radius", 0.1f);
++    q.radiusScale = parameters.GetOneFloat("radiusscale", 1.f);
++    q.maxPoints = parameters.GetOneInt("maxpoints", 10);
++    if (q.maxPoints > PunkRayPointsMaxK)
++        Warning(loc, "punkraypointread: \"maxpoints\" %d clamped to %d.", q.maxPoints,
++                PunkRayPointsMaxK);
++    q.linearFalloff = parameters.GetOneFloat("linearfalloff", 0.f);
++    q.smoothRolloff = parameters.GetOneFloat("smoothrolloff", 1.f);
++    q.blend = PunkRayPointBlend(Clamp(parameters.GetOneInt("blendmode", 0), 0, 4));
++    r.pos = PunkRayShadePosition::Create(renderFromTexture, parameters, loc);
++    return r;
++}
++
++// A NanoVDB file's "value" grid, loaded once per file into the scene
++// allocator (GPU-visible on GPU runs) and kept.
++static PunkRayVolumeSample PunkRayVolumeSampleParams(const Transform &renderFromTexture,
++                                                     const TextureParameterDictionary &parameters,
++                                                     const FileLoc *loc, Allocator alloc) {
++    PunkRayVolumeSample s;
++    const std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));
++    if (filename.empty())
++        ErrorExit(loc, "punkrayvolumesample: \"string filename\" is required.");
++    static std::mutex mutex;
++    static std::map<std::string, nanovdb::GridHandle<NanoVDBBuffer> *> cache;
++    nanovdb::GridHandle<NanoVDBBuffer> *h = nullptr;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        auto it = cache.find(filename);
++        if (it != cache.end())
++            h = it->second;
++        else {
++            NanoVDBBuffer buf(alloc);
++            try {
++                h = new nanovdb::GridHandle<NanoVDBBuffer>(
++                    nanovdb::io::readGrid<NanoVDBBuffer>(filename, "value", 0, buf));
++            } catch (const std::exception &e) {
++                Warning(loc, "punkrayvolumesample: %s: %s", filename, e.what());
++                h = nullptr;
++            }
++            cache[filename] = h;
++        }
++    }
++    if (h && *h) {
++        s.floatGrid = h->grid<float>();
++        s.vectorGrid = s.floatGrid ? nullptr : h->grid<nanovdb::Vec3f>();
++        if (!s.floatGrid && !s.vectorGrid)
++            Warning(loc, "punkrayvolumesample: %s: \"value\" isn't a float or vector grid.",
++                    filename);
++    }
++    const std::string filter = parameters.GetOneString("filter", "trilinear");
++    if (filter == "nearest" || filter == "point")
++        s.trilinear = false;
++    else if (filter != "trilinear" && filter != "linear")
++        Warning(loc, "punkrayvolumesample: unknown \"filter\" \"%s\"; trilinear.", filter);
++    std::vector<Float> d = parameters.GetFloatArray("default");
++    for (int c = 0; c < 3; ++c)
++        s.def[c] = d.empty() ? 0 : d[std::min<size_t>(c, d.size() - 1)];
++    s.pos = PunkRayShadePosition::Create(renderFromTexture, parameters, loc);
++    return s;
++}
++
++FloatPunkRayVolumeSampleTexture *FloatPunkRayVolumeSampleTexture::Create(
++    const Transform &renderFromTexture, const TextureParameterDictionary &parameters,
++    const FileLoc *loc, Allocator alloc) {
++    return alloc.new_object<FloatPunkRayVolumeSampleTexture>(
++        PunkRayVolumeSampleParams(renderFromTexture, parameters, loc, alloc),
++        Clamp(parameters.GetOneInt("component", 0), 0, 2));
++}
++
++std::string FloatPunkRayVolumeSampleTexture::ToString() const {
++    return StringPrintf("[ FloatPunkRayVolumeSampleTexture component: %d ]", component);
++}
++
++SpectrumPunkRayVolumeSampleTexture *SpectrumPunkRayVolumeSampleTexture::Create(
++    const Transform &renderFromTexture, const TextureParameterDictionary &parameters,
++    SpectrumType spectrumType, const FileLoc *loc, Allocator alloc) {
++    const ParameterDictionary &dict = parameters;
++    return alloc.new_object<SpectrumPunkRayVolumeSampleTexture>(
++        PunkRayVolumeSampleParams(renderFromTexture, parameters, loc, alloc),
++        dict.ColorSpace(), spectrumType);
++}
++
++std::string SpectrumPunkRayVolumeSampleTexture::ToString() const {
++    return "[ SpectrumPunkRayVolumeSampleTexture ]";
++}
++
++FloatPunkRayPointReadTexture *FloatPunkRayPointReadTexture::Create(
++    const Transform &renderFromTexture, const TextureParameterDictionary &parameters,
++    const FileLoc *loc, Allocator alloc) {
++    return alloc.new_object<FloatPunkRayPointReadTexture>(
++        PunkRayPointReadParams(renderFromTexture, parameters, loc, alloc),
++        Clamp(parameters.GetOneInt("component", 0), 0, 2));
++}
++
++std::string FloatPunkRayPointReadTexture::ToString() const {
++    return StringPrintf("[ FloatPunkRayPointReadTexture component: %d ]", component);
++}
++
++SpectrumPunkRayPointReadTexture *SpectrumPunkRayPointReadTexture::Create(
++    const Transform &renderFromTexture, const TextureParameterDictionary &parameters,
++    SpectrumType spectrumType, const FileLoc *loc, Allocator alloc) {
++    const ParameterDictionary &dict = parameters;
++    return alloc.new_object<SpectrumPunkRayPointReadTexture>(
++        PunkRayPointReadParams(renderFromTexture, parameters, loc, alloc), dict.ColorSpace(),
++        spectrumType);
++}
++
++std::string SpectrumPunkRayPointReadTexture::ToString() const {
++    return "[ SpectrumPunkRayPointReadTexture ]";
++}
++
+ // Punk Ray: GPU runs filter image textures in software (the CPU classes, with
+ // pbrt's MIPMap filters in managed memory) unless PUNKRAY_GPU_TEXTURES=hardware
+ // asks for texture objects (CUDA/HIP). SYCL has no texture objects.
+@@ -1594,6 +1740,11 @@ FloatTexture FloatTexture::Create(const std::string &name,
+             tex = FloatPtexTexture::Create(renderFromTexture, parameters, loc, alloc);
+     } else if (name == "punkrayprimvar")
+         tex = FloatPunkRayPrimvarTexture::Create(renderFromTexture, parameters, loc, alloc);
++    else if (name == "punkraypointread")
++        tex = FloatPunkRayPointReadTexture::Create(renderFromTexture, parameters, loc, alloc);
++    else if (name == "punkrayvolumesample")
++        tex = FloatPunkRayVolumeSampleTexture::Create(renderFromTexture, parameters, loc,
++                                                      alloc);
+     else
+         ErrorExit(loc, "%s: float texture type unknown.", name);
+ 
+@@ -1652,6 +1803,12 @@ SpectrumTexture SpectrumTexture::Create(const std::string &name,
+     } else if (name == "punkrayprimvar")
+         tex = SpectrumPunkRayPrimvarTexture::Create(renderFromTexture, parameters,
+                                                    spectrumType, loc, alloc);
++    else if (name == "punkraypointread")
++        tex = SpectrumPunkRayPointReadTexture::Create(renderFromTexture, parameters,
++                                                      spectrumType, loc, alloc);
++    else if (name == "punkrayvolumesample")
++        tex = SpectrumPunkRayVolumeSampleTexture::Create(renderFromTexture, parameters,
++                                                         spectrumType, loc, alloc);
+     else
+         ErrorExit(loc, "%s: spectrum texture type unknown.", name);
+ 
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 27437b4..ce4af96 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -17,6 +17,17 @@
+ #include <pbrt/util/math.h>
+ #include <pbrt/util/mipmap.h>
+ #include <pbrt/util/noise.h>
++#include <pbrt/util/punkraypoints.h>
++
++// NanoVDB for volume-sample textures, host-device on HIP as in media.h.
++#if defined(__HIPCC__)
++#pragma clang force_cuda_host_device begin
++#endif
++#include <nanovdb/NanoVDB.h>
++#include <nanovdb/util/SampleFromVoxels.h>
++#if defined(__HIPCC__)
++#pragma clang force_cuda_host_device end
++#endif
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/taggedptr.h>
+ #include <pbrt/util/transform.h>
+@@ -345,6 +356,190 @@ class SpectrumPunkRayPrimvarTexture {
+     SpectrumType spectrumType;
+ };
+ 
++// Punk Ray (GPUPLAN L12): where a shading lookup (point read, volume sample)
++// takes its position: the hit in the texture's space ("space": world, when
++// the texture is declared at world scope), a mesh primvar (the delegate's
++// object-space P) or a constant. Texture parameters "string source" (space,
++// primvar, constant), "string primvar", "float position" [3].
++struct PunkRayShadePosition {
++    enum class Source { Space, Primvar, Constant };
++    Source source = Source::Space;
++    int primvarId = -1;
++    Point3f constant;
++    Transform textureFromRender;
++
++    static PunkRayShadePosition Create(const Transform &renderFromTexture,
++                                       const TextureParameterDictionary &parameters,
++                                       const FileLoc *loc);
++    PBRT_CPU_GPU Point3f At(const TextureEvalContext &ctx) const {
++        if (source == Source::Space)
++            return textureFromRender(ctx.p);
++        if (source == Source::Primvar) {
++            Float v[3] = {constant.x, constant.y, constant.z};
++            ctx.punkrayPrimvars.Lookup(primvarId, 3, v);
++            return Point3f(v[0], v[1], v[2]);
++        }
++        return constant;
++    }
++};
++
++// Punk Ray (GPUPLAN L12.2): Karma's Point Read (kma_pcread): the blended
++// attribute of the nearest points of a point file around a position
++// (util/punkraypoints.h). Float: one component; spectrum: RGB in the
++// texture's color space.
++struct PunkRayPointRead {
++    const PunkRayPointCloud *cloud = nullptr;
++    PunkRayPointQuery query;
++    PunkRayShadePosition pos;
++};
++
++PBRT_CPU_GPU inline void PunkRayPointReadEval(const PunkRayPointRead &r,
++                                              const TextureEvalContext &ctx, Float out[3]) {
++    out[0] = out[1] = out[2] = 0;
++    if (r.cloud)
++        r.cloud->Lookup(r.pos.At(ctx), r.query, out);
++}
++
++class FloatPunkRayPointReadTexture {
++  public:
++    FloatPunkRayPointReadTexture(PunkRayPointRead read, int component)
++        : read(read), component(component) {}
++    PBRT_CPU_GPU
++    Float Evaluate(TextureEvalContext ctx) const {
++        Float v[3];
++        PunkRayPointReadEval(read, ctx, v);
++        return v[component];
++    }
++    static FloatPunkRayPointReadTexture *Create(const Transform &renderFromTexture,
++                                                const TextureParameterDictionary &parameters,
++                                                const FileLoc *loc, Allocator alloc);
++    std::string ToString() const;
++
++  private:
++    PunkRayPointRead read;
++    int component;
++};
++
++class SpectrumPunkRayPointReadTexture {
++  public:
++    SpectrumPunkRayPointReadTexture(PunkRayPointRead read, const RGBColorSpace *cs,
++                                    SpectrumType spectrumType)
++        : read(read), cs(cs), spectrumType(spectrumType) {}
++    PBRT_CPU_GPU
++    SampledSpectrum Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const {
++        Float v[3];
++        PunkRayPointReadEval(read, ctx, v);
++        RGB rgb = ClampZero(RGB(v[0], v[1], v[2]));
++        if (spectrumType == SpectrumType::Unbounded)
++            return RGBUnboundedSpectrum(*cs, rgb).Sample(lambda);
++        else if (spectrumType == SpectrumType::Albedo)
++            return RGBAlbedoSpectrum(*cs, Clamp(rgb, 0, 1)).Sample(lambda);
++        return RGBIlluminantSpectrum(*cs, rgb).Sample(lambda);
++    }
++    static SpectrumPunkRayPointReadTexture *Create(
++        const Transform &renderFromTexture, const TextureParameterDictionary &parameters,
++        SpectrumType spectrumType, const FileLoc *loc, Allocator alloc);
++    std::string ToString() const;
++
++  private:
++    PunkRayPointRead read;
++    const RGBColorSpace *cs;
++    SpectrumType spectrumType;
++};
++
++// Punk Ray (GPUPLAN L12.1): a VDB grid sampled at a position (Punk Ray's
++// "punkray_volumesample" MaterialX node; Karma samples volumes only in VEX).
++// The delegate converts the grid to NanoVDB ("value", float or Vec3f). Index
++// space has voxel centres at integers: nearest rounds, trilinear blends the
++// eight around. Outside the grid's active bounds (+ half a voxel): "default".
++struct PunkRayVolumeSample {
++    const nanovdb::FloatGrid *floatGrid = nullptr;
++    const nanovdb::Vec3fGrid *vectorGrid = nullptr;
++    bool trilinear = true;
++    Float def[3] = {0, 0, 0};
++    PunkRayShadePosition pos;
++};
++
++PBRT_CPU_GPU inline void PunkRayVolumeSampleEval(const PunkRayVolumeSample &s,
++                                                 const TextureEvalContext &ctx, Float out[3]) {
++    for (int c = 0; c < 3; ++c)
++        out[c] = s.def[c];
++    const Point3f p = s.pos.At(ctx);
++    auto inside = [](const nanovdb::CoordBBox &b, const nanovdb::Vec3f &i) {
++        for (int c = 0; c < 3; ++c)
++            if (!(i[c] >= b.min()[c] - 0.5f && i[c] <= b.max()[c] + 0.5f))
++                return false;
++        return true;
++    };
++    if (s.floatGrid) {
++        const nanovdb::Vec3f i = s.floatGrid->worldToIndexF(nanovdb::Vec3f(p.x, p.y, p.z));
++        if (!inside(s.floatGrid->indexBBox(), i))
++            return;
++        using Tree = nanovdb::FloatGrid::TreeType;
++        const float v =
++            s.trilinear ? nanovdb::SampleFromVoxels<Tree, 1, false>(s.floatGrid->tree())(i)
++                        : nanovdb::SampleFromVoxels<Tree, 0, false>(s.floatGrid->tree())(i);
++        out[0] = out[1] = out[2] = v;
++    } else if (s.vectorGrid) {
++        const nanovdb::Vec3f i = s.vectorGrid->worldToIndexF(nanovdb::Vec3f(p.x, p.y, p.z));
++        if (!inside(s.vectorGrid->indexBBox(), i))
++            return;
++        using Tree = nanovdb::Vec3fGrid::TreeType;
++        const nanovdb::Vec3f v =
++            s.trilinear ? nanovdb::SampleFromVoxels<Tree, 1, false>(s.vectorGrid->tree())(i)
++                        : nanovdb::SampleFromVoxels<Tree, 0, false>(s.vectorGrid->tree())(i);
++        for (int c = 0; c < 3; ++c)
++            out[c] = v[c];
++    }
++}
++
++class FloatPunkRayVolumeSampleTexture {
++  public:
++    FloatPunkRayVolumeSampleTexture(PunkRayVolumeSample s, int component)
++        : s(s), component(component) {}
++    PBRT_CPU_GPU
++    Float Evaluate(TextureEvalContext ctx) const {
++        Float v[3];
++        PunkRayVolumeSampleEval(s, ctx, v);
++        return v[component];
++    }
++    static FloatPunkRayVolumeSampleTexture *Create(const Transform &renderFromTexture,
++                                                   const TextureParameterDictionary &parameters,
++                                                   const FileLoc *loc, Allocator alloc);
++    std::string ToString() const;
++
++  private:
++    PunkRayVolumeSample s;
++    int component;
++};
++
++class SpectrumPunkRayVolumeSampleTexture {
++  public:
++    SpectrumPunkRayVolumeSampleTexture(PunkRayVolumeSample s, const RGBColorSpace *cs,
++                                       SpectrumType spectrumType)
++        : s(s), cs(cs), spectrumType(spectrumType) {}
++    PBRT_CPU_GPU
++    SampledSpectrum Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const {
++        Float v[3];
++        PunkRayVolumeSampleEval(s, ctx, v);
++        RGB rgb = ClampZero(RGB(v[0], v[1], v[2]));
++        if (spectrumType == SpectrumType::Unbounded)
++            return RGBUnboundedSpectrum(*cs, rgb).Sample(lambda);
++        else if (spectrumType == SpectrumType::Albedo)
++            return RGBAlbedoSpectrum(*cs, Clamp(rgb, 0, 1)).Sample(lambda);
++        return RGBIlluminantSpectrum(*cs, rgb).Sample(lambda);
++    }
++    static SpectrumPunkRayVolumeSampleTexture *Create(
++        const Transform &renderFromTexture, const TextureParameterDictionary &parameters,
++        SpectrumType spectrumType, const FileLoc *loc, Allocator alloc);
++    std::string ToString() const;
++
++  private:
++    PunkRayVolumeSample s;
++    const RGBColorSpace *cs;
++    SpectrumType spectrumType;
++};
++
+ // SpectrumConstantTexture Definition
+ class SpectrumConstantTexture {
+   public:
+diff --git a/src/pbrt/util/punkraypoints.cpp b/src/pbrt/util/punkraypoints.cpp
+new file mode 100644
+index 0000000..a45ea61
+--- /dev/null
++++ b/src/pbrt/util/punkraypoints.cpp
+@@ -0,0 +1,119 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/util/punkraypoints.h>
++
++#include <pbrt/util/error.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <numeric>
++#include <vector>
++
++namespace pbrt {
++
++namespace {
++constexpr int kLeafSize = 8;
++constexpr int kMaxDepth = 40;
++}  // namespace
++
++int PunkRayPointCloud::Build(int begin, int end, int depth) {
++    int ni = int(nodes.size());
++    nodes.push_back(Node{0, -1, begin, end});
++    if (end - begin <= kLeafSize || depth >= kMaxDepth)
++        return ni;
++    Bounds3f b;
++    for (int i = begin; i < end; ++i)
++        b = Union(b, p[i]);
++    int axis = b.MaxDimension();
++    if (b.Diagonal()[axis] <= 0)
++        return ni;  // all coincident: one leaf
++    int mid = (begin + end) / 2;
++    // Permute p, radius, attr and order together through an index array.
++    std::vector<int> idx(end - begin);
++    std::iota(idx.begin(), idx.end(), begin);
++    std::nth_element(idx.begin(), idx.begin() + (mid - begin), idx.end(),
++                     [&](int x, int y) { return p[x][axis] < p[y][axis]; });
++    std::vector<Point3f> tp(end - begin);
++    std::vector<Float> tr(radius.empty() ? 0 : end - begin), ta(size_t(end - begin) * width);
++    std::vector<int> to(end - begin);
++    for (int j = 0; j < end - begin; ++j) {
++        int i = idx[j];
++        tp[j] = p[i];
++        if (!radius.empty())
++            tr[j] = radius[i];
++        for (int c = 0; c < width; ++c)
++            ta[size_t(j) * width + c] = attr[size_t(i) * width + c];
++        to[j] = order[i];
++    }
++    for (int j = 0; j < end - begin; ++j) {
++        p[begin + j] = tp[j];
++        if (!radius.empty())
++            radius[begin + j] = tr[j];
++        for (int c = 0; c < width; ++c)
++            attr[size_t(begin + j) * width + c] = ta[size_t(j) * width + c];
++        order[begin + j] = to[j];
++    }
++    Float split = p[mid][axis];
++    int l = Build(begin, mid, depth + 1);
++    int r = Build(mid, end, depth + 1);
++    nodes[ni] = Node{split, axis, l, r};
++    return ni;
++}
++
++const PunkRayPointCloud *PunkRayPointCloud::Get(const std::string &filename,
++                                                Allocator alloc) {
++    static std::mutex mutex;
++    static std::map<std::string, const PunkRayPointCloud *> cache;
++    std::lock_guard<std::mutex> lock(mutex);
++    auto it = cache.find(filename);
++    if (it != cache.end())
++        return it->second;
++    const PunkRayPointCloud *result = nullptr;
++    std::ifstream in(filename, std::ios::binary);
++    char magic[8];
++    int32_t hdr[4];
++    if (!in || !in.read(magic, 8) || std::memcmp(magic, "PRPOINT1", 8) != 0 ||
++        !in.read(reinterpret_cast<char *>(hdr), sizeof(hdr)) || hdr[0] < 0 ||
++        (hdr[1] != 1 && hdr[1] != 3)) {
++        Warning("%s: not a Punk Ray point file.", filename);
++    } else {
++        const int count = hdr[0], width = hdr[1];
++        const bool hasRadius = hdr[2] != 0;
++        std::vector<float> P(size_t(count) * 3), R(hasRadius ? count : 0),
++            A(size_t(count) * width);
++        bool ok = in.read(reinterpret_cast<char *>(P.data()), P.size() * sizeof(float)) &&
++                  (!hasRadius ||
++                   in.read(reinterpret_cast<char *>(R.data()), R.size() * sizeof(float))) &&
++                  in.read(reinterpret_cast<char *>(A.data()), A.size() * sizeof(float));
++        if (!ok)
++            Warning("%s: point file is truncated.", filename);
++        else {
++            PunkRayPointCloud *pc = alloc.new_object<PunkRayPointCloud>(alloc);
++            pc->width = width;
++            pc->p.resize(count);
++            pc->order.resize(count);
++            for (int i = 0; i < count; ++i) {
++                pc->p[i] = Point3f(P[3 * i], P[3 * i + 1], P[3 * i + 2]);
++                pc->order[i] = i;
++            }
++            pc->radius.resize(R.size());
++            for (size_t i = 0; i < R.size(); ++i)
++                pc->radius[i] = R[i];
++            pc->attr.resize(A.size());
++            for (size_t i = 0; i < A.size(); ++i)
++                pc->attr[i] = A[i];
++            if (count > 0)
++                pc->Build(0, count, 0);
++            result = pc;
++        }
++    }
++    cache[filename] = result;
++    return result;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkraypoints.h b/src/pbrt/util/punkraypoints.h
+new file mode 100644
+index 0000000..e3b746f
+--- /dev/null
++++ b/src/pbrt/util/punkraypoints.h
+@@ -0,0 +1,232 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (GPUPLAN L12.2): point-cloud lookups at shading points, as Karma's
++// Point Read (kma_pcread). A static kd-tree over the file's points and a
++// bounded k-nearest search, usable in GPU kernels.
++
++#ifndef PBRT_UTIL_PUNKRAYPOINTS_H
++#define PBRT_UTIL_PUNKRAYPOINTS_H
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/math.h>
++#include <pbrt/util/pstd.h>
++#include <pbrt/util/vecmath.h>
++
++#include <string>
++
++namespace pbrt {
++
++// Most points one lookup blends (Karma's "maxpoints" is clamped to it).
++constexpr int PunkRayPointsMaxK = 64;
++
++// Karma's blend modes (kma_pcread "blendmode").
++enum class PunkRayPointBlend { Average = 0, Max = 1, Add = 2, Screen = 3, Atop = 4 };
++
++struct PunkRayPointQuery {
++    Float radius = 0.1f;       // search radius (hard cut)
++    Float radiusScale = 1;     // multiplies each point's own radius
++    int maxPoints = 10;        // nearest points considered
++    Float linearFalloff = 0;   // 0 smooth .. 1 linear
++    Float smoothRolloff = 1;   // VEX smooth() rolloff
++    PunkRayPointBlend blend = PunkRayPointBlend::Average;
++};
++
++// File format (little endian), written by the delegate:
++//   char magic[8] "PRPOINT1"; int32 count; int32 width (1 or 3);
++//   int32 hasRadius (0/1); int32 reserved; float P[count][3];
++//   float radius[count] (if hasRadius); float attr[count][width].
++// Points keep the file's order (Atop composites in it).
++class PunkRayPointCloud {
++  public:
++    // Loads (and caches by file name) a point file; nullptr (with a warning)
++    // if it can't be read.
++    static const PunkRayPointCloud *Get(const std::string &filename, Allocator alloc);
++
++    PBRT_CPU_GPU int Width() const { return width; }
++
++    // The blended attribute at p (out[0..2]; a width-1 attribute fills all
++    // three). Nothing within reach: 0.
++    PBRT_CPU_GPU void Lookup(Point3f p, const PunkRayPointQuery &q, Float out[3]) const;
++
++    // Use Get(); public for the allocator.
++    PunkRayPointCloud(Allocator alloc)
++        : p(alloc), radius(alloc), attr(alloc), order(alloc), nodes(alloc) {}
++
++  private:
++    struct Node {
++        // Leaf (axis -1): points [a, b) in tree order. Inner: split plane
++        // (axis, split) and the children's node indices a (below), b (above).
++        Float split;
++        int axis;   // -1: leaf
++        int a, b;   // leaf: begin, end; inner: left, right child
++    };
++
++    int Build(int begin, int end, int depth);
++
++    // Tree order: p/radius/attr are permuted; order[i] = index in the file.
++    pstd::vector<Point3f> p;
++    pstd::vector<Float> radius;   // empty: no radius attribute
++    pstd::vector<Float> attr;     // width per point
++    pstd::vector<int> order;
++    pstd::vector<Node> nodes;
++    int width = 3;
++};
++
++// The falloff weight of one point at d / R = t (t >= 1: 0).
++PBRT_CPU_GPU inline Float PunkRayPointWeight(Float t, Float linearFalloff,
++                                             Float rolloff) {
++    if (t >= 1)
++        return 0;
++    t = std::max<Float>(t, 0);
++    Float s = t * t * (3 - 2 * t);
++    Float smooth;
++    if (rolloff == 1)
++        smooth = 1 - s;
++    else if (rolloff < 1)
++        smooth = rolloff > 0 ? std::pow(1 - s, 1 / rolloff) : (t > 0 ? 0 : 1);
++    else
++        smooth = 1 - std::pow(s, rolloff);
++    return Lerp(Clamp(linearFalloff, 0, 1), smooth, 1 - t);
++}
++
++PBRT_CPU_GPU inline void PunkRayPointCloud::Lookup(Point3f pq, const PunkRayPointQuery &q,
++                                                   Float out[3]) const {
++    out[0] = out[1] = out[2] = 0;
++    if (nodes.empty() || q.radius <= 0)
++        return;
++    const int k = Clamp(q.maxPoints, 1, PunkRayPointsMaxK);
++    // Max-heap of the k nearest within the radius (by squared distance).
++    Float hd[PunkRayPointsMaxK];
++    int hi[PunkRayPointsMaxK];
++    int n = 0;
++    Float r2 = Sqr(q.radius);
++    auto worst = [&]() { return n < k ? r2 : hd[0]; };
++    auto push = [&](Float d2, int i) {
++        if (n < k) {
++            int c = n++;
++            while (c > 0) {
++                int par = (c - 1) / 2;
++                if (hd[par] >= d2)
++                    break;
++                hd[c] = hd[par];
++                hi[c] = hi[par];
++                c = par;
++            }
++            hd[c] = d2;
++            hi[c] = i;
++        } else {
++            // Replace the root, sift down.
++            int c = 0;
++            while (true) {
++                int l = 2 * c + 1, r = l + 1, m = c;
++                Float md = d2;
++                if (l < n && hd[l] > md) {
++                    m = l;
++                    md = hd[l];
++                }
++                if (r < n && hd[r] > md)
++                    m = r;
++                if (m == c)
++                    break;
++                hd[c] = hd[m];
++                hi[c] = hi[m];
++                c = m;
++            }
++            hd[c] = d2;
++            hi[c] = i;
++        }
++    };
++    // Depth-first traversal, near child first.
++    int stack[64];
++    Float stackD[64];
++    int sp = 0;
++    stack[sp] = 0;
++    stackD[sp++] = 0;
++    while (sp > 0) {
++        --sp;
++        int ni = stack[sp];
++        if (stackD[sp] >= worst())
++            continue;
++        const Node &nd = nodes[ni];
++        if (nd.axis < 0) {
++            for (int i = nd.a; i < nd.b; ++i) {
++                Float d2 = DistanceSquared(pq, p[i]);
++                if (d2 < worst())
++                    push(d2, i);
++            }
++            continue;
++        }
++        Float diff = pq[nd.axis] - nd.split;
++        int nearC = diff < 0 ? nd.a : nd.b, farC = diff < 0 ? nd.b : nd.a;
++        if (sp + 2 > 64)
++            continue;  // can't happen with the build's depth limit
++        stack[sp] = farC;
++        stackD[sp++] = Sqr(diff);
++        stack[sp] = nearC;
++        stackD[sp++] = 0;
++    }
++    if (n == 0)
++        return;
++    // Atop composites in file order: sort the candidates by it.
++    if (q.blend == PunkRayPointBlend::Atop)
++        for (int i = 1; i < n; ++i) {
++            int x = hi[i];
++            Float y = hd[i];
++            int j = i - 1;
++            while (j >= 0 && order[hi[j]] > order[x]) {
++                hi[j + 1] = hi[j];
++                hd[j + 1] = hd[j];
++                --j;
++            }
++            hi[j + 1] = x;
++            hd[j + 1] = y;
++        }
++    Float sum[3] = {0, 0, 0}, wsum = 0;
++    Float prod[3] = {1, 1, 1};
++    for (int j = 0; j < n; ++j) {
++        int i = hi[j];
++        Float R = radius.empty() ? q.radius : radius[i] * q.radiusScale;
++        Float w = R > 0 ? PunkRayPointWeight(std::sqrt(hd[j]) / R, q.linearFalloff,
++                                             q.smoothRolloff)
++                        : 0;
++        Float c[3];
++        for (int ch = 0; ch < 3; ++ch)
++            c[ch] = attr[size_t(i) * width + (width == 1 ? 0 : ch)];
++        switch (q.blend) {
++        case PunkRayPointBlend::Average:
++            for (int ch = 0; ch < 3; ++ch)
++                sum[ch] += w * c[ch];
++            wsum += w;
++            break;
++        case PunkRayPointBlend::Max:
++            for (int ch = 0; ch < 3; ++ch)
++                sum[ch] = j == 0 ? w * c[ch] : std::max(sum[ch], w * c[ch]);
++            break;
++        case PunkRayPointBlend::Add:
++            for (int ch = 0; ch < 3; ++ch)
++                sum[ch] += w * c[ch];
++            break;
++        case PunkRayPointBlend::Screen:
++            for (int ch = 0; ch < 3; ++ch)
++                prod[ch] *= 1 - w * c[ch];
++            break;
++        case PunkRayPointBlend::Atop:
++            for (int ch = 0; ch < 3; ++ch)
++                sum[ch] = w * c[ch] + (1 - w) * sum[ch];
++            break;
++        }
++    }
++    for (int ch = 0; ch < 3; ++ch) {
++        if (q.blend == PunkRayPointBlend::Average)
++            out[ch] = wsum > 0 ? sum[ch] / wsum : 0;
++        else if (q.blend == PunkRayPointBlend::Screen)
++            out[ch] = 1 - prod[ch];
++        else
++            out[ch] = sum[ch];
++    }
++}
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYPOINTS_H
+-- 
+2.43.0
+

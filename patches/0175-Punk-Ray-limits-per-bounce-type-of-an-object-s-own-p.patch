@@ -1,0 +1,606 @@
+From f33704f180a87eea6367db3acfab744573f07ce1 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 14 Dec 2026 16:59:50 +0100
+Subject: [PATCH 175/183] Punk Ray: limits per bounce type of an object's own
+ (patch 174)
+
+PERFPLAN P13.5. "float punkraylimitsets" on the integrator, "integer
+punkraylimitset" on shapes. As in Karma, the first object a camera path
+hits sets the limits for the whole path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp       | 32 ++++++++---
+ src/pbrt/cpu/integrators.h         |  4 +-
+ src/pbrt/cpu/primitive.cpp         |  2 +
+ src/pbrt/cpu/primitive.h           |  2 +
+ src/pbrt/cpu/punkrayrecord.cpp     |  9 ++-
+ src/pbrt/cpu/punkrayrecord.h       |  2 +-
+ src/pbrt/interaction.h             |  2 +
+ src/pbrt/punkrayapi_test.cpp       | 92 ++++++++++++++++++++++++++++++
+ src/pbrt/punkraybounces.h          | 32 ++++++++++-
+ src/pbrt/scene.cpp                 | 15 ++++-
+ src/pbrt/util/transform.cpp        |  2 +
+ src/pbrt/wavefront/aggregate.cpp   |  5 ++
+ src/pbrt/wavefront/aggregate.h     |  2 +
+ src/pbrt/wavefront/camera.cpp      |  9 +--
+ src/pbrt/wavefront/integrator.cpp  | 12 +++-
+ src/pbrt/wavefront/integrator.h    |  4 +-
+ src/pbrt/wavefront/surfscatter.cpp | 10 +++-
+ 17 files changed, 211 insertions(+), 25 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index ab96e28..7c6514a 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1378,8 +1378,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     // bounceScale: for beta at the next vertex (PunkRayBounceIsDiffuse).
+     PunkRayBounceState bounces;
+     SampledSpectrum bounceScale(1.f);
++    const uint64_t bounceSeed = bounceLimits.on ? Hash(ray.o, ray.d, lambda[0]) : 0;
++    bool firstSurface = bounceLimits.sets.size() > 1;  // (P13.5: not reached yet)
+     if (bounceLimits.on)
+-        bounces = bounceLimits.Start(Hash(ray.o, ray.d, lambda[0]));
++        bounces = bounceLimits.Of(0).Start(bounceSeed);
+ 
+     while (true) {
+         // Sample segment of volumetric scattering path
+@@ -1715,6 +1717,11 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             isect.SkipIntersection(&ray, si->tHit);
+             continue;
+         }
++        if (firstSurface) {  // PERFPLAN P13.5: the first object's limits
++            firstSurface = false;
++            if (depth == 0 && isect.punkrayLimitSet > 0)
++                bounces = bounceLimits.Of(isect.punkrayLimitSet).Start(bounceSeed);
++        }
+         // Punk Ray (PERFPLAN P13): (a path straight through a thin wall takes
+         // them back: that isn't a vertex)
+         const SampledSpectrum betaIn = beta, bounceScaleIn = bounceScale, keepIn = keep;
+@@ -2192,16 +2199,27 @@ std::unique_ptr<VolPathIntegrator> VolPathIntegrator::Create(
+     return integrator;
+ }
+ 
+-PunkRayBounceLimits PunkRayReadBounceLimits(const ParameterDictionary &parameters) {
++PunkRayBounceTable PunkRayReadBounceLimits(const ParameterDictionary &parameters) {
+     static const char *names[PunkRayBounceTypes] = {
+         "punkraymaxdiffuse", "punkraymaxreflection", "punkraymaxrefraction",
+         "punkraymaxvolume", "punkraymaxsss"};
+-    PunkRayBounceLimits l;
+-    for (int t = 0; t < PunkRayBounceTypes; ++t) {
+-        l.limit[t] = parameters.GetOneFloat(names[t], -1.f);
+-        l.on |= l.limit[t] >= 0 && l.limit[t] < 31;
++    PunkRayBounceTable table;
++    for (int t = 0; t < PunkRayBounceTypes; ++t)
++        table.sets[0].limit[t] = parameters.GetOneFloat(names[t], -1.f);
++    // PERFPLAN P13.5
++    const std::vector<Float> v = parameters.GetFloatArray("punkraylimitsets");
++    if (v.size() % PunkRayBounceTypes != 0)
++        ErrorExit("\"punkraylimitsets\" needs %d values per set, not %d in all.",
++                  int(PunkRayBounceTypes), int(v.size()));
++    for (size_t i = 0; i < v.size(); i += PunkRayBounceTypes) {
++        PunkRayBounceLimits l;
++        for (int t = 0; t < PunkRayBounceTypes; ++t)
++            l.limit[t] = v[i + t];
++        table.sets.push_back(l);
+     }
+-    return l;
++    for (const PunkRayBounceLimits &l : table.sets)
++        table.on |= l.On();
++    return table;
+ }
+ 
+ void VolPathIntegrator::PunkRaySetGuiding(const PunkRayGuidingParams &params) {
+diff --git a/src/pbrt/cpu/integrators.h b/src/pbrt/cpu/integrators.h
+index 1cf540c..872d585 100644
+--- a/src/pbrt/cpu/integrators.h
++++ b/src/pbrt/cpu/integrators.h
+@@ -292,7 +292,7 @@ class VolPathIntegrator : public RayIntegrator {
+     // Punk Ray (PERFPLAN P5): path guiding.
+     void PunkRaySetGuiding(const PunkRayGuidingParams &params);
+     // PERFPLAN P13: limits per bounce type.
+-    void PunkRaySetBounceLimits(const PunkRayBounceLimits &l) { bounceLimits = l; }
++    void PunkRaySetBounceLimits(const PunkRayBounceTable &l) { bounceLimits = l; }
+     // PERFPLAN P5.3: the field a kept world holds: taken before the render
+     // (when it still fits), the render's field given back after it.
+     void PunkRayTakeGuiding(std::shared_ptr<PunkRayGuiding> *kept);
+@@ -327,7 +327,7 @@ class VolPathIntegrator : public RayIntegrator {
+     int maxDepth;
+     LightSampler lightSampler;
+     bool regularize;
+-    PunkRayBounceLimits bounceLimits;
++    PunkRayBounceTable bounceLimits;
+     PunkRayGuidingParams guidingParams;
+     std::shared_ptr<PunkRayGuiding> guiding;  // made at the render's first wave
+ };
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index 7fd094f..462615c 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -114,6 +114,7 @@ PBRT_CPU_GPU pstd::optional<ShapeIntersection> GeometricPrimitive::Intersect(con
+                                        &data->mediumInterface, r.medium);
+     si->intr.punkrayPrimId = data->primId;
+     si->intr.punkrayNest = data->nest;
++    si->intr.punkrayLimitSet = data->limitSet;
+     si->intr.punkrayLinkMask = data->linkMask;
+ 
+     return si;
+@@ -141,6 +142,7 @@ void GeometricPrimitive::PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray
+                                        &data->mediumInterface, r.medium);
+     intr.punkrayPrimId = data->primId;
+     intr.punkrayNest = data->nest;
++    intr.punkrayLimitSet = data->limitSet;
+     intr.punkrayLinkMask = data->linkMask;
+ }
+ 
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index ccd08ba..6847ed8 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -67,6 +67,8 @@ struct PunkRayPrimitiveData {
+     int primId = -1;
+     // GPUPLAN L13: nested-dielectric id and priority (punkraynest.h).
+     int nest = -1;
++    // PERFPLAN P13.5: limits per bounce type of the object's own (PunkRayBounceTable).
++    int limitSet = 0;
+     // Light-linking collection membership reported for hits.
+     uint64_t linkMask = ~uint64_t(0);
+     // Primvars of the shape statement ("punkrayshapeprimvars"): shapePvCount
+diff --git a/src/pbrt/cpu/punkrayrecord.cpp b/src/pbrt/cpu/punkrayrecord.cpp
+index e8081de..b06062d 100644
+--- a/src/pbrt/cpu/punkrayrecord.cpp
++++ b/src/pbrt/cpu/punkrayrecord.cpp
+@@ -132,8 +132,10 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+     uint16_t link = 0;  // the last scattering vertex's light-link set
+     PunkRayBounceState bounces;  // PERFPLAN P13, as volpath
+     SampledSpectrum bounceScale(1.f);
++    const uint64_t bounceSeed = bounceLimits.on ? Hash(ray.o, ray.d, lambda[0]) : 0;
++    bool firstSurface = bounceLimits.sets.size() > 1;
+     if (bounceLimits.on)
+-        bounces = bounceLimits.Start(Hash(ray.o, ray.d, lambda[0]));
++        bounces = bounceLimits.Of(0).Start(bounceSeed);
+     auto weight = [&]() { return beta / PunkRayMisAverage(r_u, lambda); };
+     // Is the ray inside a subsurface walk's object? No light reaches it there.
+     auto walk = [&]() {
+@@ -283,6 +285,11 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+             PunkRayFillOcclusion(*this, camera, isect, visibleSurf);
+         }
+ 
++        if (firstSurface) {  // P13.5, as volpath
++            firstSurface = false;
++            if (depth == 0 && isect.punkrayLimitSet > 0)
++                bounces = bounceLimits.Of(isect.punkrayLimitSet).Start(bounceSeed);
++        }
+         const int depthIn = depth;
+         const bool canPass = PunkRayCanPassThrough(bsdf);
+         if ((bounces.Over() || depth++ >= maxDepth) && !canPass) {
+diff --git a/src/pbrt/cpu/punkrayrecord.h b/src/pbrt/cpu/punkrayrecord.h
+index 18c2980..1b5c64e 100644
+--- a/src/pbrt/cpu/punkrayrecord.h
++++ b/src/pbrt/cpu/punkrayrecord.h
+@@ -54,7 +54,7 @@ class PunkRayPathRecorder : public ImageTileIntegrator {
+   private:
+     int maxDepth;
+     std::string filename, lightNames;
+-    PunkRayBounceLimits bounceLimits;  // PERFPLAN P13
++    PunkRayBounceTable bounceLimits;  // PERFPLAN P13
+     int recordedSamples = 0;  // per pixel
+     std::unique_ptr<PunkRayPathWriter> writer;
+ };
+diff --git a/src/pbrt/interaction.h b/src/pbrt/interaction.h
+index 3ba0b7f..2d7ffcb 100644
+--- a/src/pbrt/interaction.h
++++ b/src/pbrt/interaction.h
+@@ -281,6 +281,8 @@ class SurfaceInteraction : public Interaction {
+     // Punk Ray: on hits of an instanced emitter, the triangle index within its
+     // emissive shape (the instance's mesh light's pdf needs it).
+     int punkrayEmitterTri = -1;
++    // Punk Ray (PERFPLAN P13.5): the shape's limit set (PunkRayBounceTable; 0: the scene's).
++    int punkrayLimitSet = 0;
+     // Punk Ray (GPUPLAN L5): a Gaussian splat hit: emission only (radiance in
+     // punkraySplatCS, the working space); integrators add it and end the path.
+     const RGBColorSpace *punkraySplatCS = nullptr;
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index d875561..bc8f45c 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1870,6 +1870,98 @@ TEST(PunkRayAPI, DeferredProceduralEditsWavefront) {
+     RunProceduralEdits(true);
+ }
+ 
++// PERFPLAN P13.5 live edits: an object's limit set and the sets themselves, as
++// the delegate sends them. Each edited image equals a cold render.
++static void RunLimitSetEdits(bool wavefront) {
++    Options->wavefront = wavefront;
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_limitsets_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    struct Step {
++        const char *name, *sets;
++        int ball, floor;  // their sets, 0: the scene's
++    };
++    const Step steps[] = {{"first", "", 0, 0},
++                          {"object", "0 -1 -1 -1 -1", 1, 0},
++                          {"value", "2 -1 -1 -1 -1", 1, 0},
++                          {"two", "0 -1 -1 -1 -1 2 -1 -1 -1 -1", 2, 1},
++                          {"renumbered", "2 -1 -1 -1 -1", 1, 0},
++                          {"none", "", 0, 0}};
++    auto sceneText = [&](const Step &s) {
++        auto shape = [&](const char *geo, int id, int set) {
++            return StringPrintf("Shape %s \"integer punkrayprimid\" %d", geo, id) +
++                   (set ? StringPrintf(" \"integer punkraylimitset\" %d\n", set) : "\n");
++        };
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/e.pfm"
++Sampler "independent" "integer pixelsamples" 8
++Integrator "volpath" "integer maxdepth" 6 "float punkraymaxdiffuse" 4 %s
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  0 0 5 1]
++Camera "perspective" "float fov" 50
++WorldBegin
++LightSource "infinite" "rgb L" [0.8 0.8 0.8]
++Material "diffuse" "rgb reflectance" [0.8 0.7 0.6]
++)",
++                            dir.c_str(),
++                            *s.sets ? StringPrintf("\"float punkraylimitsets\" [%s]", s.sets).c_str()
++                                    : "") +
++               shape("\"sphere\" \"float radius\" 1", 1, s.ball) +
++               shape("\"bilinearmesh\" \"point3 P\" [-4 -1 -4  4 -1 -4  -4 -1 4  4 -1 4]", 2,
++                     s.floor);
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    auto render = [&](api::Scene &scene, const std::string &file) {
++        Options->imageFile = dir + "/" + file;
++        ASSERT_TRUE(scene.Commit(nullptr).ok);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++    };
++    {
++        punkrayWorldFromRender.reset();
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        for (const Step &s : steps) {
++            api::Status up = &s == steps ? ts.Update(sceneText(s)) : ts.Replace(sceneText(s));
++            ASSERT_TRUE(up.ok) << s.name << ": " << up.message;
++            render(*scene, std::string("warm_") + s.name + ".pfm");
++        }
++        punkrayWorldFromRender.reset();
++    }
++    std::string why;
++    for (const Step &s : steps) {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        ASSERT_TRUE(ts.Update(sceneText(s)).ok);
++        render(*scene, std::string("cold_") + s.name + ".pfm");
++        punkrayWorldFromRender.reset();
++        EXPECT_TRUE(SameImage(dir + "/warm_" + s.name + ".pfm",
++                              dir + "/cold_" + s.name + ".pfm", &why))
++            << s.name << ": " << why;
++    }
++    auto cold = [&](const char *n) { return dir + "/cold_" + n + ".pfm"; };
++    EXPECT_FALSE(SameImage(cold("first"), cold("object"), &why));
++    EXPECT_FALSE(SameImage(cold("object"), cold("value"), &why));
++    EXPECT_FALSE(SameImage(cold("value"), cold("two"), &why));
++    EXPECT_TRUE(SameImage(cold("value"), cold("renumbered"), &why)) << why;
++    EXPECT_TRUE(SameImage(cold("first"), cold("none"), &why)) << why;
++    Options->imageFile.clear();
++    Options->wavefront = false;
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, LimitSetEdits) {
++    RunLimitSetEdits(false);
++}
++
++TEST(PunkRayAPI, LimitSetEditsWavefront) {
++    RunLimitSetEdits(true);
++}
++
+ // PERFPLAN P12 products: cooked chunks become product files (object space).
+ // A second scene renders the same image from them without cooking; a moved
+ // procedural hits them too; a changed knob misses; a damaged file is a miss.
+diff --git a/src/pbrt/punkraybounces.h b/src/pbrt/punkraybounces.h
+index f3dc866..ded1285 100644
+--- a/src/pbrt/punkraybounces.h
++++ b/src/pbrt/punkraybounces.h
+@@ -18,6 +18,7 @@
+ #include <pbrt/util/vecmath.h>
+ 
+ #include <string>
++#include <vector>
+ 
+ namespace pbrt {
+ 
+@@ -50,10 +51,17 @@ struct PunkRayBounceState {
+     }
+ };
+ 
++// One set of limits: the scene's, or an object's.
+ struct PunkRayBounceLimits {
+-    bool on = false;
+     Float limit[PunkRayBounceTypes] = {-1, -1, -1, -1, -1};  // negative: unlimited
+ 
++    bool On() const {
++        for (Float l : limit)
++            if (l >= 0 && l < 31)
++                return true;
++        return false;
++    }
++
+     // A camera path's start. Fractions are rounded up or down per path (seed:
+     // any hash that differs between camera samples).
+     PBRT_CPU_GPU PunkRayBounceState Start(uint64_t seed) const {
+@@ -73,6 +81,19 @@ struct PunkRayBounceLimits {
+     }
+ };
+ 
++// PERFPLAN P13.5: the scene's limits (set 0) and those of objects with their
++// own ("integer punkraylimitset" of a shape: 1, 2, ...). As in Karma the first
++// object a camera path hits, be it a mirror or a thin glass, sets the limits
++// for the whole path; a path that scatters in a medium before that has the
++// scene's.
++struct PunkRayBounceTable {
++    bool on = false;  // any limit in any set
++    std::vector<PunkRayBounceLimits> sets{PunkRayBounceLimits()};
++    const PunkRayBounceLimits &Of(int set) const {
++        return sets[set > 0 && set < int(sets.size()) ? set : 0];
++    }
++};
++
+ // Is a sampled direction a diffuse bounce? A layered material's direction
+ // belongs to several lobes at once: share is the diffuse lobes' part of f
+ // (PunkRayLpeDiffuseShare), and the choice is by chance with its mean as the
+@@ -137,12 +158,17 @@ PBRT_CPU_GPU inline int PunkRayBounceTypeOf(const BSDFSample &bs, bool fromWalk,
+ struct PunkRayBouncePath {
+     PunkRayBounceState state;
+     SampledSpectrum scale;
++    // Start's seed, and the limit set of the camera ray's last hit: the path
++    // takes it at its first real surface (-1: it has).
++    uint64_t seed = 0;
++    int set = 0;
+ };
+ 
+ class ParameterDictionary;
+ // "float punkraymaxdiffuse", "punkraymaxreflection", "punkraymaxrefraction",
+-// "punkraymaxvolume" and "punkraymaxsss".
+-PunkRayBounceLimits PunkRayReadBounceLimits(const ParameterDictionary &parameters);
++// "punkraymaxvolume" and "punkraymaxsss"; "float punkraylimitsets": the same
++// five (negative: unlimited) for sets 1, 2, ...
++PunkRayBounceTable PunkRayReadBounceLimits(const ParameterDictionary &parameters);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 7f409ee..1a9dd35 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1856,6 +1856,9 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+         alphaTex = alloc.new_object<FloatConstantTexture>(alpha);
+     // Punk Ray: id reported for hits on this shape.
+     const int punkrayPrimId = sh.parameters.GetOneInt("punkrayprimid", -1);
++    // Punk Ray (PERFPLAN P13.5)
++    const int punkrayLimitSet =
++        std::max(0, sh.parameters.GetOneInt("punkraylimitset", 0));
+     const uint64_t punkrayLinkMask = PunkRayLinkMask(sh.parameters);
+     const PunkRayShapePrimvars punkrayPv =
+         PunkRayReadShapePrimvars(sh.parameters, &sh.loc, alloc);
+@@ -1884,7 +1887,7 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+             const PunkRayPrimitiveData *data = nullptr;
+             for (pbrt::Shape s : made) {
+                 if (!mi.IsMediumTransition() && !alphaTex && punkrayPrimId < 0 &&
+-                    punkrayNest < 0 && punkrayLinkMask == ~uint64_t(0))
++                    punkrayNest < 0 && punkrayLimitSet == 0 && punkrayLinkMask == ~uint64_t(0))
+                     out->push_back(GPUVisibleNew<SimplePrimitive>(s, mtl));
+                 else {
+                     if (!data) {
+@@ -1894,6 +1897,7 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+                         d.alpha = alphaTex;
+                         d.primId = punkrayPrimId;
+                         d.nest = punkrayNest;
++                        d.limitSet = punkrayLimitSet;
+                         d.linkMask = punkrayLinkMask;
+                         data = PunkRayNewPrimitiveData(d);
+                     }
+@@ -1913,6 +1917,7 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+     common.alpha = alphaTex;
+     common.primId = punkrayPrimId;
+     common.nest = punkrayNest;
++    common.limitSet = punkrayLimitSet;
+     common.linkMask = punkrayLinkMask;
+     common.shapePv = punkrayPv.pv;
+     common.nShapePv = punkrayPv.n;
+@@ -1927,7 +1932,7 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+             area = (*areaLights)[j];
+ 
+         if (!area && !mi.IsMediumTransition() && !alphaTex && punkrayPrimId < 0 &&
+-            punkrayNest < 0 && punkrayLinkMask == ~uint64_t(0) && punkrayPv.n == 0)
++            punkrayNest < 0 && punkrayLimitSet == 0 && punkrayLinkMask == ~uint64_t(0) && punkrayPv.n == 0)
+             primitives->push_back(GPUVisibleNew<SimplePrimitive>(shapes[j], mtl));
+         else {
+             const PunkRayPrimitiveData *data;
+@@ -2267,6 +2272,9 @@ Primitive BasicScene::CreateAggregate(
+ 
+             FloatTexture alphaTex = getAlphaTexture(sh.parameters, &sh.loc);
+             const int punkrayPrimId = sh.parameters.GetOneInt("punkrayprimid", -1);
++            // Punk Ray (PERFPLAN P13.5)
++            const int punkrayLimitSet =
++                std::max(0, sh.parameters.GetOneInt("punkraylimitset", 0));
+             const uint64_t punkrayLinkMask = PunkRayLinkMask(sh.parameters);
+             const PunkRayShapePrimvars punkrayPv =
+                 PunkRayReadShapePrimvars(sh.parameters, &sh.loc, PunkRayShapeAllocator());
+@@ -2298,7 +2306,7 @@ Primitive BasicScene::CreateAggregate(
+                 }
+ 
+                 if (!mi.IsMediumTransition() && !alphaTex && punkrayPrimId < 0 &&
+-                    punkrayNest < 0 &&
++                    punkrayNest < 0 && punkrayLimitSet == 0 &&
+                     punkrayLinkMask == ~uint64_t(0) && punkrayPv.n == 0)
+                     prims.push_back(GPUVisibleNew<SimplePrimitive>(s, mtl));
+                 else {
+@@ -2309,6 +2317,7 @@ Primitive BasicScene::CreateAggregate(
+                         d.alpha = alphaTex;
+                         d.primId = punkrayPrimId;
+                         d.nest = punkrayNest;
++                        d.limitSet = punkrayLimitSet;
+                         d.linkMask = punkrayLinkMask;
+                         d.shapePv = punkrayPv.pv;
+                         d.nShapePv = punkrayPv.n;
+diff --git a/src/pbrt/util/transform.cpp b/src/pbrt/util/transform.cpp
+index 378544b..905386a 100644
+--- a/src/pbrt/util/transform.cpp
++++ b/src/pbrt/util/transform.cpp
+@@ -272,6 +272,7 @@ PBRT_CPU_GPU SurfaceInteraction Transform::operator()(const SurfaceInteraction &
+     ret.faceIndex = si.faceIndex;
+     ret.punkrayPrimId = si.punkrayPrimId;
+     ret.punkrayNest = si.punkrayNest;
++    ret.punkrayLimitSet = si.punkrayLimitSet;
+     ret.punkrayEtaOuter = si.punkrayEtaOuter;
+     ret.punkrayInstanceId = si.punkrayInstanceId;
+     ret.punkrayLinkMask = si.punkrayLinkMask;
+@@ -387,6 +388,7 @@ PBRT_CPU_GPU SurfaceInteraction Transform::ApplyInverse(const SurfaceInteraction
+     ret.faceIndex = si.faceIndex;
+     ret.punkrayPrimId = si.punkrayPrimId;
+     ret.punkrayNest = si.punkrayNest;
++    ret.punkrayLimitSet = si.punkrayLimitSet;
+     ret.punkrayEtaOuter = si.punkrayEtaOuter;
+     ret.punkrayInstanceId = si.punkrayInstanceId;
+     ret.punkrayLinkMask = si.punkrayLinkMask;
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index f2ec06c..c1712e7 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -132,6 +132,7 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+     SampledSpectrum *splatGroups = punkrayGroupSums;
+     const PunkRayGroupAovs *splatGa = punkrayGroupAovs;
+     PunkRayNestStack *nestStacks = punkrayNest;
++    PunkRayBouncePath *bouncePaths = punkrayBounces;
+     PunkRayForQueued(
+         "Trace closest hits", maxRays,
+         PBRT_CPU_GPU_LAMBDA() { return rayQueue->Size(); },
+@@ -168,6 +169,10 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                         r.lambda);
+                 return;
+             }
++            // Punk Ray (PERFPLAN P13.5): whose limits the path takes if this is
++            // its first real surface.
++            if (si && bouncePaths && r.depth == 0 && bouncePaths[r.pixelIndex].set >= 0)
++                bouncePaths[r.pixelIndex].set = si->intr.punkrayLimitSet;
+             if (!si)
+                 EnqueueWorkAfterMiss(r, mediumSampleQueue, escapedRayQueue);
+             else
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index 69a5d00..35cdce3 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -73,6 +73,8 @@ class CPUAggregate : public WavefrontAggregate {
+     SampledSpectrum *punkrayGroupSums = nullptr;
+     const PunkRayGroupAovs *punkrayGroupAovs = nullptr;
+     PunkRayNestStack *punkrayNest = nullptr;  // GPUPLAN L13
++    // PERFPLAN P13.5: only if objects have limits of their own.
++    PunkRayBouncePath *punkrayBounces = nullptr;
+     bool punkrayVisibleSurface = false;
+ 
+     void IntersectClosest(int maxRays, const RayQueue *rayQueue,
+diff --git a/src/pbrt/wavefront/camera.cpp b/src/pbrt/wavefront/camera.cpp
+index 4eeedb5..63c39e0 100644
+--- a/src/pbrt/wavefront/camera.cpp
++++ b/src/pbrt/wavefront/camera.cpp
+@@ -90,11 +90,12 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+ 
+             // Enqueue camera ray for intersection tests
+             if (cameraRay) {
+-                if (punkrayBounces)  // Punk Ray (PERFPLAN P13)
++                if (punkrayBounces) {  // Punk Ray (PERFPLAN P13)
++                    const uint64_t seed =
++                        Hash(cameraRay->ray.o, cameraRay->ray.d, lambda[0]);
+                     punkrayBounces[pixelIndex] = PunkRayBouncePath{
+-                        punkrayBounceLimits.Start(
+-                            Hash(cameraRay->ray.o, cameraRay->ray.d, lambda[0])),
+-                        SampledSpectrum(1.f)};
++                        punkrayBounceSets[0].Start(seed), SampledSpectrum(1.f), seed, 0};
++                }
+                 rayQueue->PushCameraRay(cameraRay->ray, lambda, pixelIndex);
+                 pixelSampleState.cameraRayWeight[pixelIndex] = cameraRay->weight;
+             } else
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 43e7389..ee04958 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -290,7 +290,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     // Integrator parameters
+     regularize = scene.integrator.parameters.GetOneBool("regularize", false);
+     maxDepth = scene.integrator.parameters.GetOneInt("maxdepth", 5);
+-    punkrayBounceLimits = PunkRayReadBounceLimits(scene.integrator.parameters);  // PERFPLAN P13
++    const PunkRayBounceTable bounceTable =
++        PunkRayReadBounceLimits(scene.integrator.parameters);  // PERFPLAN P13
+ 
+     initializeVisibleSurface = film.UsesVisibleSurface();
+     // Punk Ray (GPUPLAN L15.2): no per-sample clock in the wavefront kernels.
+@@ -372,8 +373,14 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         }
+     }
+     punkrayPassedUc = queueAlloc.allocate_object<Float>(maxQueueSize);  // (set by the camera rays)
+-    if (punkrayBounceLimits.on)  // PERFPLAN P13 (set by the camera rays)
++    if (bounceTable.on) {  // PERFPLAN P13 (set by the camera rays)
+         punkrayBounces = queueAlloc.allocate_object<PunkRayBouncePath>(maxQueueSize);
++        punkrayBounceSetCount = int(bounceTable.sets.size());
++        punkrayBounceSets =
++            queueAlloc.allocate_object<PunkRayBounceLimits>(punkrayBounceSetCount);
++        for (int i = 0; i < punkrayBounceSetCount; ++i)
++            punkrayBounceSets[i] = bounceTable.sets[i];
++    }
+     // Punk Ray (GPUPLAN L10.2): occlusion AOV.
+     if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsOcclusion())
+     {
+@@ -396,6 +403,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         ca->punkrayGroupSums = punkrayGroupSums;
+         ca->punkrayGroupAovs = &punkrayGroupAovs;
+         ca->punkrayNest = punkrayNest;
++        ca->punkrayBounces = punkrayBounceSetCount > 1 ? punkrayBounces : nullptr;
+     }
+ 
+     rayQueues[0] = queueAlloc.new_object<RayQueue>(maxQueueSize, queueAlloc);
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 3674688..3732317 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -285,7 +285,9 @@ class WavefrontPathIntegrator {
+     }
+     // Punk Ray (PERFPLAN P13): what each path has left per bounce type, when a
+     // limit is set (else nullptr).
+-    PunkRayBounceLimits punkrayBounceLimits;
++    // PERFPLAN P13.5: the limit sets (PunkRayBounceTable), null without limits.
++    PunkRayBounceLimits *punkrayBounceSets = nullptr;
++    int punkrayBounceSetCount = 0;
+     PunkRayBouncePath *punkrayBounces = nullptr;
+     bool punkrayLimitLoss = false;  // punkray:limitLoss asked for (P13.4)
+     // Punk Ray: the next surface's number for choosing a lobe, after a path went
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 862a8fd..d21a122 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -85,8 +85,16 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             // A thin wall may still let the path through (W17, below).
+             // PERFPLAN P13: nor over a limit per bounce type.
+             PunkRayBouncePath *bounces = nullptr;
+-            if constexpr (Limits)
++            if constexpr (Limits) {
+                 bounces = &punkrayBounces[w.pixelIndex];
++                if (bounces->set >= 0) {  // P13.5: the first object's limits
++                    if (w.depth == 0 && bounces->set > 0 &&
++                        bounces->set < punkrayBounceSetCount)
++                        bounces->state =
++                            punkrayBounceSets[bounces->set].Start(bounces->seed);
++                    bounces->set = -1;
++                }
++            }
+             // (P13.4: for punkray:limitLoss it goes on, with nothing kept.)
+             const bool loss = Limits && punkrayLimitLoss;
+             const bool over = bounces && bounces->state.Over() && !loss;
+-- 
+2.43.0
+

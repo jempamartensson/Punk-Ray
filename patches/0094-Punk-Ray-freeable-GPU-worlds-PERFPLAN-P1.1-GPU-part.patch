@@ -1,0 +1,786 @@
+From 0590614ecdd67dfaddb4eb99db36beca0df5d0ac Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 08:09:34 +0100
+Subject: [PATCH 094/183] Punk Ray: freeable GPU worlds (PERFPLAN P1.1, GPU
+ part)
+
+punkray::Scene now frees GPU worlds on a full rebuild too (it retired them).
+
+- CUDATrackedMemoryResource capture sets: each allocation records its
+  set; BeginCapture returns an id, FreeCaptured(id) frees that set's
+  live allocations only (an address freed and reused isn't freed twice).
+  A world's set stays open while it lives; a view rebind's nests inside.
+- ProcessResource: tracked memory in no set and outside the L2 arena, for
+  what outlives worlds: the startup monotonic buffer (color encodings,
+  spectra, mesh lists) and the light spectrum cache.
+- L2 arena (--gpu-memory device): ArenaMark/ArenaReset back to the mark
+  before the world, unfrozen.
+- HIPRT geometries and function tables, GPU texture objects and mip
+  arrays: destroyed/freed with the world (world-cache registry).
+- PunkRayDeleteWavefront frees the integrator with its own allocator.
+- pbrt_test --gpu-memory.
+
+Tests: FreedWorlds on the GPU (tracked and driver device memory flat over
+50 rebuilds; managed, device, host memory, hardware textures; the check
+catches a HIPRT leak of 40 MB/world); 74 scenes in one GPU process
+bit-identical to separate text renders (managed and device memory;
+hardware textures identical to each scene's own process).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cmd/pbrt.cpp            |  6 +-
+ src/pbrt/cmd/pbrt_test.cpp       |  2 +
+ src/pbrt/gpu/backend.h           |  2 +
+ src/pbrt/gpu/hiprt.cpp           | 41 +++++++++++++-
+ src/pbrt/gpu/memory.cpp          | 96 +++++++++++++++++++++++++-------
+ src/pbrt/gpu/memory.h            | 32 ++++++++---
+ src/pbrt/lights.cpp              |  2 +-
+ src/pbrt/pbrt.cpp                |  4 +-
+ src/pbrt/punkrayapi.cpp          | 59 +++++++++++---------
+ src/pbrt/punkrayapi_test.cpp     | 58 ++++++++++++++++---
+ src/pbrt/shapes.cpp              |  4 ++
+ src/pbrt/textures.cpp            | 31 +++++++++++
+ src/pbrt/wavefront/wavefront.cpp | 13 +++++
+ src/pbrt/wavefront/wavefront.h   |  3 +
+ 14 files changed, 284 insertions(+), 69 deletions(-)
+
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index cbb4ba5..f8aceca 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -424,9 +424,10 @@ static void PunkRaySendStatistics() {
+             Timer timer;
+             pstd::pmr::memory_resource *prevDefault =
+                 pstd::pmr::set_default_resource(&capture);
++            int gpuCapture = 0;
+ #ifdef PBRT_BUILD_GPU_RENDERER
+             if (Options->useGPU)
+-                CUDATrackedMemoryResource::singleton.BeginCapture();
++                gpuCapture = CUDATrackedMemoryResource::singleton.BeginCapture();
+ #endif
+             bool ok = true;
+             {
+@@ -456,8 +457,9 @@ static void PunkRaySendStatistics() {
+             capture.FreeAll();
+ #ifdef PBRT_BUILD_GPU_RENDERER
+             if (Options->useGPU)
+-                CUDATrackedMemoryResource::singleton.FreeCaptured();
++                CUDATrackedMemoryResource::singleton.FreeCaptured(gpuCapture);
+ #endif
++            (void)gpuCapture;
+             if (!ok) {
+                 fflush(stdout);
+                 std::_Exit(0);
+diff --git a/src/pbrt/cmd/pbrt_test.cpp b/src/pbrt/cmd/pbrt_test.cpp
+index 92e7e87..0afb861 100644
+--- a/src/pbrt/cmd/pbrt_test.cpp
++++ b/src/pbrt/cmd/pbrt_test.cpp
+@@ -23,6 +23,7 @@ void usage(const std::string &msg = "") {
+     fprintf(stderr, R"(pbrt_test arguments:
+   --gpu                       Initialize pbrt for the GPU (GPU builds; Punk Ray's
+                               scene API tests then render there).
++  --gpu-memory <mode>         With --gpu: managed, device, host or auto (as pbrt's).
+   --list-tests                List all tests.
+   --log-level <level>         Log messages at or above this level, where <level>
+                               is "verbose", "error", or "fatal". Default: "error".
+@@ -55,6 +56,7 @@ int main(int argc, char **argv) {
+             ParseArg(&iter, args.end(), "nthreads", &opt.nThreads, onError) ||
+             // Punk Ray: GPU builds run the scene API's parity tests on the GPU.
+             ParseArg(&iter, args.end(), "gpu", &opt.useGPU, onError) ||
++            ParseArg(&iter, args.end(), "gpu-memory", &opt.gpuMemory, onError) ||
+             ParseArg(&iter, args.end(), "gtest-filter", &testFilter, onError) ||
+             ParseArg(&iter, args.end(), "test-filter", &testFilter, onError)) {
+             // success
+diff --git a/src/pbrt/gpu/backend.h b/src/pbrt/gpu/backend.h
+index 0756fd1..a389d05 100644
+--- a/src/pbrt/gpu/backend.h
++++ b/src/pbrt/gpu/backend.h
+@@ -125,6 +125,7 @@ inline gpuError_t gpuMemcpyFromSymbol(
+ #define gpuDeviceProp PBRT_GPU_API(DeviceProp)
+ #define gpuDeviceSetCacheConfig PBRT_GPU_API(DeviceSetCacheConfig)
+ #define gpuDeviceSetLimit PBRT_GPU_API(DeviceSetLimit)
++#define gpuDestroyTextureObject PBRT_GPU_API(DestroyTextureObject)
+ #define gpuDeviceSynchronize PBRT_GPU_API(DeviceSynchronize)
+ #define gpuDriverGetVersion PBRT_GPU_API(DriverGetVersion)
+ #define gpuErrorNotReady PBRT_GPU_API(ErrorNotReady)
+@@ -139,6 +140,7 @@ inline gpuError_t gpuMemcpyFromSymbol(
+ #define gpuFilterModeLinear PBRT_GPU_API(FilterModeLinear)
+ #define gpuFilterModePoint PBRT_GPU_API(FilterModePoint)
+ #define gpuFree PBRT_GPU_API(Free)
++#define gpuFreeMipmappedArray PBRT_GPU_API(FreeMipmappedArray)
+ #define gpuFuncCachePreferL1 PBRT_GPU_API(FuncCachePreferL1)
+ #define gpuGetDevice PBRT_GPU_API(GetDevice)
+ #define gpuGetDeviceCount PBRT_GPU_API(GetDeviceCount)
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index e25a27b..3780043 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -13,6 +13,7 @@
+ #include <pbrt/util/check.h>
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/log.h>
++#include <pbrt/util/memory.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/progressreporter.h>
+ #include <pbrt/gpu/memory.h>
+@@ -101,6 +102,31 @@ static hiprtContext HiprtContext() {
+     return context;
+ }
+ 
++// PERFPLAN P1.1: the geometries and function tables of the worlds built so
++// far, destroyed when a world is freed (the world caches' clear; the GPU is
++// idle then). Only one world lives at a time.
++static std::mutex worldObjectsMutex;
++static std::vector<hiprtGeometry> worldGeometries;
++static std::vector<hiprtFuncTable> worldFuncTables;
++static const bool worldObjectsRegistered = (PunkRayRegisterWorldCache([] {
++                                               std::lock_guard<std::mutex> lock(
++                                                   worldObjectsMutex);
++                                               if (worldGeometries.empty() &&
++                                                   worldFuncTables.empty())
++                                                   return;
++                                               GPU_CHECK(gpuDeviceSynchronize());
++                                               hiprtContext context = HiprtContext();
++                                               for (hiprtGeometry g : worldGeometries)
++                                                   HIPRT_CHECK(
++                                                       hiprtDestroyGeometry(context, g));
++                                               for (hiprtFuncTable f : worldFuncTables)
++                                                   HIPRT_CHECK(
++                                                       hiprtDestroyFuncTable(context, f));
++                                               worldGeometries.clear();
++                                               worldFuncTables.clear();
++                                           }),
++                                           true);
++
+ // One HIPRT geometry (triangle mesh or AABB list) built on the GPU.
+ static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput &input) {
+     hiprtBuildOptions options;
+@@ -128,6 +154,13 @@ static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput
+     return geom;
+ }
+ 
++static hiprtGeometry BuildWorldGeometry(hiprtContext context, hiprtGeometryBuildInput &input) {
++    hiprtGeometry geom = BuildGeometry(context, input);
++    std::lock_guard<std::mutex> lock(worldObjectsMutex);
++    worldGeometries.push_back(geom);
++    return geom;
++}
++
+ // Orochi (inside HIPRT) caches its sort kernels in "./cache/" with no way to
+ // change it: every BVH build runs from the cache directory so pbrt never
+ // writes into the user's working directory. Main thread only (the cwd is
+@@ -266,7 +299,7 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+         input.type = hiprtPrimitiveTypeTriangleMesh;
+         input.primitive.triangleMesh = mesh;
+         input.geomType = 0;
+-        accel.triGeom = BuildGeometry(context, input);
++        accel.triGeom = BuildWorldGeometry(context, input);
+         GPU_CHECK(gpuFree(dV));
+         GPU_CHECK(gpuFree(dT));
+         accel.triPrim = copyIndex(triPrim);
+@@ -285,10 +318,14 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+         input.type = hiprtPrimitiveTypeAABBList;
+         input.primitive.aabbList = list;
+         input.geomType = 0;
+-        accel.geom = BuildGeometry(context, input);
++        accel.geom = BuildWorldGeometry(context, input);
+         GPU_CHECK(gpuFree(dBoxes));
+         accel.customPrim = copyIndex(customPrim);
+         HIPRT_CHECK(hiprtCreateFuncTable(context, 1, 1, accel.funcTable));
++        {
++            std::lock_guard<std::mutex> lock(worldObjectsMutex);
++            worldFuncTables.push_back(accel.funcTable);
++        }
+         hiprtFuncDataSet set;
+         HIPRT_CHECK(hiprtSetFuncTable(context, accel.funcTable, 0, 0, set));
+     }
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index 1c824e9..08dedd6 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -153,7 +153,8 @@ void *CUDATrackedMemoryResource::ArenaAllocate(size_t, size_t) { return nullptr;
+ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+     if (size == 0)
+         return nullptr;
+-    if (ArenaActive() && !arenaFrozen && managedDepth == 0)  // Punk Ray (L2; decides the mode)
++    if (ArenaActive() && !arenaFrozen && managedDepth == 0 &&
++        processDepth == 0)  // Punk Ray (L2; decides the mode)
+         return ArenaAllocate(size, std::max<size_t>(alignment, 16));
+ 
+     void *ptr;
+@@ -166,41 +167,71 @@ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+     DCHECK_EQ(0, intptr_t(ptr) % alignment);
+ 
+     std::lock_guard<std::mutex> lock(mutex);
+-    allocations[ptr] = size;
++    allocations[ptr] =
++        Allocation{size, captureSets.empty() || processDepth ? 0 : captureSets.back()};
+     bytesAllocated += size;
+-    if (capturing)
+-        captured.push_back(ptr);
+ 
+     return ptr;
+ }
+ 
+-void CUDATrackedMemoryResource::BeginCapture() {
++int CUDATrackedMemoryResource::BeginCapture() {
+     std::lock_guard<std::mutex> lock(mutex);
+-    capturing = true;
+-    captured.clear();
++    captureSets.push_back(++nextCaptureSet);
++    return nextCaptureSet;
+ }
+ 
+-void CUDATrackedMemoryResource::FreeCaptured() {
+-    std::vector<void *> ptrs;
++void CUDATrackedMemoryResource::FreeCaptured(int id) {
++    std::vector<std::pair<void *, size_t>> ptrs;
+     {
+         std::lock_guard<std::mutex> lock(mutex);
+-        capturing = false;
+-        ptrs.swap(captured);
++        captureSets.erase(std::remove(captureSets.begin(), captureSets.end(), id),
++                          captureSets.end());
++        // The set's allocations still live (each records its set, so an
++        // address freed and handed out again isn't freed twice).
++        for (const auto &[p, a] : allocations)
++            if (a.set == id)
++                ptrs.push_back({p, a.size});
+     }
+     GPU_CHECK(gpuDeviceSynchronize());
+-    for (void *p : ptrs) {
+-        size_t size = 0;
++    for (const auto &[p, size] : ptrs) {
+         {
++            // Its owner may have freed it meanwhile (and it may be another
++            // allocation by now): only this set's entry is freed.
+             std::lock_guard<std::mutex> lock(mutex);
+             auto iter = allocations.find(p);
+-            if (iter == allocations.end())
+-                continue;  // already freed
+-            size = iter->second;
++            if (iter == allocations.end() || iter->second.set != id)
++                continue;
++            bytesAllocated -= iter->second.size;
++            allocations.erase(iter);
+         }
+-        do_deallocate(p, size, 1);
++        FreeUnregistered(p);
+     }
+ }
+ 
++#if defined(PBRT_GPU_HIP)
++size_t CUDATrackedMemoryResource::ArenaMark() {
++    if (arenaState != 1)
++        return 0;
++    std::lock_guard<std::mutex> lock(mutex);
++    return arenaUsed;
++}
++
++void CUDATrackedMemoryResource::ArenaReset(size_t mark) {
++    if (arenaState != 1)
++        return;
++    GPU_CHECK(hipDeviceSynchronize());
++    std::lock_guard<std::mutex> lock(mutex);
++    if (mark > arenaUsed)
++        LOG_FATAL("GPU scene arena: reset to %d past the used %d bytes", mark, arenaUsed);
++    bytesAllocated -= arenaUsed - mark;
++    arenaUsed = mark;
++    arenaFrozen = false;
++}
++#else
++size_t CUDATrackedMemoryResource::ArenaMark() { return 0; }
++void CUDATrackedMemoryResource::ArenaReset(size_t) {}
++#endif
++
+ void CUDATrackedMemoryResource::do_deallocate(void *p, size_t size, size_t alignment) {
+     if (!p)
+         return;
+@@ -221,6 +252,10 @@ void CUDATrackedMemoryResource::do_deallocate(void *p, size_t size, size_t align
+         bytesAllocated -= size;
+     }
+ 
++    FreeUnregistered(p);
++}
++
++void CUDATrackedMemoryResource::FreeUnregistered(void *p) {
+ #if defined(PBRT_GPU_HIP)
+     if (hostMode)
+         GPU_CHECK(hipHostFree(p));
+@@ -238,8 +273,8 @@ void CUDATrackedMemoryResource::PrefetchToGPU() const {
+     LOG_VERBOSE("Prefetching %d allocations to GPU memory", allocations.size());
+     size_t bytes = 0;
+     for (auto iter : allocations) {
+-        GPUMemPrefetchToDevice(iter.first, iter.second);
+-        bytes += iter.second;
++        GPUMemPrefetchToDevice(iter.first, iter.second.size);
++        bytes += iter.second.size;
+     }
+     GPU_CHECK(gpuDeviceSynchronize());
+     LOG_VERBOSE("Done prefetching: %d bytes total", bytes);
+@@ -247,5 +282,28 @@ void CUDATrackedMemoryResource::PrefetchToGPU() const {
+ 
+ CUDATrackedMemoryResource CUDATrackedMemoryResource::singleton;
+ thread_local int CUDATrackedMemoryResource::managedDepth = 0;
++thread_local int CUDATrackedMemoryResource::processDepth = 0;
++
++namespace {
++class TrackedProcessResource : public pstd::pmr::memory_resource {
++    void *do_allocate(size_t size, size_t alignment) override {
++        ++CUDATrackedMemoryResource::processDepth;
++        void *p = CUDATrackedMemoryResource::singleton.allocate(size, alignment);
++        --CUDATrackedMemoryResource::processDepth;
++        return p;
++    }
++    void do_deallocate(void *p, size_t bytes, size_t alignment) override {
++        CUDATrackedMemoryResource::singleton.deallocate(p, bytes, alignment);
++    }
++    bool do_is_equal(const memory_resource &other) const noexcept override {
++        return this == &other;
++    }
++};
++}  // namespace
++
++pstd::pmr::memory_resource *CUDATrackedMemoryResource::ProcessResource() {
++    static TrackedProcessResource resource;
++    return &resource;
++}
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index 0a7813a..96958a0 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -66,24 +66,39 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+         ~ManagedScope() { --managedDepth; }
+     };
+     static thread_local int managedDepth;
++    // PERFPLAN P1.1: memory that outlives worlds (startup tables, caches kept
++    // across worlds): tracked memory in no capture set and outside the arena
++    // (which a freed world resets).
++    static pstd::pmr::memory_resource *ProcessResource();
++    static thread_local int processDepth;
+     bool InArena(const void *p) const {
+         return arenaBase && (const char *)p >= arenaBase && (const char *)p < arenaBase + arenaReserved;
+     }
+ 
+     static CUDATrackedMemoryResource singleton;
+ 
+-    // Punk Ray (GPUPLAN L4 B): between BeginCapture() and FreeCaptured(), the
+-    // allocations made (outside the scene arena) are recorded; FreeCaptured()
+-    // frees those not freed yet (a fast-path render's camera, film, sampler).
+-    void BeginCapture();
+-    void FreeCaptured();
++    // Punk Ray: capture sets (GPUPLAN L4 B, PERFPLAN P1.1). Allocations made
++    // (outside the scene arena) while sets are open belong to the innermost
++    // one; FreeCaptured(id) closes set id and frees its allocations not freed
++    // yet. A world's set stays open under a view rebind's (camera, film,
++    // sampler), which is freed first.
++    int BeginCapture();
++    void FreeCaptured(int id);
++    // L2 arena (PERFPLAN P1.1): its used size, and going back to such a mark
++    // (unfrozen; the arena memory past it is reused). No-ops without an arena.
++    size_t ArenaMark();
++    void ArenaReset(size_t mark);
+ 
+   private:
+-    bool capturing = false;
+-    std::vector<void *> captured;
++    struct Allocation {
++        size_t size;
++        int set;  // capture set, 0: none
++    };
++    std::vector<int> captureSets;  // open sets, innermost last
++    int nextCaptureSet = 0;
+     mutable std::mutex mutex;
+     std::atomic<size_t> bytesAllocated{};
+-    std::unordered_map<void *, size_t> allocations;
++    std::unordered_map<void *, Allocation> allocations;
+     // L2 arena
+     int arenaState = -1;  // -1 undecided, 0 off, 1 on
+     bool hostMode = false;  // --gpu-memory host: pinned host memory (measurement)
+@@ -92,6 +107,7 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+     size_t arenaReserved = 0, arenaUsed = 0, arenaMapped = 0, arenaGranularity = 0;
+     void *arenaStaging = nullptr;
+     void *ArenaAllocate(size_t size, size_t alignment);
++    void FreeUnregistered(void *p);
+ };
+ 
+ #endif
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 333fa73..1448dbd 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -96,7 +96,7 @@ const DenselySampledSpectrum *LightBase::LookupSpectrum(Spectrum s) {
+     if (!spectrumCache)
+         spectrumCache = new InternCache<DenselySampledSpectrum>(
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-            Options->useGPU ? Allocator(&CUDATrackedMemoryResource::singleton) :
++            Options->useGPU ? Allocator(CUDATrackedMemoryResource::ProcessResource()) :
+ #endif
+                             Allocator(pstd::pmr::new_delete_resource()));
+     mutex.unlock();
+diff --git a/src/pbrt/pbrt.cpp b/src/pbrt/pbrt.cpp
+index 9271784..d103b2f 100644
+--- a/src/pbrt/pbrt.cpp
++++ b/src/pbrt/pbrt.cpp
+@@ -104,9 +104,11 @@ void InitPBRT(const PBRTOptions &opt) {
+         CopyOptionsToGPU();
+ 
+         // Leak this so memory it allocates isn't freed
++        // Punk Ray (PERFPLAN P1.1): its later chunks (the mesh lists grow
++        // during a world) outlive worlds: ProcessResource.
+         pstd::pmr::monotonic_buffer_resource *bufferResource =
+             new pstd::pmr::monotonic_buffer_resource(
+-                1024 * 1024, &CUDATrackedMemoryResource::singleton);
++                1024 * 1024, CUDATrackedMemoryResource::ProcessResource());
+         Allocator alloc(bufferResource);
+         ColorEncoding::Init(alloc);
+         Spectra::Init(alloc);
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 9e02277..f648e4b 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -224,10 +224,10 @@ struct Scene::Impl {
+     pstd::optional<Transform> worldFromRender;
+ 
+     // Runtime. A world: the BasicScene and what was built from it. Rebuilt
+-    // A world. On the CPU (volpath and wavefront) it is built with `worldMemory`
+-    // as the default allocator and freed whole when the next one is built
+-    // (PERFPLAN P1.1). GPU worlds are retired, not freed, until P1.1's GPU part
+-    // (device memory, HIPRT, texture arrays).
++    // A world. It is built with `worldMemory` as the default allocator (and on
++    // GPU runs the tracked GPU memory's capture set `gpuWorldSet`, the L2
++    // arena past `arenaMark`) and freed whole when the next one is built
++    // (PERFPLAN P1.1).
+     struct World {
+         std::unique_ptr<pbrt::BasicScene> scene;
+         // Shapes and instances point into it (the builder's transformCache).
+@@ -236,14 +236,15 @@ struct Scene::Impl {
+         pbrt::WavefrontPathIntegrator *wavefront = nullptr;
+     };
+     std::unique_ptr<World> world;
+-    std::vector<std::unique_ptr<World>> retired;
+     pbrt::PunkRayCaptureResource worldMemory;
+-    bool worldCaptured = false;  // world was built in worldMemory
++    int gpuWorldSet = 0;
++    size_t arenaMark = 0;
+     void FreeWorld();
+     // A camera/film/sampler change on a kept world (patch 63): the scene with
+     // only those, allocated through `capture` and freed at the next commit.
+     std::unique_ptr<pbrt::BasicScene> view;
+     bool capturing = false;
++    int gpuViewSet = 0;
+     pstd::pmr::memory_resource *prevResource = nullptr;
+     pbrt::PunkRayCaptureResource capture;
+ 
+@@ -658,20 +659,21 @@ void Scene::Impl::AddInstances(World &w, const std::string &protoName, const Mat
+ void Scene::Impl::FreeWorld() {
+     if (!world)
+         return;
+-    if (!worldCaptured) {
+-        retired.push_back(std::move(world));
+-        return;
+-    }
+     if (world->cpu)
+         pbrt::PunkRayDeleteCPUWorld(world->cpu);
+-    // The CPU wavefront integrator comes from new; what it holds, from worldMemory.
+-    delete world->wavefront;
++    pbrt::PunkRayDeleteWavefront(world->wavefront);
+     world->scene.reset();
+     world->transforms.reset();
+     world.reset();
+     pbrt::PunkRayClearWorldCaches();
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (gpuWorldSet) {
++        pbrt::CUDATrackedMemoryResource::singleton.FreeCaptured(gpuWorldSet);
++        pbrt::CUDATrackedMemoryResource::singleton.ArenaReset(arenaMark);
++        gpuWorldSet = 0;
++    }
++#endif
+     worldMemory.FreeAll();
+-    worldCaptured = false;
+ }
+ 
+ void Scene::Impl::FullBuild() {
+@@ -691,11 +693,16 @@ void Scene::Impl::FullBuild() {
+ 
+     world = std::make_unique<World>();
+     World &w = *world;
+-    // The whole world in worldMemory (CPU runs; restored at the end).
+-    worldCaptured = !pbrt::Options->useGPU;
+-    pstd::pmr::memory_resource *outside = nullptr;
+-    if (worldCaptured)
+-        outside = pstd::pmr::set_default_resource(&worldMemory);
++    // The whole world in worldMemory (the default allocator restored at the
++    // end) and, on GPU runs, in a capture set of the tracked GPU memory (open
++    // while the world lives: its renders' allocations are the world's too).
++    pstd::pmr::memory_resource *outside = pstd::pmr::set_default_resource(&worldMemory);
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (pbrt::Options->useGPU) {
++        arenaMark = pbrt::CUDATrackedMemoryResource::singleton.ArenaMark();
++        gpuWorldSet = pbrt::CUDATrackedMemoryResource::singleton.BeginCapture();
++    }
++#endif
+     // GPU runs read shapes' transforms on the device (as the builder's cache).
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     pbrt::Allocator transformAlloc(pbrt::Options->useGPU
+@@ -782,20 +789,18 @@ void Scene::Impl::FullBuild() {
+         w.wavefront = pbrt::PunkRayCreateWavefront(scene);
+     else
+         w.cpu = pbrt::PunkRayBuildCPUWorld(scene);
+-    if (worldCaptured) {
+-        // SetOptions makes the film, camera and sampler in async jobs: done
+-        // in worldMemory, not after it stops being the default.
+-        scene.GetCamera();
+-        scene.GetSampler();
+-        pstd::pmr::set_default_resource(outside);
+-    }
++    // SetOptions makes the film, camera and sampler in async jobs: done in
++    // worldMemory, not after it stops being the default.
++    scene.GetCamera();
++    scene.GetSampler();
++    pstd::pmr::set_default_resource(outside);
+ }
+ 
+ void Scene::Impl::BeginCapture() {
+     prevResource = pstd::pmr::set_default_resource(&capture);
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (pbrt::Options->useGPU)
+-        pbrt::CUDATrackedMemoryResource::singleton.BeginCapture();
++        gpuViewSet = pbrt::CUDATrackedMemoryResource::singleton.BeginCapture();
+ #endif
+     capturing = true;
+ }
+@@ -808,7 +813,7 @@ void Scene::Impl::EndView() {
+     capture.FreeAll();
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (pbrt::Options->useGPU)
+-        pbrt::CUDATrackedMemoryResource::singleton.FreeCaptured();
++        pbrt::CUDATrackedMemoryResource::singleton.FreeCaptured(gpuViewSet);
+ #endif
+     capturing = false;
+ }
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 3537cb4..8d50e2b 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -19,6 +19,11 @@
+ #include <pbrt/util/mesh.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
++#ifdef PBRT_BUILD_GPU_RENDERER
++#include <pbrt/gpu/backend.h>
++#include <pbrt/gpu/memory.h>
++#include <pbrt/gpu/util.h>
++#endif
+ 
+ #include <fcntl.h>
+ #include <malloc.h>
+@@ -1185,14 +1190,14 @@ TEST(PunkRayAPI, TextScene) {
+     std::filesystem::remove_all(dir);
+ }
+ 
+-// PERFPLAN P1.1: a full rebuild frees the old world on the CPU. Worlds with a
++// PERFPLAN P1.1: a full rebuild frees the old world. Worlds with a
+ // 180k-triangle mesh, an image texture (the MIPMap cache) and a sphere, rebuilt
+ // after Reset 40 times: RSS stays flat (under 10 MB more; retired, each world
+ // added ~15 MB; with glibc's adaptive mmap threshold, ~2 MB of fragmentation),
+-// and the first world rebuilt at the end renders the same image as before.
++// on GPU runs the tracked GPU memory too (under 1 MB), and the first world
++// rebuilt at the end renders the same image as before. CPU: volpath and
++// wavefront; GPU runs: the GPU.
+ TEST(PunkRayAPI, FreedWorlds) {
+-    if (Options->useGPU)
+-        return;  // GPU worlds are retired until P1.1's GPU part
+     const std::string dir = (std::filesystem::temp_directory_path() /
+                              StringPrintf("punkray_freed_%d", getpid()))
+                                 .string();
+@@ -1262,27 +1267,62 @@ Shape "sphere" "float radius" 0.5
+         return double(GetCurrentRSS()) / (1 << 20);
+     };
+ 
+-    for (bool wavefront : {false, true}) {
++    // GPU runs: the GPU (wavefront), with the tracked GPU memory checked too.
++    const std::vector<bool> modes =
++        Options->useGPU ? std::vector<bool>{true} : std::vector<bool>{false, true};
++    auto gpuMB = []() {
++#ifdef PBRT_BUILD_GPU_RENDERER
++        if (Options->useGPU)
++            return double(CUDATrackedMemoryResource::singleton.BytesAllocated()) /
++                   (1 << 20);
++#endif
++        return 0.0;
++    };
++    // The driver's view (HIP): device memory in use, raw allocations too
++    // (HIPRT geometries, texture arrays).
++    auto deviceMB = []() {
++#if defined(PBRT_BUILD_GPU_RENDERER) && defined(PBRT_GPU_HIP)
++        if (Options->useGPU) {
++            GPU_CHECK(hipDeviceSynchronize());
++            size_t freeMem = 0, total = 0;
++            GPU_CHECK(hipMemGetInfo(&freeMem, &total));
++            return double(total - freeMem) / (1 << 20);
++        }
++#endif
++        return 0.0;
++    };
++    for (bool wavefront : modes) {
+         Options->wavefront = wavefront;
+         api::SceneOptions opts;
+-        opts.device = "cpu";
++        opts.device = Options->useGPU ? "gpu" : "cpu";
+         api::Status st;
+         std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
+         ASSERT_TRUE(bool(scene)) << st.message;
+         build(*scene, 0, dir + "/first.pfm");
+         for (int i = 1; i < 10; ++i)
+             build(*scene, i, dir + "/w.pfm");
+-        const double before = rssMB();
++        const double before = rssMB(), gpuBefore = gpuMB(), devBefore = deviceMB();
+         const int nWorlds = getenv("PUNKRAY_FW_N") ? atoi(getenv("PUNKRAY_FW_N")) : 40;
+         for (int i = 10; i < 10 + nWorlds; ++i) {
+             build(*scene, i, dir + "/w.pfm");
+             if (getenv("PUNKRAY_FW_N") && i % 10 == 9)
+-                fprintf(stderr, "FW %s %d %.1f MB\n", wavefront ? "wf" : "vp", i + 1, rssMB());
++                fprintf(stderr, "FW %s %d %.1f MB, GPU %.1f MB, device %.1f MB\n",
++                        wavefront ? "wf" : "vp", i + 1, rssMB(), gpuMB(), deviceMB());
+         }
+-        const double after = rssMB();
++        const double after = rssMB(), gpuAfter = gpuMB(), devAfter = deviceMB();
++        EXPECT_LT(gpuAfter - gpuBefore, 1.0)
++            << "GPU tracked memory " << gpuBefore << " -> " << gpuAfter << " MB";
++        EXPECT_LT(devAfter - devBefore, 16.0)
++            << "GPU device memory " << devBefore << " -> " << devAfter << " MB";
++#if !defined(__SANITIZE_ADDRESS__)
++        // (Under ASan freed memory sits in its quarantine: no RSS bound.)
+         EXPECT_LT(after - before, 10.0)
+             << (wavefront ? "wavefront" : "volpath") << ": RSS " << before << " -> "
+             << after << " MB over 40 worlds";
++#else
++        (void)before;
++        (void)after;
++#endif
+         build(*scene, 0, dir + "/again.pfm");
+         std::string why;
+         EXPECT_TRUE(SameImage(dir + "/first.pfm", dir + "/again.pfm", &why))
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index d3bc4d6..63219f9 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -166,6 +166,8 @@ PBRT_GPU_GLOBAL_DEF(pstd::vector<const TriangleMesh *> *, allTriangleMeshesGPU);
+ void Triangle::Init(Allocator alloc) {
+     allMeshes = alloc.new_object<pstd::vector<const TriangleMesh *>>(alloc);
+     // Punk Ray (P1.1): the meshes are a world's; triangles index this list.
++    // The list's own buffer is the process's (Init's allocator; on GPU runs
++    // over CUDATrackedMemoryResource::ProcessResource).
+     PunkRayRegisterWorldCache([] { allMeshes->clear(); });
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+     if (Options->useGPU)
+@@ -1072,6 +1074,8 @@ PBRT_GPU_GLOBAL_DEF(pstd::vector<const BilinearPatchMesh *> *, allBilinearMeshes
+ void BilinearPatch::Init(Allocator alloc) {
+     allMeshes = alloc.new_object<pstd::vector<const BilinearPatchMesh *>>(alloc);
+     // Punk Ray (P1.1): the meshes are a world's; patches index this list.
++    // The list's own buffer is the process's (Init's allocator; on GPU runs
++    // over CUDATrackedMemoryResource::ProcessResource).
+     PunkRayRegisterWorldCache([] { allMeshes->clear(); });
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+     if (Options->useGPU)
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 15e8802..a633053 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1043,6 +1043,35 @@ struct RGBTextureCacheItem {
+ static std::mutex textureCacheMutex;
+ static std::map<std::string, LuminanceTextureCacheItem> lumTextureCache;
+ static std::map<std::string, RGBTextureCacheItem> rgbTextureCache;
++// PERFPLAN P1.1: a world's texture objects; with the arrays, freed with the
++// world (a texture file may have changed by the next one).
++static std::vector<gpuTextureObject_t> textureObjects;
++static const bool gpuTexturesRegistered = (PunkRayRegisterWorldCache([] {
++                                              std::lock_guard<std::mutex> lock(
++                                                  textureCacheMutex);
++                                              if (textureObjects.empty() &&
++                                                  lumTextureCache.empty() &&
++                                                  rgbTextureCache.empty())
++                                                  return;
++                                              GPU_CHECK(gpuDeviceSynchronize());
++                                              for (gpuTextureObject_t t : textureObjects)
++                                                  GPU_CHECK(gpuDestroyTextureObject(t));
++                                              textureObjects.clear();
++                                              for (auto &[k, item] : lumTextureCache)
++                                                  GPU_CHECK(
++                                                      gpuFreeMipmappedArray(item.mipArray));
++                                              for (auto &[k, item] : rgbTextureCache)
++                                                  GPU_CHECK(
++                                                      gpuFreeMipmappedArray(item.mipArray));
++                                              lumTextureCache.clear();
++                                              rgbTextureCache.clear();
++                                          }),
++                                          true);
++
++static void AddTextureObject(gpuTextureObject_t t) {
++    std::lock_guard<std::mutex> lock(textureCacheMutex);
++    textureObjects.push_back(t);
++}
+ 
+ STAT_MEMORY_COUNTER("Memory/ImageTextures", gpuImageTextureBytes);
+ 
+@@ -1362,6 +1391,7 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+ 
+     gpuTextureObject_t texObj;
+     GPU_CHECK(gpuCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
++    AddTextureObject(texObj);
+ 
+     TextureMapping2D mapping =
+         TextureMapping2D::Create(parameters, renderFromTexture, loc, alloc);
+@@ -1501,6 +1531,7 @@ GPUFloatImageTexture *GPUFloatImageTexture::Create(
+ 
+     gpuTextureObject_t texObj;
+     GPU_CHECK(gpuCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
++    AddTextureObject(texObj);
+ 
+     TextureMapping2D mapping =
+         TextureMapping2D::Create(parameters, renderFromTexture, loc, alloc);
+diff --git a/src/pbrt/wavefront/wavefront.cpp b/src/pbrt/wavefront/wavefront.cpp
+index aa8d6a4..56fb82d 100644
+--- a/src/pbrt/wavefront/wavefront.cpp
++++ b/src/pbrt/wavefront/wavefront.cpp
+@@ -44,6 +44,19 @@ WavefrontPathIntegrator *PunkRayCreateWavefront(BasicScene &scene) {
+     return integrator;
+ }
+ 
++void PunkRayDeleteWavefront(WavefrontPathIntegrator *integrator) {
++    if (!integrator)
++        return;
++#if defined(PBRT_BUILD_GPU_RENDERER) && !defined(PBRT_IS_WINDOWS)
++    if (Options->useGPU) {
++        Allocator alloc(&CUDATrackedMemoryResource::singleton);
++        alloc.delete_object(integrator);
++        return;
++    }
++#endif
++    delete integrator;
++}
++
+ void PunkRayRenderWavefront(WavefrontPathIntegrator *integrator) {
+     ///////////////////////////////////////////////////////////////////////////
+     // Render!
+diff --git a/src/pbrt/wavefront/wavefront.h b/src/pbrt/wavefront/wavefront.h
+index 0735796..ed316c5 100644
+--- a/src/pbrt/wavefront/wavefront.h
++++ b/src/pbrt/wavefront/wavefront.h
+@@ -21,6 +21,9 @@ void RenderWavefront(BasicScene &);
+ // film's pixel bounds or first-hit needs differ.
+ class WavefrontPathIntegrator;
+ WavefrontPathIntegrator *PunkRayCreateWavefront(BasicScene &scene);
++// Punk Ray (PERFPLAN P1.1): destroys an integrator PunkRayCreateWavefront made
++// (with the allocator it came from).
++void PunkRayDeleteWavefront(WavefrontPathIntegrator *integrator);
+ bool PunkRayRebindWavefront(WavefrontPathIntegrator *integrator, BasicScene &scene);
+ // Renders and writes the image (unless stopped).
+ void PunkRayRenderWavefront(WavefrontPathIntegrator *integrator);
+-- 
+2.43.0
+

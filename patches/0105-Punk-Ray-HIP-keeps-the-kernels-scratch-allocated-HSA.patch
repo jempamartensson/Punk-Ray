@@ -1,0 +1,50 @@
+From a9df1187ff148354a4d1619daf93e5e44ad7f60e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 17:21:08 +0100
+Subject: [PATCH 105/183] Punk Ray: HIP keeps the kernels' scratch allocated
+ (HSA_SCRATCH_SINGLE_LIMIT)
+
+The wavefront kernels need more scratch (up to ~9 KB per thread, dynamic
+stacks) than ROCm's default single-dispatch limit, so the runtime
+allocated and freed it around every launch: ~0.12 ms per heavy kernel
+whatever its size, ~0.1 s per 1-spp pass of a scene with long subsurface
+tails. A constructor sets HSA_SCRATCH_SINGLE_LIMIT to 4 GiB before the
+runtime reads it (when device code is registered, before main), unless
+the user set it or HSA_NO_SCRATCH_RECLAIM. 1-spp pass 0.155 -> 0.054 s,
+74 GPU comparison scenes 1.74x faster, images unchanged. Cost: the
+scratch stays allocated (~4.5 GB on this iGPU).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/gpu/util.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index 0351c5a..914284e 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -26,6 +26,20 @@
+ #include "nvtx3/nvToolsExtCuda.h"
+ #endif
+ 
++#ifdef PBRT_GPU_HIP
++// Punk Ray: the wavefront kernels need more scratch (per-thread stack, up to
++// ~9 KB, times every resident thread) than ROCm's default single-dispatch limit,
++// so the runtime allocated and freed it around every launch: a fixed ~0.12 ms per
++// heavy kernel, ~0.1 s per 1-spp pass of a scene with long subsurface tails, 1.74x
++// over the GPU comparison scenes (PERFPLAN P1.5a). Keep it allocated, unless the
++// user set the runtime's own variables. The runtime reads them when the program's
++// device code is registered, before main: hence a constructor that runs first.
++__attribute__((constructor(101))) static void PunkRayScratchLimit() {
++    if (!getenv("HSA_SCRATCH_SINGLE_LIMIT") && !getenv("HSA_NO_SCRATCH_RECLAIM"))
++        setenv("HSA_SCRATCH_SINGLE_LIMIT", "4294967296", 0);
++}
++#endif
++
+ namespace pbrt {
+ 
+ // Punk Ray (GPUPLAN H4.1b): the device GPUInit chose; threads use the same.
+-- 
+2.43.0
+

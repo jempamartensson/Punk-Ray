@@ -1,0 +1,321 @@
+From 23ffe4d474db2631cedc0d6b70c5a49c1d92bbb5 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 1 Dec 2026 18:04:31 +0100
+Subject: [PATCH 077/183] Punk Ray: texture baking camera (punkraybake)
+
+Camera "punkraybake" reads a PLY mesh with uvs, maps each film texel of a UDIM
+tile to the mesh surface point at that uv and shoots a ray back onto it along
+-N from a small bias, so the integrator bakes outgoing radiance and AOVs into
+uv space.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YgfPRdXwCTrMevaAK
+---
+ src/pbrt/base/camera.h |   4 +-
+ src/pbrt/cameras.cpp   | 183 +++++++++++++++++++++++++++++++++++++++++
+ src/pbrt/cameras.h     |  63 ++++++++++++++
+ 3 files changed, 249 insertions(+), 1 deletion(-)
+
+diff --git a/src/pbrt/base/camera.h b/src/pbrt/base/camera.h
+index 85eb9a3..8d27d85 100644
+--- a/src/pbrt/base/camera.h
++++ b/src/pbrt/base/camera.h
+@@ -29,10 +29,12 @@ class PerspectiveCamera;
+ class OrthographicCamera;
+ class SphericalCamera;
+ class RealisticCamera;
++class PunkRayBakeCamera;
+ 
+ // Camera Definition
+ class Camera : public TaggedPointer<PerspectiveCamera, OrthographicCamera,
+-                                    SphericalCamera, RealisticCamera> {
++                                    SphericalCamera, RealisticCamera,
++                                    PunkRayBakeCamera> {
+   public:
+     // Camera Interface
+     using TaggedPointer::TaggedPointer;
+diff --git a/src/pbrt/cameras.cpp b/src/pbrt/cameras.cpp
+index d74b2ae..750b6c1 100644
+--- a/src/pbrt/cameras.cpp
++++ b/src/pbrt/cameras.cpp
+@@ -16,6 +16,7 @@
+ #include <pbrt/options.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/util/error.h>
++#include <pbrt/util/mesh.h>
+ #include <pbrt/util/file.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/lowdiscrepancy.h>
+@@ -265,6 +266,9 @@ Camera Camera::Create(const std::string &name, const ParameterDictionary &parame
+     else if (name == "spherical")
+         camera = SphericalCamera::Create(parameters, cameraTransform, film, medium, loc,
+                                          alloc);
++    else if (name == "punkraybake")  // Punk Ray (GPUPLAN L10)
++        camera = PunkRayBakeCamera::Create(parameters, cameraTransform, film, medium, loc,
++                                           alloc);
+     else
+         ErrorExit(loc, "%s: camera type unknown.", name);
+ 
+@@ -701,6 +705,185 @@ std::string SphericalCamera::ToString() const {
+                         mapping == EquiRectangular ? "EquiRectangular" : "EqualArea");
+ }
+ 
++// Punk Ray (GPUPLAN L10): PunkRayBakeCamera Method Definitions
++PunkRayBakeCamera::PunkRayBakeCamera(CameraBaseParameters baseParameters,
++                                     pstd::vector<Point3f> p, pstd::vector<Normal3f> n,
++                                     pstd::vector<Point2f> uv, pstd::vector<int> indices,
++                                     pstd::vector<int> texelTri, Point2f uvOrigin, Float bias)
++    : CameraBase(baseParameters),
++      p(std::move(p)),
++      n(std::move(n)),
++      uv(std::move(uv)),
++      indices(std::move(indices)),
++      texelTri(std::move(texelTri)),
++      uvOrigin(uvOrigin),
++      bias(bias) {
++    FindMinimumDifferentials(this);
++    // No ray along the film's diagonal (sparse uvs): keep the differentials finite.
++    for (Vector3f *v : {&minPosDifferentialX, &minPosDifferentialY, &minDirDifferentialX,
++                        &minDirDifferentialY})
++        if (IsInf(v->x) || IsInf(v->y) || IsInf(v->z))
++            *v = Vector3f(0, 0, 0);
++}
++
++PBRT_CPU_GPU pstd::optional<CameraRay> PunkRayBakeCamera::GenerateRay(
++    CameraSample sample, SampledWavelengths &lambda) const {
++    Point2i res = film.FullResolution();
++    Point2f st(uvOrigin.x + sample.pFilm.x / res.x,
++               uvOrigin.y + 1 - sample.pFilm.y / res.y);
++    int tx = Clamp(int(pstd::floor(sample.pFilm.x)), 0, res.x - 1);
++    int ty = Clamp(int(pstd::floor(sample.pFilm.y)), 0, res.y - 1);
++    // The triangle containing st, else the one nearest to it (in barycentric
++    // terms) among the triangles of the 3x3 texels around.
++    int best = -1;
++    Float bestOut = Infinity, b[3] = {0, 0, 0};
++    for (int dy = -1; dy <= 1 && bestOut > 0; ++dy)
++        for (int dx = -1; dx <= 1 && bestOut > 0; ++dx) {
++            int x = tx + dx, y = ty + dy;
++            if (x < 0 || y < 0 || x >= res.x || y >= res.y)
++                continue;
++            int t = texelTri[y * res.x + x];
++            if (t < 0 || t == best)
++                continue;
++            Point2f a = uv[indices[3 * t]], c1 = uv[indices[3 * t + 1]],
++                    c2 = uv[indices[3 * t + 2]];
++            Vector2f e1 = c1 - a, e2 = c2 - a, d = st - a;
++            Float det = e1.x * e2.y - e1.y * e2.x;
++            if (det == 0)
++                continue;
++            Float b1 = (d.x * e2.y - d.y * e2.x) / det;
++            Float b2 = (e1.x * d.y - e1.y * d.x) / det;
++            Float b0 = 1 - b1 - b2;
++            Float out = std::max<Float>({0.f, -b0, -b1, -b2});
++            if (out < bestOut) {
++                bestOut = out;
++                best = t;
++                b[0] = b0;
++                b[1] = b1;
++                b[2] = b2;
++            }
++        }
++    if (best < 0)
++        return {};
++    if (bestOut > 0) {
++        // Outside every candidate: clamp to the nearest one's edge.
++        Float sum = 0;
++        for (Float &bi : b)
++            sum += (bi = std::max<Float>(bi, 0));
++        for (Float &bi : b)
++            bi /= sum;
++    }
++    int i0 = indices[3 * best], i1 = indices[3 * best + 1], i2 = indices[3 * best + 2];
++    Point3f pHit = b[0] * p[i0] + (b[1] * p[i1] + b[2] * Vector3f(p[i2]));
++    Normal3f nHit = n.empty() ? Normal3f(Cross(p[i1] - p[i0], p[i2] - p[i0]))
++                              : b[0] * n[i0] + b[1] * n[i1] + b[2] * n[i2];
++    if (LengthSquared(nHit) == 0)
++        return {};
++    Vector3f d = -Normalize(Vector3f(nHit));
++    Ray ray(pHit - bias * d, d, SampleTime(sample.time), medium);
++    return CameraRay{ray};
++}
++
++PunkRayBakeCamera *PunkRayBakeCamera::Create(const ParameterDictionary &parameters,
++                                             const CameraTransform &cameraTransform,
++                                             Film film, Medium medium, const FileLoc *loc,
++                                             Allocator alloc) {
++    CameraBaseParameters cameraBaseParameters(cameraTransform, film, medium, parameters,
++                                              loc);
++    std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));
++    if (filename.empty())
++        ErrorExit(loc, "punkraybake: \"filename\" (a PLY mesh with uvs) is required.");
++    TriQuadMesh mesh = TriQuadMesh::ReadPLY(filename);
++    mesh.ConvertToOnlyTriangles();
++    if (mesh.uv.size() != mesh.p.size())
++        ErrorExit(loc, "%s: the bake mesh has no uvs.", filename);
++    Transform worldFromObject;
++    std::vector<Float> m = parameters.GetFloatArray("meshxform");
++    if (m.size() == 16)
++        // As a "Transform" statement (and punkraydicexform): transposed.
++        worldFromObject = Transform(Transpose(SquareMatrix<4>(pstd::MakeConstSpan(m))));
++    else if (!m.empty())
++        Error(loc, "\"meshxform\" needs 16 values.");
++    Transform renderFromObject = cameraTransform.RenderFromWorld() * worldFromObject;
++    int udim = parameters.GetOneInt("udim", 1001);
++    Point2f uvOrigin((udim - 1001) % 10, (udim - 1001) / 10);
++
++    pstd::vector<Point3f> p(alloc);
++    pstd::vector<Normal3f> n(alloc);
++    pstd::vector<Point2f> uv(alloc);
++    pstd::vector<int> indices(alloc);
++    Bounds3f bounds;
++    for (Point3f q : mesh.p) {
++        p.push_back(renderFromObject(q));
++        bounds = Union(bounds, p.back());
++    }
++    if (mesh.n.size() == mesh.p.size())
++        for (Normal3f q : mesh.n)
++            n.push_back(Normalize(renderFromObject(q)));
++    for (Point2f q : mesh.uv)
++        uv.push_back(q);
++    for (int i : mesh.triIndices)
++        indices.push_back(i);
++    // Offset of the ray origin off the surface (render-space units).
++    Float bias = parameters.GetOneFloat("bias", 0.f);
++    if (bias <= 0)
++        bias = 1e-4f * Length(bounds.Diagonal());
++
++    // Texel -> a triangle covering its centre; triangles covering no centre
++    // claim the texel holding their uv centroid if it is free.
++    Point2i res = film.FullResolution();
++    pstd::vector<int> texelTri(size_t(res.x) * res.y, -1, alloc);
++    auto toTexel = [&](Point2f q) {
++        return Point2f((q.x - uvOrigin.x) * res.x, (1 - (q.y - uvOrigin.y)) * res.y);
++    };
++    int covered = 0;
++    for (size_t t = 0; t < indices.size() / 3; ++t) {
++        Point2f a = toTexel(uv[indices[3 * t]]), c1 = toTexel(uv[indices[3 * t + 1]]),
++                c2 = toTexel(uv[indices[3 * t + 2]]);
++        Float det = (c1.x - a.x) * (c2.y - a.y) - (c1.y - a.y) * (c2.x - a.x);
++        if (det == 0)
++            continue;
++        int x0 = std::max(0, int(std::floor(std::min({a.x, c1.x, c2.x}))));
++        int x1 = std::min(res.x - 1, int(std::floor(std::max({a.x, c1.x, c2.x}))));
++        int y0 = std::max(0, int(std::floor(std::min({a.y, c1.y, c2.y}))));
++        int y1 = std::min(res.y - 1, int(std::floor(std::max({a.y, c1.y, c2.y}))));
++        bool any = false;
++        for (int y = y0; y <= y1; ++y)
++            for (int x = x0; x <= x1; ++x) {
++                Point2f c(x + 0.5f, y + 0.5f);
++                Float b1 = ((c.x - a.x) * (c2.y - a.y) - (c.y - a.y) * (c2.x - a.x)) / det;
++                Float b2 = ((c1.x - a.x) * (c.y - a.y) - (c1.y - a.y) * (c.x - a.x)) / det;
++                if (b1 >= 0 && b2 >= 0 && b1 + b2 <= 1) {
++                    covered += texelTri[y * res.x + x] < 0;
++                    texelTri[y * res.x + x] = int(t);
++                    any = true;
++                }
++            }
++        if (!any) {
++            Point2f c = (a + Vector2f(c1) + Vector2f(c2)) / 3;
++            int x = int(std::floor(c.x)), y = int(std::floor(c.y));
++            if (x >= 0 && y >= 0 && x < res.x && y < res.y && texelTri[y * res.x + x] < 0) {
++                texelTri[y * res.x + x] = int(t);
++                ++covered;
++            }
++        }
++    }
++    if (covered == 0)
++        Warning(loc, "%s: no triangle has uvs in UDIM tile %d.", filename, udim);
++    else
++        LOG_VERBOSE("punkraybake: %d of %d texels covered", covered, res.x * res.y);
++
++    return alloc.new_object<PunkRayBakeCamera>(cameraBaseParameters, std::move(p),
++                                               std::move(n), std::move(uv),
++                                               std::move(indices), std::move(texelTri),
++                                               uvOrigin, bias);
++}
++
++std::string PunkRayBakeCamera::ToString() const {
++    return StringPrintf("[ PunkRayBakeCamera %s triangles: %d uvOrigin: %s bias: %f ]",
++                        CameraBase::ToString(), int(indices.size() / 3), uvOrigin, bias);
++}
++
+ // RealisticCamera Method Definitions
+ RealisticCamera::RealisticCamera(CameraBaseParameters baseParameters,
+                                  std::vector<Float> &lensParameters, Float focusDistance,
+diff --git a/src/pbrt/cameras.h b/src/pbrt/cameras.h
+index 93eb803..a7f1766 100644
+--- a/src/pbrt/cameras.h
++++ b/src/pbrt/cameras.h
+@@ -463,6 +463,69 @@ class SphericalCamera : public CameraBase {
+     Mapping mapping;
+ };
+ 
++// Punk Ray (GPUPLAN L10): texture baking. Film pixels are texels of one UDIM
++// tile of a mesh's uvs: each camera ray starts just off the surface point that
++// texel maps to (P + bias N) and points back at it (-N), so whatever the
++// integrator computes for the first hit is the surface's outgoing radiance
++// along its normal; AOVs and LPEs work unchanged. The mesh is a PLY
++// (object space, with uvs) placed by "float meshxform" (world from object).
++// Samples near uv edges snap to the nearest triangle of the texel's 3x3
++// neighbourhood (no dark rims); texels with no triangle near get no ray.
++class PunkRayBakeCamera : public CameraBase {
++  public:
++    PunkRayBakeCamera(CameraBaseParameters baseParameters, pstd::vector<Point3f> p,
++                      pstd::vector<Normal3f> n, pstd::vector<Point2f> uv,
++                      pstd::vector<int> indices, pstd::vector<int> texelTri,
++                      Point2f uvOrigin, Float bias);
++
++    static PunkRayBakeCamera *Create(const ParameterDictionary &parameters,
++                                     const CameraTransform &cameraTransform, Film film,
++                                     Medium medium, const FileLoc *loc,
++                                     Allocator alloc = {});
++
++    PBRT_CPU_GPU
++    pstd::optional<CameraRay> GenerateRay(CameraSample sample,
++                                          SampledWavelengths &lambda) const;
++
++    PBRT_CPU_GPU
++    pstd::optional<CameraRayDifferential> GenerateRayDifferential(
++        CameraSample sample, SampledWavelengths &lambda) const {
++        return CameraBase::GenerateRayDifferential(this, sample, lambda);
++    }
++
++    PBRT_CPU_GPU
++    SampledSpectrum We(const Ray &ray, SampledWavelengths &lambda,
++                       Point2f *pRaster2 = nullptr) const {
++        LOG_FATAL("We() unimplemented for PunkRayBakeCamera");
++        return {};
++    }
++
++    PBRT_CPU_GPU
++    void PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const {
++        LOG_FATAL("PDF_We() unimplemented for PunkRayBakeCamera");
++    }
++
++    PBRT_CPU_GPU
++    pstd::optional<CameraWiSample> SampleWi(const Interaction &ref, Point2f u,
++                                            SampledWavelengths &lambda) const {
++        LOG_FATAL("SampleWi() unimplemented for PunkRayBakeCamera");
++        return {};
++    }
++
++    std::string ToString() const;
++
++  private:
++    // Render-space vertices (normals empty: geometric), uvs, triangle indices,
++    // per texel the index of a triangle covering it (-1: none).
++    pstd::vector<Point3f> p;
++    pstd::vector<Normal3f> n;
++    pstd::vector<Point2f> uv;
++    pstd::vector<int> indices;
++    pstd::vector<int> texelTri;
++    Point2f uvOrigin;  // the tile's lower-left uv
++    Float bias;
++};
++
+ // ExitPupilSample Definition
+ struct ExitPupilSample {
+     Point3f pPupil;
+-- 
+2.43.0
+

@@ -1,0 +1,563 @@
+From abb9019285cbfd799eba175fddb51194f4861d82 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 15 Dec 2026 19:57:52 +0100
+Subject: [PATCH 183/183] Punk Ray: the GPU's never-edited group (patch 182)
+
+PERFPLAN P1.10. HiprtShapes' first build (the flat geometry, now
+refittable and compacted, its vertices kept on the device) stays as the
+group of shapes never edited, as Embree's on the CPU. A changed shape
+leaves it: its prims slots point at an empty BVHAggregate (new
+PunkRayEmpty constructor), its triangles collapse to the centre of their
+box, its custom leaves get inverted boxes, and the group is refit; the
+shape is built alone as before. A whole rebuild makes a new group. Off
+under --bvh-quality quality or PUNKRAY_HIPRT_GROUP=0.
+
+HIPRT instance scenes are built without spatial splits (they cut the
+scene-wide group instance into pieces, each traversed again), triangle
+meshes without an index buffer (HIPRT reads consecutive triples).
+pbrt_test takes --bvh-quality.
+
+shaderballs, GPU, fast: first rigid move commit 0.202 -> 0.051 s; renders
+unchanged. Final images pixel-identical with the group on and off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cmd/pbrt_test.cpp |   3 +
+ src/pbrt/cpu/aggregates.h  |   5 +
+ src/pbrt/gpu/hiprt.cpp     | 294 ++++++++++++++++++++++++++++++++-----
+ src/pbrt/gpu/hiprt.h       |  25 ++++
+ 4 files changed, 288 insertions(+), 39 deletions(-)
+
+diff --git a/src/pbrt/cmd/pbrt_test.cpp b/src/pbrt/cmd/pbrt_test.cpp
+index 0afb861..15045e0 100644
+--- a/src/pbrt/cmd/pbrt_test.cpp
++++ b/src/pbrt/cmd/pbrt_test.cpp
+@@ -24,6 +24,8 @@ void usage(const std::string &msg = "") {
+   --gpu                       Initialize pbrt for the GPU (GPU builds; Punk Ray's
+                               scene API tests then render there).
+   --gpu-memory <mode>         With --gpu: managed, device, host or auto (as pbrt's).
++  --bvh-quality <q>           With --gpu: fast, balanced or quality (as pbrt's;
++                              the delegate runs fast).
+   --list-tests                List all tests.
+   --log-level <level>         Log messages at or above this level, where <level>
+                               is "verbose", "error", or "fatal". Default: "error".
+@@ -57,6 +59,7 @@ int main(int argc, char **argv) {
+             // Punk Ray: GPU builds run the scene API's parity tests on the GPU.
+             ParseArg(&iter, args.end(), "gpu", &opt.useGPU, onError) ||
+             ParseArg(&iter, args.end(), "gpu-memory", &opt.gpuMemory, onError) ||
++            ParseArg(&iter, args.end(), "bvh-quality", &opt.bvhQuality, onError) ||
+             ParseArg(&iter, args.end(), "gtest-filter", &testFilter, onError) ||
+             ParseArg(&iter, args.end(), "test-filter", &testFilter, onError)) {
+             // success
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index 9dd194e..5067715 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -42,6 +42,11 @@ class BVHAggregate {
+     // for a top level (Embree) that takes the leaves and never traverses this.
+     struct PunkRayLeavesOnly {};
+     BVHAggregate(PunkRayLeavesOnly, const std::vector<Primitive> &p);
++    // Punk Ray (PERFPLAN P1.10): no primitives and no nodes: Intersect finds
++    // nothing (HIPRT's never-edited group points the slots of shapes that
++    // left it here).
++    struct PunkRayEmpty {};
++    explicit BVHAggregate(PunkRayEmpty) : maxPrimsInNode(0), splitMethod(SplitMethod::SAH) {}
+ 
+     Bounds3f Bounds() const;
+     PBRT_CPU_GPU
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 58b23ae..3b45e1a 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -228,16 +228,19 @@ static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput
+ }
+ 
+ static hiprtGeometry BuildWorldGeometry(hiprtContext context, hiprtGeometryBuildInput &input,
+-                                        bool refittable = false) {
++                                        bool refittable = false,
++                                        bool compactRefittable = false) {
+     hiprtGeometry geom = BuildGeometry(context, input, nullptr, refittable);
+     // PERFPLAN P10.3: compacted (the build's spare node space dropped): about
+     // 40% less device memory and smaller products, the same traversal.
+-    // Refittable geometries keep their space. PUNKRAY_HIPRT_COMPACT=0: off.
++    // Refittable geometries keep their space, but the group's (P1.10: HIPRT's
++    // update works in the nodes and header alone, which compaction copies).
++    // PUNKRAY_HIPRT_COMPACT=0: off.
+     static const bool compact = [] {
+         const char *e = PunkRayGetenv("HIPRT_COMPACT");
+         return !(e && std::string(e) == "0");
+     }();
+-    if (compact && !refittable) {
++    if (compact && (!refittable || compactRefittable)) {
+         hiprtGeometry c = nullptr;
+         HIPRT_CHECK(hiprtCompactGeometry(context, 0, geom, c));
+         GPU_CHECK(gpuDeviceSynchronize());
+@@ -418,12 +421,23 @@ static HiprtBox BoxOf(Primitive prim) {
+                     {float(b.pMax.x), float(b.pMax.y), float(b.pMax.z), 0.f}};
+ }
+ 
++// PERFPLAN P1.10: the build inputs on the device (world buffers), kept for
++// the caller's refits: vertices, boxes (null when none).
++struct HiprtKeep {
++    void *dV = nullptr, *dBoxes = nullptr;
++};
++
+ // With refit (PERFPLAN P1.6), *refit's partition is kept and its geometries
+ // (built refittable) updated from the prims' current vertices and bounds;
+-// false (nothing changed) when a hardware triangle no longer is one.
++// false (nothing changed) when a hardware triangle no longer is one. With
++// keep (P1.10, not with refit), the geometries are built refittable and
++// compacted, and their inputs stay on the device.
+ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *prims, int n,
+                                        const HiprtGeometries *refit = nullptr,
+-                                       bool *refitOk = nullptr, bool refittable = false) {
++                                       bool *refitOk = nullptr, bool refittable = false,
++                                       HiprtKeep *keep = nullptr) {
++    if (keep)
++        refittable = true;
+     HiprtGeometries out;
+     const bool hwTriangles = !(PunkRayGetenv("HIPRT_TRIANGLES") &&
+                                std::string(PunkRayGetenv("HIPRT_TRIANGLES")) == "0");
+@@ -500,21 +514,19 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         if (!productName.empty())
+             out.tri = LoadHiprtProduct(context, productName);
+     }
+-    if (!triPrim.empty() && (refit || !out.tri)) {
+-        std::vector<hiprtInt3> tris(triPrim.size());
+-        for (size_t t = 0; t < tris.size(); ++t)
+-            tris[t] = {int(3 * t), int(3 * t + 1), int(3 * t + 2)};
+-        void *dV, *dT;
+-        GPU_CHECK(gpuMalloc(&dV, verts.size() * sizeof(hiprtFloat3)));
+-        GPU_CHECK(gpuMalloc(&dT, tris.size() * sizeof(hiprtInt3)));
+-        GPU_CHECK(gpuMemcpy(dV, verts.data(), verts.size() * sizeof(hiprtFloat3),
+-                            gpuMemcpyHostToDevice));
+-        GPU_CHECK(gpuMemcpy(dT, tris.data(), tris.size() * sizeof(hiprtInt3),
+-                            gpuMemcpyHostToDevice));
++    if (!triPrim.empty() && (refit || !out.tri || keep)) {
++        // (No index buffer: HIPRT reads the vertices as consecutive triples,
++        // the soup's own order. P1.10: it was 35 MB for 2.9M triangles.)
++        void *dV;
++        if (keep)
++            dV = keep->dV = WorldBuffer(verts.data(), verts.size());
++        else {
++            GPU_CHECK(gpuMalloc(&dV, verts.size() * sizeof(hiprtFloat3)));
++            GPU_CHECK(gpuMemcpy(dV, verts.data(), verts.size() * sizeof(hiprtFloat3),
++                                gpuMemcpyHostToDevice));
++        }
+         hiprtTriangleMeshPrimitive mesh;
+-        mesh.triangleCount = uint32_t(tris.size());
+-        mesh.triangleStride = sizeof(hiprtInt3);
+-        mesh.triangleIndices = dT;
++        mesh.triangleCount = uint32_t(triPrim.size());
+         mesh.vertexCount = uint32_t(verts.size());
+         mesh.vertexStride = sizeof(hiprtFloat3);
+         mesh.vertices = dV;
+@@ -524,16 +536,16 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         input.geomType = 0;
+         if (refit)
+             BuildGeometry(context, input, refit->tri);
+-        else {
+-            out.tri = BuildWorldGeometry(context, input, refittable);
++        else if (!out.tri) {
++            out.tri = BuildWorldGeometry(context, input, refittable, keep != nullptr);
+             if (!productName.empty()) {
+                 PunkRayCountProduct(PunkRayProduct::Hiprt, 1);
+                 if (PunkRayProductsWrite())
+                     WriteHiprtProduct(context, out.tri, productName);
+             }
+         }
+-        GPU_CHECK(gpuFree(dV));
+-        GPU_CHECK(gpuFree(dT));
++        if (!keep)
++            GPU_CHECK(gpuFree(dV));
+     }
+ 
+     std::string boxProductName;
+@@ -544,11 +556,15 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         if (!boxProductName.empty())
+             out.custom = LoadHiprtProduct(context, boxProductName);
+     }
+-    if (!customPrim.empty() && (refit || !out.custom)) {
++    if (!customPrim.empty() && (refit || !out.custom || keep)) {
+         void *dBoxes;
+-        GPU_CHECK(gpuMalloc(&dBoxes, boxes.size() * sizeof(Box)));
+-        GPU_CHECK(gpuMemcpy(dBoxes, boxes.data(), boxes.size() * sizeof(Box),
+-                            gpuMemcpyHostToDevice));
++        if (keep)
++            dBoxes = keep->dBoxes = WorldBuffer(boxes.data(), boxes.size());
++        else {
++            GPU_CHECK(gpuMalloc(&dBoxes, boxes.size() * sizeof(Box)));
++            GPU_CHECK(gpuMemcpy(dBoxes, boxes.data(), boxes.size() * sizeof(Box),
++                                gpuMemcpyHostToDevice));
++        }
+         hiprtAABBListPrimitive list;
+         list.aabbs = dBoxes;
+         list.aabbCount = uint32_t(boxes.size());
+@@ -559,15 +575,16 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         input.geomType = 0;
+         if (refit)
+             BuildGeometry(context, input, refit->custom);
+-        else {
+-            out.custom = BuildWorldGeometry(context, input, refittable);
++        else if (!out.custom) {
++            out.custom = BuildWorldGeometry(context, input, refittable, keep != nullptr);
+             if (!boxProductName.empty()) {
+                 PunkRayCountProduct(PunkRayProduct::Hiprt, 1);
+                 if (PunkRayProductsWrite())
+                     WriteHiprtProduct(context, out.custom, boxProductName);
+             }
+         }
+-        GPU_CHECK(gpuFree(dBoxes));
++        if (!keep)
++            GPU_CHECK(gpuFree(dBoxes));
+     }
+     return out;
+ }
+@@ -649,7 +666,12 @@ static hiprtScene BuildWorldScene(hiprtContext context,
+     input.frameCount = uint32_t(geoms.size());
+     input.frameType = hiprtFrameTypeMatrix;
+     hiprtBuildOptions options;
+-    options.buildFlags = hiprtBuildFlagBitPreferHighQualityBuild;  // (few instances)
++    // (Few instances.) PERFPLAN P1.10: no spatial splits: they cut an
++    // instance that overlaps others (the never-edited group spans the scene)
++    // into pieces, each traversed again (+15% render time on shaderballs
++    // with a small cube added inside the group).
++    options.buildFlags =
++        hiprtBuildFlagBitPreferHighQualityBuild | hiprtBuildFlagBitDisableSpatialSplits;
+     size_t tempSize;
+     HIPRT_CHECK(hiprtGetSceneBuildTemporaryBufferSize(context, input, options, tempSize));
+     hiprtDevicePtr temp = nullptr;
+@@ -715,6 +737,162 @@ bool HiprtShapes::Refit(Entry &e) {
+     return ok;
+ }
+ 
++bool HiprtShapes::GroupOn() {
++    static const bool on = [] {
++        const char *e = PunkRayGetenv("HIPRT_GROUP");
++        return !(e && std::string(e) == "0");
++    }();
++    return on && Options->bvhQuality != "quality";
++}
++
++void HiprtShapes::ReleaseGroup() {
++    Release(group.e);
++    FreeWorldBuffer(group.dV);
++    FreeWorldBuffer(group.dBoxes);
++    FreeWorldBuffer(group.empty);
++    group = Group();
++}
++
++void HiprtShapes::BuildGroup(const std::vector<Primitive> &shapeRoots,
++                             const std::vector<Primitive> &otherRoots) {
++    ReleaseGroup();
++    Timer timer;
++    const size_t n = shapeRoots.size();
++    group.roots.assign(n, Primitive());
++    group.primBegin.assign(n, 0);
++    group.primEnd.assign(n, 0);
++    std::vector<Primitive> prims;
++    for (size_t i = 0; i < n; ++i) {
++        const Primitive root = shapeRoots[i];
++        group.primBegin[i] = int(prims.size());
++        if (root) {
++            group.roots[i] = root;
++            if (const BVHAggregate *bvh = root.CastOrNullptr<BVHAggregate>())
++                prims.insert(prims.end(), bvh->PunkRayPrims(),
++                             bvh->PunkRayPrims() + bvh->PunkRayPrimCount());
++            else
++                prims.push_back(root);
++        }
++        group.primEnd[i] = int(prims.size());
++    }
++    prims.insert(prims.end(), otherRoots.begin(), otherRoots.end());
++    group.active = true;
++    Entry &e = group.e;
++    e.built = true;
++    e.refittable = true;
++    if (prims.empty())
++        return;
++    // (Built from the host list; the device copy is what traversal reads.)
++    HiprtKeep keep;
++    HiprtGeometries g = BuildGeometries(HiprtContext(), prims.data(), int(prims.size()),
++                                        nullptr, nullptr, true, &keep);
++    e.copy = WorldBuffer(prims.data(), prims.size());
++    e.prims = e.copy;
++    e.tri = g.tri;
++    e.custom = g.custom;
++    e.triPrim = std::move(g.triPrim);
++    e.customPrim = std::move(g.customPrim);
++    if (e.tri)
++        e.triIndex = WorldBuffer(e.triPrim.data(), e.triPrim.size());
++    if (e.custom)
++        e.customIndex = WorldBuffer(e.customPrim.data(), e.customPrim.size());
++    group.dV = keep.dV;
++    group.dBoxes = keep.dBoxes;
++    LOG_VERBOSE("HIPRT: never-edited group of %d shapes (%d hardware triangles, %d custom "
++                "leaves), %.3f s",
++                int(n), int(e.triPrim.size()), int(e.customPrim.size()),
++                timer.ElapsedSeconds());
++}
++
++// Shape i out of the group: its slots in the prims copy point at an empty
++// BVH (a stale hit finds nothing), its triangles collapse to one point
++// (degenerate: never hit) and its custom leaves get inverted boxes (never
++// entered). RefitGroup updates the geometries.
++void HiprtShapes::LeaveGroup(int i) {
++    if (!group.active || i >= int(group.roots.size()) || !group.roots[i])
++        return;
++    group.roots[i] = Primitive();
++    const int pb = group.primBegin[i], pe = group.primEnd[i];
++    if (pb == pe)
++        return;
++    Entry &e = group.e;
++    if (!group.empty) {
++        // (A byte copy: its std::vector is empty, its pointers null.)
++        const BVHAggregate empty{BVHAggregate::PunkRayEmpty{}};
++        group.empty = WorldBuffer<BVHAggregate>(&empty, 1);
++    }
++    const std::vector<Primitive> none(pe - pb, Primitive((BVHAggregate *)group.empty));
++    GPU_CHECK(gpuMemcpy(e.copy + pb, none.data(), none.size() * sizeof(Primitive),
++                        gpuMemcpyHostToDevice));
++    // The member's leaves in each class (both in prims order).
++    auto range = [&](const std::vector<int> &v) {
++        return std::make_pair(int(std::lower_bound(v.begin(), v.end(), pb) - v.begin()),
++                              int(std::lower_bound(v.begin(), v.end(), pe) - v.begin()));
++    };
++    const auto [tb, te] = range(e.triPrim);
++    if (tb < te) {
++        // All to the centre of the shape's box: dead nodes shrink to it, and
++        // nodes mixing the shape with others stretch only inside its box.
++        // (Each triangle to its own vertex kept dead subtrees full size:
++        // rock +20% after its re-dice; one vertex of the shape stretched mixed
++        // nodes across it: shaderballs +16-40%.)
++        hiprtFloat3 *v = (hiprtFloat3 *)group.dV + 3 * size_t(tb);
++        std::vector<hiprtFloat3> points(3 * size_t(te - tb));
++        GPU_CHECK(gpuMemcpy(points.data(), v, points.size() * sizeof(hiprtFloat3),
++                            gpuMemcpyDeviceToHost));
++        hiprtFloat3 lo = points[0], hi = points[0];
++        for (const hiprtFloat3 &q : points) {
++            lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
++            hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
++        }
++        const hiprtFloat3 c{0.5f * (lo.x + hi.x), 0.5f * (lo.y + hi.y), 0.5f * (lo.z + hi.z)};
++        std::fill(points.begin(), points.end(), c);
++        GPU_CHECK(gpuMemcpy(v, points.data(), points.size() * sizeof(hiprtFloat3),
++                            gpuMemcpyHostToDevice));
++    }
++    const auto [cb, ce] = range(e.customPrim);
++    if (cb < ce) {
++        const float big = std::numeric_limits<float>::max();
++        const HiprtBox inverted{{big, big, big, 0.f}, {-big, -big, -big, 0.f}};
++        const std::vector<HiprtBox> boxes(ce - cb, inverted);
++        GPU_CHECK(gpuMemcpy((HiprtBox *)group.dBoxes + cb, boxes.data(),
++                            boxes.size() * sizeof(HiprtBox), gpuMemcpyHostToDevice));
++    }
++    group.dirty = true;
++}
++
++void HiprtShapes::RefitGroup() {
++    if (!group.dirty)
++        return;
++    group.dirty = false;
++    const Entry &e = group.e;
++    hiprtContext context = HiprtContext();
++    if (e.tri) {
++        const size_t nTri = e.triPrim.size();
++        hiprtTriangleMeshPrimitive mesh;
++        mesh.triangleCount = uint32_t(nTri);
++        mesh.vertexCount = uint32_t(3 * nTri);
++        mesh.vertexStride = sizeof(hiprtFloat3);
++        mesh.vertices = group.dV;
++        hiprtGeometryBuildInput input;
++        input.type = hiprtPrimitiveTypeTriangleMesh;
++        input.primitive.triangleMesh = mesh;
++        input.geomType = 0;
++        BuildGeometry(context, input, e.tri);
++    }
++    if (e.custom) {
++        hiprtAABBListPrimitive list;
++        list.aabbs = group.dBoxes;
++        list.aabbCount = uint32_t(e.customPrim.size());
++        list.aabbStride = sizeof(HiprtBox);
++        hiprtGeometryBuildInput input;
++        input.type = hiprtPrimitiveTypeAABBList;
++        input.primitive.aabbList = list;
++        input.geomType = 0;
++        BuildGeometry(context, input, e.custom);
++    }
++}
++
+ HiprtAccel HiprtShapes::Flat(Primitive top, const std::vector<Primitive> &shapeRoots,
+                              const std::vector<Primitive> &otherRoots) {
+     std::vector<Primitive> prims;
+@@ -739,9 +917,14 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+     HiprtAccel accel;
+     if (!top || HiprtDisabled())
+         return accel;
++    // PERFPLAN P1.10: the first Update makes the never-edited group (then the
++    // scene assembly below finds it alone and traverses it without a scene).
++    bool regroup = false;
+     if (!updated) {
+         updated = true;
+-        return flat = Flat(top, shapeRoots, otherRoots);
++        if (!GroupOn())
++            return flat = Flat(top, shapeRoots, otherRoots);
++        regroup = true;
+     }
+     // (Its index arrays and prims copy are the world's memory.)
+     DestroyWorldGeometry(flat.triGeom);
+@@ -765,13 +948,20 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+     // geometry: when more than twice that, they are (PUNKRAY_HIPRT_WHOLE=0:
+     // never).
+     const char *wholeEnv = PunkRayGetenv("HIPRT_WHOLE");
+-    if (!(wholeEnv && std::string(wholeEnv) == "0")) {
++    // P1.10: a member of the never-edited group with its root unchanged.
++    auto inGroup = [&](size_t i) {
++        return group.active && i < group.roots.size() && group.roots[i] &&
++               group.roots[i] == shapeRoots[i] && !refitSet.count(int(i));
++    };
++    if (!regroup && !(wholeEnv && std::string(wholeEnv) == "0")) {
+         int64_t total = int64_t(otherRoots.size()), cost = 0;
+         for (size_t i = 0; i < shapeRoots.size(); ++i) {
+             const Primitive root = shapeRoots[i];
+             const BVHAggregate *bvh = root ? root.CastOrNullptr<BVHAggregate>() : nullptr;
+             const int64_t n = bvh ? bvh->PunkRayPrimCount() : (root ? 1 : 0);
+             total += n;
++            if (inGroup(i))
++                continue;
+             const Entry *e = i < entries.size() && entries[i].built ? &entries[i] : nullptr;
+             const TransformedPrimitive *tp =
+                 root ? root.CastOrNullptr<TransformedPrimitive>() : nullptr;
+@@ -780,7 +970,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             else if (!(e && tp && e->inst && e->proto == tp->PunkRayPrimitive()) && root)
+                 cost += 1000 + n;
+         }
+-        if (!others.built && !otherRoots.empty())
++        if (!group.active && !others.built && !otherRoots.empty())
+             cost += 1000 + int64_t(otherRoots.size());
+         if (cost > 2 * total) {
+             for (Entry &e : entries)
+@@ -793,6 +983,14 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             FreeWorldBuffer(tables);
+             triScene = customScene = nullptr;
+             tables = nullptr;
++            if (GroupOn()) {
++                // P1.10: a new group over every shape (assembled below).
++                LOG_VERBOSE("HIPRT: changed shapes' cost %d of %d prims: a new group",
++                            int(cost), int(total));
++                regroup = true;
++            }
++        }
++        if (cost > 2 * total && !regroup) {
+             std::vector<Primitive> prims;
+             prims.reserve(total);
+             for (Primitive root : shapeRoots) {
+@@ -825,14 +1023,29 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+         }
+     }
+     Release(whole);
++    if (regroup) {
++        for (Entry &e : entries)
++            Release(e);
++        entries.clear();
++        Release(others);
++        BuildGroup(shapeRoots, otherRoots);
++        refitSet.clear();  // (the group has their current geometry)
++    }
+ 
+-    // The shapes that changed (all at first).
++    // The shapes that changed (all at first, without the group).
+     entries.resize(shapeRoots.size());
+     int built = 0;
+     int moved = 0;
+     int refitted = 0;
++    int left = 0;
+     for (size_t i = 0; i < shapeRoots.size(); ++i) {
+         Entry &e = entries[i];
++        if (inGroup(i))
++            continue;
++        if (group.active && i < group.roots.size() && group.roots[i]) {
++            LeaveGroup(int(i));  // (then built below, as a new shape)
++            ++left;
++        }
+         if (e.built && e.root == shapeRoots[i]) {
+             // PERFPLAN P1.6: geometry moved in place.
+             if (!refitSet.count(int(i)))
+@@ -884,7 +1097,8 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             Build(e, e.copy, 1);
+         }
+     }
+-    if (!others.built) {
++    RefitGroup();
++    if (!group.active && !others.built) {  // (in the group when there is one)
+         others.copy = WorldBuffer(otherRoots.data(), otherRoots.size());
+         Build(others, others.copy, int(otherRoots.size()));
+     }
+@@ -913,6 +1127,8 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             customIndex.push_back(e.customIndex);
+         }
+     };
++    if (group.active)
++        add(group.e);
+     for (const Entry &e : entries)
+         add(e);
+     add(others);
+@@ -953,9 +1169,9 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+         accel.customInstIndex = (const int *const *)(d + customPrims.size());
+     }
+     accel.root = top;
+-    LOG_VERBOSE("HIPRT: %d shapes built, %d moved, %d refit, %d triangle and %d custom "
+-                "instances, %.3f s (geometries %.3f s, scenes %.3f s)",
+-                built, moved, refitted, int(triGeoms.size()), int(customGeoms.size()),
++    LOG_VERBOSE("HIPRT: %d shapes built, %d moved, %d refit, %d left the group, %d triangle "
++                "and %d custom instances, %.3f s (geometries %.3f s, scenes %.3f s)",
++                built, moved, refitted, left, int(triGeoms.size()), int(customGeoms.size()),
+                 timer.ElapsedSeconds(),
+                 geomSeconds, timer.ElapsedSeconds() - geomSeconds);
+     return accel;
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index 88d4dbd..9c4e0a9 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -200,6 +200,13 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n);
+ // each kind over every root's primitives (scenes cost up to ~6% render time;
+ // a world that is never edited keeps it), later ones per shape. Made with
+ // NewWorldHiprtShapes (freed with the world).
++// PERFPLAN P1.10: unless --bvh-quality quality (whose spatial splits can't
++// be refit) or PUNKRAY_HIPRT_GROUP=0, that flat geometry stays as the group
++// of shapes never edited (as Embree's, P3.3): a shape that changes leaves it
++// (its triangles collapsed to its box's centre, its boxes emptied, its
++// prims slots pointed at an empty BVH, the group refit) and gets geometries
++// of its own.
++// A whole rebuild (P1.7) makes a new group over every shape.
+ class HiprtShapes {
+   public:
+     // PERFPLAN P1.6: refit, shape indices whose roots were refit in place
+@@ -232,6 +239,24 @@ class HiprtShapes {
+     // PERFPLAN P1.7: all prims in one geometry, when building the changed
+     // shapes' would cost more (many small shapes: a geometry per curve).
+     Entry whole;
++    // PERFPLAN P1.10: the never-edited group. e's geometries are over e.copy
++    // (every member's prims in shape order, then the other roots); its
++    // build inputs stay on the device for the refits.
++    struct Group {
++        Entry e;
++        std::vector<Primitive> roots;  // by shape index; null: not a member
++        std::vector<int> primBegin, primEnd;  // each member's slots in e.copy
++        void *dV = nullptr, *dBoxes = nullptr;
++        void *empty = nullptr;  // the BVHAggregate left slots point at
++        bool active = false;
++        bool dirty = false;  // members left since the last refit
++    } group;
++    static bool GroupOn();
++    void BuildGroup(const std::vector<Primitive> &shapeRoots,
++                    const std::vector<Primitive> &otherRoots);
++    void LeaveGroup(int i);
++    void RefitGroup();
++    void ReleaseGroup();
+     bool updated = false;
+     HiprtAccel flat;  // until the second Update
+     HiprtAccel Flat(Primitive top, const std::vector<Primitive> &shapeRoots,
+-- 
+2.43.0
+

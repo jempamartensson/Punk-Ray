@@ -1,0 +1,86 @@
+From 0d35b4608e22edf8d5ea3eb845236e2791632fb2 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 21:15:00 +0100
+Subject: [PATCH 167/183] Punk Ray: a new lobe choice after a thin wall on the
+ wavefront and GPU (patch 166)
+
+The wavefront's samples go by depth, which a thin wall passed straight doesn't change. The surface
+behind it chose its lobe with the number that had let the path through, so always from the top of
+the range. A layered floor seen through a sheet came out 0.1% too bright (11 standard errors);
+volpath was right. That number is now drawn anew after a wall.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YAMjfxE4zvfSrBLSB
+---
+ src/pbrt/wavefront/camera.cpp      | 1 +
+ src/pbrt/wavefront/integrator.cpp  | 1 +
+ src/pbrt/wavefront/integrator.h    | 4 ++++
+ src/pbrt/wavefront/surfscatter.cpp | 6 ++++++
+ 4 files changed, 12 insertions(+)
+
+diff --git a/src/pbrt/wavefront/camera.cpp b/src/pbrt/wavefront/camera.cpp
+index e9b7103..29568d7 100644
+--- a/src/pbrt/wavefront/camera.cpp
++++ b/src/pbrt/wavefront/camera.cpp
+@@ -71,6 +71,7 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+                     for (int j = 0; j < punkrayGroupAovs.n; ++j)
+                         g[j] = SampledSpectrum(0.f);
+             }
++            punkrayPassedUc[pixelIndex] = -1;
+             if (punkrayNest)  // Punk Ray (GPUPLAN L13)
+                 punkrayNest[pixelIndex].Reset();
+             if (punkrayOcclusion)  // Punk Ray (GPUPLAN L10.2)
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 32a431e..a013d29 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -339,6 +339,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+                 punkrayGroupSums[i] = SampledSpectrum(0.f);
+         }
+     }
++    punkrayPassedUc = alloc.allocate_object<Float>(maxQueueSize);  // (set by the camera rays)
+     if (punkrayBounceLimits.on)  // PERFPLAN P13 (set by the camera rays)
+         punkrayBounces = alloc.allocate_object<PunkRayBouncePath>(maxQueueSize);
+     // Punk Ray (GPUPLAN L10.2): occlusion AOV.
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 3b7ba2f..f924758 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -276,6 +276,10 @@ class WavefrontPathIntegrator {
+     // limit is set (else nullptr).
+     PunkRayBounceLimits punkrayBounceLimits;
+     PunkRayBouncePath *punkrayBounces = nullptr;
++    // Punk Ray: the next surface's number for choosing a lobe, after a path went
++    // straight through a thin wall (else negative). Its samples go by depth,
++    // which a wall doesn't change, and the wall was passed because of "uc".
++    Float *punkrayPassedUc = nullptr;
+     // Punk Ray (GPUPLAN L13): the nested dielectrics each path is inside,
+     // when the scene has nested shapes (else nullptr).
+     PunkRayNestStack *punkrayNest = nullptr;
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 64940ff..5479b57 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -233,6 +233,10 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             // Sample BSDF and enqueue indirect ray at intersection point
+             Vector3f wo = w.wo;
+             RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
++            if (const Float uc = punkrayPassedUc[w.pixelIndex]; uc >= 0) {
++                raySamples.indirect.uc = uc;
++                punkrayPassedUc[w.pixelIndex] = -1;
++            }
+             pstd::optional<BSDFSample> bsdfSample = bsdf.Sample_f<ConcreteBxDF>(
+                 wo, raySamples.indirect.uc, raySamples.indirect.u);
+             // Punk Ray (W17, patch 27): straight through a thin wall: no bounce;
+@@ -243,6 +247,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             if (bsdfSample && canPass && bsdfSample->IsSpecular() &&
+                 bsdfSample->IsTransmission()) {
+                 punkrayPassed = true;
++                punkrayPassedUc[w.pixelIndex] =
++                    HashFloat(raySamples.indirect.uc, raySamples.indirect.u, Point3f(w.pi), lambda[0]);
+                 SampledSpectrum beta = w.beta * bsdfSample->f *
+                                        AbsDot(bsdfSample->wi, ns) / bsdfSample->pdf;
+                 if (beta) {
+-- 
+2.43.0
+

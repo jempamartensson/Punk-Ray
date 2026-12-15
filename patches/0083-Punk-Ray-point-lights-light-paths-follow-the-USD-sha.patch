@@ -1,0 +1,84 @@
+From 7a014af9c59936054b789f4b123152de8b450b02 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 2 Dec 2026 09:53:55 +0100
+Subject: [PATCH 083/183] Punk Ray: point lights' light paths follow the USD
+ shaping cone
+
+PointLight::SampleLe sampled the whole sphere and ignored the shaping,
+so BDPT and light tracing lit everything outside a spot's cone (the
+prism scene's screen went grey). SampleLe now samples uniformly inside
+the cone (when there's no rotated shaping frame), weights by the
+shaping, and PDF_Le matches. BDPT equals volpath on a shaped spot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YgfPRdXwCTrMevaAK
+---
+ src/pbrt/lights.cpp | 31 ++++++++++++++++++++++++++-----
+ src/pbrt/lights.h   |  6 ++++++
+ 2 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 58d7aba..715c0a9 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -184,14 +184,35 @@ pstd::optional<LightBounds> PointLight::Bounds() const {
+ PBRT_CPU_GPU pstd::optional<LightLeSample> PointLight::SampleLe(Point2f u1, Point2f u2,
+                                                    SampledWavelengths &lambda,
+                                                    Float time) const {
+-    Point3f p = renderFromLight(Point3f(0, 0, 0));
+-    Ray ray(p, SampleUniformSphere(u1), time, mediumInterface.outside);
+-    return LightLeSample(scale * I->Sample(lambda), ray, 1, UniformSpherePDF());
++    // Punk Ray: light paths (BDPT, light tracing) carry the USD shaping, and
++    // a cone is sampled inside it (the light's axis is -z in light space), so
++    // a narrow spot doesn't waste its paths outside the cone.
++    Vector3f wLight;
++    Float pdfDir;
++    if (PunkRayShapingCone()) {
++        const Float cosMax = std::cos(shaping.coneCutoff);
++        wLight = SampleUniformCone(u1, cosMax);
++        wLight.z = -wLight.z;
++        pdfDir = UniformConePDF(cosMax);
++    } else {
++        wLight = SampleUniformSphere(u1);
++        pdfDir = UniformSpherePDF();
++    }
++    SampledSpectrum Le = scale * I->Sample(lambda);
++    if (shaping.active)
++        Le *= shaping.Eval(wLight, lambda);
++    Ray ray = renderFromLight(Ray(Point3f(0, 0, 0), wLight, time, mediumInterface.outside));
++    return LightLeSample(Le, ray, 1, pdfDir);
+ }
+ 
+-PBRT_CPU_GPU void PointLight::PDF_Le(const Ray &, Float *pdfPos, Float *pdfDir) const {
++PBRT_CPU_GPU void PointLight::PDF_Le(const Ray &ray, Float *pdfPos, Float *pdfDir) const {
+     *pdfPos = 0;
+-    *pdfDir = UniformSpherePDF();
++    if (PunkRayShapingCone()) {
++        const Float cosMax = std::cos(shaping.coneCutoff);
++        const Vector3f wLight = Normalize(renderFromLight.ApplyInverse(ray.d));
++        *pdfDir = -wLight.z >= cosMax ? UniformConePDF(cosMax) : 0;
++    } else
++        *pdfDir = UniformSpherePDF();
+ }
+ 
+ std::string PointLight::ToString() const {
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 422dd64..1b51db3 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -323,6 +323,12 @@ class PointLight : public LightBase {
+ 
+     PunkRayShaping shaping;  // Punk Ray
+ 
++    // Punk Ray: SampleLe samples only inside the shaping cone (none, or a
++    // rotated shaping frame: the whole sphere).
++    PBRT_CPU_GPU bool PunkRayShapingCone() const {
++        return shaping.active && !shaping.hasFrame && shaping.coneCutoff < Pi;
++    }
++
+   private:
+     // PointLight Private Members
+     const DenselySampledSpectrum *I;
+-- 
+2.43.0
+

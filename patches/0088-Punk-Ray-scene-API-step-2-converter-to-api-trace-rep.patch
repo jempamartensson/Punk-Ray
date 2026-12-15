@@ -1,0 +1,1910 @@
+From cb8c62bca6b4515ed795638ab99c63fc48c9eeb2 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 4 Dec 2026 10:13:12 +0100
+Subject: [PATCH 088/183] Punk Ray: scene API, step 2 (converter,
+ --to-api-trace, --replay, WriteText)
+
+A recording mode in BasicScene stores parsed entities with the builder's
+exact transforms; punkraytrace converts them to punkray::Scene calls.
+punkray --to-api-trace prints the calls, --replay renders through the API.
+Scene::WriteText writes the description as .pbrt text.
+XformKeys::objectFromWorld carries exact inverses (cameras need them for
+bit parity).
+
+Tests: PunkRayAPI 6/6 (CPU and GPU), pbrt_test 452/452; --replay vs text
+on 80 scenes bit-identical with volpath and wavefront (80/80), GPU 74/80
+run (all identical; the rest stopped for memory).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ CMakeLists.txt               |   2 +
+ src/pbrt/cmd/pbrt.cpp        |  50 ++-
+ src/pbrt/punkrayapi.cpp      | 360 +++++++++++++++++++-
+ src/pbrt/punkrayapi.h        |  26 ++
+ src/pbrt/punkrayapi_test.cpp | 204 +++++++++++-
+ src/pbrt/punkraytrace.cpp    | 616 +++++++++++++++++++++++++++++++++++
+ src/pbrt/punkraytrace.h      |  40 +++
+ src/pbrt/scene.cpp           | 103 +++++-
+ src/pbrt/scene.h             |  61 ++++
+ 9 files changed, 1449 insertions(+), 13 deletions(-)
+ create mode 100644 src/pbrt/punkraytrace.cpp
+ create mode 100644 src/pbrt/punkraytrace.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 68b3ee5..3704a47 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -639,6 +639,7 @@ set (PBRT_SOURCE
+   src/pbrt/parser.cpp
+   src/pbrt/pbrt.cpp
+   src/pbrt/punkrayapi.cpp
++  src/pbrt/punkraytrace.cpp
+   src/pbrt/punkraylimits.cpp
+   src/pbrt/ray.cpp
+   src/pbrt/samplers.cpp
+@@ -671,6 +672,7 @@ set (PBRT_SOURCE_HEADERS
+   src/pbrt/pbrt.h
+   src/pbrt/pbrt.soa
+   src/pbrt/punkrayapi.h
++  src/pbrt/punkraytrace.h
+   src/pbrt/ray.h
+   src/pbrt/samplers.h
+   src/pbrt/scene.h
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 1bef202..c494eb6 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -6,6 +6,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/punkraylimits.h>
++#include <pbrt/punkraytrace.h>
+ #include <pbrt/pbrt.h>
+ 
+ #include <pbrt/cpu/render.h>
+@@ -148,11 +149,52 @@ Reformatting options:
+                                 standard output and convert all triangle meshes to
+                                 PLY files. Does not render an image.
+   --upgrade                     Upgrade a pbrt-v3 file to pbrt-v4's format.
++
++Scene API (Punk Ray):
++  --to-api-trace                Print the scene API calls that would build the input
++                                file(s), one per line (buffers by type, count and
++                                hash). Does not render an image unless --replay.
++  --replay                      Build the input file(s) through the scene API (the
++                                calls --to-api-trace prints) and render that.
+ )",
+             NSpectrumSamples);
+     exit(msg.empty() ? 0 : 1);
+ }
+ 
++// Punk Ray (SCENEAPI.md step 2): --to-api-trace and --replay.
++static void PunkRayApiTrace(const std::vector<std::string> &filenames, bool print,
++                            bool replay) {
++    std::unique_ptr<BasicScene> recorded = punkray::RecordFiles(filenames);
++    const BasicScene::PunkRayRecord &rec = *recorded->punkrayRecord;
++    punkray::SceneOptions so;
++    so.device = Options->useGPU ? "gpu" : "cpu";
++    so.quiet = Options->quiet;
++    if (punkray::Status s = punkray::RecordedColorSpace(rec, &so.colorSpace); !s)
++        ErrorExit("%s", s.message);
++    punkray::Status s;
++    std::unique_ptr<punkray::Scene> scene = punkray::Scene::Create(so, &s);
++    if (!scene)
++        ErrorExit("%s", s.message);
++    punkray::ConvertStats stats;
++    s = punkray::ConvertRecord(rec, *scene, print ? &std::cout : nullptr, &stats);
++    std::cout.flush();
++    if (!s)
++        ErrorExit("scene API: %s", s.message);
++    if (!Options->quiet)
++        fprintf(stderr, "Scene API: %d calls, %d shapes, %d instances, %d buffers.\n",
++                int(stats.calls), int(stats.shapes), int(stats.instances),
++                int(stats.buffers));
++    if (!replay)
++        return;
++    punkray::Scene::CommitReport report;
++    if (s = scene->Commit(&report); !s)
++        ErrorExit("scene API: %s", s.message);
++    if (s = scene->Render(nullptr); !s)
++        ErrorExit("scene API: %s", s.message);
++    if (s = scene->Wait(); !s)
++        ErrorExit("scene API: %s", s.message);
++}
++
+ // main program
+ 
+ // Punk Ray (GPUPLAN L4): the --serve loop.
+@@ -405,6 +447,7 @@ int main(int argc, char *argv[]) {
+     std::string logLevel = "error";
+     std::string renderCoordSys = "cameraworld";
+     bool format = false, toPly = false;
++    bool toApiTrace = false, replay = false;  // Punk Ray: scene API
+     bool serve = false, persistent = false;  // Punk Ray (GPUPLAN L4 A/B)
+     bool displayStats = false;               // Punk Ray (GPUPLAN L11.1)
+ 
+@@ -499,6 +542,8 @@ int main(int argc, char *argv[]) {
+             ParseArg(&iter, args.end(), "spp", &options.pixelSamples, onError) ||
+             ParseArg(&iter, args.end(), "stats", &options.printStatistics, onError) ||
+             ParseArg(&iter, args.end(), "toply", &toPly, onError) ||
++            ParseArg(&iter, args.end(), "to-api-trace", &toApiTrace, onError) ||
++            ParseArg(&iter, args.end(), "replay", &replay, onError) ||
+             ParseArg(&iter, args.end(), "wavefront", &options.wavefront, onError) ||
+             ParseArg(&iter, args.end(), "write-partial-images",
+                      &options.writePartialImages, onError) ||
+@@ -517,7 +562,7 @@ int main(int argc, char *argv[]) {
+     }
+ 
+     // Print welcome banner
+-    if (!options.quiet && !format && !toPly && !options.upgrade) {
++    if (!options.quiet && !format && !toPly && !options.upgrade && !toApiTrace) {
+ #ifdef PBRT_DEBUG_BUILD
+         LOG_VERBOSE("Running debug build");
+ #endif
+@@ -612,6 +657,9 @@ int main(int argc, char *argv[]) {
+     if (format || toPly || options.upgrade) {
+         FormattingParserTarget formattingTarget(toPly, options.upgrade);
+         ParseFiles(&formattingTarget, filenames);
++    } else if (toApiTrace || replay) {
++        PunkRayApiTrace(filenames, toApiTrace, replay);
++        CleanupPBRT();
+     } else {
+         // Parse provided scene description files
+         BasicScene scene;
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 0e1b046..a5e96ee 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -162,6 +162,51 @@ Params &Params::Buffer(std::string_view name, BufferHandle b) {
+     Add("buffer", name).buffer = b.id;
+     return *this;
+ }
++Params &Params::TextureString(std::string_view name, TextureHandle t) {
++    Entry &e = Add("string", name);
++    e.texture = t.id;
++    e.textureString = true;
++    return *this;
++}
++Params &Params::Raw(std::string_view type, std::string_view name,
++                    pstd::span<const pbrt::Float> floats, pstd::span<const int> ints,
++                    pstd::span<const std::string> strings,
++                    pstd::span<const uint8_t> bools) {
++    Entry &e = Add(type, name);
++    e.floats.assign(floats.begin(), floats.end());
++    e.ints.assign(ints.begin(), ints.end());
++    e.strings.assign(strings.begin(), strings.end());
++    e.bools.assign(bools.begin(), bools.end());
++    return *this;
++}
++std::string Params::ToString() const {
++    std::string out;
++    for (const Entry &e : entries) {
++        if (!out.empty())
++            out += ' ';
++        if (e.type == "buffer") {
++            out += StringPrintf("\"buffer %s\" buf#%d", e.name, e.buffer);
++            continue;
++        }
++        out += StringPrintf("\"%s %s\" [", e.type, e.name);
++        if (e.texture)
++            out += StringPrintf(" tex#%d", e.texture);
++        for (uint64_t m : e.materials)
++            out += StringPrintf(" mtl#%d", m);
++        if (!e.texture && e.materials.empty()) {
++            for (pbrt::Float f : e.floats)
++                out += StringPrintf(" %f", f);
++            for (int i : e.ints)
++                out += StringPrintf(" %d", i);
++            for (const std::string &str : e.strings)
++                out += StringPrintf(" \"%s\"", str);
++            for (uint8_t b : e.bools)
++                out += b ? " true" : " false";
++        }
++        out += " ]";
++    }
++    return out;
++}
+ Params &Params::Merge(const Params &other) {
+     for (const Entry &e : other.entries)
+         Add(e.type, e.name) = e;
+@@ -277,6 +322,11 @@ struct Setting {
+ Transform ToTransform(const Matrix4 &m) {
+     return Transpose(Transform(Transpose(m)));
+ }
++Transform ToTransform(const XformKeys &x, size_t i) {
++    if (x.objectFromWorld.size() == x.worldFromObject.size())
++        return Transform(x.worldFromObject[i], x.objectFromWorld[i]);
++    return ToTransform(x.worldFromObject[i]);
++}
+ 
+ // The (at most two) keys of xform, as the builder's ctm[0], ctm[1] and
+ // transform times.
+@@ -288,8 +338,8 @@ struct TwoKeys {
+ TwoKeys ToTwoKeys(const XformKeys &x) {
+     TwoKeys k;
+     if (!x.worldFromObject.empty()) {
+-        k.t[0] = ToTransform(x.worldFromObject.front());
+-        k.t[1] = ToTransform(x.worldFromObject.back());
++        k.t[0] = ToTransform(x, 0);
++        k.t[1] = ToTransform(x, x.worldFromObject.size() - 1);
+     }
+     if (x.worldFromObject.size() >= 2) {
+         k.time[0] = x.times.front();
+@@ -318,6 +368,7 @@ struct Scene::Impl {
+     std::map<uint64_t, LightObj> lights;
+     std::map<uint64_t, CameraObj> cameras;
+     Setting film, sampler, filter, integrator, accelerator;
++    std::vector<std::pair<std::string, std::string>> options;  // SetOption, in order
+     CameraHandle activeCamera;
+     bool worldDirty = true, viewDirty = true;
+     // The render-space origin, fixed at the first full build (or
+@@ -424,7 +475,7 @@ struct Scene::Impl {
+ 
+ Status Scene::Impl::CheckParams(const Params &p, const char *what) const {
+     for (const Params::Entry &e : p.entries) {
+-        if (e.type == "texture") {
++        if (e.type == "texture" || e.textureString) {
+             if (Status s = Expect(e.texture, Kind::Texture, what); !s)
+                 return s;
+         } else if (e.type == "buffer") {
+@@ -450,6 +501,9 @@ Status Scene::Impl::CheckXform(const XformKeys &x, bool allowNKeys,
+     if (n > 2 && !allowNKeys)
+         return Status::Error(
+             StringPrintf("%s: takes at most 2 transform keys, not %d.", what, int(n)));
++    if (!x.objectFromWorld.empty() && x.objectFromWorld.size() != n)
++        return Status::Error(StringPrintf("%s: %d inverse keys for %d keys.", what,
++                                          int(x.objectFromWorld.size()), int(n)));
+     return {};
+ }
+ 
+@@ -560,7 +614,7 @@ ParsedParameter *Scene::Impl::MakeParam(const Params::Entry &e) const {
+         const BufferObj &b = buffers.at(e.buffer);
+         p->type = ParamTypeName(b.type);
+         p->SetBuffer(b.data, b.count * ElemScalars(b.type));
+-    } else if (e.type == "texture")
++    } else if (e.type == "texture" || e.textureString)
+         p->AddString(TextureName(e.texture));
+     else if (!e.materials.empty())
+         for (uint64_t m : e.materials)
+@@ -1097,6 +1151,12 @@ Status Scene::SetOption(std::string_view name, std::string_view value) {
+     std::string err = pbrt::PunkRaySetOption(std::string(name), std::string(value));
+     if (!err.empty())
+         return Status::Error(err);
++    auto &o = impl->options;
++    auto it = std::find_if(o.begin(), o.end(), [&](auto &e) { return e.first == name; });
++    if (it != o.end())
++        it->second = value;
++    else
++        o.emplace_back(name, value);
+     impl->worldDirty = true;
+     return {};
+ }
+@@ -1342,3 +1402,295 @@ bool Scene::IsRendering() const {
+ }
+ 
+ }  // namespace punkray
++
++///////////////////////////////////////////////////////////////////////////
++// WriteText
++
++namespace punkray {
++
++namespace {
++
++std::string Quoted(const std::string &str) {
++    std::string q = "\"";
++    for (char c : str) {
++        if (c == '"' || c == '\\')
++            q += '\\';
++        q += c;
++    }
++    return q + '"';
++}
++
++// A Transform directive's list for world-from-object M (the directive
++// transposes it).
++std::string MatrixValues(const Matrix4 &m) {
++    std::string s;
++    for (int j = 0; j < 4; ++j)
++        for (int i = 0; i < 4; ++i)
++            s += StringPrintf(" %f", m[i][j]);
++    return s;
++}
++std::string MatrixList(const Matrix4 &m) {
++    return "[" + MatrixValues(m) + " ]";
++}
++
++}  // namespace
++
++Status Scene::WriteText(std::ostream &os) const {
++    const Impl &d = *impl;
++
++    // One TransformTimes for every two-key transform.
++    std::optional<std::pair<Float, Float>> times;
++    Status status;
++    auto noteTimes = [&](const XformKeys &x, const std::string &what) {
++        if (x.worldFromObject.size() != 2)
++            return;
++        std::pair<Float, Float> t{x.times[0], x.times[1]};
++        if (!times)
++            times = t;
++        else if (*times != t && status)
++            status = Status::Error(StringPrintf(
++                "WriteText: %s: two-key transforms with different times can't share "
++                ".pbrt's one TransformTimes.",
++                what));
++    };
++    for (const auto &[id, t] : d.textures)
++        noteTimes(t.xform, "texture");
++    for (const auto &[id, m] : d.media)
++        noteTimes(m.xform, "medium");
++    for (const auto &[id, l] : d.lights)
++        noteTimes(l.xform, "light");
++    for (const auto &[id, c] : d.cameras)
++        noteTimes(c.xform, "camera");
++    for (const auto &[id, sh] : d.shapes)
++        noteTimes(sh.binding.xform, "shape");
++    for (const auto &[id, in] : d.instances)
++        if (in.keyTimes.size() == 2)
++            noteTimes(XformKeys(in.keyTimes, {Matrix4(), Matrix4()}), "instances");
++    if (!status)
++        return status;
++    if (Status s = d.Validate(); !s)
++        return s;
++
++    auto params = [&](const Params &p) {
++        std::string s;
++        for (const Params::Entry &e : p.entries) {
++            if (e.type == "buffer") {
++                const BufferObj &b = d.buffers.at(e.buffer);
++                s += StringPrintf(" \"%s %s\" [", ParamTypeName(b.type), e.name);
++                const size_t n = b.count * ElemScalars(b.type);
++                if (b.type == ElemType::Int)
++                    for (size_t i = 0; i < n; ++i)
++                        s += StringPrintf(" %d", static_cast<const int *>(b.data.get())[i]);
++                else
++                    for (size_t i = 0; i < n; ++i)
++                        s += StringPrintf(" %f",
++                                          static_cast<const Float *>(b.data.get())[i]);
++                s += " ]";
++                continue;
++            }
++            s += StringPrintf(" \"%s %s\" [", e.type, e.name);
++            if (e.texture)
++                s += " " + Quoted(d.TextureName(e.texture));
++            else if (!e.materials.empty())
++                for (uint64_t m : e.materials)
++                    s += " " + Quoted(d.MaterialName(m));
++            else {
++                for (Float f : e.floats)
++                    s += StringPrintf(" %f", f);
++                for (int i : e.ints)
++                    s += StringPrintf(" %d", i);
++                for (const std::string &str : e.strings)
++                    s += " " + Quoted(str);
++                for (uint8_t b : e.bools)
++                    s += b ? " true" : " false";
++            }
++            s += " ]";
++        }
++        return s;
++    };
++    auto xform = [&](const XformKeys &x, const char *indent) {
++        const size_t n = x.worldFromObject.size();
++        if (n == 1)
++            return StringPrintf("%sTransform %s\n", indent, MatrixList(x.worldFromObject[0]));
++        if (n == 2)
++            return StringPrintf("%sActiveTransform StartTime\n%sTransform %s\n"
++                                "%sActiveTransform EndTime\n%sTransform %s\n"
++                                "%sActiveTransform All\n",
++                                indent, indent, MatrixList(x.worldFromObject[0]), indent,
++                                indent, MatrixList(x.worldFromObject[1]), indent);
++        return std::string();
++    };
++    auto setting = [&](const char *directive, const Setting &st) {
++        if (st.set)
++            os << directive << " " << Quoted(st.type) << params(st.params) << "\n";
++    };
++    // A camera's camera-from-world keys: the exact inverses when given.
++    auto cameraXform = [&](const XformKeys &x) {
++        XformKeys c = x;
++        if (x.objectFromWorld.size() == x.worldFromObject.size())
++            c.worldFromObject = x.objectFromWorld;
++        else
++            for (Matrix4 &m : c.worldFromObject)
++                m = pbrt::InvertOrExit(m);
++        return xform(c, "");
++    };
++    auto shape = [&](uint64_t id, const ShapeObj &sh, bool withXform, const char *indent) {
++        const ShapeBinding &b = sh.binding;
++        os << indent << "AttributeBegin\n";
++        std::string in = std::string(indent) + "    ";
++        if (withXform)
++            os << xform(b.xform, in.c_str());
++        if (b.material)
++            os << in << "NamedMaterial " << Quoted(d.MaterialName(b.material.id)) << "\n";
++        if (b.inside || b.outside)
++            os << in << "MediumInterface " << Quoted(d.MediumName(b.inside.id)) << " "
++               << Quoted(d.MediumName(b.outside.id)) << "\n";
++        if (b.reverseOrientation)
++            os << in << "ReverseOrientation\n";
++        if (b.areaLight)
++            os << in << "AreaLightSource " << Quoted(b.areaLightType) << params(*b.areaLight)
++               << "\n";
++        os << in << "Shape " << Quoted(sh.type) << params(sh.params) << "  # shape" << id
++           << "\n";
++        os << indent << "AttributeEnd\n";
++    };
++    // Instance uses: K keys per instance; per-instance Attribute "shape" values.
++    auto uses = [&](const std::string &proto, const Matrix4 *m, size_t count,
++                    const std::vector<Float> &keyTimes, const Params &per) {
++        const size_t K = std::max<size_t>(1, keyTimes.size());
++        const size_t N = count / K;
++        const Params::Entry *ids = nullptr, *links = nullptr, *pvNames = nullptr,
++                            *pvValues = nullptr;
++        for (const Params::Entry &e : per.entries) {
++            if (e.name == "punkrayinstanceid")
++                ids = &e;
++            else if (e.name == "punkraylinks")
++                links = &e;
++            else if (e.name == "punkrayinstanceprimvars")
++                pvNames = &e;
++            else if (e.name == "punkrayinstanceprimvarvalues")
++                pvValues = &e;
++        }
++        size_t pvWidth = 0;
++        for (size_t i = 0; pvNames && i + 1 < pvNames->strings.size(); i += 2)
++            pvWidth += std::max(1, std::atoi(pvNames->strings[i + 1].c_str()));
++        for (size_t i = 0; i < N; ++i) {
++            const Matrix4 *keys = m + i * K;
++            os << "AttributeBegin\n";
++            if (K > 2) {
++                os << "    Attribute \"shape\" \"float punkraymotionxforms\" [";
++                for (size_t k = 0; k < K; ++k)
++                    os << MatrixValues(keys[k]);
++                os << " ]\n        \"float punkraymotiontimes\" [";
++                for (Float t : keyTimes)
++                    os << StringPrintf(" %f", t);
++                os << " ]\n";
++            } else if (K == 2 && keys[0] != keys[1])
++                os << xform(XformKeys(keyTimes, {keys[0], keys[1]}), "    ");
++            else
++                os << xform(XformKeys(keys[0]), "    ");
++            if (ids)
++                os << StringPrintf("    Attribute \"shape\" \"integer punkrayinstanceid\" [ %d ]\n",
++                                   ids->ints[ids->ints.size() == N ? i : 0]);
++            if (links) {
++                os << "    Attribute \"shape\" \"integer punkraylinks\" [";
++                for (int l : links->ints)
++                    os << " " << l;
++                os << " ]\n";
++            }
++            if (pvWidth && pvValues) {
++                os << "    Attribute \"shape\" \"string punkrayinstanceprimvars\" [";
++                for (const std::string &str : pvNames->strings)
++                    os << " " << Quoted(str);
++                os << " ]\n        \"float punkrayinstanceprimvarvalues\" [";
++                const size_t first = pvValues->floats.size() == pvWidth ? 0 : i * pvWidth;
++                for (size_t k = 0; k < pvWidth; ++k)
++                    os << StringPrintf(" %f", pvValues->floats[first + k]);
++                os << " ]\n";
++            }
++            os << "    ObjectInstance " << Quoted(proto) << "\n";
++            os << "AttributeEnd\n";
++        }
++    };
++
++    os << "# Punk Ray scene API description (Scene::WriteText)\n";
++    os << "ColorSpace " << Quoted(d.opts.colorSpace) << "\n";
++    for (const auto &[name, value] : d.options)
++        os << "Option " << Quoted(name) << " " << value << "\n";
++    if (times)
++        os << StringPrintf("TransformTimes %f %f\n", times->first, times->second);
++    setting("Film", d.film);
++    setting("Sampler", d.sampler);
++    setting("PixelFilter", d.filter);
++    setting("Integrator", d.integrator);
++    setting("Accelerator", d.accelerator);
++    // Media first: the camera may be in one.
++    for (const auto &[id, m] : d.media) {
++        os << xform(m.xform, "");
++        if (m.xform.worldFromObject.empty())
++            os << "Identity\n";
++        os << "MakeNamedMedium " << Quoted(d.MediumName(id)) << " \"string type\" "
++           << Quoted(m.type) << params(m.params) << "\n";
++    }
++    if (const uint64_t cam = d.EffectiveCamera()) {
++        const CameraObj &c = d.cameras.at(cam);
++        os << "Identity\n" << cameraXform(c.xform);
++        if (c.medium)
++            os << "MediumInterface \"\" " << Quoted(d.MediumName(c.medium.id)) << "\n";
++        os << "Camera " << Quoted(c.type) << params(c.params) << "\n";
++        if (c.medium)
++            os << "MediumInterface \"\" \"\"\n";
++    }
++
++    os << "\nWorldBegin\n";
++    for (const auto &[id, t] : d.textures) {
++        os << "AttributeBegin\n" << xform(t.xform, "    ");
++        os << "    Texture " << Quoted(d.TextureName(id)) << " "
++           << (t.spectrum ? "\"spectrum\" " : "\"float\" ") << Quoted(t.type)
++           << params(t.params) << "\nAttributeEnd\n";
++    }
++    for (const auto &[id, m] : d.materials)
++        os << "MakeNamedMaterial " << Quoted(d.MaterialName(id)) << " \"string type\" "
++           << Quoted(m.type) << params(m.params) << "\n";
++    for (const auto &[id, l] : d.lights) {
++        os << "AttributeBegin\n" << xform(l.xform, "    ");
++        if (l.medium)
++            os << "    MediumInterface \"\" " << Quoted(d.MediumName(l.medium.id)) << "\n";
++        os << "    LightSource " << Quoted(l.type) << params(l.params) << "\nAttributeEnd\n";
++    }
++    std::set<uint64_t> inPrototype;
++    for (const auto &[id, p] : d.prototypes) {
++        os << "ObjectBegin " << Quoted(d.PrototypeName(id)) << "\n";
++        for (ShapeHandle s : p.shapes) {
++            shape(s.id, d.shapes.at(s.id), true, "    ");
++            inPrototype.insert(s.id);
++        }
++        os << "ObjectEnd\n";
++    }
++    // Shapes with more than two keys: a definition and an N-key instance, as
++    // Commit makes them.
++    std::vector<uint64_t> nKeyShapes;
++    for (const auto &[id, sh] : d.shapes)
++        if (!inPrototype.count(id) && sh.binding.xform.worldFromObject.size() > 2) {
++            nKeyShapes.push_back(id);
++            os << "ObjectBegin " << Quoted(StringPrintf("shape%d", id)) << "\n";
++            shape(id, sh, false, "    ");
++            os << "ObjectEnd\n";
++        }
++    for (const auto &[id, sh] : d.shapes)
++        if (!inPrototype.count(id) && sh.binding.xform.worldFromObject.size() <= 2)
++            shape(id, sh, true, "");
++    for (uint64_t id : nKeyShapes) {
++        const XformKeys &x = d.shapes.at(id).binding.xform;
++        uses(StringPrintf("shape%d", id), x.worldFromObject.data(), x.worldFromObject.size(),
++             x.times, Params());
++    }
++    for (const auto &[id, in] : d.instances) {
++        const BufferObj &buf = d.buffers.at(in.xforms.id);
++        uses(d.PrototypeName(in.proto.id), static_cast<const Matrix4 *>(buf.data.get()),
++             buf.count, in.keyTimes, in.perInstance);
++    }
++    return os ? Status{} : Status::Error("WriteText: the stream failed.");
++}
++
++}  // namespace punkray
+diff --git a/src/pbrt/punkrayapi.h b/src/pbrt/punkrayapi.h
+index b547aae..bbb1b79 100644
+--- a/src/pbrt/punkrayapi.h
++++ b/src/pbrt/punkrayapi.h
+@@ -31,6 +31,7 @@
+ #include <memory>
+ #include <algorithm>
+ #include <optional>
++#include <ostream>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -105,11 +106,22 @@ class Params {
+     // comes from the buffer (Float: "float", Int: "integer", Point2: "point2",
+     // Point3: "point3", Vector3: "vector3", Normal3: "normal", Matrix4: "float").
+     Params &Buffer(std::string_view name, BufferHandle b);
++    // "string <name>" holding a texture's name, for parameters that name a
++    // texture by a string ("punkrayltexture", patch 46).
++    Params &TextureString(std::string_view name, TextureHandle t);
++    // Any parameter as the parser holds it (type and values as in .pbrt text;
++    // not "texture"): the converter from parsed scenes uses this.
++    Params &Raw(std::string_view type, std::string_view name,
++                pstd::span<const pbrt::Float> floats, pstd::span<const int> ints,
++                pstd::span<const std::string> strings, pstd::span<const uint8_t> bools);
+ 
+     // Adds other's parameters, replacing those of the same name.
+     Params &Merge(const Params &other);
+     bool Has(std::string_view name) const;
+     bool empty() const { return entries.empty(); }
++    size_t size() const { return entries.size(); }
++    // One line in .pbrt style; handles as tex#5, mtl#7, buf#3.
++    std::string ToString() const;
+ 
+   private:
+     friend class Scene;
+@@ -120,6 +132,7 @@ class Params {
+         std::vector<std::string> strings;
+         std::vector<uint8_t> bools;
+         uint64_t texture = 0, buffer = 0;
++        bool textureString = false;  // TextureString
+         std::vector<uint64_t> materials;
+     };
+     Entry &Add(std::string_view type, std::string_view name);
+@@ -132,6 +145,11 @@ class Params {
+ struct XformKeys {
+     std::vector<pbrt::Float> times;
+     std::vector<Matrix4> worldFromObject;  // empty = identity
++    // Optional: the exact inverses (one per key). Without them the inverse is
++    // computed as the Transform directive does. Cameras are the one place
++    // where the bits of the inverse reach the image (the converter from
++    // parsed scenes passes the builder's).
++    std::vector<Matrix4> objectFromWorld;
+ 
+     XformKeys() = default;
+     XformKeys(const Matrix4 &m) : worldFromObject{m} {}
+@@ -285,6 +303,14 @@ class Scene {
+     };
+     Status Commit(CommitReport *report = nullptr);
+ 
++    // The description as .pbrt text (one file; buffers written out in full,
++    // objects named tex<id>, mtl<id>, med<id>, proto<id>), for
++    // pbrt:exportPath and debugging. Parsing it builds what Commit builds,
++    // except cameras given without exact inverses (their inverse is written
++    // and recomputed) and two-key transforms, which must share one
++    // TransformTimes.
++    Status WriteText(std::ostream &os) const;
++
+     // Rendering: one render at a time. Render returns at once; the sink hears
+     // Begin, Progress, Message and End from the render thread. The film writes
+     // its image file as usual unless stopped.
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index de1dfe8..ef24e9f 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1,4 +1,4 @@
+-// Punk Ray's scene API (SCENEAPI.md): step 1 tests.
++// Punk Ray's scene API (SCENEAPI.md): steps 1 and 2 tests.
+ // Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+ 
+@@ -11,6 +11,7 @@
+ #include <pbrt/paramdict.h>
+ #include <pbrt/parser.h>
+ #include <pbrt/punkrayapi.h>
++#include <pbrt/punkraytrace.h>
+ #include <pbrt/scene.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/mesh.h>
+@@ -19,6 +20,7 @@
+ 
+ #include <unistd.h>
+ #include <filesystem>
++#include <sstream>
+ 
+ using namespace pbrt;
+ namespace api = punkray;
+@@ -275,3 +277,203 @@ TEST(PunkRayAPI, ParityWithText) {
+ TEST(PunkRayAPI, ParityWithTextWavefront) {
+     RunParity(true);
+ }
++
++///////////////////////////////////////////////////////////////////////////
++// Step 2: parsed scenes converted to API calls (punkraytrace.h), and
++// WriteText.
++
++namespace {
++
++// Rotated camera (exact inverses through the converter), textures with their
++// own transforms, named/anonymous/mix materials, spot and dome lights,
++// ReverseOrientation, an Option. The mix material is converted but not
++// rendered: MixMaterial hashes its materials' addresses, so it isn't
++// bit-reproducible even between two text renders.
++const char *convertSceneA = R"(
++Option "disablepixeljitter" false
++LookAt 1 2 5  0 0 0  0 1 0
++Camera "perspective" "float fov" 45
++Sampler "independent" "integer pixelsamples" 4
++Integrator "volpath" "integer maxdepth" 4
++Film "rgb" "integer xresolution" 24 "integer yresolution" 16 "string filename" "unused.pfm"
++WorldBegin
++LightSource "infinite" "rgb L" [0.3 0.3 0.35]
++AttributeBegin
++  Translate 0 3 1
++  Rotate 60 1 0 0
++  LightSource "spot" "rgb I" [6 6 5] "float coneangle" 40
++AttributeEnd
++Texture "checks" "spectrum" "checkerboard" "float uscale" 4 "float vscale" 4
++  "rgb tex1" [0.9 0.9 0.9] "rgb tex2" [0.1 0.2 0.5]
++AttributeBegin
++  Rotate 30 0 1 0
++  Scale 3 3 3
++  Texture "rough" "float" "checkerboard" "integer dimension" 3
++    "float tex1" 0.05 "float tex2" 0.4
++AttributeEnd
++MakeNamedMaterial "a" "string type" "coateddiffuse" "texture reflectance" "checks"
++  "float roughness" 0.1
++MakeNamedMaterial "b" "string type" "conductor" "texture roughness" "rough"
++MakeNamedMaterial "m" "string type" "mix" "string materials" ["a" "b"] "float amount" 0.3
++AttributeBegin
++  NamedMaterial "a"
++  Shape "trianglemesh" "point3 P" [-3 0 -3  3 0 -3  3 0 3  -3 0 3]
++    "integer indices" [0 1 2 0 2 3] "point2 uv" [0 0 1 0 1 1 0 1]
++AttributeEnd
++AttributeBegin
++  NamedMaterial "b"
++  Translate 0.5 0.5 0
++  Shape "sphere" "float radius" 0.5
++AttributeEnd
++AttributeBegin
++  Material "diffuse" "rgb reflectance" [0.2 0.7 0.3]
++  Translate -0.7 0.4 0.3
++  Rotate 70 1 0 0
++  ReverseOrientation
++  Shape "disk" "float radius" 0.4
++AttributeEnd
++)";
++
++// Axis-aligned camera in a medium, a sphere holding another medium, two-key
++// motion, instanced emitters, instance ids and links, an N-key instance.
++const char *convertSceneB = R"(
++MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [0.02 0.02 0.02]
++  "rgb sigma_s" [0.08 0.08 0.08]
++Translate 0 -0.5 6
++MediumInterface "" "fog"
++Camera "perspective" "float fov" 40 "float shutteropen" 0 "float shutterclose" 1
++Sampler "independent" "integer pixelsamples" 4
++Integrator "volpath" "integer maxdepth" 5
++Film "rgb" "integer xresolution" 24 "integer yresolution" 16 "string filename" "unused.pfm"
++WorldBegin
++LightSource "point" "rgb I" [8 8 8] "point3 from" [0 3 2]
++MakeNamedMedium "smoke" "string type" "homogeneous" "rgb sigma_a" [0.5 0.5 0.5]
++  "rgb sigma_s" [2 1 0.5]
++AttributeBegin
++  Translate 1.2 1.2 -0.5
++  MediumInterface "smoke" "fog"
++  Material "interface"
++  Shape "sphere" "float radius" 0.5
++AttributeEnd
++AttributeBegin
++  ActiveTransform StartTime
++  Translate -1 0 0
++  ActiveTransform EndTime
++  Translate -0.6 0.2 0
++  ActiveTransform All
++  Shape "sphere" "float radius" 0.4
++AttributeEnd
++ObjectBegin "pair"
++  AttributeBegin
++    Translate 0.3 0 0
++    AreaLightSource "diffuse" "rgb L" [2 1 0.5]
++    Shape "sphere" "float radius" 0.15
++  AttributeEnd
++  Shape "sphere" "float radius" 0.25
++ObjectEnd
++AttributeBegin
++  Translate 1.2 0 0
++  Attribute "shape" "integer punkrayinstanceid" 7 "integer punkraylinks" [1]
++  ObjectInstance "pair"
++AttributeEnd
++AttributeBegin
++  ActiveTransform StartTime
++  Translate 0 -0.5 0
++  ActiveTransform EndTime
++  Translate 0.3 -0.4 0
++  ActiveTransform All
++  ObjectInstance "pair"
++AttributeEnd
++AttributeBegin
++  Attribute "shape" "float punkraymotionxforms" [
++    1 0 0 0  0 1 0 0  0 0 1 0  -1 0.8 0 1
++    1 0 0 0  0 1 0 0  0 0 1 0  -0.8 1 0 1
++    1 0 0 0  0 1 0 0  0 0 1 0  -0.9 1.3 0.2 1 ]
++    "float punkraymotiontimes" [0 0.5 1]
++  ObjectInstance "pair"
++AttributeEnd
++)";
++
++void RenderText(const std::string &text, const std::string &image) {
++    Options->imageFile = image;
++    BasicScene scene;
++    BasicSceneBuilder builder(&scene);
++    ParseString(&builder, text);
++    if (Options->useGPU || Options->wavefront)
++        RenderWavefront(scene);
++    else
++        RenderCPU(scene);
++    punkrayWorldFromRender.reset();
++}
++
++void RunConvertParity(const char *text, bool roundTrip) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_convert_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    RenderText(text, dir + "/text.pfm");
++
++    std::unique_ptr<BasicScene> recorded = api::RecordString(text);
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st = api::RecordedColorSpace(*recorded->punkrayRecord, &opts.colorSpace);
++    ASSERT_TRUE(st.ok) << st.message;
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(scene)) << st.message;
++    std::ostringstream trace;
++    st = api::ConvertRecord(*recorded->punkrayRecord, *scene, &trace);
++    ASSERT_TRUE(st.ok) << st.message << "\n" << trace.str();
++    Options->imageFile = dir + "/api.pfm";
++    st = scene->Commit();
++    ASSERT_TRUE(st.ok) << st.message;
++    ASSERT_TRUE(scene->Render(nullptr).ok);
++    EXPECT_TRUE(scene->Wait().ok);
++    std::string why;
++    EXPECT_TRUE(SameImage(dir + "/text.pfm", dir + "/api.pfm", &why))
++        << why << "\n" << trace.str();
++
++    // WriteText: the description as .pbrt text renders the same image.
++    std::ostringstream written;
++    st = scene->WriteText(written);
++    ASSERT_TRUE(st.ok) << st.message;
++    scene.reset();
++    punkrayWorldFromRender.reset();
++    if (roundTrip) {
++        RenderText(written.str(), dir + "/written.pfm");
++        EXPECT_TRUE(SameImage(dir + "/api.pfm", dir + "/written.pfm", &why))
++            << why << "\n" << written.str();
++    }
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++}  // namespace
++
++TEST(PunkRayAPI, ConvertedScenes) {
++    // Scene A's rotated camera: the converter passes the exact inverse, which
++    // .pbrt text can't carry, so no round trip there.
++    for (bool wavefront : {false, true}) {
++        Options->wavefront = wavefront;
++        RunConvertParity(convertSceneA, false);
++        RunConvertParity(convertSceneB, true);
++    }
++    Options->wavefront = false;
++}
++
++TEST(PunkRayAPI, ConvertErrors) {
++    // A texture name in both namespaces needs the parameter's kind.
++    std::unique_ptr<BasicScene> recorded = api::RecordString(R"(
++Film "rgb" "integer xresolution" 8 "integer yresolution" 8
++WorldBegin
++Texture "t" "float" "constant" "float value" 0.5
++Texture "t" "spectrum" "constant" "rgb value" [0.5 0.5 0.5]
++Material "diffuse" "texture reflectance" "t"
++Shape "sphere"
++)");
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts);
++    api::Status st = api::ConvertRecord(*recorded->punkrayRecord, *scene);
++    EXPECT_FALSE(st.ok);
++    EXPECT_NE(std::string::npos, st.message.find("both a float and a spectrum")) << st.message;
++}
+diff --git a/src/pbrt/punkraytrace.cpp b/src/pbrt/punkraytrace.cpp
+new file mode 100644
+index 0000000..0664342
+--- /dev/null
++++ b/src/pbrt/punkraytrace.cpp
+@@ -0,0 +1,616 @@
++// Punk Ray's scene API: from parsed .pbrt scenes to API calls (SCENEAPI.md
++// step 2).
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++
++#include <pbrt/punkraytrace.h>
++
++#include <pbrt/paramdict.h>
++#include <pbrt/parser.h>
++#include <pbrt/util/colorspace.h>
++#include <pbrt/util/print.h>
++
++#include <cstring>
++#include <map>
++#include <set>
++
++namespace punkray {
++
++using pbrt::ParameterDictionary;
++using pbrt::ParsedParameter;
++using pbrt::StringPrintf;
++using Rec = pbrt::BasicScene::PunkRayRecord;
++
++std::unique_ptr<pbrt::BasicScene> RecordFiles(const std::vector<std::string> &files) {
++    auto scene = std::make_unique<pbrt::BasicScene>();
++    scene->punkrayRecord = std::make_unique<Rec>();
++    pbrt::BasicSceneBuilder builder(scene.get());
++    pbrt::ParseFiles(&builder, files);
++    return scene;
++}
++
++std::unique_ptr<pbrt::BasicScene> RecordString(std::string text) {
++    auto scene = std::make_unique<pbrt::BasicScene>();
++    scene->punkrayRecord = std::make_unique<Rec>();
++    pbrt::BasicSceneBuilder builder(scene.get());
++    pbrt::ParseString(&builder, std::move(text));
++    return scene;
++}
++
++namespace {
++
++const char *ColorSpaceName(const pbrt::RGBColorSpace *cs) {
++    for (const char *n : {"srgb", "acescg", "aces2065-1", "rec2020", "dci-p3"})
++        if (pbrt::RGBColorSpace::GetNamed(n) == cs)
++            return n;
++    return nullptr;
++}
++
++// Whether a dictionary's color space reaches its values: RGB values, and
++// image textures (their texels become spectra in it).
++bool UsesColorSpace(const ParameterDictionary &d, bool texture) {
++    if (texture && !d.GetParameterVector().empty())
++        return true;
++    for (const ParsedParameter *p : d.GetParameterVector())
++        if (p->type == "rgb")
++            return true;
++    return false;
++}
++
++template <typename F>
++void ForEachDict(const Rec &r, F f) {
++    f(r.film.parameters, false);
++    f(r.camera.parameters, false);
++    f(r.sampler.parameters, false);
++    f(r.filter.parameters, false);
++    f(r.integrator.parameters, false);
++    for (const auto &m : r.media)
++        f(m.parameters, false);
++    for (const auto &t : r.textures)
++        f(t.entity.parameters, true);
++    for (size_t i = 1; i < r.materials.size(); ++i)
++        f(r.materials[i].parameters, false);
++    for (const auto &[name, m] : r.namedMaterials)
++        f(m.parameters, false);
++    for (const auto &l : r.lights)
++        f(l.parameters, false);
++    for (const auto &a : r.areaLights)
++        f(a.parameters, false);
++    for (const auto &s : r.shapes)
++        f(s.parameters, false);
++    for (const auto &s : r.animatedShapes)
++        f(s.parameters, false);
++    for (const auto &d : r.instanceDefinitions) {
++        for (const auto &s : d.shapes)
++            f(s.parameters, false);
++        for (const auto &s : d.animatedShapes)
++            f(s.parameters, false);
++    }
++}
++
++uint64_t Hash(const void *data, size_t bytes) {  // FNV-1a
++    uint64_t h = 0xcbf29ce484222325ull;
++    for (size_t i = 0; i < bytes; ++i)
++        h = (h ^ static_cast<const uint8_t *>(data)[i]) * 0x100000001b3ull;
++    return h;
++}
++
++std::string MatrixString(const Matrix4 &m) {
++    if (m.IsIdentity())
++        return "identity";
++    std::string s = "[";
++    for (int i = 0; i < 4; ++i)
++        for (int j = 0; j < 4; ++j)
++            s += StringPrintf(" %f", m[i][j]);
++    return s + " ]";
++}
++
++std::string XformString(const XformKeys &k) {
++    if (k.worldFromObject.empty())
++        return "identity";
++    std::string s;
++    for (size_t i = 0; i < k.worldFromObject.size(); ++i) {
++        if (i)
++            s += ", ";
++        if (!k.times.empty())
++            s += StringPrintf("@%f ", k.times[i]);
++        s += MatrixString(k.worldFromObject[i]);
++    }
++    if (!k.objectFromWorld.empty())
++        s += " (exact inverses)";
++    return s;
++}
++
++template <typename Tag>
++std::string H(const char *prefix, Handle<Tag> h) {
++    return h ? StringPrintf("%s#%d", prefix, h.id) : std::string("none");
++}
++
++struct Converter {
++    const Rec &r;
++    Scene &scene;
++    std::ostream *trace;
++    ConvertStats stats;
++    Status status;
++    const pbrt::RGBColorSpace *colorSpace = nullptr;
++
++    std::map<std::string, MediumHandle> media;
++    std::map<std::string, TextureHandle> floatTextures, spectrumTextures;
++    std::map<std::string, MaterialHandle> namedMaterials;
++    std::map<int, MaterialHandle> materials;  // anonymous, by index, made on first use
++    std::map<std::string, PrototypeHandle> prototypes;
++    std::set<std::string> emptyPrototypes;
++
++    Converter(const Rec &r, Scene &scene, std::ostream *trace)
++        : r(r), scene(scene), trace(trace) {}
++
++    bool Fail(std::string message) {
++        if (status.ok)
++            status = Status::Error(std::move(message));
++        return false;
++    }
++    void Line(const std::string &s) {
++        ++stats.calls;
++        if (trace)
++            *trace << s << '\n';
++    }
++    template <typename Tag>
++    bool Made(Handle<Tag> h, const char *what) {
++        return h ? true : Fail(StringPrintf("%s: %s", what, scene.LastError()));
++    }
++
++    MediumHandle Medium(const std::string &name) {
++        if (name.empty())
++            return {};
++        auto it = media.find(name);
++        if (it == media.end()) {
++            Fail(StringPrintf("medium \"%s\" unknown.", name));
++            return {};
++        }
++        return it->second;
++    }
++
++    TextureHandle FindTexture(const std::string &name, const char *what) {
++        auto f = floatTextures.find(name);
++        auto s = spectrumTextures.find(name);
++        if (f != floatTextures.end() && s != spectrumTextures.end()) {
++            // The API names textures by handle; a name in both namespaces
++            // would need the parameter's expected kind.
++            Fail(StringPrintf("%s: texture \"%s\" is both a float and a spectrum "
++                              "texture (not convertible).",
++                              what, name));
++            return {};
++        }
++        if (f != floatTextures.end())
++            return f->second;
++        if (s != spectrumTextures.end())
++            return s->second;
++        Fail(StringPrintf("%s: texture \"%s\" unknown.", what, name));
++        return {};
++    }
++
++    // The dictionary's parameters, highest priority last (the dictionary
++    // looks names up in its stored order: the entity's own, latest first,
++    // then attributes), so the API's "later replaces earlier" keeps what
++    // pbrt would find.
++    bool ToParams(const ParameterDictionary &d, Params *out, const char *what,
++                  bool texture = false, const char *skip = nullptr) {
++        if (colorSpace && d.ColorSpace() && d.ColorSpace() != colorSpace &&
++            UsesColorSpace(d, texture))
++            return Fail(StringPrintf("%s: a second color space (%s) in one scene.", what,
++                                     d.ColorSpace()->ToString()));
++        const pbrt::ParsedParameterVector &v = d.GetParameterVector();
++        for (int i = int(v.size()) - 1; i >= 0; --i) {
++            const ParsedParameter *p = v[i];
++            if (skip && p->name == skip)
++                continue;
++            if (p->type == "texture") {
++                if (p->strings.size() != 1)
++                    return Fail(StringPrintf("%s: \"texture %s\" needs one name.", what,
++                                             p->name));
++                TextureHandle t = FindTexture(p->strings[0], what);
++                if (!t)
++                    return false;
++                out->Texture(p->name, t);
++            } else if (p->type == "string" && p->name == "punkrayltexture" &&
++                       p->strings.size() == 1 && !p->strings[0].empty()) {
++                auto it = spectrumTextures.find(p->strings[0]);
++                if (it == spectrumTextures.end())
++                    return Fail(StringPrintf("%s: punkrayltexture \"%s\" unknown.", what,
++                                             p->strings[0]));
++                out->TextureString(p->name, it->second);
++            } else if (p->type == "string" && p->name == "materials") {
++                std::vector<MaterialHandle> m;
++                for (const std::string &name : p->strings) {
++                    auto it = namedMaterials.find(name);
++                    if (it == namedMaterials.end())
++                        return Fail(StringPrintf("%s: material \"%s\" unknown (or "
++                                                 "defined later).",
++                                                 what, name));
++                    m.push_back(it->second);
++                }
++                out->Materials(p->name, m);
++            } else
++                out->Raw(p->type, p->name, p->FloatValues(), p->IntValues(),
++                         pstd::span<const std::string>(p->strings.data(), p->strings.size()),
++                         pstd::span<const uint8_t>(p->bools.data(), p->bools.size()));
++        }
++        return true;
++    }
++
++    // World from object as the builder had it (cameras: world from camera,
++    // with the builder's exact inverse).
++    static XformKeys Keys(const pbrt::PunkRayRecordedXform *x, bool camera = false) {
++        XformKeys k;
++        if (!x)
++            return k;
++        auto add = [&](const pbrt::Transform &t) {
++            if (camera) {
++                k.worldFromObject.push_back(t.GetInverseMatrix());
++                k.objectFromWorld.push_back(t.GetMatrix());
++            } else
++                k.worldFromObject.push_back(t.GetMatrix());
++        };
++        add(x->ctm[0]);
++        if (x->ctm[0] != x->ctm[1]) {
++            add(x->ctm[1]);
++            k.times = {x->time[0], x->time[1]};
++        }
++        return k;
++    }
++
++    void Setting(void (Scene::*set)(std::string_view, Params), const char *call,
++                 const pbrt::SceneEntity &e) {
++        Params p;
++        if (!ToParams(e.parameters, &p, call))
++            return;
++        const std::string &type = e.name;
++        (scene.*set)(type, p);
++        Line(StringPrintf("%s(\"%s\", {%s})", call, type, p.ToString()));
++    }
++
++    MaterialHandle AnonymousMaterial(int index) {
++        if (index <= 0)  // 0: the builder's default (the API's too)
++            return {};
++        if (auto it = materials.find(index); it != materials.end())
++            return it->second;
++        if (index >= int(r.materials.size())) {
++            Fail(StringPrintf("material index %d unknown.", index));
++            return {};
++        }
++        const pbrt::SceneEntity &e = r.materials[index];
++        Params p;
++        if (!ToParams(e.parameters, &p, "material"))
++            return {};
++        const std::string &type = e.name;
++        MaterialHandle h = scene.CreateMaterial(type, p);
++        if (!Made(h, "CreateMaterial"))
++            return {};
++        Line(StringPrintf("%s = CreateMaterial(\"%s\", {%s})", H("mtl", h), type,
++                          p.ToString()));
++        return materials[index] = h;
++    }
++
++    template <typename E>
++    ShapeHandle Shape(const E &e) {
++        ShapeBinding b;
++        if (!e.materialName.empty()) {
++            auto it = namedMaterials.find(e.materialName);
++            if (it == namedMaterials.end()) {
++                Fail(StringPrintf("material \"%s\" unknown.", e.materialName));
++                return {};
++            }
++            b.material = it->second;
++        } else
++            b.material = AnonymousMaterial(e.materialIndex);
++        std::string light;
++        if (e.lightIndex >= 0) {
++            const pbrt::SceneEntity &a = r.areaLights.at(e.lightIndex);
++            Params ap;
++            if (!ToParams(a.parameters, &ap, "AreaLightSource"))
++                return {};
++            b.areaLightType = std::string(a.name);
++            light = StringPrintf(" arealight \"%s\" {%s}", b.areaLightType, ap.ToString());
++            b.areaLight = std::move(ap);
++        }
++        b.inside = Medium(e.insideMedium);
++        b.outside = Medium(e.outsideMedium);
++        b.reverseOrientation = e.reverseOrientation;
++        b.xform = Keys(e.punkrayXform);
++        Params p;
++        if (!status || !ToParams(e.parameters, &p, "shape"))
++            return {};
++        const std::string &type = e.name;
++        ShapeHandle h = scene.CreateShape(type, p, b);
++        if (!Made(h, "CreateShape"))
++            return {};
++        ++stats.shapes;
++        Line(StringPrintf("%s = CreateShape(\"%s\", {%s}, {material %s%s inside %s "
++                          "outside %s%s xform %s})",
++                          H("shp", h), type, p.ToString(), H("mtl", b.material), light,
++                          H("med", b.inside), H("med", b.outside),
++                          b.reverseOrientation ? " reverse" : "", XformString(b.xform)));
++        return h;
++    }
++
++    // Consecutive uses of one definition with the same key layout, links and
++    // primvar layout become one CreateInstances call.
++    struct InstanceGroup {
++        std::string name;
++        std::vector<pbrt::Float> times;
++        size_t K = 1;
++        uint64_t links = 0;
++        std::vector<std::string> pvNames;
++        std::vector<int> pvWidths;
++        bool SameLayout(const InstanceGroup &o) const {
++            return name == o.name && times == o.times && K == o.K && links == o.links &&
++                   pvNames == o.pvNames && pvWidths == o.pvWidths;
++        }
++        std::vector<Matrix4> xforms;
++        std::vector<int> ids;
++        std::vector<pbrt::Float> pvValues;
++    };
++
++    void Flush(InstanceGroup &g) {
++        if (g.xforms.empty())
++            return;
++        const size_t n = g.xforms.size() / g.K;
++        if (emptyPrototypes.count(g.name)) {
++            Line(StringPrintf("# %d instances of the empty object \"%s\" skipped", n,
++                              g.name));
++            g.xforms.clear();
++            return;
++        }
++        auto it = prototypes.find(g.name);
++        if (it == prototypes.end()) {
++            Fail(StringPrintf("object \"%s\" unknown.", g.name));
++            return;
++        }
++        BufferHandle buf = scene.CopyBuffer(ElemType::Matrix4, g.xforms.size(),
++                                            g.xforms.data());
++        if (!Made(buf, "CopyBuffer"))
++            return;
++        ++stats.buffers;
++        Line(StringPrintf("%s = CopyBuffer(Matrix4, %d, hash %016x)", H("buf", buf),
++                          g.xforms.size(),
++                          Hash(g.xforms.data(), g.xforms.size() * sizeof(Matrix4))));
++        Params per;
++        if (std::any_of(g.ids.begin(), g.ids.end(), [](int id) { return id != -1; }))
++            per.Int("punkrayinstanceid", g.ids);
++        if (g.links) {
++            std::vector<int> bits;
++            for (int l = 0; l < 64; ++l)
++                if (g.links & (uint64_t(1) << l))
++                    bits.push_back(l);
++            per.Int("punkraylinks", bits);
++        }
++        if (!g.pvNames.empty()) {
++            std::vector<std::string> nw;
++            for (size_t i = 0; i < g.pvNames.size(); ++i) {
++                nw.push_back(g.pvNames[i]);
++                nw.push_back(std::to_string(g.pvWidths[i]));
++            }
++            per.Strings("punkrayinstanceprimvars", nw);
++            per.Float("punkrayinstanceprimvarvalues", g.pvValues);
++        }
++        InstancesHandle h = scene.CreateInstances(it->second, buf, g.times, per);
++        if (!Made(h, "CreateInstances"))
++            return;
++        stats.instances += n;
++        std::string times;
++        for (pbrt::Float t : g.times)
++            times += StringPrintf(" %f", t);
++        Line(StringPrintf("%s = CreateInstances(%s, %s, times [%s ], {%s})  # %d of \"%s\"",
++                          H("ins", h), H("pro", it->second), H("buf", buf), times,
++                          per.ToString(), n, g.name));
++        g.xforms.clear();
++        g.ids.clear();
++        g.pvValues.clear();
++    }
++
++    bool Instances() {
++        InstanceGroup g;
++        for (const pbrt::InstanceSceneEntity &e : r.instances) {
++            const pbrt::PunkRayRecordedXform *x = e.punkrayXform;
++            if (!x)
++                return Fail(StringPrintf("instance of \"%s\": no recorded transform.",
++                                         std::string(e.name)));
++            InstanceGroup use;
++            use.name = e.name;
++            std::vector<Matrix4> keys;
++            if (e.renderFromInstanceKeys) {  // N keys (patch 6)
++                for (const pbrt::Transform &t : x->keys)
++                    keys.push_back(t.GetMatrix());
++                use.times = x->keyTimes;
++            } else {
++                keys.push_back(x->ctm[0].GetMatrix());
++                if (x->ctm[0] != x->ctm[1]) {
++                    keys.push_back(x->ctm[1].GetMatrix());
++                    use.times = {x->time[0], x->time[1]};
++                }
++            }
++            use.K = keys.size();
++            use.links = e.punkrayInstanceLinks;
++            use.pvNames = e.punkrayPvNames;
++            use.pvWidths = e.punkrayPvWidths;
++            if (!g.SameLayout(use)) {
++                Flush(g);
++                if (!status)
++                    return false;
++                std::swap(g, use);
++                g.xforms.clear();
++            }
++            g.xforms.insert(g.xforms.end(), keys.begin(), keys.end());
++            g.ids.push_back(e.punkrayInstanceId);
++            g.pvValues.insert(g.pvValues.end(), e.punkrayPvValues.begin(),
++                              e.punkrayPvValues.end());
++        }
++        Flush(g);
++        return status.ok;
++    }
++
++    Status Run() {
++        std::string csName;
++        if (Status s = RecordedColorSpace(r, &csName); !s)
++            return s;
++        colorSpace = pbrt::RGBColorSpace::GetNamed(csName);
++        Line(StringPrintf("# SceneOptions colorSpace \"%s\"", csName));
++
++        for (const auto &[name, value] : r.options) {
++            if (Status s = scene.SetOption(name, value); !s)
++                return s;
++            Line(StringPrintf("SetOption(\"%s\", \"%s\")", name, value));
++        }
++        Setting(&Scene::SetFilm, "SetFilm", r.film);
++        Setting(&Scene::SetSampler, "SetSampler", r.sampler);
++        Setting(&Scene::SetFilter, "SetFilter", r.filter);
++        Setting(&Scene::SetIntegrator, "SetIntegrator", r.integrator);
++        Setting(&Scene::SetAccelerator, "SetAccelerator", r.accelerator);
++        if (!status)
++            return status;
++
++        for (const pbrt::MediumSceneEntity &m : r.media) {
++            const std::string type = m.parameters.GetOneString("type", "");
++            Params p;
++            if (!ToParams(m.parameters, &p, "medium", false, "type"))
++                return status;
++            XformKeys x = Keys(m.punkrayXform);
++            MediumHandle h = scene.CreateMedium(type, p, x);
++            if (!Made(h, "CreateMedium"))
++                return status;
++            const std::string &name = m.name;
++            media[name] = h;
++            Line(StringPrintf("%s = CreateMedium(\"%s\", {%s}, %s)  # \"%s\"",
++                              H("med", h), type, p.ToString(), XformString(x), name));
++        }
++
++        {
++            Params p;
++            if (!ToParams(r.camera.parameters, &p, "camera"))
++                return status;
++            XformKeys x = Keys(r.camera.punkrayXform, true);
++            MediumHandle medium = Medium(r.camera.medium);
++            const std::string &type = r.camera.name;
++            CameraHandle h = scene.CreateCamera(type, p, x, medium);
++            if (!Made(h, "CreateCamera"))
++                return status;
++            if (Status s = scene.SetCamera(h); !s)
++                return s;
++            Line(StringPrintf("%s = CreateCamera(\"%s\", {%s}, %s, %s)", H("cam", h), type,
++                              p.ToString(), XformString(x), H("med", medium)));
++            Line(StringPrintf("SetCamera(%s)", H("cam", h)));
++        }
++
++        for (const Rec::Texture &t : r.textures) {
++            Params p;
++            if (!ToParams(t.entity.parameters, &p, "texture", true))
++                return status;
++            XformKeys x = Keys(t.entity.punkrayXform);
++            const std::string &type = t.entity.name;
++            TextureHandle h = t.spectrum ? scene.CreateSpectrumTexture(type, p, x)
++                                         : scene.CreateFloatTexture(type, p, x);
++            if (!Made(h, "CreateTexture"))
++                return status;
++            (t.spectrum ? spectrumTextures : floatTextures)[t.name] = h;
++            Line(StringPrintf("%s = Create%sTexture(\"%s\", {%s}, %s)  # \"%s\"",
++                              H("tex", h), t.spectrum ? "Spectrum" : "Float", type,
++                              p.ToString(), XformString(x), t.name));
++        }
++
++        for (const auto &[name, m] : r.namedMaterials) {
++            const std::string type = m.parameters.GetOneString("type", "");
++            Params p;
++            if (!ToParams(m.parameters, &p, "material", false, "type"))
++                return status;
++            MaterialHandle h = scene.CreateMaterial(type, p);
++            if (!Made(h, "CreateMaterial"))
++                return status;
++            namedMaterials[name] = h;
++            Line(StringPrintf("%s = CreateMaterial(\"%s\", {%s})  # \"%s\"", H("mtl", h),
++                              type, p.ToString(), name));
++        }
++
++        for (const pbrt::LightSceneEntity &l : r.lights) {
++            Params p;
++            if (!ToParams(l.parameters, &p, "light"))
++                return status;
++            XformKeys x = Keys(l.punkrayXform);
++            MediumHandle medium = Medium(l.medium);
++            const std::string &type = l.name;
++            LightHandle h = scene.CreateLight(type, p, x, medium);
++            if (!Made(h, "CreateLight"))
++                return status;
++            Line(StringPrintf("%s = CreateLight(\"%s\", {%s}, %s, %s)", H("lgt", h), type,
++                              p.ToString(), XformString(x), H("med", medium)));
++        }
++
++        for (const pbrt::InstanceDefinitionSceneEntity &d : r.instanceDefinitions) {
++            std::vector<ShapeHandle> shapes;
++            for (const auto &s : d.shapes)
++                shapes.push_back(Shape(s));
++            for (const auto &s : d.animatedShapes)
++                shapes.push_back(Shape(s));
++            if (!status)
++                return status;
++            const std::string &name = d.name;
++            if (shapes.empty()) {
++                emptyPrototypes.insert(name);
++                continue;
++            }
++            PrototypeHandle h = scene.CreatePrototype(shapes);
++            if (!Made(h, "CreatePrototype"))
++                return status;
++            prototypes[name] = h;
++            std::string list;
++            for (ShapeHandle s : shapes)
++                list += " " + H("shp", s);
++            Line(StringPrintf("%s = CreatePrototype([%s ])  # \"%s\"", H("pro", h), list,
++                              name));
++        }
++
++        for (const auto &s : r.shapes)
++            if (!Shape(s))
++                return status;
++        for (const auto &s : r.animatedShapes)
++            if (!Shape(s))
++                return status;
++        Instances();
++        return status;
++    }
++};
++
++}  // namespace
++
++Status RecordedColorSpace(const Rec &r, std::string *name) {
++    const pbrt::RGBColorSpace *found = nullptr;
++    Status status;
++    ForEachDict(r, [&](const ParameterDictionary &d, bool texture) {
++        if (!status || !d.ColorSpace() || !UsesColorSpace(d, texture))
++            return;
++        if (!found)
++            found = d.ColorSpace();
++        else if (d.ColorSpace() != found)
++            status = Status::Error(
++                StringPrintf("the scene uses two color spaces (%s and %s); the API has "
++                             "one per Scene.",
++                             found->ToString(), d.ColorSpace()->ToString()));
++    });
++    if (!status)
++        return status;
++    const char *n = found ? ColorSpaceName(found) : "srgb";
++    if (!n)
++        return Status::Error("the scene's color space has no name.");
++    *name = n;
++    return {};
++}
++
++Status ConvertRecord(const Rec &r, Scene &scene, std::ostream *trace,
++                     ConvertStats *stats) {
++    Converter c(r, scene, trace);
++    Status s = c.Run();
++    if (stats)
++        *stats = c.stats;
++    return s;
++}
++
++}  // namespace punkray
+diff --git a/src/pbrt/punkraytrace.h b/src/pbrt/punkraytrace.h
+new file mode 100644
+index 0000000..90f70a9
+--- /dev/null
++++ b/src/pbrt/punkraytrace.h
+@@ -0,0 +1,40 @@
++// Punk Ray's scene API: from parsed .pbrt scenes to API calls (SCENEAPI.md
++// step 2). The parity tests, punkray --to-api-trace and its --replay share it.
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++
++#ifndef PBRT_PUNKRAYTRACE_H
++#define PBRT_PUNKRAYTRACE_H
++
++#include <pbrt/punkrayapi.h>
++#include <pbrt/scene.h>
++
++#include <memory>
++#include <ostream>
++#include <string>
++#include <vector>
++
++namespace punkray {
++
++// Parses .pbrt files (or a string) with a recording BasicScene: the entities
++// in order, with the builder's exact transforms, and nothing built.
++std::unique_ptr<pbrt::BasicScene> RecordFiles(const std::vector<std::string> &files);
++std::unique_ptr<pbrt::BasicScene> RecordString(std::string text);
++
++// The color space a recorded scene's parameters use (the API has one per
++// Scene); an error when entities use different ones.
++Status RecordedColorSpace(const pbrt::BasicScene::PunkRayRecord &r, std::string *name);
++
++struct ConvertStats {
++    size_t calls = 0, shapes = 0, instances = 0, buffers = 0;
++};
++
++// Emits the API calls that describe the recorded scene into scene. With
++// trace set, each call is also printed, one per line ("tex#3 = ..."), with
++// buffers summarised by element type, count and hash.
++Status ConvertRecord(const pbrt::BasicScene::PunkRayRecord &r, Scene &scene,
++                     std::ostream *trace = nullptr, ConvertStats *stats = nullptr);
++
++}  // namespace punkray
++
++#endif  // PBRT_PUNKRAYTRACE_H
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index a23347a..184ce3f 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -237,6 +237,7 @@ void BasicSceneBuilder::Camera(const std::string &name, ParsedParameterVector pa
+ 
+     camera = CameraSceneEntity(name, std::move(dict), loc, cameraTransform,
+                                graphicsState.currentOutsideMedium);
++    camera.punkrayXform = PunkRayXform();
+ }
+ 
+ void BasicSceneBuilder::AttributeBegin(FileLoc loc) {
+@@ -330,7 +331,9 @@ void BasicSceneBuilder::MakeNamedMedium(const std::string &origName,
+     // Create _ParameterDictionary_ for medium and call _AddMedium()_
+     ParameterDictionary dict(std::move(params), graphicsState.mediumAttributes,
+                              graphicsState.colorSpace);
+-    scene->AddMedium(MediumSceneEntity(name, std::move(dict), loc, RenderFromObject()));
++    MediumSceneEntity medium(name, std::move(dict), loc, RenderFromObject());
++    medium.punkrayXform = PunkRayXform();
++    scene->AddMedium(std::move(medium));
+ }
+ 
+ void BasicSceneBuilder::LightSource(const std::string &name, ParsedParameterVector params,
+@@ -338,8 +341,10 @@ void BasicSceneBuilder::LightSource(const std::string &name, ParsedParameterVect
+     VERIFY_WORLD("LightSource");
+     ParameterDictionary dict(std::move(params), graphicsState.lightAttributes,
+                              graphicsState.colorSpace);
+-    scene->AddLight(LightSceneEntity(name, std::move(dict), loc, RenderFromObject(),
+-                                     graphicsState.currentOutsideMedium));
++    LightSceneEntity light(name, std::move(dict), loc, RenderFromObject(),
++                           graphicsState.currentOutsideMedium);
++    light.punkrayXform = PunkRayXform();
++    scene->AddLight(std::move(light));
+ }
+ 
+ void BasicSceneBuilder::Shape(const std::string &name, ParsedParameterVector params,
+@@ -367,6 +372,7 @@ void BasicSceneBuilder::Shape(const std::string &name, ParsedParameterVector par
+              graphicsState.reverseOrientation, graphicsState.currentMaterialIndex,
+              graphicsState.currentMaterialName, areaLightIndex,
+              graphicsState.currentInsideMedium, graphicsState.currentOutsideMedium});
++        entity.punkrayXform = PunkRayXform();
+ 
+         if (activeInstanceDefinition)
+             activeInstanceDefinition->entity.animatedShapes.push_back(std::move(entity));
+@@ -383,6 +389,7 @@ void BasicSceneBuilder::Shape(const std::string &name, ParsedParameterVector par
+              graphicsState.reverseOrientation, graphicsState.currentMaterialIndex,
+              graphicsState.currentMaterialName, areaLightIndex,
+              graphicsState.currentInsideMedium, graphicsState.currentOutsideMedium});
++        entity.punkrayXform = PunkRayXform();
+         if (activeInstanceDefinition)
+             activeInstanceDefinition->entity.shapes.push_back(std::move(entity));
+         else
+@@ -512,6 +519,7 @@ void BasicSceneBuilder::ObjectInstance(const std::string &origName, FileLoc loc)
+         e.punkrayPvNames = punkrayPvNames;
+         e.punkrayPvWidths = punkrayPvWidths;
+         e.punkrayPvValues = punkrayPvValues;
++        e.punkrayXform = PunkRayXform();
+     };
+ 
+     // Punk Ray: N transform keys, Attribute "shape" "float punkraymotionxforms"
+@@ -546,6 +554,15 @@ void BasicSceneBuilder::ObjectInstance(const std::string &origName, FileLoc loc)
+                 instanceUses.back().renderFromInstanceKeys = keys;
+                 instanceUses.back().keyTimes = std::move(times);
+                 punkrayTag(instanceUses.back());
++                if (scene->punkrayRecord) {
++                    PunkRayRecordedXform x = *instanceUses.back().punkrayXform;
++                    for (size_t k = 0; k < n; ++k)
++                        x.keys.push_back(Transpose(pbrt::Transform(SquareMatrix<4>(
++                            pstd::MakeConstSpan(&xf->floats[16 * k], 16)))));
++                    x.keyTimes = instanceUses.back().keyTimes;
++                    instanceUses.back().punkrayXform =
++                        scene->punkrayRecord->NewXform(std::move(x));
++                }
+                 return;
+             }
+         }
+@@ -737,6 +754,10 @@ std::string PunkRaySetOption(const std::string &name, const std::string &value)
+ void BasicSceneBuilder::Option(const std::string &name, const std::string &value,
+                                FileLoc loc) {
+     std::string err = PunkRaySetOption(name, value);
++    if (err.empty() && scene->punkrayRecord) {
++        std::lock_guard<std::mutex> lock(scene->punkrayRecord->mutex);
++        scene->punkrayRecord->options.push_back({name, value});
++    }
+     if (!err.empty())
+         ErrorExitDeferred(&loc, "%s", err);
+ }
+@@ -849,12 +870,12 @@ void BasicSceneBuilder::Texture(const std::string &origName, const std::string &
+     }
+     names.insert(name);
+ 
++    TextureSceneEntity texture(texname, std::move(dict), loc, RenderFromObject());
++    texture.punkrayXform = PunkRayXform();
+     if (type == "float")
+-        scene->AddFloatTexture(
+-            name, TextureSceneEntity(texname, std::move(dict), loc, RenderFromObject()));
++        scene->AddFloatTexture(name, std::move(texture));
+     else
+-        scene->AddSpectrumTexture(
+-            name, TextureSceneEntity(texname, std::move(dict), loc, RenderFromObject()));
++        scene->AddSpectrumTexture(name, std::move(texture));
+ }
+ 
+ void BasicSceneBuilder::Material(const std::string &name, ParsedParameterVector params,
+@@ -906,6 +927,16 @@ void BasicSceneBuilder::AreaLightSource(const std::string &name,
+ void BasicScene::SetOptions(SceneEntity filter, SceneEntity film,
+                             CameraSceneEntity camera, SceneEntity sampler,
+                             SceneEntity integ, SceneEntity accel) {
++    if (punkrayRecord) {  // Punk Ray: record only
++        PunkRayRecord &r = *punkrayRecord;
++        r.filter = filter;
++        r.film = film;
++        r.camera = camera;
++        r.sampler = sampler;
++        r.integrator = integ;
++        r.accelerator = accel;
++        return;
++    }
+     // Store information for specified integrator and accelerator
+     filmColorSpace = film.parameters.ColorSpace();
+     integrator = integ;
+@@ -965,6 +996,11 @@ void BasicScene::SetOptions(SceneEntity filter, SceneEntity film,
+ }
+ 
+ void BasicScene::AddMedium(MediumSceneEntity medium) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->media.push_back(std::move(medium));
++        return;
++    }
+     // Define _create_ lambda function for _Medium_ creation
+     auto create = [medium, this]() {
+         std::string type = medium.parameters.GetOneString("type", "");
+@@ -1049,12 +1085,22 @@ BasicScene::BasicScene()
+ }
+ 
+ void BasicScene::AddNamedMaterial(std::string name, SceneEntity material) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->namedMaterials.push_back({std::move(name), std::move(material)});
++        return;
++    }
+     std::lock_guard<std::mutex> lock(materialMutex);
+     startLoadingNormalMaps(material.parameters);
+     namedMaterials.push_back(std::make_pair(std::move(name), std::move(material)));
+ }
+ 
+ int BasicScene::AddMaterial(SceneEntity material) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->materials.push_back(std::move(material));
++        return int(punkrayRecord->materials.size() - 1);
++    }
+     std::lock_guard<std::mutex> lock(materialMutex);
+     startLoadingNormalMaps(material.parameters);
+     materials.push_back(std::move(material));
+@@ -1088,6 +1134,11 @@ void BasicScene::startLoadingNormalMaps(const ParameterDictionary &parameters) {
+ }
+ 
+ void BasicScene::AddFloatTexture(std::string name, TextureSceneEntity texture) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->textures.push_back({std::move(name), false, std::move(texture)});
++        return;
++    }
+     if (texture.renderFromObject.IsAnimated())
+         Warning(&texture.loc, "Animated world to texture transforms are not supported. "
+                               "Using start transform.");
+@@ -1135,6 +1186,11 @@ void BasicScene::AddFloatTexture(std::string name, TextureSceneEntity texture) {
+ }
+ 
+ void BasicScene::AddSpectrumTexture(std::string name, TextureSceneEntity texture) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->textures.push_back({std::move(name), true, std::move(texture)});
++        return;
++    }
+     std::lock_guard<std::mutex> lock(textureMutex);
+ 
+     if (texture.name != "imagemap" && texture.name != "ptex") {
+@@ -1181,6 +1237,11 @@ void BasicScene::AddSpectrumTexture(std::string name, TextureSceneEntity texture
+ }
+ 
+ void BasicScene::AddLight(LightSceneEntity light) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->lights.push_back(std::move(light));
++        return;
++    }
+     Medium lightMedium = GetMedium(light.medium, &light.loc);
+     std::lock_guard<std::mutex> lock(lightMutex);
+ 
+@@ -1198,22 +1259,42 @@ void BasicScene::AddLight(LightSceneEntity light) {
+ }
+ 
+ int BasicScene::AddAreaLight(SceneEntity light) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->areaLights.push_back(std::move(light));
++        return int(punkrayRecord->areaLights.size() - 1);
++    }
+     std::lock_guard<std::mutex> lock(areaLightMutex);
+     areaLights.push_back(std::move(light));
+     return areaLights.size() - 1;
+ }
+ 
+ void BasicScene::AddShapes(pstd::span<ShapeSceneEntity> s) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        std::move(std::begin(s), std::end(s), std::back_inserter(punkrayRecord->shapes));
++        return;
++    }
+     std::lock_guard<std::mutex> lock(shapeMutex);
+     std::move(std::begin(s), std::end(s), std::back_inserter(shapes));
+ }
+ 
+ void BasicScene::AddAnimatedShape(AnimatedShapeSceneEntity shape) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->animatedShapes.push_back(std::move(shape));
++        return;
++    }
+     std::lock_guard<std::mutex> lock(animatedShapeMutex);
+     animatedShapes.push_back(std::move(shape));
+ }
+ 
+ void BasicScene::AddInstanceDefinition(InstanceDefinitionSceneEntity instance) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        punkrayRecord->instanceDefinitions.push_back(std::move(instance));
++        return;
++    }
+     InstanceDefinitionSceneEntity *def =
+         new InstanceDefinitionSceneEntity(std::move(instance));
+ 
+@@ -1222,11 +1303,19 @@ void BasicScene::AddInstanceDefinition(InstanceDefinitionSceneEntity instance) {
+ }
+ 
+ void BasicScene::AddInstanceUses(pstd::span<InstanceSceneEntity> in) {
++    if (punkrayRecord) {
++        std::lock_guard<std::mutex> lock(punkrayRecord->mutex);
++        std::move(std::begin(in), std::end(in),
++                  std::back_inserter(punkrayRecord->instances));
++        return;
++    }
+     std::lock_guard<std::mutex> lock(instanceUseMutex);
+     std::move(std::begin(in), std::end(in), std::back_inserter(instances));
+ }
+ 
+ void BasicScene::Done() {
++    if (punkrayRecord)
++        return;
+ #if 0
+     // LOG_VERBOSE messages about any unused textures..
+     std::set<std::string> unusedFloatTextures, unusedSpectrumTextures;
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index 1360134..cf180f6 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -28,12 +28,25 @@
+ #include <set>
+ #include <string>
+ #include <unordered_set>
++#include <deque>
+ #include <vector>
+ 
+ namespace pbrt {
+ 
+ class Integrator;
+ 
++// Punk Ray (scene API step 2): the world-from-object transforms the builder had
++// when it made an entity. Recorded only when the BasicScene records
++// (BasicScene::punkrayRecord: the converter from parsed scenes to API calls
++// needs the exact matrices, while entities hold render-space products).
++struct PunkRayRecordedXform {
++    Transform ctm[2];  // the CTM's two keys (a camera: camera from world)
++    Float time[2] = {0, 1};
++    // N-key instances (patch 6): world from instance, and the times.
++    std::vector<Transform> keys;
++    std::vector<Float> keyTimes;
++};
++
+ // SceneEntity Definition
+ struct SceneEntity {
+     // SceneEntity Public Methods
+@@ -51,6 +64,7 @@ struct SceneEntity {
+     FileLoc loc;
+     ParameterDictionary parameters;
+     static InternCache<std::string> internedStrings;
++    const PunkRayRecordedXform *punkrayXform = nullptr;  // recording only
+ };
+ 
+ struct TransformedSceneEntity : public SceneEntity {
+@@ -239,6 +253,7 @@ struct InstanceSceneEntity {
+     std::vector<std::string> punkrayPvNames;
+     std::vector<int> punkrayPvWidths;
+     std::vector<Float> punkrayPvValues;
++    const PunkRayRecordedXform *punkrayXform = nullptr;  // recording only
+ };
+ 
+ // MaxTransforms Definition
+@@ -297,6 +312,40 @@ class BasicScene {
+ 
+     void Done();
+ 
++    // Punk Ray (scene API step 2): record-only mode, for the converter from
++    // parsed scenes to API calls (punkraytrace.h). Set before the builder is
++    // made: the Add* calls keep the entities here, in order, and start no
++    // jobs; SetOptions and Done build nothing.
++    struct PunkRayRecord {
++        SceneEntity filter, film, sampler, integrator, accelerator;
++        CameraSceneEntity camera;
++        std::vector<std::pair<std::string, std::string>> options;  // Option
++        std::vector<MediumSceneEntity> media;
++        struct Texture {
++            std::string name;
++            bool spectrum;
++            TextureSceneEntity entity;
++        };
++        std::vector<Texture> textures;  // float and spectrum, in order
++        std::vector<SceneEntity> materials;  // [0]: the builder's default
++        std::vector<std::pair<std::string, SceneEntity>> namedMaterials;
++        std::vector<LightSceneEntity> lights;
++        std::vector<SceneEntity> areaLights;
++        std::vector<ShapeSceneEntity> shapes;
++        std::vector<AnimatedShapeSceneEntity> animatedShapes;
++        std::vector<InstanceDefinitionSceneEntity> instanceDefinitions;
++        std::vector<InstanceSceneEntity> instances;
++
++        const PunkRayRecordedXform *NewXform(PunkRayRecordedXform x) {
++            std::lock_guard<std::mutex> lock(mutex);
++            xforms.push_back(std::move(x));
++            return &xforms.back();
++        }
++        std::mutex mutex;
++        std::deque<PunkRayRecordedXform> xforms;
++    };
++    std::unique_ptr<PunkRayRecord> punkrayRecord;
++
+     Camera GetCamera() {
+         cameraJobMutex.lock();
+         while (!camera) {
+@@ -509,6 +558,18 @@ class BasicSceneBuilder : public ParserTarget {
+         return pbrt::Transform((renderFromWorld * graphicsState.ctm[index]).GetMatrix());
+     }
+ 
++    // Punk Ray: the CTM for the recording BasicScene (nullptr otherwise).
++    const PunkRayRecordedXform *PunkRayXform() const {
++        if (!scene->punkrayRecord)
++            return nullptr;
++        PunkRayRecordedXform x;
++        x.ctm[0] = graphicsState.ctm[0];
++        x.ctm[1] = graphicsState.ctm[1];
++        x.time[0] = graphicsState.transformStartTime;
++        x.time[1] = graphicsState.transformEndTime;
++        return scene->punkrayRecord->NewXform(std::move(x));
++    }
++
+     AnimatedTransform RenderFromObject() const {
+         return {RenderFromObject(0), graphicsState.transformStartTime,
+                 RenderFromObject(1), graphicsState.transformEndTime};
+-- 
+2.43.0
+

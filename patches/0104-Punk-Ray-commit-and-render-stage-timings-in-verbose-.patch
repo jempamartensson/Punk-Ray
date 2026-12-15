@@ -1,0 +1,209 @@
+From 6a8aed1afb1001d27b4431627c03a07339e1d101 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 16:43:31 +0100
+Subject: [PATCH 104/183] Punk Ray: commit and render stage timings in verbose
+ logs (PERFPLAN P1.5a)
+
+"Punk Ray timing:" lines (--log-level verbose): a commit's stop, describe,
+compare, lights/materials/textures, shapes (made again, top level, HIPRT
+geometries and scenes, waiting for the GPU, lights for the new bounds),
+view and full build, and each render. Nothing else changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/gpu/hiprt.cpp            |  7 +++++--
+ src/pbrt/punkrayapi.cpp           | 32 +++++++++++++++++++++++++++++--
+ src/pbrt/wavefront/aggregate.cpp  |  3 +++
+ src/pbrt/wavefront/integrator.cpp |  2 ++
+ 4 files changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 95c2301..a1652a7 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -554,6 +554,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+         others.copy = WorldBuffer(otherRoots.data(), otherRoots.size());
+         Build(others, others.copy, int(otherRoots.size()));
+     }
++    const double geomSeconds = timer.ElapsedSeconds();
+ 
+     // The scenes and their instance tables.
+     DestroyWorldScene(triScene);
+@@ -609,8 +610,10 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+         accel.customInstIndex = (const int *const *)(d + customPrims.size());
+     }
+     accel.root = top;
+-    LOG_VERBOSE("HIPRT: %d shapes built, %d triangle and %d custom instances, %.3f s", built,
+-                int(triGeoms.size()), int(customGeoms.size()), timer.ElapsedSeconds());
++    LOG_VERBOSE("HIPRT: %d shapes built, %d triangle and %d custom instances, %.3f s "
++                "(geometries %.3f s, scenes %.3f s)",
++                built, int(triGeoms.size()), int(customGeoms.size()), timer.ElapsedSeconds(),
++                geomSeconds, timer.ElapsedSeconds() - geomSeconds);
+     return accel;
+ }
+ 
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 12a2e08..4c2e7ad 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -23,6 +23,7 @@
+ #include <pbrt/util/colorspace.h>
+ #include <pbrt/util/display.h>
+ #include <pbrt/util/error.h>
++#include <pbrt/util/log.h>
+ #include <pbrt/util/memory.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
+@@ -37,6 +38,17 @@
+ #include <set>
+ #include <thread>
+ 
++namespace pbrt {
++// PERFPLAN P1.5a: stage times of a commit and a render (--log-level verbose):
++// the seconds since *t, which becomes now.
++static void PunkRayLap(const char *what, std::chrono::steady_clock::time_point *t) {
++    auto now = std::chrono::steady_clock::now();
++    LOG_VERBOSE("Punk Ray timing: %s %.4f s", what,
++                std::chrono::duration<double>(now - *t).count());
++    *t = now;
++}
++}  // namespace pbrt
++
+ namespace punkray {
+ 
+ using pbrt::AnimatedTransform;
+@@ -1422,6 +1434,7 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+         }
+         ++ord;
+     }
++    auto lap = std::chrono::steady_clock::now();
+     auto m = std::shared_ptr<LightMemory>(new LightMemory, [](LightMemory *p) {
+         p->Free();
+         delete p;
+@@ -1448,6 +1461,7 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     for (std::optional<pbrt::SceneEntity> &a : areaEntities)
+         if (a)
+             a->parameters.FreeParameters();
++    pbrt::PunkRayLap("shapes: made again", &lap);
+     if (std::find(ok.begin(), ok.end(), 0) != ok.end())
+         return false;  // (m is freed with the last reference)
+     for (size_t i = 0; i < entities.size(); ++i)
+@@ -1462,6 +1476,7 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     else
+         pbrt::PunkRayWavefrontReplaceShapes(world->wavefront, roots);
+     top.End();
++    pbrt::PunkRayLap("shapes: top level (and HIPRT)", &lap);
+     if (world->wavefront) {
+         LightMemory lights;
+         pbrt::Allocator alloc = lights.Begin();
+@@ -1469,6 +1484,7 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+         lights.End();
+         world->samplerMem.Free();
+         world->samplerMem = std::move(lights);
++        pbrt::PunkRayLap("shapes: lights for the new bounds", &lap);
+     }
+     world->topMem.Free();
+     world->topMem = std::move(top);
+@@ -2084,10 +2100,12 @@ Status Scene::SetRenderOrigin(Point3f p) {
+ 
+ Status Scene::Commit(CommitReport *report) {
+     auto start = std::chrono::steady_clock::now();
++    auto lap = start;
+     if (IsRendering()) {
+         Stop();
+         Wait();
+     }
++    pbrt::PunkRayLap("commit: stop the render", &lap);
+     if (Status s = impl->Validate(); !s)
+         return s;
+     CommitReport r;
+@@ -2096,12 +2114,18 @@ Status Scene::Commit(CommitReport *report) {
+     if (full) {
+         impl->Ordinals();
+         desc = impl->Describe();
++        pbrt::PunkRayLap("commit: describe", &lap);
+         // PERFPLAN P1.3/P1.4/P1.5: only lights, materials' and textures'
+         // parameters and shapes made again alone changed (the view may have
+         // too). When ShapesBuild declines, the world is built again (what
+         // LightsBuild changed doesn't matter then).
+-        if (impl->world && impl->CanKeepWorld(desc) && impl->LightsBuild(desc) &&
+-            impl->ShapesBuild(desc)) {
++        auto timed = [&](const char *what, bool ok) {
++            pbrt::PunkRayLap(what, &lap);
++            return ok;
++        };
++        if (impl->world && timed("commit: compare", impl->CanKeepWorld(desc)) &&
++            timed("commit: lights, materials, textures", impl->LightsBuild(desc)) &&
++            timed("commit: shapes", impl->ShapesBuild(desc))) {
+             if (!impl->shapesChanged.empty())
+                 r.rebuilt.push_back("shapes");
+             if (!impl->texturesChanged.empty())
+@@ -2121,9 +2145,11 @@ Status Scene::Commit(CommitReport *report) {
+         else
+             full = true;  // the wavefront integrator declined the rebind
+     }
++    pbrt::PunkRayLap("commit: view", &lap);
+     if (full) {
+         impl->FullBuild(std::move(desc));
+         r.rebuilt.push_back("world");
++        pbrt::PunkRayLap("commit: full build", &lap);
+     }
+     r.fullRebuild = full;
+     impl->worldDirty = impl->viewDirty = false;
+@@ -2157,10 +2183,12 @@ Status Scene::Render(ImageSink *sink) {
+             sink->Begin(layout);
+             sink->Progress({"Rendering"});
+         }
++        auto lap = std::chrono::steady_clock::now();
+         if (d.world->wavefront)
+             pbrt::PunkRayRenderWavefront(d.world->wavefront);
+         else
+             pbrt::PunkRayRenderCPUWorld(cameraScene, d.world->cpu);
++        pbrt::PunkRayLap("render", &lap);
+         d.renderStatus = {};
+         if (sink) {
+             sink->Progress({pbrt::PunkRayRenderCancelled() ? "Stopped" : "Done"});
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index c080851..2d0a19d 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -19,6 +19,7 @@
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/file.h>
+ #include <pbrt/util/log.h>
++#include <pbrt/util/progressreporter.h>
+ #include <pbrt/util/mesh.h>
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/pstd.h>
+@@ -71,8 +72,10 @@ void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primiti
+     CHECK(punkrayAccelParams);
+     for (const auto &[index, root] : roots)
+         punkrayShapeRoots.at(index) = root;
++    Timer timer;
+     aggregate =
+         PunkRayCreateTopLevel(punkrayShapeRoots, punkrayOtherRoots, *punkrayAccelParams);
++    LOG_VERBOSE("Punk Ray timing: shapes: top-level BVH %.4f s", timer.ElapsedSeconds());
+     PunkRayBuildHiprt();
+ }
+ 
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index c873797..f880232 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -422,10 +422,12 @@ bool WavefrontPathIntegrator::PunkRayKeepsShapes() const {
+ 
+ void WavefrontPathIntegrator::PunkRayReplaceShapes(
+     const std::vector<std::pair<int, Primitive>> &roots) {
++    Timer timer;
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (Options->useGPU)
+         GPUWait();  // the previous render's kernels are done with the shapes
+ #endif
++    LOG_VERBOSE("Punk Ray timing: shapes: wait for the GPU %.4f s", timer.ElapsedSeconds());
+     CPUAggregate *ca = dynamic_cast<CPUAggregate *>(aggregate);
+     CHECK(ca);
+     ca->PunkRayReplaceShapes(roots);
+-- 
+2.43.0
+

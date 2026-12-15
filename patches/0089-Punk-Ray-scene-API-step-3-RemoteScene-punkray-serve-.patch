@@ -1,0 +1,2931 @@
+From 5c85f6f625132745bfdaf5a9e09b801f8f2b00af Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 4 Dec 2026 13:26:19 +0100
+Subject: [PATCH 089/183] Punk Ray: scene API, step 3 (RemoteScene, punkray
+ --serve --api, API streams)
+
+SceneInterface: Scene and the new RemoteScene derive from it. RemoteScene
+sends each call as a binary record (versioned, private) over a socket;
+buffers of 64 KiB+ go as sealed memfds. ServeApi decodes into a Scene;
+punkray --serve --api serves on stdin. Stream files: PUNKRAY_API_CAPTURE,
+--to-api-trace --api-stream; --replay and --to-api-trace read them.
+MakeTraceScene prints calls.
+
+Fixes the step 2 trace's buffer hash (ADL found pbrt::Hash, which hashed
+the pointer). Corrects step 2's claim that cameras need exact inverses:
+80/80 scenes are bit-identical without them.
+
+Tests: PunkRayAPI 8/8 (CPU and GPU), pbrt_test 454/454; 80 scenes text vs
+written-and-replayed stream bit-identical on CPU volpath, CPU wavefront
+and GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ CMakeLists.txt               |    2 +
+ src/pbrt/cmd/pbrt.cpp        |   75 +-
+ src/pbrt/punkrayapi.h        |  186 ++--
+ src/pbrt/punkrayapi_test.cpp |  245 ++++-
+ src/pbrt/punkrayremote.cpp   | 1889 ++++++++++++++++++++++++++++++++++
+ src/pbrt/punkrayremote.h     |  166 +++
+ src/pbrt/punkraytrace.cpp    |   42 +-
+ src/pbrt/punkraytrace.h      |    7 +-
+ 8 files changed, 2533 insertions(+), 79 deletions(-)
+ create mode 100644 src/pbrt/punkrayremote.cpp
+ create mode 100644 src/pbrt/punkrayremote.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3704a47..05eb76b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -640,6 +640,7 @@ set (PBRT_SOURCE
+   src/pbrt/pbrt.cpp
+   src/pbrt/punkrayapi.cpp
+   src/pbrt/punkraytrace.cpp
++  src/pbrt/punkrayremote.cpp
+   src/pbrt/punkraylimits.cpp
+   src/pbrt/ray.cpp
+   src/pbrt/samplers.cpp
+@@ -673,6 +674,7 @@ set (PBRT_SOURCE_HEADERS
+   src/pbrt/pbrt.soa
+   src/pbrt/punkrayapi.h
+   src/pbrt/punkraytrace.h
++  src/pbrt/punkrayremote.h
+   src/pbrt/ray.h
+   src/pbrt/samplers.h
+   src/pbrt/scene.h
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index c494eb6..aca4d50 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -6,6 +6,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/punkraylimits.h>
++#include <pbrt/punkrayremote.h>
+ #include <pbrt/punkraytrace.h>
+ #include <pbrt/pbrt.h>
+ 
+@@ -156,14 +157,48 @@ Scene API (Punk Ray):
+                                 hash). Does not render an image unless --replay.
+   --replay                      Build the input file(s) through the scene API (the
+                                 calls --to-api-trace prints) and render that.
++  --api-stream <file>           With --to-api-trace: also write the calls as an API
++                                stream file (.prapi; a Commit and a Render at the end).
++                                With --replay, the render replays that file.
++                                An API stream as the input file (written here, or
++                                captured with PUNKRAY_API_CAPTURE=<file> by a client):
++                                --to-api-trace prints its calls, --replay renders it
++                                (each Render record to the end).
++  --api                         With --serve: take scene API records on stdin (a
++                                socket; punkray::RemoteScene) instead of commands.
+ )",
+             NSpectrumSamples);
+     exit(msg.empty() ? 0 : 1);
+ }
+ 
++// Punk Ray (SCENEAPI.md step 3): an API stream file, printed (--to-api-trace)
++// and/or rendered (--replay).
++static void PunkRayReplayStream(const std::string &path, bool print, bool replay) {
++    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        ErrorExit("%s: %s", path, strerror(errno));
++    punkray::ServeOptions so;
++    so.socket = false;
++    so.device = Options->useGPU ? "gpu" : "cpu";
++    so.quiet = Options->quiet;
++    so.trace = print ? &std::cout : nullptr;
++    so.apply = replay;
++    punkray::Status s = punkray::ServeApi(fd, so);
++    close(fd);
++    std::cout.flush();
++    if (!s)
++        ErrorExit("%s: %s", path, s.message);
++}
++
+ // Punk Ray (SCENEAPI.md step 2): --to-api-trace and --replay.
+ static void PunkRayApiTrace(const std::vector<std::string> &filenames, bool print,
+-                            bool replay) {
++                            bool replay, const std::string &apiStream) {
++    if (filenames.size() == 1 && punkray::IsApiStream(filenames[0])) {
++        if (!apiStream.empty())
++            ErrorExit("--api-stream: the input is an API stream already.");
++        PunkRayReplayStream(filenames[0], print, replay);
++        return;
++    }
+     std::unique_ptr<BasicScene> recorded = punkray::RecordFiles(filenames);
+     const BasicScene::PunkRayRecord &rec = *recorded->punkrayRecord;
+     punkray::SceneOptions so;
+@@ -172,7 +207,11 @@ static void PunkRayApiTrace(const std::vector<std::string> &filenames, bool prin
+     if (punkray::Status s = punkray::RecordedColorSpace(rec, &so.colorSpace); !s)
+         ErrorExit("%s", s.message);
+     punkray::Status s;
+-    std::unique_ptr<punkray::Scene> scene = punkray::Scene::Create(so, &s);
++    std::unique_ptr<punkray::SceneInterface> scene;
++    if (!apiStream.empty())
++        scene = punkray::RemoteScene::ToFile(apiStream, so, &s);
++    else
++        scene = punkray::Scene::Create(so, &s);
+     if (!scene)
+         ErrorExit("%s", s.message);
+     punkray::ConvertStats stats;
+@@ -184,6 +223,15 @@ static void PunkRayApiTrace(const std::vector<std::string> &filenames, bool prin
+         fprintf(stderr, "Scene API: %d calls, %d shapes, %d instances, %d buffers.\n",
+                 int(stats.calls), int(stats.shapes), int(stats.instances),
+                 int(stats.buffers));
++    if (!apiStream.empty()) {
++        // The stream renders what it builds when replayed.
++        if (!(s = scene->Commit()) || !(s = scene->Render(nullptr)))
++            ErrorExit("%s: %s", apiStream, s.message);
++        scene.reset();  // closes the file
++        if (replay)
++            PunkRayReplayStream(apiStream, false, true);
++        return;
++    }
+     if (!replay)
+         return;
+     punkray::Scene::CommitReport report;
+@@ -448,6 +496,8 @@ int main(int argc, char *argv[]) {
+     std::string renderCoordSys = "cameraworld";
+     bool format = false, toPly = false;
+     bool toApiTrace = false, replay = false;  // Punk Ray: scene API
++    bool serveApi = false;
++    std::string apiStream;
+     bool serve = false, persistent = false;  // Punk Ray (GPUPLAN L4 A/B)
+     bool displayStats = false;               // Punk Ray (GPUPLAN L11.1)
+ 
+@@ -544,6 +594,8 @@ int main(int argc, char *argv[]) {
+             ParseArg(&iter, args.end(), "toply", &toPly, onError) ||
+             ParseArg(&iter, args.end(), "to-api-trace", &toApiTrace, onError) ||
+             ParseArg(&iter, args.end(), "replay", &replay, onError) ||
++            ParseArg(&iter, args.end(), "api-stream", &apiStream, onError) ||
++            ParseArg(&iter, args.end(), "api", &serveApi, onError) ||
+             ParseArg(&iter, args.end(), "wavefront", &options.wavefront, onError) ||
+             ParseArg(&iter, args.end(), "write-partial-images",
+                      &options.writePartialImages, onError) ||
+@@ -632,6 +684,10 @@ int main(int argc, char *argv[]) {
+     // done ahead; the display connection waits for the scene, so a spare
+     // never talks to the delegate's display server while another render does.
+     std::string serveDisplay;
++    if (serveApi && !serve)
++        ErrorExit("--api goes with --serve.");
++    if (!apiStream.empty() && !toApiTrace)
++        ErrorExit("--api-stream goes with --to-api-trace.");
+     if (serve) {
+         if (format || toPly || options.upgrade || !filenames.empty())
+             ErrorExit("--serve takes its scene from stdin and renders it.");
+@@ -651,6 +707,19 @@ int main(int argc, char *argv[]) {
+             PunkRayHiprtWarmUp();
+ #endif
+         fflush(stdout);
++        if (serveApi) {
++            // Punk Ray (SCENEAPI.md step 3): scene API records on stdin.
++            punkray::ServeOptions so;
++            so.displayServer = serveDisplay;
++            so.device = Options->useGPU ? "gpu" : "cpu";
++            so.quiet = Options->quiet;
++            punkray::Status s = punkray::ServeApi(0, so);
++            if (!s)
++                fprintf(stderr, "punkray --serve --api: %s\n", s.message.c_str());
++            fflush(stdout);
++            fflush(stderr);
++            std::_Exit(s ? 0 : 1);
++        }
+         PunkRayServe(serveDisplay, persistent);  // doesn't return
+     }
+ 
+@@ -658,7 +727,7 @@ int main(int argc, char *argv[]) {
+         FormattingParserTarget formattingTarget(toPly, options.upgrade);
+         ParseFiles(&formattingTarget, filenames);
+     } else if (toApiTrace || replay) {
+-        PunkRayApiTrace(filenames, toApiTrace, replay);
++        PunkRayApiTrace(filenames, toApiTrace, replay, apiStream);
+         CleanupPBRT();
+     } else {
+         // Parse provided scene description files
+diff --git a/src/pbrt/punkrayapi.h b/src/pbrt/punkrayapi.h
+index bbb1b79..c6f3b24 100644
+--- a/src/pbrt/punkrayapi.h
++++ b/src/pbrt/punkrayapi.h
+@@ -125,6 +125,7 @@ class Params {
+ 
+   private:
+     friend class Scene;
++    friend struct ParamsCodec;  // punkrayremote.cpp: the record format
+     struct Entry {
+         std::string type, name;
+         std::vector<pbrt::Float> floats;
+@@ -146,9 +147,9 @@ struct XformKeys {
+     std::vector<pbrt::Float> times;
+     std::vector<Matrix4> worldFromObject;  // empty = identity
+     // Optional: the exact inverses (one per key). Without them the inverse is
+-    // computed as the Transform directive does. Cameras are the one place
+-    // where the bits of the inverse reach the image (the converter from
+-    // parsed scenes passes the builder's).
++    // computed as the Transform directive does. The converter from parsed
++    // scenes passes the builder's for cameras; on the 80 test scenes the
++    // images are bit-identical without them too (step 3 check).
+     std::vector<Matrix4> objectFromWorld;
+ 
+     XformKeys() = default;
+@@ -215,61 +216,60 @@ class DisplayServerSink : public ImageSink {
+     std::string address;
+ };
+ 
+-class Scene {
++// The calls a host makes: the in-process Scene below, or RemoteScene
++// (punkrayremote.h), which sends them to a punkray --serve --api process. A
++// host written against this interface works with either.
++class SceneInterface {
+   public:
+-    // Initializes pbrt unless the process already has (the punkray binary).
+-    static std::unique_ptr<Scene> Create(const SceneOptions &opts,
+-                                         Status *status = nullptr);
+-    ~Scene();
++    virtual ~SceneInterface() = default;
+ 
+     // Create* calls return a null handle on an invalid argument; LastError()
+-    // says why.
+-    const std::string &LastError() const;
++    // says why. (RemoteScene: errors arrive at the next Commit.)
++    virtual const std::string &LastError() const = 0;
+ 
+     // Buffers. CreateBuffer adopts the host's memory (no copy; it must stay
+     // unchanged while the buffer refers to it); CopyBuffer copies.
+-    BufferHandle CreateBuffer(ElemType type, size_t count,
+-                              std::shared_ptr<const void> data);
+-    BufferHandle CopyBuffer(ElemType type, size_t count, const void *data);
+-    // For tests: the buffer's memory and the number of references to it
+-    // (the Scene's own included).
+-    const void *BufferData(BufferHandle b) const;
+-    long BufferUseCount(BufferHandle b) const;
++    virtual BufferHandle CreateBuffer(ElemType type, size_t count,
++                                      std::shared_ptr<const void> data) = 0;
++    virtual BufferHandle CopyBuffer(ElemType type, size_t count, const void *data) = 0;
+ 
+     // Description objects; type names are pbrt's ("imagemap", "punkraylayered",
+-    // "plymesh", "trianglemesh", "curve", "sphere", "spotlight", ...).
++    // "plymesh", "trianglemesh", "curve", "sphere", "spot", ...).
+     // Textures, lights, cameras and media take 1 or 2 transform keys.
+-    TextureHandle CreateFloatTexture(std::string_view type, Params p,
+-                                     XformKeys xform = {});
+-    TextureHandle CreateSpectrumTexture(std::string_view type, Params p,
+-                                        XformKeys xform = {});
+-    MaterialHandle CreateMaterial(std::string_view type, Params p);
+-    MediumHandle CreateMedium(std::string_view type, Params p, XformKeys xform = {});
+-    ShapeHandle CreateShape(std::string_view type, Params p, ShapeBinding b = {});
++    virtual TextureHandle CreateFloatTexture(std::string_view type, Params p,
++                                             XformKeys xform = {}) = 0;
++    virtual TextureHandle CreateSpectrumTexture(std::string_view type, Params p,
++                                                XformKeys xform = {}) = 0;
++    virtual MaterialHandle CreateMaterial(std::string_view type, Params p) = 0;
++    virtual MediumHandle CreateMedium(std::string_view type, Params p,
++                                      XformKeys xform = {}) = 0;
++    virtual ShapeHandle CreateShape(std::string_view type, Params p,
++                                    ShapeBinding b = {}) = 0;
+     // Shapes in a prototype render only through its instances.
+-    PrototypeHandle CreatePrototype(pstd::span<const ShapeHandle> shapes);
++    virtual PrototypeHandle CreatePrototype(pstd::span<const ShapeHandle> shapes) = 0;
+     // worldFromInstance: Matrix4, K keys per instance, instance after instance
+     // (N = count / K instances); keyTimes: K times (empty: K = 1, static).
+     // perInstance: "integer punkrayinstanceid" [N or 1], "integer
+     // punkraylinks" [bits] (all instances), "string punkrayinstanceprimvars"
+     // [name width ...] with "float punkrayinstanceprimvarvalues" [N x widths,
+     // or widths for all] (patches 3, 31, 48).
+-    InstancesHandle CreateInstances(PrototypeHandle proto, BufferHandle worldFromInstance,
+-                                    pstd::span<const pbrt::Float> keyTimes = {},
+-                                    Params perInstance = {});
+-    LightHandle CreateLight(std::string_view type, Params p, XformKeys xform = {},
+-                            MediumHandle medium = {});
+-    CameraHandle CreateCamera(std::string_view type, Params p, XformKeys xform = {},
+-                              MediumHandle medium = {});
++    virtual InstancesHandle CreateInstances(PrototypeHandle proto,
++                                            BufferHandle worldFromInstance,
++                                            pstd::span<const pbrt::Float> keyTimes = {},
++                                            Params perInstance = {}) = 0;
++    virtual LightHandle CreateLight(std::string_view type, Params p, XformKeys xform = {},
++                                    MediumHandle medium = {}) = 0;
++    virtual CameraHandle CreateCamera(std::string_view type, Params p,
++                                      XformKeys xform = {}, MediumHandle medium = {}) = 0;
+ 
+     // Render-level settings (the header part of a .pbrt file).
+-    void SetFilm(std::string_view type, Params p);
+-    void SetSampler(std::string_view type, Params p);
+-    void SetFilter(std::string_view type, Params p);
+-    void SetIntegrator(std::string_view type, Params p);
+-    void SetAccelerator(std::string_view type, Params p);
+-    Status SetCamera(CameraHandle c);  // the active camera (default: the first)
+-    Status SetOption(std::string_view name, std::string_view value);  // Option
++    virtual void SetFilm(std::string_view type, Params p) = 0;
++    virtual void SetSampler(std::string_view type, Params p) = 0;
++    virtual void SetFilter(std::string_view type, Params p) = 0;
++    virtual void SetIntegrator(std::string_view type, Params p) = 0;
++    virtual void SetAccelerator(std::string_view type, Params p) = 0;
++    virtual Status SetCamera(CameraHandle c) = 0;  // the active camera (default: the first)
++    virtual Status SetOption(std::string_view name, std::string_view value) = 0;  // Option
+ 
+     // Edits change the description; nothing is rebuilt until Commit.
+     template <typename Tag>
+@@ -281,17 +281,18 @@ class Scene {
+     Status SetTransform(Handle<Tag> h, XformKeys xform) {
+         return setTransform(h.id, std::move(xform));
+     }
+-    Status SetBinding(ShapeHandle s, ShapeBinding b);
+-    Status SetInstances(InstancesHandle i, BufferHandle worldFromInstance,
+-                        pstd::span<const pbrt::Float> keyTimes = {},
+-                        Params perInstance = {});
+-    Status UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data, size_t count);
++    virtual Status SetBinding(ShapeHandle s, ShapeBinding b) = 0;
++    virtual Status SetInstances(InstancesHandle i, BufferHandle worldFromInstance,
++                                pstd::span<const pbrt::Float> keyTimes = {},
++                                Params perInstance = {}) = 0;
++    virtual Status UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
++                                size_t count) = 0;
+     template <typename Tag>
+     Status Delete(Handle<Tag> h) {
+         return deleteObject(h.id);
+     }
+     // Moves the render-space origin (a full rebuild at the next Commit).
+-    Status SetRenderOrigin(Point3f p);
++    virtual Status SetRenderOrigin(Point3f p) = 0;
+ 
+     // Builds the runtime from the description. Stage 1: any change but the
+     // active camera, film, sampler and filter rebuilds everything; those
+@@ -301,31 +302,96 @@ class Scene {
+         std::vector<std::string> rebuilt;  // "world", "view"
+         double seconds = 0;
+     };
+-    Status Commit(CommitReport *report = nullptr);
++    virtual Status Commit(CommitReport *report = nullptr) = 0;
+ 
+     // The description as .pbrt text (one file; buffers written out in full,
+     // objects named tex<id>, mtl<id>, med<id>, proto<id>), for
+     // pbrt:exportPath and debugging. Parsing it builds what Commit builds,
+-    // except cameras given without exact inverses (their inverse is written
+-    // and recomputed) and two-key transforms, which must share one
+-    // TransformTimes.
+-    Status WriteText(std::ostream &os) const;
++    // except cameras (written as camera-from-world; the parser recomputes
++    // the world-from-camera the image uses) and two-key transforms, which
++    // must share one TransformTimes.
++    virtual Status WriteText(std::ostream &os) const = 0;
+ 
+     // Rendering: one render at a time. Render returns at once; the sink hears
+-    // Begin, Progress, Message and End from the render thread. The film writes
+-    // its image file as usual unless stopped.
+-    Status Render(ImageSink *sink);
+-    void Stop();  // per tile (CPU) / per pass (wavefront), as patch 63
+-    Status Wait();
+-    bool IsRendering() const;
++    // Begin, Progress, Message and End from the render thread (RemoteScene:
++    // from its reply thread). The film writes its image file as usual unless
++    // stopped.
++    virtual Status Render(ImageSink *sink) = 0;
++    virtual void Stop() = 0;  // per tile (CPU) / per pass (wavefront), as patch 63
++    virtual Status Wait() = 0;
++    virtual bool IsRendering() const = 0;
++
++  protected:
++    virtual Status setParams(uint64_t id, Params p, bool replace) = 0;
++    virtual Status setTransform(uint64_t id, XformKeys xform) = 0;
++    virtual Status deleteObject(uint64_t id) = 0;
++};
++
++class Scene : public SceneInterface {
++  public:
++    // Initializes pbrt unless the process already has (the punkray binary).
++    static std::unique_ptr<Scene> Create(const SceneOptions &opts,
++                                         Status *status = nullptr);
++    ~Scene() override;
++
++    const std::string &LastError() const override;
++
++    BufferHandle CreateBuffer(ElemType type, size_t count,
++                              std::shared_ptr<const void> data) override;
++    BufferHandle CopyBuffer(ElemType type, size_t count, const void *data) override;
++    // For tests: the buffer's memory and the number of references to it
++    // (the Scene's own included).
++    const void *BufferData(BufferHandle b) const;
++    long BufferUseCount(BufferHandle b) const;
++
++    TextureHandle CreateFloatTexture(std::string_view type, Params p,
++                                     XformKeys xform = {}) override;
++    TextureHandle CreateSpectrumTexture(std::string_view type, Params p,
++                                        XformKeys xform = {}) override;
++    MaterialHandle CreateMaterial(std::string_view type, Params p) override;
++    MediumHandle CreateMedium(std::string_view type, Params p,
++                              XformKeys xform = {}) override;
++    ShapeHandle CreateShape(std::string_view type, Params p, ShapeBinding b = {}) override;
++    PrototypeHandle CreatePrototype(pstd::span<const ShapeHandle> shapes) override;
++    InstancesHandle CreateInstances(PrototypeHandle proto, BufferHandle worldFromInstance,
++                                    pstd::span<const pbrt::Float> keyTimes = {},
++                                    Params perInstance = {}) override;
++    LightHandle CreateLight(std::string_view type, Params p, XformKeys xform = {},
++                            MediumHandle medium = {}) override;
++    CameraHandle CreateCamera(std::string_view type, Params p, XformKeys xform = {},
++                              MediumHandle medium = {}) override;
++
++    void SetFilm(std::string_view type, Params p) override;
++    void SetSampler(std::string_view type, Params p) override;
++    void SetFilter(std::string_view type, Params p) override;
++    void SetIntegrator(std::string_view type, Params p) override;
++    void SetAccelerator(std::string_view type, Params p) override;
++    Status SetCamera(CameraHandle c) override;
++    Status SetOption(std::string_view name, std::string_view value) override;
++
++    Status SetBinding(ShapeHandle s, ShapeBinding b) override;
++    Status SetInstances(InstancesHandle i, BufferHandle worldFromInstance,
++                        pstd::span<const pbrt::Float> keyTimes = {},
++                        Params perInstance = {}) override;
++    Status UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
++                        size_t count) override;
++    Status SetRenderOrigin(Point3f p) override;
++
++    Status Commit(CommitReport *report = nullptr) override;
++    Status WriteText(std::ostream &os) const override;
++
++    Status Render(ImageSink *sink) override;
++    void Stop() override;
++    Status Wait() override;
++    bool IsRendering() const override;
+ 
+     struct Impl;
+ 
+   private:
+     Scene();
+-    Status setParams(uint64_t id, Params p, bool replace);
+-    Status setTransform(uint64_t id, XformKeys xform);
+-    Status deleteObject(uint64_t id);
++    Status setParams(uint64_t id, Params p, bool replace) override;
++    Status setTransform(uint64_t id, XformKeys xform) override;
++    Status deleteObject(uint64_t id) override;
+     std::unique_ptr<Impl> impl;
+ };
+ 
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index ef24e9f..adae810 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1,4 +1,4 @@
+-// Punk Ray's scene API (SCENEAPI.md): steps 1 and 2 tests.
++// Punk Ray's scene API (SCENEAPI.md): steps 1, 2 and 3 tests.
+ // Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+ 
+@@ -11,6 +11,7 @@
+ #include <pbrt/paramdict.h>
+ #include <pbrt/parser.h>
+ #include <pbrt/punkrayapi.h>
++#include <pbrt/punkrayremote.h>
+ #include <pbrt/punkraytrace.h>
+ #include <pbrt/scene.h>
+ #include <pbrt/util/image.h>
+@@ -18,9 +19,15 @@
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
+ 
++#include <fcntl.h>
++#include <sys/socket.h>
+ #include <unistd.h>
++#include <atomic>
+ #include <filesystem>
++#include <fstream>
++#include <mutex>
+ #include <sstream>
++#include <thread>
+ 
+ using namespace pbrt;
+ namespace api = punkray;
+@@ -450,8 +457,9 @@ void RunConvertParity(const char *text, bool roundTrip) {
+ }  // namespace
+ 
+ TEST(PunkRayAPI, ConvertedScenes) {
+-    // Scene A's rotated camera: the converter passes the exact inverse, which
+-    // .pbrt text can't carry, so no round trip there.
++    // Scene A's rotated camera: WriteText writes camera-from-world and the
++    // parser recomputes world-from-camera, whose bits reach the image (697
++    // values differ), so no round trip there.
+     for (bool wavefront : {false, true}) {
+         Options->wavefront = wavefront;
+         RunConvertParity(convertSceneA, false);
+@@ -477,3 +485,234 @@ Shape "sphere"
+     EXPECT_FALSE(st.ok);
+     EXPECT_NE(std::string::npos, st.message.find("both a float and a spectrum")) << st.message;
+ }
++
++///////////////////////////////////////////////////////////////////////////
++// Step 3: the API over a socket (RemoteScene, ServeApi) and stream files.
++
++namespace {
++
++struct CountingSink : api::ImageSink {
++    std::atomic<int> begins{0}, ends{0};
++    std::mutex m;
++    std::vector<std::string> stages;
++    api::Status end;
++    void Begin(const api::FilmLayout &) override { ++begins; }
++    void Progress(const api::RenderProgress &p) override {
++        std::lock_guard<std::mutex> lock(m);
++        stages.push_back(p.stage);
++    }
++    void Message(api::LogLevel, std::string_view) override {}
++    void End(const api::Status &s) override {
++        end = s;
++        ++ends;
++    }
++};
++
++api::Status ReplayFile(const std::string &path) {
++    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return api::Status::Error("can't open " + path);
++    api::ServeOptions so;
++    so.socket = false;
++    so.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st = api::ServeApi(fd, so);
++    close(fd);
++    punkrayWorldFromRender.reset();
++    return st;
++}
++
++// The scene built by the converter through a RemoteScene, served on the
++// other end of a socket pair in this process: bit-identical to the text
++// render. The capture file replays to the same image.
++void RunRemoteParity(const char *text, size_t fdThreshold) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_remote_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    RenderText(text, dir + "/text.pfm");
++
++    int sv[2];
++    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv));
++    api::Status served;
++    std::thread server([&]() {
++        api::ServeOptions so;
++        so.device = Options->useGPU ? "gpu" : "cpu";
++        served = api::ServeApi(sv[1], so);
++        close(sv[1]);
++    });
++
++    std::unique_ptr<BasicScene> recorded = api::RecordString(text);
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st = api::RecordedColorSpace(*recorded->punkrayRecord, &opts.colorSpace);
++    ASSERT_TRUE(st.ok) << st.message;
++    api::RemoteOptions ro;
++    ro.fdThreshold = fdThreshold;
++    ro.capturePath = dir + "/capture.prapi";
++    std::unique_ptr<api::RemoteScene> scene = api::RemoteScene::Connect(sv[0], opts, ro, &st);
++    ASSERT_TRUE(bool(scene)) << st.message;
++    std::ostringstream trace;
++    api::ConvertStats stats;
++    st = api::ConvertRecord(*recorded->punkrayRecord, *scene, &trace, &stats);
++    ASSERT_TRUE(st.ok) << st.message << "\n" << trace.str();
++    Options->imageFile = dir + "/remote.pfm";
++    api::Scene::CommitReport report;
++    st = scene->Commit(&report);
++    ASSERT_TRUE(st.ok) << st.message;
++    EXPECT_TRUE(report.fullRebuild);
++    CountingSink sink;
++    ASSERT_TRUE(scene->Render(&sink).ok);
++    st = scene->Wait();
++    EXPECT_TRUE(st.ok) << st.message;
++    EXPECT_EQ(1, sink.begins.load());
++    EXPECT_EQ(1, sink.ends.load());
++    EXPECT_FALSE(scene->IsRendering());
++    std::string why;
++    EXPECT_TRUE(SameImage(dir + "/text.pfm", dir + "/remote.pfm", &why))
++        << why << "\n" << trace.str();
++
++    // WriteText is a round trip.
++    std::ostringstream written;
++    st = scene->WriteText(written);
++    EXPECT_TRUE(st.ok) << st.message;
++    EXPECT_NE(std::string::npos, written.str().find("WorldBegin"));
++
++    api::RemoteScene::Counts counts = scene->SentCounts();
++    // Instance buffers are 64 bytes and more.
++    EXPECT_EQ(fdThreshold <= 64 ? stats.buffers : 0, counts.fdBuffers);
++    scene.reset();  // closes the socket: the server returns
++    server.join();
++    EXPECT_TRUE(served.ok) << served.message;
++    punkrayWorldFromRender.reset();
++
++    // The capture (buffers inline) replays to the same image.
++    Options->imageFile = dir + "/replay.pfm";
++    st = ReplayFile(dir + "/capture.prapi");
++    EXPECT_TRUE(st.ok) << st.message;
++    EXPECT_TRUE(SameImage(dir + "/text.pfm", dir + "/replay.pfm", &why)) << why;
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++}  // namespace
++
++TEST(PunkRayAPI, RemoteScenes) {
++    for (bool wavefront : {false, true}) {
++        Options->wavefront = wavefront;
++        RunRemoteParity(convertSceneA, 1);  // all buffers as descriptors
++        RunRemoteParity(convertSceneB, 1);
++    }
++    Options->wavefront = false;
++    RunRemoteParity(convertSceneB, 64 * 1024);  // all inline
++}
++
++TEST(PunkRayAPI, RemoteErrors) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_remote_err_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++
++    {
++        // An error in a call without a reply comes back from Commit.
++        int sv[2];
++        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv));
++        api::Status served;
++        std::thread server([&]() {
++            api::ServeOptions so;
++            so.device = opts.device;
++            served = api::ServeApi(sv[1], so);
++            close(sv[1]);
++        });
++        api::Status st;
++        api::RemoteOptions ro;
++        ro.capturePath = dir + "/errors.prapi";
++        std::unique_ptr<api::RemoteScene> scene = api::RemoteScene::Connect(sv[0], opts, ro, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::ShapeBinding b;
++        b.material = api::MaterialHandle{12345};  // never made
++        EXPECT_TRUE(bool(scene->CreateShape("sphere", api::Params(), b)));
++        st = scene->Commit();
++        EXPECT_FALSE(st.ok);
++        EXPECT_NE(std::string::npos, st.message.find("an earlier call failed"))
++            << st.message;
++        // Render before a successful Commit: the error arrives at the sink.
++        CountingSink sink;
++        ASSERT_TRUE(scene->Render(&sink).ok);
++        EXPECT_FALSE(scene->Wait().ok);
++        EXPECT_EQ(1, sink.ends.load());
++        scene.reset();
++        server.join();
++        EXPECT_TRUE(served.ok) << served.message;
++    }
++
++    // A stream from another version, a stream cut inside a record, and
++    // something that isn't a stream.
++    std::string capture;
++    {
++        std::ifstream f(dir + "/errors.prapi", std::ios::binary);
++        std::stringstream ss;
++        ss << f.rdbuf();
++        capture = ss.str();
++    }
++    ASSERT_GT(capture.size(), 40u);
++    auto replay = [&](const std::string &bytes) {
++        std::ofstream(dir + "/bad.prapi", std::ios::binary) << bytes;
++        return ReplayFile(dir + "/bad.prapi");
++    };
++    std::string v2 = capture;
++    v2[8] = 99;
++    api::Status st = replay(v2);
++    EXPECT_FALSE(st.ok);
++    EXPECT_NE(std::string::npos, st.message.find("version")) << st.message;
++    {
++        // A clean stream (the capture above stops at its failed Commit).
++        std::unique_ptr<api::RemoteScene> f =
++            api::RemoteScene::ToFile(dir + "/clean.prapi", opts, &st);
++        ASSERT_TRUE(bool(f)) << st.message;
++        f->CreateMaterial("diffuse", api::Params().Rgb("reflectance", RGB(0.5, 0.5, 0.5)));
++        f->SetOption("disablepixeljitter", "true");
++    }
++    std::string clean;
++    {
++        std::ifstream f(dir + "/clean.prapi", std::ios::binary);
++        std::stringstream ss;
++        ss << f.rdbuf();
++        clean = ss.str();
++    }
++    st = replay(clean);
++    EXPECT_TRUE(st.ok) << st.message;
++    st = replay(clean.substr(0, clean.size() - 3));
++    EXPECT_FALSE(st.ok);
++    EXPECT_NE(std::string::npos, st.message.find("inside a record")) << st.message;
++    st = replay("WorldBegin\n" + std::string(20, ' '));
++    EXPECT_FALSE(st.ok);
++    EXPECT_NE(std::string::npos, st.message.find("magic")) << st.message;
++    EXPECT_TRUE(api::IsApiStream(dir + "/errors.prapi"));
++    EXPECT_FALSE(api::IsApiStream(dir + "/bad.prapi"));
++
++    // A server that refuses the hello (a version mismatch) fails Connect.
++    {
++        int sv[2];
++        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv));
++        api::Status served;
++        std::thread server([&]() {
++            api::ServeOptions so;
++            so.device = opts.device == "gpu" ? "cpu" : "gpu";  // pbrt is set up for the other
++            served = api::ServeApi(sv[1], so);
++            close(sv[1]);
++        });
++        api::Status cst;
++        std::unique_ptr<api::RemoteScene> scene = api::RemoteScene::Connect(sv[0], opts, {}, &cst);
++        EXPECT_FALSE(bool(scene));
++        EXPECT_FALSE(cst.ok);
++        // "already initialized for another device" (or, in a CPU-only
++        // build, "no GPU renderer").
++        EXPECT_FALSE(cst.message.empty());
++        scene.reset();
++        server.join();
++        EXPECT_FALSE(served.ok);
++    }
++    std::filesystem::remove_all(dir);
++}
+diff --git a/src/pbrt/punkrayremote.cpp b/src/pbrt/punkrayremote.cpp
+new file mode 100644
+index 0000000..0196825
+--- /dev/null
++++ b/src/pbrt/punkrayremote.cpp
+@@ -0,0 +1,1889 @@
++// Punk Ray's scene API over a socket or a file (SCENEAPI.md section 6, step 3).
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++
++#include <pbrt/punkrayremote.h>
++
++#include <pbrt/punkraytrace.h>
++#include <pbrt/util/print.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <thread>
++
++namespace punkray {
++
++using pbrt::StringPrintf;
++
++namespace {
++
++enum Op : uint32_t {
++    // Calls (client to server).
++    OpHello = 1,
++    OpCreateBuffer,
++    OpCreateFloatTexture,
++    OpCreateSpectrumTexture,
++    OpCreateMaterial,
++    OpCreateMedium,
++    OpCreateShape,
++    OpCreatePrototype,
++    OpCreateInstances,
++    OpCreateLight,
++    OpCreateCamera,
++    OpSetting,
++    OpSetCamera,
++    OpSetOption,
++    OpSetParams,
++    OpSetTransform,
++    OpSetBinding,
++    OpSetInstances,
++    OpUpdateBuffer,
++    OpDelete,
++    OpSetRenderOrigin,
++    OpCommit,
++    OpWriteText,
++    OpRender,
++    OpStop,
++    // Replies (server to client).
++    OpHelloDone = 100,
++    OpCommitDone,
++    OpTextDone,
++    OpSinkBegin,
++    OpSinkProgress,
++    OpSinkMessage,
++    OpSinkEnd,
++};
++
++enum class SettingKind : uint8_t { Film, Sampler, Filter, Integrator, Accelerator };
++
++constexpr char kMagic[8] = {'P', 'R', 'A', 'Y', 'A', 'P', 'I', '\0'};
++constexpr size_t kStreamHeaderBytes = 16;  // magic, version, sizeof(Float)
++constexpr size_t kRecordHeaderBytes = 16;  // payload bytes, op, fd count
++// A buffer record's fixed part (id, count, bytes, type, mode, padding): the
++// data that follows starts 16-byte aligned in the payload.
++constexpr size_t kBufferHeaderBytes = 32;
++constexpr uint64_t kUnknownId = ~uint64_t(0);
++
++size_t BufferBytes(ElemType type, size_t count) {
++    return count * ElemScalars(type) *
++           (type == ElemType::Int ? sizeof(int) : sizeof(pbrt::Float));
++}
++
++///////////////////////////////////////////////////////////////////////////
++// Encoding
++
++struct Out {
++    std::vector<uint8_t> b;
++    void Raw(const void *p, size_t n) {
++        const uint8_t *c = static_cast<const uint8_t *>(p);
++        b.insert(b.end(), c, c + n);
++    }
++    void U8(uint8_t v) { Raw(&v, 1); }
++    void U32(uint32_t v) { Raw(&v, 4); }
++    void I32(int32_t v) { Raw(&v, 4); }
++    void U64(uint64_t v) { Raw(&v, 8); }
++    void F(pbrt::Float v) { Raw(&v, sizeof(v)); }
++    void F64(double v) { Raw(&v, 8); }
++    void Str(std::string_view s) {
++        U64(s.size());
++        Raw(s.data(), s.size());
++    }
++    template <typename T>
++    void Vec(const T *data, size_t n) {
++        U64(n);
++        Raw(data, n * sizeof(T));
++    }
++    template <typename T>
++    void Vec(const std::vector<T> &v) {
++        Vec(v.data(), v.size());
++    }
++    void Strs(const std::vector<std::string> &v) {
++        U64(v.size());
++        for (const std::string &s : v)
++            Str(s);
++    }
++    void Mat(const Matrix4 &m) {
++        for (int i = 0; i < 4; ++i)
++            for (int j = 0; j < 4; ++j)
++                F(m[i][j]);
++    }
++};
++
++struct In {
++    const uint8_t *p, *end;
++    bool ok = true;
++    In(const std::vector<uint8_t> &v) : p(v.data()), end(v.data() + v.size()) {}
++    size_t Left() const { return size_t(end - p); }
++    bool Take(void *dst, size_t n) {
++        if (!ok || Left() < n) {
++            ok = false;
++            return false;
++        }
++        std::memcpy(dst, p, n);
++        p += n;
++        return true;
++    }
++    uint8_t U8() {
++        uint8_t v = 0;
++        Take(&v, 1);
++        return v;
++    }
++    uint32_t U32() {
++        uint32_t v = 0;
++        Take(&v, 4);
++        return v;
++    }
++    int32_t I32() {
++        int32_t v = 0;
++        Take(&v, 4);
++        return v;
++    }
++    uint64_t U64() {
++        uint64_t v = 0;
++        Take(&v, 8);
++        return v;
++    }
++    pbrt::Float F() {
++        pbrt::Float v = 0;
++        Take(&v, sizeof(v));
++        return v;
++    }
++    double F64() {
++        double v = 0;
++        Take(&v, 8);
++        return v;
++    }
++    std::string Str() {
++        uint64_t n = U64();
++        if (!ok || n > Left()) {
++            ok = false;
++            return {};
++        }
++        std::string s(reinterpret_cast<const char *>(p), n);
++        p += n;
++        return s;
++    }
++    template <typename T>
++    std::vector<T> Vec() {
++        uint64_t n = U64();
++        if (!ok || n > Left() / sizeof(T)) {
++            ok = false;
++            return {};
++        }
++        std::vector<T> v(n);
++        Take(v.data(), n * sizeof(T));
++        return v;
++    }
++    std::vector<std::string> Strs() {
++        uint64_t n = U64();
++        if (!ok || n > Left() / 8) {
++            ok = false;
++            return {};
++        }
++        std::vector<std::string> v;
++        for (uint64_t i = 0; i < n && ok; ++i)
++            v.push_back(Str());
++        return v;
++    }
++    Matrix4 Mat() {
++        pbrt::Float m[4][4];
++        for (int i = 0; i < 4; ++i)
++            for (int j = 0; j < 4; ++j)
++                m[i][j] = F();
++        return Matrix4(m);
++    }
++};
++
++// Client ids to the target's handles (the server's map); identity for the
++// client's own encoding.
++using IdMap = std::function<uint64_t(uint64_t)>;
++
++void EncodeXform(Out &o, const XformKeys &x) {
++    o.Vec(x.times);
++    o.U64(x.worldFromObject.size());
++    for (const Matrix4 &m : x.worldFromObject)
++        o.Mat(m);
++    o.U64(x.objectFromWorld.size());
++    for (const Matrix4 &m : x.objectFromWorld)
++        o.Mat(m);
++}
++
++XformKeys DecodeXform(In &in) {
++    XformKeys x;
++    x.times = in.Vec<pbrt::Float>();
++    for (int k = 0; k < 2; ++k) {
++        uint64_t n = in.U64();
++        if (!in.ok || n > in.Left() / (16 * sizeof(pbrt::Float))) {
++            in.ok = false;
++            return x;
++        }
++        std::vector<Matrix4> &v = k == 0 ? x.worldFromObject : x.objectFromWorld;
++        for (uint64_t i = 0; i < n; ++i)
++            v.push_back(in.Mat());
++    }
++    return x;
++}
++
++void EncodeStatus(Out &o, const Status &s) {
++    o.U8(s.ok);
++    o.Str(s.message);
++}
++
++Status DecodeStatus(In &in) {
++    Status s;
++    s.ok = in.U8() != 0;
++    s.message = in.Str();
++    return s;
++}
++
++void EncodeOptions(Out &o, const SceneOptions &so) {
++    o.Str(so.device);
++    o.I32(so.gpuDevice);
++    o.I32(so.threads);
++    o.Str(so.colorSpace);
++    o.U8(so.renderOrigin.has_value());
++    Point3f p = so.renderOrigin.value_or(Point3f(0, 0, 0));
++    o.F(p.x);
++    o.F(p.y);
++    o.F(p.z);
++    o.U8(so.quiet);
++}
++
++SceneOptions DecodeOptions(In &in) {
++    SceneOptions so;
++    so.device = in.Str();
++    so.gpuDevice = in.I32();
++    so.threads = in.I32();
++    so.colorSpace = in.Str();
++    bool origin = in.U8() != 0;
++    Point3f p;
++    p.x = in.F();
++    p.y = in.F();
++    p.z = in.F();
++    if (origin)
++        so.renderOrigin = p;
++    so.quiet = in.U8() != 0;
++    return so;
++}
++
++std::string DescribeErrno(const char *what) {
++    return StringPrintf("%s: %s", what, strerror(errno));
++}
++
++///////////////////////////////////////////////////////////////////////////
++// Channel: records over a socket (with file descriptors) or a file.
++
++struct Channel {
++    int fd = -1;
++    bool socket = false;
++    std::mutex writeMutex;
++
++    bool WriteAll(const void *data, size_t n, int flags = 0) {
++        const uint8_t *p = static_cast<const uint8_t *>(data);
++        while (n) {
++            ssize_t k = socket ? send(fd, p, n, MSG_NOSIGNAL | flags) : write(fd, p, n);
++            if (k < 0 && errno == EINTR)
++                continue;
++            if (k <= 0)
++                return false;
++            p += k;
++            n -= size_t(k);
++        }
++        return true;
++    }
++
++    // One record; sendFd (sockets only) travels with its first byte.
++    Status Send(uint32_t op, const std::vector<uint8_t> &payload, int sendFd = -1) {
++        std::lock_guard<std::mutex> lock(writeMutex);
++        uint8_t header[kRecordHeaderBytes];
++        uint64_t len = payload.size();
++        uint32_t nfd = sendFd >= 0 ? 1 : 0;
++        std::memcpy(header, &len, 8);
++        std::memcpy(header + 8, &op, 4);
++        std::memcpy(header + 12, &nfd, 4);
++        if (sendFd >= 0) {
++            iovec iov[2] = {{header, sizeof(header)},
++                            {const_cast<uint8_t *>(payload.data()), payload.size()}};
++            alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
++            msghdr msg = {};
++            msg.msg_iov = iov;
++            msg.msg_iovlen = payload.empty() ? 1 : 2;
++            msg.msg_control = control;
++            msg.msg_controllen = sizeof(control);
++            cmsghdr *c = CMSG_FIRSTHDR(&msg);
++            c->cmsg_level = SOL_SOCKET;
++            c->cmsg_type = SCM_RIGHTS;
++            c->cmsg_len = CMSG_LEN(sizeof(int));
++            std::memcpy(CMSG_DATA(c), &sendFd, sizeof(int));
++            ssize_t k;
++            do
++                k = sendmsg(fd, &msg, MSG_NOSIGNAL);
++            while (k < 0 && errno == EINTR);
++            if (k <= 0)
++                return Status::Error(DescribeErrno("scene API connection"));
++            // The rest (a partial send) without the descriptor.
++            size_t sent = size_t(k);
++            if (sent < sizeof(header)) {
++                if (!WriteAll(header + sent, sizeof(header) - sent) ||
++                    !WriteAll(payload.data(), payload.size()))
++                    return Status::Error(DescribeErrno("scene API connection"));
++            } else if (!WriteAll(payload.data() + (sent - sizeof(header)),
++                                 payload.size() - (sent - sizeof(header))))
++                return Status::Error(DescribeErrno("scene API connection"));
++            return {};
++        }
++        if (!WriteAll(header, sizeof(header)) || !WriteAll(payload.data(), payload.size()))
++            return Status::Error(DescribeErrno(socket ? "scene API connection"
++                                                      : "scene API stream"));
++        return {};
++    }
++
++    // Reads exactly n bytes; false at EOF or on an error (errorOut set for
++    // an error or an EOF after some bytes).
++    bool ReadAll(void *data, size_t n, std::vector<int> *fds, std::string *errorOut,
++                 bool eofOk) {
++        uint8_t *p = static_cast<uint8_t *>(data);
++        size_t got = 0;
++        while (got < n) {
++            ssize_t k;
++            if (socket && fds && got == 0) {
++                iovec iov = {p, n};
++                alignas(cmsghdr) char control[CMSG_SPACE(4 * sizeof(int))];
++                msghdr msg = {};
++                msg.msg_iov = &iov;
++                msg.msg_iovlen = 1;
++                msg.msg_control = control;
++                msg.msg_controllen = sizeof(control);
++                k = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
++                if (k > 0)
++                    for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
++                        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
++                            size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++                            for (size_t i = 0; i < count; ++i) {
++                                int f;
++                                std::memcpy(&f, CMSG_DATA(c) + i * sizeof(int),
++                                            sizeof(int));
++                                fds->push_back(f);
++                            }
++                        }
++            } else
++                k = socket ? recv(fd, p + got, n - got, 0) : read(fd, p + got, n - got);
++            if (k < 0 && errno == EINTR)
++                continue;
++            if (k < 0) {
++                *errorOut = DescribeErrno("scene API read");
++                return false;
++            }
++            if (k == 0) {
++                if (got > 0 || !eofOk)
++                    *errorOut = "scene API: the stream ends inside a record.";
++                return false;
++            }
++            got += size_t(k);
++        }
++        return true;
++    }
++
++    // The next record. False at the end of the stream (error empty) or on
++    // an error.
++    bool Read(uint32_t *op, std::vector<uint8_t> *payload, std::vector<int> *fds,
++              std::string *error) {
++        error->clear();
++        fds->clear();
++        uint8_t header[kRecordHeaderBytes];
++        if (!ReadAll(header, sizeof(header), fds, error, true))
++            return false;
++        uint64_t len;
++        uint32_t nfd;
++        std::memcpy(&len, header, 8);
++        std::memcpy(op, header + 8, 4);
++        std::memcpy(&nfd, header + 12, 4);
++        if (nfd != fds->size()) {
++            *error = StringPrintf("scene API: a record with %d descriptors, %d received.",
++                                  int(nfd), int(fds->size()));
++            return false;
++        }
++        if (len > (uint64_t(1) << 40)) {
++            *error = "scene API: a record larger than 1 TiB (a corrupt stream?).";
++            return false;
++        }
++        payload->resize(len);
++        return ReadAll(payload->data(), len, nullptr, error, false);
++    }
++};
++
++void StreamHeader(uint8_t out[kStreamHeaderBytes]) {
++    std::memcpy(out, kMagic, 8);
++    uint32_t version = kApiStreamVersion, floatBytes = sizeof(pbrt::Float);
++    std::memcpy(out + 8, &version, 4);
++    std::memcpy(out + 12, &floatBytes, 4);
++}
++
++Status CheckStreamHeader(const uint8_t h[kStreamHeaderBytes]) {
++    if (std::memcmp(h, kMagic, 8) != 0)
++        return Status::Error("scene API: not an API stream (bad magic).");
++    uint32_t version, floatBytes;
++    std::memcpy(&version, h + 8, 4);
++    std::memcpy(&floatBytes, h + 12, 4);
++    if (version != kApiStreamVersion)
++        return Status::Error(StringPrintf(
++            "scene API: stream version %d, this build reads version %d.", int(version),
++            int(kApiStreamVersion)));
++    if (floatBytes != sizeof(pbrt::Float))
++        return Status::Error(StringPrintf("scene API: the stream's Floats are %d bytes, "
++                                          "this build's %d.",
++                                          int(floatBytes), int(sizeof(pbrt::Float))));
++    return {};
++}
++
++// A buffer record's payload: the fixed part, then (inline) the data.
++std::vector<uint8_t> BufferPayload(uint64_t id, ElemType type, size_t count, size_t bytes,
++                                   const void *inlineData) {
++    std::vector<uint8_t> b(kBufferHeaderBytes + (inlineData ? bytes : 0), 0);
++    uint64_t c = count, n = bytes;
++    std::memcpy(b.data(), &id, 8);
++    std::memcpy(b.data() + 8, &c, 8);
++    std::memcpy(b.data() + 16, &n, 8);
++    b[24] = uint8_t(type);
++    b[25] = inlineData ? 0 : 1;  // mode: 0 inline, 1 descriptor
++    if (inlineData && bytes)
++        std::memcpy(b.data() + kBufferHeaderBytes, inlineData, bytes);
++    return b;
++}
++
++int MakeMemfd(const void *data, size_t bytes, std::string *error) {
++    int fd = memfd_create("punkray-buffer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++    if (fd < 0) {
++        *error = DescribeErrno("memfd_create");
++        return -1;
++    }
++    if (ftruncate(fd, off_t(bytes)) != 0) {
++        *error = DescribeErrno("memfd ftruncate");
++        close(fd);
++        return -1;
++    }
++    const uint8_t *p = static_cast<const uint8_t *>(data);
++    size_t done = 0;
++    while (done < bytes) {
++        ssize_t k = pwrite(fd, p + done, bytes - done, off_t(done));
++        if (k < 0 && errno == EINTR)
++            continue;
++        if (k <= 0) {
++            *error = DescribeErrno("memfd write");
++            close(fd);
++            return -1;
++        }
++        done += size_t(k);
++    }
++    // The server maps it; sealed, nobody can change it under the render.
++    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
++    return fd;
++}
++
++}  // namespace
++
++///////////////////////////////////////////////////////////////////////////
++// Params
++
++struct ParamsCodec {
++    static void Encode(Out &o, const Params &p) {
++        o.U64(p.entries.size());
++        for (const Params::Entry &e : p.entries) {
++            o.Str(e.type);
++            o.Str(e.name);
++            o.Vec(e.floats);
++            o.Vec(e.ints);
++            o.Strs(e.strings);
++            o.Vec(e.bools);
++            o.U64(e.texture);
++            o.U64(e.buffer);
++            o.U8(e.textureString);
++            o.Vec(e.materials);
++        }
++    }
++    static Params Decode(In &in, const IdMap &map) {
++        Params p;
++        uint64_t n = in.U64();
++        if (!in.ok || n > in.Left() / 16) {
++            in.ok = false;
++            return p;
++        }
++        for (uint64_t i = 0; i < n && in.ok; ++i) {
++            Params::Entry e;
++            e.type = in.Str();
++            e.name = in.Str();
++            e.floats = in.Vec<pbrt::Float>();
++            e.ints = in.Vec<int>();
++            e.strings = in.Strs();
++            e.bools = in.Vec<uint8_t>();
++            e.texture = map(in.U64());
++            e.buffer = map(in.U64());
++            e.textureString = in.U8() != 0;
++            e.materials = in.Vec<uint64_t>();
++            for (uint64_t &m : e.materials)
++                m = map(m);
++            p.entries.push_back(std::move(e));
++        }
++        return p;
++    }
++};
++
++namespace {
++
++void EncodeBinding(Out &o, const ShapeBinding &b) {
++    o.U64(b.material.id);
++    o.U8(b.areaLight.has_value());
++    o.Str(b.areaLightType);
++    if (b.areaLight)
++        ParamsCodec::Encode(o, *b.areaLight);
++    o.U64(b.inside.id);
++    o.U64(b.outside.id);
++    o.U8(b.reverseOrientation);
++    EncodeXform(o, b.xform);
++}
++
++ShapeBinding DecodeBinding(In &in, const IdMap &map) {
++    ShapeBinding b;
++    b.material.id = map(in.U64());
++    bool area = in.U8() != 0;
++    b.areaLightType = in.Str();
++    if (area)
++        b.areaLight = ParamsCodec::Decode(in, map);
++    b.inside.id = map(in.U64());
++    b.outside.id = map(in.U64());
++    b.reverseOrientation = in.U8() != 0;
++    b.xform = DecodeXform(in);
++    return b;
++}
++
++}  // namespace
++
++///////////////////////////////////////////////////////////////////////////
++// RemoteScene
++
++struct RemoteScene::Impl {
++    Channel channel;  // fd -1: no server (ToFile)
++    int captureFd = -1;
++    RemoteOptions ro;
++    uint64_t nextId = 1;
++    std::map<uint64_t, ElemType> bufferTypes;
++    std::string lastError;
++    Counts counts;
++
++    // Replies (the reader thread).
++    std::thread reader;
++    std::mutex m;
++    std::condition_variable cv;
++    bool closed = false;
++    std::string closedWhy;
++    bool helloDone = false;
++    Status helloStatus;
++    uint64_t seq = 0;
++    std::map<uint64_t, std::pair<Status, CommitReport>> commits;
++    std::map<uint64_t, std::pair<Status, std::string>> texts;
++    bool rendering = false;
++    Status renderStatus;
++    ImageSink *sink = nullptr;
++
++    // A socket: replies come back (a stream file has none).
++    bool HasServer() const { return channel.fd >= 0 && channel.socket; }
++
++    Status Broken() {
++        std::lock_guard<std::mutex> lock(m);
++        if (!lastError.empty())
++            return Status::Error(lastError);
++        return {};
++    }
++    void Break(const std::string &why) {
++        std::lock_guard<std::mutex> lock(m);
++        if (lastError.empty())
++            lastError = why;
++    }
++
++    void Capture(uint32_t op, const std::vector<uint8_t> &payload) {
++        if (captureFd < 0)
++            return;
++        Channel c;
++        c.fd = captureFd;
++        if (!c.Send(op, payload).ok) {
++            fprintf(stderr, "Punk Ray: PUNKRAY_API_CAPTURE: write failed; capture stopped.\n");
++            close(captureFd);
++            captureFd = -1;
++        }
++    }
++
++    // Sends one record (and captures it). The capture and the connection
++    // see the same order (one host thread makes the calls).
++    Status Send(uint32_t op, const Out &o) {
++        if (Status s = Broken(); !s)
++            return s;
++        Capture(op, o.b);
++        ++counts.records;
++        counts.bytes += o.b.size();
++        if (Status s = channel.Send(op, o.b); !s) {
++            Break(s.message);
++            return s;
++        }
++        return {};
++    }
++
++    Status SendBuffer(uint32_t op, uint64_t id, ElemType type, size_t count,
++                      const void *data) {
++        if (Status s = Broken(); !s)
++            return s;
++        const size_t bytes = BufferBytes(type, count);
++        if (bytes && !data)
++            return Status::Error("CreateBuffer: no data.");
++        std::vector<uint8_t> inlinePayload;
++        auto inlined = [&]() -> const std::vector<uint8_t> & {
++            if (inlinePayload.empty())
++                inlinePayload = BufferPayload(id, type, count, bytes, data);
++            return inlinePayload;
++        };
++        if (captureFd >= 0)
++            Capture(op, inlined());
++        ++counts.records;
++        if (HasServer() && bytes >= ro.fdThreshold) {
++            std::string error;
++            int fd = MakeMemfd(data, bytes, &error);
++            if (fd < 0) {
++                Break(error);
++                return Status::Error(error);
++            }
++            std::vector<uint8_t> payload = BufferPayload(id, type, count, bytes, nullptr);
++            counts.bytes += payload.size();
++            ++counts.fdBuffers;
++            Status s = channel.Send(op, payload, fd);
++            close(fd);  // the message holds its own reference
++            if (!s)
++                Break(s.message);
++            return s;
++        }
++        counts.bytes += inlined().size();
++        if (Status s = channel.Send(op, inlined()); !s) {
++            Break(s.message);
++            return s;
++        }
++        return {};
++    }
++
++    void ReaderLoop() {
++        uint32_t op;
++        std::vector<uint8_t> payload;
++        std::vector<int> fds;
++        std::string error;
++        while (channel.Read(&op, &payload, &fds, &error)) {
++            for (int f : fds)
++                close(f);
++            In in(payload);
++            std::unique_lock<std::mutex> lock(m);
++            switch (op) {
++            case OpHelloDone:
++                helloStatus = DecodeStatus(in);
++                helloDone = true;
++                break;
++            case OpCommitDone: {
++                uint64_t s = in.U64();
++                Status st = DecodeStatus(in);
++                CommitReport r;
++                r.fullRebuild = in.U8() != 0;
++                r.rebuilt = in.Strs();
++                r.seconds = in.F64();
++                commits[s] = {st, r};
++                break;
++            }
++            case OpTextDone: {
++                uint64_t s = in.U64();
++                Status st = DecodeStatus(in);
++                texts[s] = {st, in.Str()};
++                break;
++            }
++            case OpSinkBegin: {
++                FilmLayout l;
++                l.resolution.x = in.I32();
++                l.resolution.y = in.I32();
++                l.pixelBounds.pMin.x = in.I32();
++                l.pixelBounds.pMin.y = in.I32();
++                l.pixelBounds.pMax.x = in.I32();
++                l.pixelBounds.pMax.y = in.I32();
++                l.filename = in.Str();
++                if (ImageSink *s = sink) {
++                    lock.unlock();
++                    s->Begin(l);
++                }
++                break;
++            }
++            case OpSinkProgress: {
++                RenderProgress p;
++                p.stage = in.Str();
++                if (ImageSink *s = sink) {
++                    lock.unlock();
++                    s->Progress(p);
++                }
++                break;
++            }
++            case OpSinkMessage: {
++                LogLevel level = LogLevel(in.U8());
++                std::string text = in.Str();
++                if (ImageSink *s = sink) {
++                    lock.unlock();
++                    s->Message(level, text);
++                }
++                break;
++            }
++            case OpSinkEnd: {
++                Status st = DecodeStatus(in);
++                ImageSink *s = sink;
++                lock.unlock();
++                if (s)
++                    s->End(st);
++                lock.lock();
++                renderStatus = st;
++                rendering = false;
++                sink = nullptr;
++                break;
++            }
++            default:
++                error = StringPrintf("scene API: unknown reply %d.", int(op));
++                break;
++            }
++            if (!in.ok && error.empty())
++                error = StringPrintf("scene API: malformed reply %d.", int(op));
++            if (lock.owns_lock())
++                lock.unlock();
++            cv.notify_all();
++            if (!error.empty())
++                break;
++        }
++        std::lock_guard<std::mutex> lock(m);
++        closed = true;
++        closedWhy = error.empty() ? "scene API: the server closed the connection." : error;
++        if (lastError.empty())
++            lastError = closedWhy;
++        if (rendering) {
++            rendering = false;
++            renderStatus = Status::Error(closedWhy);
++        }
++        cv.notify_all();
++    }
++
++    template <typename Pred>
++    bool WaitFor(std::unique_lock<std::mutex> &lock, Pred pred) {
++        cv.wait(lock, [&] { return closed || pred(); });
++        return pred();
++    }
++};
++
++RemoteScene::RemoteScene() : impl(std::make_unique<Impl>()) {}
++
++RemoteScene::~RemoteScene() {
++    if (impl->HasServer())
++        shutdown(impl->channel.fd, SHUT_RDWR);
++    if (impl->reader.joinable())
++        impl->reader.join();
++    if (impl->channel.fd >= 0)
++        close(impl->channel.fd);
++    if (impl->captureFd >= 0)
++        close(impl->captureFd);
++}
++
++static int OpenStreamFile(const std::string &path, Status *status) {
++    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++    if (fd < 0) {
++        *status = Status::Error(DescribeErrno(path.c_str()));
++        return -1;
++    }
++    uint8_t h[kStreamHeaderBytes];
++    StreamHeader(h);
++    if (write(fd, h, sizeof(h)) != ssize_t(sizeof(h))) {
++        *status = Status::Error(DescribeErrno(path.c_str()));
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++std::unique_ptr<RemoteScene> RemoteScene::Connect(int fd, const SceneOptions &opts,
++                                                  const RemoteOptions &ro, Status *status) {
++    Status local;
++    Status &st = status ? *status : local;
++    std::unique_ptr<RemoteScene> scene(new RemoteScene());
++    Impl &d = *scene->impl;
++    d.ro = ro;
++    d.channel.fd = fd;
++    d.channel.socket = true;
++    std::optional<std::string> capture = ro.capturePath;
++    if (!capture)
++        if (const char *env = getenv("PUNKRAY_API_CAPTURE"); env && *env)
++            capture = env;
++    if (capture) {
++        d.captureFd = OpenStreamFile(*capture, &st);
++        if (d.captureFd < 0)
++            return nullptr;
++    }
++    uint8_t h[kStreamHeaderBytes];
++    StreamHeader(h);
++    if (!d.channel.WriteAll(h, sizeof(h))) {
++        st = Status::Error(DescribeErrno("scene API connection"));
++        return nullptr;
++    }
++    d.reader = std::thread([&d]() { d.ReaderLoop(); });
++    Out o;
++    EncodeOptions(o, opts);
++    if (Status s = d.Send(OpHello, o); !s) {
++        st = s;
++        return nullptr;
++    }
++    std::unique_lock<std::mutex> lock(d.m);
++    if (!d.WaitFor(lock, [&] { return d.helloDone; })) {
++        st = Status::Error(d.closedWhy);
++        return nullptr;
++    }
++    if (!d.helloStatus) {
++        st = d.helloStatus;
++        return nullptr;
++    }
++    st = {};
++    return scene;
++}
++
++std::unique_ptr<RemoteScene> RemoteScene::ToFile(const std::string &path,
++                                                 const SceneOptions &opts, Status *status) {
++    Status local;
++    Status &st = status ? *status : local;
++    std::unique_ptr<RemoteScene> scene(new RemoteScene());
++    Impl &d = *scene->impl;
++    d.channel.fd = OpenStreamFile(path, &st);
++    if (d.channel.fd < 0)
++        return nullptr;
++    d.channel.socket = false;
++    Out o;
++    EncodeOptions(o, opts);
++    if (Status s = d.channel.Send(OpHello, o.b); !s) {
++        st = s;
++        return nullptr;
++    }
++    st = {};
++    return scene;
++}
++
++const std::string &RemoteScene::LastError() const {
++    return impl->lastError;
++}
++
++RemoteScene::Counts RemoteScene::SentCounts() const {
++    return impl->counts;
++}
++
++BufferHandle RemoteScene::CreateBuffer(ElemType type, size_t count,
++                                       std::shared_ptr<const void> data) {
++    return CopyBuffer(type, count, data.get());
++}
++
++BufferHandle RemoteScene::CopyBuffer(ElemType type, size_t count, const void *data) {
++    BufferHandle h{impl->nextId++};
++    if (Status s = impl->SendBuffer(OpCreateBuffer, h.id, type, count, data); !s) {
++        impl->Break(s.message);
++        return {};
++    }
++    impl->bufferTypes[h.id] = type;
++    return h;
++}
++
++template <typename H>
++static H Sent(RemoteScene::Impl &d, uint64_t id, Status s) {
++    return s ? H{id} : H{};
++}
++
++TextureHandle RemoteScene::CreateFloatTexture(std::string_view type, Params p,
++                                              XformKeys xform) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    EncodeXform(o, xform);
++    return Sent<TextureHandle>(*impl, id, impl->Send(OpCreateFloatTexture, o));
++}
++
++TextureHandle RemoteScene::CreateSpectrumTexture(std::string_view type, Params p,
++                                                 XformKeys xform) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    EncodeXform(o, xform);
++    return Sent<TextureHandle>(*impl, id, impl->Send(OpCreateSpectrumTexture, o));
++}
++
++MaterialHandle RemoteScene::CreateMaterial(std::string_view type, Params p) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    return Sent<MaterialHandle>(*impl, id, impl->Send(OpCreateMaterial, o));
++}
++
++MediumHandle RemoteScene::CreateMedium(std::string_view type, Params p, XformKeys xform) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    EncodeXform(o, xform);
++    return Sent<MediumHandle>(*impl, id, impl->Send(OpCreateMedium, o));
++}
++
++ShapeHandle RemoteScene::CreateShape(std::string_view type, Params p, ShapeBinding b) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    EncodeBinding(o, b);
++    return Sent<ShapeHandle>(*impl, id, impl->Send(OpCreateShape, o));
++}
++
++PrototypeHandle RemoteScene::CreatePrototype(pstd::span<const ShapeHandle> shapes) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.U64(shapes.size());
++    for (ShapeHandle s : shapes)
++        o.U64(s.id);
++    return Sent<PrototypeHandle>(*impl, id, impl->Send(OpCreatePrototype, o));
++}
++
++InstancesHandle RemoteScene::CreateInstances(PrototypeHandle proto,
++                                             BufferHandle worldFromInstance,
++                                             pstd::span<const pbrt::Float> keyTimes,
++                                             Params perInstance) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.U64(proto.id);
++    o.U64(worldFromInstance.id);
++    o.Vec(keyTimes.data(), keyTimes.size());
++    ParamsCodec::Encode(o, perInstance);
++    return Sent<InstancesHandle>(*impl, id, impl->Send(OpCreateInstances, o));
++}
++
++LightHandle RemoteScene::CreateLight(std::string_view type, Params p, XformKeys xform,
++                                     MediumHandle medium) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    EncodeXform(o, xform);
++    o.U64(medium.id);
++    return Sent<LightHandle>(*impl, id, impl->Send(OpCreateLight, o));
++}
++
++CameraHandle RemoteScene::CreateCamera(std::string_view type, Params p, XformKeys xform,
++                                       MediumHandle medium) {
++    uint64_t id = impl->nextId++;
++    Out o;
++    o.U64(id);
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    EncodeXform(o, xform);
++    o.U64(medium.id);
++    return Sent<CameraHandle>(*impl, id, impl->Send(OpCreateCamera, o));
++}
++
++static void SendSetting(RemoteScene::Impl &d, SettingKind kind, std::string_view type,
++                        const Params &p) {
++    Out o;
++    o.U8(uint8_t(kind));
++    o.Str(type);
++    ParamsCodec::Encode(o, p);
++    d.Send(OpSetting, o);
++}
++
++void RemoteScene::SetFilm(std::string_view type, Params p) {
++    SendSetting(*impl, SettingKind::Film, type, p);
++}
++void RemoteScene::SetSampler(std::string_view type, Params p) {
++    SendSetting(*impl, SettingKind::Sampler, type, p);
++}
++void RemoteScene::SetFilter(std::string_view type, Params p) {
++    SendSetting(*impl, SettingKind::Filter, type, p);
++}
++void RemoteScene::SetIntegrator(std::string_view type, Params p) {
++    SendSetting(*impl, SettingKind::Integrator, type, p);
++}
++void RemoteScene::SetAccelerator(std::string_view type, Params p) {
++    SendSetting(*impl, SettingKind::Accelerator, type, p);
++}
++
++Status RemoteScene::SetCamera(CameraHandle c) {
++    Out o;
++    o.U64(c.id);
++    return impl->Send(OpSetCamera, o);
++}
++
++Status RemoteScene::SetOption(std::string_view name, std::string_view value) {
++    Out o;
++    o.Str(name);
++    o.Str(value);
++    return impl->Send(OpSetOption, o);
++}
++
++Status RemoteScene::setParams(uint64_t id, Params p, bool replace) {
++    Out o;
++    o.U64(id);
++    ParamsCodec::Encode(o, p);
++    o.U8(replace);
++    return impl->Send(OpSetParams, o);
++}
++
++Status RemoteScene::setTransform(uint64_t id, XformKeys xform) {
++    Out o;
++    o.U64(id);
++    EncodeXform(o, xform);
++    return impl->Send(OpSetTransform, o);
++}
++
++Status RemoteScene::SetBinding(ShapeHandle s, ShapeBinding b) {
++    Out o;
++    o.U64(s.id);
++    EncodeBinding(o, b);
++    return impl->Send(OpSetBinding, o);
++}
++
++Status RemoteScene::SetInstances(InstancesHandle i, BufferHandle worldFromInstance,
++                                 pstd::span<const pbrt::Float> keyTimes,
++                                 Params perInstance) {
++    Out o;
++    o.U64(i.id);
++    o.U64(worldFromInstance.id);
++    o.Vec(keyTimes.data(), keyTimes.size());
++    ParamsCodec::Encode(o, perInstance);
++    return impl->Send(OpSetInstances, o);
++}
++
++Status RemoteScene::UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
++                                 size_t count) {
++    auto it = impl->bufferTypes.find(b.id);
++    if (it == impl->bufferTypes.end())
++        return Status::Error(StringPrintf("UpdateBuffer: buffer #%d unknown.", int64_t(b.id)));
++    return impl->SendBuffer(OpUpdateBuffer, b.id, it->second, count, data.get());
++}
++
++Status RemoteScene::deleteObject(uint64_t id) {
++    Out o;
++    o.U64(id);
++    impl->bufferTypes.erase(id);
++    return impl->Send(OpDelete, o);
++}
++
++Status RemoteScene::SetRenderOrigin(Point3f p) {
++    Out o;
++    o.F(p.x);
++    o.F(p.y);
++    o.F(p.z);
++    return impl->Send(OpSetRenderOrigin, o);
++}
++
++Status RemoteScene::Commit(CommitReport *report) {
++    Impl &d = *impl;
++    uint64_t seq;
++    {
++        std::lock_guard<std::mutex> lock(d.m);
++        seq = ++d.seq;
++    }
++    Out o;
++    o.U64(seq);
++    if (Status s = d.Send(OpCommit, o); !s)
++        return s;
++    if (!d.HasServer())
++        return {};
++    std::unique_lock<std::mutex> lock(d.m);
++    if (!d.WaitFor(lock, [&] { return d.commits.count(seq) > 0; }))
++        return Status::Error(d.closedWhy);
++    auto [status, r] = d.commits[seq];
++    d.commits.erase(seq);
++    if (report)
++        *report = r;
++    return status;
++}
++
++Status RemoteScene::WriteText(std::ostream &os) const {
++    Impl &d = *impl;
++    uint64_t seq;
++    {
++        std::lock_guard<std::mutex> lock(d.m);
++        seq = ++d.seq;
++    }
++    if (!d.channel.socket)
++        return Status::Error("WriteText: a stream file has no server to ask.");
++    Out o;
++    o.U64(seq);
++    if (Status s = d.Send(OpWriteText, o); !s)
++        return s;
++    std::unique_lock<std::mutex> lock(d.m);
++    if (!d.WaitFor(lock, [&] { return d.texts.count(seq) > 0; }))
++        return Status::Error(d.closedWhy);
++    auto [status, text] = d.texts[seq];
++    d.texts.erase(seq);
++    os << text;
++    return status;
++}
++
++Status RemoteScene::Render(ImageSink *sink) {
++    Impl &d = *impl;
++    {
++        std::lock_guard<std::mutex> lock(d.m);
++        if (d.rendering)
++            return Status::Error("Render: a render is running.");
++        if (d.channel.socket) {
++            d.rendering = true;
++            d.renderStatus = {};
++            d.sink = sink;
++        }
++    }
++    Out o;
++    o.Str(d.ro.displayServer);
++    Status s = d.Send(OpRender, o);
++    if (!s) {
++        std::lock_guard<std::mutex> lock(d.m);
++        d.rendering = false;
++        d.sink = nullptr;
++    }
++    return s;
++}
++
++void RemoteScene::Stop() {
++    if (IsRendering())
++        impl->Send(OpStop, Out{});
++}
++
++Status RemoteScene::Wait() {
++    Impl &d = *impl;
++    std::unique_lock<std::mutex> lock(d.m);
++    d.cv.wait(lock, [&] { return !d.rendering; });
++    return d.renderStatus;
++}
++
++bool RemoteScene::IsRendering() const {
++    std::lock_guard<std::mutex> lock(impl->m);
++    return impl->rendering;
++}
++
++///////////////////////////////////////////////////////////////////////////
++// TraceScene
++
++namespace {
++
++template <typename Tag>
++std::string H(const char *prefix, Handle<Tag> h) {
++    return h ? StringPrintf("%s#%d", prefix, h.id) : std::string("none");
++}
++
++class TraceScene : public SceneInterface {
++  public:
++    TraceScene(std::ostream &os, SceneInterface *next) : os(os), next(next) {}
++
++    const std::string &LastError() const override {
++        return next ? next->LastError() : none;
++    }
++
++    BufferHandle CreateBuffer(ElemType type, size_t count,
++                              std::shared_ptr<const void> data) override {
++        BufferHandle h = next ? next->CreateBuffer(type, count, data) : BufferHandle{++id};
++        Line(StringPrintf("%s = CreateBuffer(%s, %d, hash %s)", H("buf", h),
++                          TypeName(type), count,
++                          TraceHashString(data.get(), BufferBytes(type, count))));
++        return h;
++    }
++    BufferHandle CopyBuffer(ElemType type, size_t count, const void *data) override {
++        BufferHandle h = next ? next->CopyBuffer(type, count, data) : BufferHandle{++id};
++        Line(StringPrintf("%s = CopyBuffer(%s, %d, hash %s)", H("buf", h),
++                          TypeName(type), count,
++                          TraceHashString(data, BufferBytes(type, count))));
++        return h;
++    }
++    TextureHandle CreateFloatTexture(std::string_view type, Params p,
++                                     XformKeys xform) override {
++        TextureHandle h = next ? next->CreateFloatTexture(type, p, xform)
++                               : TextureHandle{++id};
++        Line(StringPrintf("%s = CreateFloatTexture(\"%s\", {%s}, %s)", H("tex", h), std::string(type),
++                          p.ToString(), TraceXform(xform)));
++        return h;
++    }
++    TextureHandle CreateSpectrumTexture(std::string_view type, Params p,
++                                        XformKeys xform) override {
++        TextureHandle h = next ? next->CreateSpectrumTexture(type, p, xform)
++                               : TextureHandle{++id};
++        Line(StringPrintf("%s = CreateSpectrumTexture(\"%s\", {%s}, %s)", H("tex", h),
++                          std::string(type), p.ToString(), TraceXform(xform)));
++        return h;
++    }
++    MaterialHandle CreateMaterial(std::string_view type, Params p) override {
++        MaterialHandle h = next ? next->CreateMaterial(type, p) : MaterialHandle{++id};
++        Line(StringPrintf("%s = CreateMaterial(\"%s\", {%s})", H("mtl", h), std::string(type),
++                          p.ToString()));
++        return h;
++    }
++    MediumHandle CreateMedium(std::string_view type, Params p, XformKeys xform) override {
++        MediumHandle h = next ? next->CreateMedium(type, p, xform) : MediumHandle{++id};
++        Line(StringPrintf("%s = CreateMedium(\"%s\", {%s}, %s)", H("med", h), std::string(type),
++                          p.ToString(), TraceXform(xform)));
++        return h;
++    }
++    ShapeHandle CreateShape(std::string_view type, Params p, ShapeBinding b) override {
++        ShapeHandle h = next ? next->CreateShape(type, p, b) : ShapeHandle{++id};
++        std::string light;
++        if (b.areaLight)
++            light = StringPrintf(" arealight \"%s\" {%s}", b.areaLightType,
++                                 b.areaLight->ToString());
++        Line(StringPrintf("%s = CreateShape(\"%s\", {%s}, {material %s%s inside %s "
++                          "outside %s%s xform %s})",
++                          H("shp", h), std::string(type), p.ToString(), H("mtl", b.material), light,
++                          H("med", b.inside), H("med", b.outside),
++                          b.reverseOrientation ? " reverse" : "", TraceXform(b.xform)));
++        return h;
++    }
++    PrototypeHandle CreatePrototype(pstd::span<const ShapeHandle> shapes) override {
++        PrototypeHandle h = next ? next->CreatePrototype(shapes) : PrototypeHandle{++id};
++        std::string s;
++        for (ShapeHandle sh : shapes)
++            s += " " + H("shp", sh);
++        Line(StringPrintf("%s = CreatePrototype([%s ])", H("pro", h), s));
++        return h;
++    }
++    InstancesHandle CreateInstances(PrototypeHandle proto, BufferHandle worldFromInstance,
++                                    pstd::span<const pbrt::Float> keyTimes,
++                                    Params perInstance) override {
++        InstancesHandle h = next ? next->CreateInstances(proto, worldFromInstance,
++                                                         keyTimes, perInstance)
++                                 : InstancesHandle{++id};
++        Line(StringPrintf("%s = CreateInstances(%s, %s, times [%s ], {%s})", H("ins", h),
++                          H("pro", proto), H("buf", worldFromInstance), Times(keyTimes),
++                          perInstance.ToString()));
++        return h;
++    }
++    LightHandle CreateLight(std::string_view type, Params p, XformKeys xform,
++                            MediumHandle medium) override {
++        LightHandle h = next ? next->CreateLight(type, p, xform, medium) : LightHandle{++id};
++        Line(StringPrintf("%s = CreateLight(\"%s\", {%s}, %s, %s)", H("lgt", h), std::string(type),
++                          p.ToString(), TraceXform(xform), H("med", medium)));
++        return h;
++    }
++    CameraHandle CreateCamera(std::string_view type, Params p, XformKeys xform,
++                              MediumHandle medium) override {
++        CameraHandle h = next ? next->CreateCamera(type, p, xform, medium)
++                              : CameraHandle{++id};
++        Line(StringPrintf("%s = CreateCamera(\"%s\", {%s}, %s, %s)", H("cam", h), std::string(type),
++                          p.ToString(), TraceXform(xform), H("med", medium)));
++        return h;
++    }
++
++    void SetFilm(std::string_view type, Params p) override {
++        Setting("SetFilm", type, p, &SceneInterface::SetFilm);
++    }
++    void SetSampler(std::string_view type, Params p) override {
++        Setting("SetSampler", type, p, &SceneInterface::SetSampler);
++    }
++    void SetFilter(std::string_view type, Params p) override {
++        Setting("SetFilter", type, p, &SceneInterface::SetFilter);
++    }
++    void SetIntegrator(std::string_view type, Params p) override {
++        Setting("SetIntegrator", type, p, &SceneInterface::SetIntegrator);
++    }
++    void SetAccelerator(std::string_view type, Params p) override {
++        Setting("SetAccelerator", type, p, &SceneInterface::SetAccelerator);
++    }
++    Status SetCamera(CameraHandle c) override {
++        Line(StringPrintf("SetCamera(%s)", H("cam", c)));
++        return next ? next->SetCamera(c) : Status{};
++    }
++    Status SetOption(std::string_view name, std::string_view value) override {
++        Line(StringPrintf("SetOption(\"%s\", \"%s\")", std::string(name),
++                          std::string(value)));
++        return next ? next->SetOption(name, value) : Status{};
++    }
++    Status SetBinding(ShapeHandle s, ShapeBinding b) override {
++        Line(StringPrintf("SetBinding(%s, {material %s inside %s outside %s%s xform %s})",
++                          H("shp", s), H("mtl", b.material), H("med", b.inside),
++                          H("med", b.outside), b.reverseOrientation ? " reverse" : "",
++                          TraceXform(b.xform)));
++        return next ? next->SetBinding(s, std::move(b)) : Status{};
++    }
++    Status SetInstances(InstancesHandle i, BufferHandle worldFromInstance,
++                        pstd::span<const pbrt::Float> keyTimes,
++                        Params perInstance) override {
++        Line(StringPrintf("SetInstances(%s, %s, times [%s ], {%s})", H("ins", i),
++                          H("buf", worldFromInstance), Times(keyTimes),
++                          perInstance.ToString()));
++        return next ? next->SetInstances(i, worldFromInstance, keyTimes, perInstance)
++                    : Status{};
++    }
++    Status UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
++                        size_t count) override {
++        Line(StringPrintf("UpdateBuffer(%s, %d)", H("buf", b), count));
++        return next ? next->UpdateBuffer(b, data, count) : Status{};
++    }
++    Status SetRenderOrigin(Point3f p) override {
++        Line(StringPrintf("SetRenderOrigin(%f %f %f)", p.x, p.y, p.z));
++        return next ? next->SetRenderOrigin(p) : Status{};
++    }
++    Status Commit(CommitReport *report) override {
++        Line("Commit()");
++        return next ? next->Commit(report) : Status{};
++    }
++    Status WriteText(std::ostream &o) const override {
++        const_cast<TraceScene *>(this)->Line("WriteText()");
++        return next ? next->WriteText(o) : Status{};
++    }
++    Status Render(ImageSink *sink) override {
++        Line("Render()");
++        return next ? next->Render(sink) : Status{};
++    }
++    void Stop() override {
++        Line("Stop()");
++        if (next)
++            next->Stop();
++    }
++    Status Wait() override { return next ? next->Wait() : Status{}; }
++    bool IsRendering() const override { return next && next->IsRendering(); }
++
++  protected:
++    Status setParams(uint64_t h, Params p, bool replace) override {
++        Line(StringPrintf("SetParams(#%d, {%s}%s)", int64_t(h), p.ToString(),
++                          replace ? ", replace" : ""));
++        return next ? Forward::SetParams(*next, h, std::move(p), replace) : Status{};
++    }
++    Status setTransform(uint64_t h, XformKeys xform) override {
++        Line(StringPrintf("SetTransform(#%d, %s)", int64_t(h), TraceXform(xform)));
++        return next ? Forward::SetTransform(*next, h, std::move(xform)) : Status{};
++    }
++    Status deleteObject(uint64_t h) override {
++        Line(StringPrintf("Delete(#%d)", int64_t(h)));
++        return next ? Forward::Delete(*next, h) : Status{};
++    }
++
++  private:
++    // The protected virtuals of another SceneInterface, through a handle of
++    // no particular kind (the target checks kinds at run time).
++    struct AnyTag;
++    struct Forward {
++        static Status SetParams(SceneInterface &s, uint64_t h, Params p, bool replace) {
++            return s.SetParams(Handle<AnyTag>{h}, std::move(p), replace);
++        }
++        static Status SetTransform(SceneInterface &s, uint64_t h, XformKeys x) {
++            return s.SetTransform(Handle<AnyTag>{h}, std::move(x));
++        }
++        static Status Delete(SceneInterface &s, uint64_t h) {
++            return s.Delete(Handle<AnyTag>{h});
++        }
++    };
++    static const char *TypeName(ElemType t) {
++        static const char *names[] = {"Float",   "Int",     "Point2", "Point3",
++                                      "Vector3", "Normal3", "Matrix4"};
++        return names[int(t)];
++    }
++    static std::string Times(pstd::span<const pbrt::Float> t) {
++        std::string s;
++        for (pbrt::Float v : t)
++            s += StringPrintf(" %f", v);
++        return s;
++    }
++    void Setting(const char *call, std::string_view type, const Params &p,
++                 void (SceneInterface::*set)(std::string_view, Params)) {
++        Line(StringPrintf("%s(\"%s\", {%s})", call, std::string(type), p.ToString()));
++        if (next)
++            (next->*set)(type, p);
++    }
++    void Line(const std::string &s) { os << s << '\n'; }
++
++    std::ostream &os;
++    SceneInterface *next;
++    uint64_t id = 0;
++    std::string none;
++};
++
++}  // namespace
++
++std::unique_ptr<SceneInterface> MakeTraceScene(std::ostream &os, SceneInterface *next) {
++    return std::make_unique<TraceScene>(os, next);
++}
++
++///////////////////////////////////////////////////////////////////////////
++// ServeApi
++
++namespace {
++
++// Render events to the client (sockets) and to the display server.
++class ServerSink : public ImageSink {
++  public:
++    ServerSink(Channel *channel, std::unique_ptr<ImageSink> display)
++        : channel(channel), display(std::move(display)) {}
++    void Begin(const FilmLayout &l) override {
++        if (display)
++            display->Begin(l);
++        if (!channel)
++            return;
++        Out o;
++        o.I32(l.resolution.x);
++        o.I32(l.resolution.y);
++        o.I32(l.pixelBounds.pMin.x);
++        o.I32(l.pixelBounds.pMin.y);
++        o.I32(l.pixelBounds.pMax.x);
++        o.I32(l.pixelBounds.pMax.y);
++        o.Str(l.filename);
++        channel->Send(OpSinkBegin, o.b);
++    }
++    void Progress(const RenderProgress &p) override {
++        if (display)
++            display->Progress(p);
++        if (!channel)
++            return;
++        Out o;
++        o.Str(p.stage);
++        channel->Send(OpSinkProgress, o.b);
++    }
++    void Message(LogLevel level, std::string_view text) override {
++        if (display)
++            display->Message(level, text);
++        if (!channel)
++            return;
++        Out o;
++        o.U8(uint8_t(level));
++        o.Str(text);
++        channel->Send(OpSinkMessage, o.b);
++    }
++    void End(const Status &s) override {
++        if (display)
++            display->End(s);
++        if (!channel)
++            return;
++        Out o;
++        EncodeStatus(o, s);
++        channel->Send(OpSinkEnd, o.b);
++    }
++
++  private:
++    Channel *channel;
++    std::unique_ptr<ImageSink> display;
++};
++
++}  // namespace
++
++bool IsApiStream(const std::string &path) {
++    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return false;
++    char m[8];
++    bool is = read(fd, m, 8) == 8 && std::memcmp(m, kMagic, 8) == 0;
++    close(fd);
++    return is;
++}
++
++Status ServeApi(int fd, const ServeOptions &so) {
++    Channel ch;
++    ch.fd = fd;
++    ch.socket = so.socket;
++    Channel *replies = so.socket ? &ch : nullptr;
++    auto reply = [&](uint32_t op, const Out &o) {
++        if (replies)
++            replies->Send(op, o.b);
++    };
++
++    std::string error;
++    std::vector<int> fds;
++    uint8_t h[kStreamHeaderBytes];
++    if (!ch.ReadAll(h, sizeof(h), nullptr, &error, false))
++        return Status::Error(error.empty() ? "scene API: empty stream." : error);
++    if (Status s = CheckStreamHeader(h); !s) {
++        Out o;
++        EncodeStatus(o, s);
++        reply(OpHelloDone, o);
++        return s;
++    }
++
++    uint32_t op;
++    std::vector<uint8_t> payload;
++    if (!ch.Read(&op, &payload, &fds, &error) || op != OpHello)
++        return Status::Error(error.empty() ? "scene API: the stream starts without a hello."
++                                           : error);
++    SceneOptions opts;
++    {
++        In in(payload);
++        opts = DecodeOptions(in);
++        if (!in.ok)
++            return Status::Error("scene API: malformed hello.");
++    }
++    if (so.device)
++        opts.device = *so.device;
++    if (so.quiet)
++        opts.quiet = *so.quiet;
++
++    Status created;
++    std::unique_ptr<Scene> real;
++    if (so.apply)
++        real = Scene::Create(opts, &created);
++    std::unique_ptr<SceneInterface> trace;
++    if (so.trace && (real || !so.apply)) {
++        *so.trace << StringPrintf("# SceneOptions device \"%s\" colorSpace \"%s\"\n",
++                                  opts.device, opts.colorSpace);
++        trace = MakeTraceScene(*so.trace, real.get());
++    }
++    SceneInterface *target = trace ? trace.get() : real.get();
++    if (!target && created.ok)
++        created = Status::Error("scene API: nothing to serve to.");
++    {
++        Out o;
++        EncodeStatus(o, created);
++        reply(OpHelloDone, o);
++    }
++    if (!created)
++        return created;
++
++    std::map<uint64_t, uint64_t> ids;
++    IdMap map = [&](uint64_t client) -> uint64_t {
++        if (!client)
++            return 0;
++        auto it = ids.find(client);
++        return it == ids.end() ? kUnknownId : it->second;
++    };
++    Status pending;  // the first error of a call without a reply
++    auto note = [&](const Status &s) {
++        if (!s && pending.ok)
++            pending = s;
++    };
++    auto made = [&](uint64_t client, uint64_t handle, const char *what) {
++        if (handle)
++            ids[client] = handle;
++        else
++            note(Status::Error(StringPrintf("%s: %s", what, target->LastError())));
++    };
++    std::unique_ptr<ServerSink> sink;
++    struct AnyTag;
++
++    auto finish = [&](Status s) {
++        if (target->IsRendering())
++            target->Stop();
++        target->Wait();
++        for (int f : fds)
++            close(f);
++        return s;
++    };
++
++    while (true) {
++        for (int f : fds)
++            close(f);
++        if (!ch.Read(&op, &payload, &fds, &error))
++            return finish(error.empty() ? Status{} : Status::Error(error));
++        In in(payload);
++        switch (op) {
++        case OpCreateBuffer:
++        case OpUpdateBuffer: {
++            if (payload.size() < kBufferHeaderBytes)
++                return finish(Status::Error("scene API: malformed buffer record."));
++            uint64_t id, count, bytes;
++            std::memcpy(&id, payload.data(), 8);
++            std::memcpy(&count, payload.data() + 8, 8);
++            std::memcpy(&bytes, payload.data() + 16, 8);
++            ElemType type = ElemType(payload[24]);
++            bool viaFd = payload[25] == 1;
++            if (payload[24] > uint8_t(ElemType::Matrix4) || bytes != BufferBytes(type, count))
++                return finish(Status::Error("scene API: malformed buffer record."));
++            std::shared_ptr<const void> data;
++            if (viaFd) {
++                if (fds.size() != 1)
++                    return finish(Status::Error("scene API: buffer descriptor missing."));
++                struct stat st;
++                if (fstat(fds[0], &st) != 0 || uint64_t(st.st_size) < bytes)
++                    return finish(Status::Error("scene API: buffer descriptor too small."));
++                void *p = bytes ? mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fds[0], 0)
++                                : nullptr;
++                if (p == MAP_FAILED)
++                    return finish(Status::Error(DescribeErrno("scene API: buffer mmap")));
++                size_t n = bytes;
++                data = std::shared_ptr<const void>(
++                    p, [n](const void *q) {
++                        if (q)
++                            munmap(const_cast<void *>(q), n);
++                    });
++            } else {
++                if (payload.size() != kBufferHeaderBytes + bytes)
++                    return finish(Status::Error("scene API: malformed buffer record."));
++                // Adopt the record's own memory (16-byte aligned data).
++                auto holder = std::make_shared<std::vector<uint8_t>>(std::move(payload));
++                data = std::shared_ptr<const void>(holder,
++                                                   holder->data() + kBufferHeaderBytes);
++                payload.clear();
++            }
++            if (op == OpCreateBuffer) {
++                BufferHandle b = target->CreateBuffer(type, count, data);
++                made(id, b.id, "CreateBuffer");
++            } else
++                note(target->UpdateBuffer(BufferHandle{map(id)}, data, count));
++            continue;
++        }
++        case OpCreateFloatTexture:
++        case OpCreateSpectrumTexture: {
++            uint64_t id = in.U64();
++            std::string type = in.Str();
++            Params p = ParamsCodec::Decode(in, map);
++            XformKeys x = DecodeXform(in);
++            if (!in.ok)
++                break;
++            TextureHandle t = op == OpCreateFloatTexture
++                                  ? target->CreateFloatTexture(type, std::move(p), x)
++                                  : target->CreateSpectrumTexture(type, std::move(p), x);
++            made(id, t.id, "CreateTexture");
++            break;
++        }
++        case OpCreateMaterial: {
++            uint64_t id = in.U64();
++            std::string type = in.Str();
++            Params p = ParamsCodec::Decode(in, map);
++            if (!in.ok)
++                break;
++            made(id, target->CreateMaterial(type, std::move(p)).id, "CreateMaterial");
++            break;
++        }
++        case OpCreateMedium: {
++            uint64_t id = in.U64();
++            std::string type = in.Str();
++            Params p = ParamsCodec::Decode(in, map);
++            XformKeys x = DecodeXform(in);
++            if (!in.ok)
++                break;
++            made(id, target->CreateMedium(type, std::move(p), x).id, "CreateMedium");
++            break;
++        }
++        case OpCreateShape: {
++            uint64_t id = in.U64();
++            std::string type = in.Str();
++            Params p = ParamsCodec::Decode(in, map);
++            ShapeBinding b = DecodeBinding(in, map);
++            if (!in.ok)
++                break;
++            made(id, target->CreateShape(type, std::move(p), std::move(b)).id, "CreateShape");
++            break;
++        }
++        case OpCreatePrototype: {
++            uint64_t id = in.U64();
++            uint64_t n = in.U64();
++            if (!in.ok || n > in.Left() / 8) {
++                in.ok = false;
++                break;
++            }
++            std::vector<ShapeHandle> shapes;
++            for (uint64_t i = 0; i < n; ++i)
++                shapes.push_back(ShapeHandle{map(in.U64())});
++            made(id, target->CreatePrototype(shapes).id, "CreatePrototype");
++            break;
++        }
++        case OpCreateInstances: {
++            uint64_t id = in.U64();
++            PrototypeHandle proto{map(in.U64())};
++            BufferHandle buf{map(in.U64())};
++            std::vector<pbrt::Float> times = in.Vec<pbrt::Float>();
++            Params p = ParamsCodec::Decode(in, map);
++            if (!in.ok)
++                break;
++            made(id, target->CreateInstances(proto, buf, times, std::move(p)).id,
++                 "CreateInstances");
++            break;
++        }
++        case OpCreateLight:
++        case OpCreateCamera: {
++            uint64_t id = in.U64();
++            std::string type = in.Str();
++            Params p = ParamsCodec::Decode(in, map);
++            XformKeys x = DecodeXform(in);
++            MediumHandle m{map(in.U64())};
++            if (!in.ok)
++                break;
++            if (op == OpCreateLight)
++                made(id, target->CreateLight(type, std::move(p), x, m).id, "CreateLight");
++            else
++                made(id, target->CreateCamera(type, std::move(p), x, m).id, "CreateCamera");
++            break;
++        }
++        case OpSetting: {
++            SettingKind kind = SettingKind(in.U8());
++            std::string type = in.Str();
++            Params p = ParamsCodec::Decode(in, map);
++            if (!in.ok)
++                break;
++            switch (kind) {
++            case SettingKind::Film:
++                target->SetFilm(type, std::move(p));
++                break;
++            case SettingKind::Sampler:
++                target->SetSampler(type, std::move(p));
++                break;
++            case SettingKind::Filter:
++                target->SetFilter(type, std::move(p));
++                break;
++            case SettingKind::Integrator:
++                target->SetIntegrator(type, std::move(p));
++                break;
++            case SettingKind::Accelerator:
++                target->SetAccelerator(type, std::move(p));
++                break;
++            default:
++                in.ok = false;
++            }
++            break;
++        }
++        case OpSetCamera:
++            note(target->SetCamera(CameraHandle{map(in.U64())}));
++            break;
++        case OpSetOption: {
++            std::string name = in.Str(), value = in.Str();
++            if (in.ok)
++                note(target->SetOption(name, value));
++            break;
++        }
++        case OpSetParams: {
++            uint64_t id = map(in.U64());
++            Params p = ParamsCodec::Decode(in, map);
++            bool replace = in.U8() != 0;
++            if (in.ok)
++                note(target->SetParams(Handle<AnyTag>{id}, std::move(p), replace));
++            break;
++        }
++        case OpSetTransform: {
++            uint64_t id = map(in.U64());
++            XformKeys x = DecodeXform(in);
++            if (in.ok)
++                note(target->SetTransform(Handle<AnyTag>{id}, std::move(x)));
++            break;
++        }
++        case OpSetBinding: {
++            ShapeHandle s{map(in.U64())};
++            ShapeBinding b = DecodeBinding(in, map);
++            if (in.ok)
++                note(target->SetBinding(s, std::move(b)));
++            break;
++        }
++        case OpSetInstances: {
++            InstancesHandle i{map(in.U64())};
++            BufferHandle buf{map(in.U64())};
++            std::vector<pbrt::Float> times = in.Vec<pbrt::Float>();
++            Params p = ParamsCodec::Decode(in, map);
++            if (in.ok)
++                note(target->SetInstances(i, buf, times, std::move(p)));
++            break;
++        }
++        case OpDelete: {
++            uint64_t client = in.U64();
++            if (!in.ok)
++                break;
++            note(target->Delete(Handle<AnyTag>{map(client)}));
++            ids.erase(client);
++            break;
++        }
++        case OpSetRenderOrigin: {
++            Point3f p;
++            p.x = in.F();
++            p.y = in.F();
++            p.z = in.F();
++            if (in.ok)
++                note(target->SetRenderOrigin(p));
++            break;
++        }
++        case OpCommit: {
++            uint64_t seq = in.U64();
++            if (!in.ok)
++                break;
++            Status s;
++            SceneInterface::CommitReport r;
++            if (!pending) {
++                s = Status::Error("an earlier call failed: " + pending.message);
++                pending = {};
++            } else
++                s = target->Commit(&r);
++            if (!replies && !s)
++                return finish(s);
++            Out o;
++            o.U64(seq);
++            EncodeStatus(o, s);
++            o.U8(r.fullRebuild);
++            o.Strs(r.rebuilt);
++            o.F64(r.seconds);
++            reply(OpCommitDone, o);
++            break;
++        }
++        case OpWriteText: {
++            uint64_t seq = in.U64();
++            if (!in.ok)
++                break;
++            std::ostringstream os;
++            Status s = target->WriteText(os);
++            Out o;
++            o.U64(seq);
++            EncodeStatus(o, s);
++            o.Str(os.str());
++            reply(OpTextDone, o);
++            break;
++        }
++        case OpRender: {
++            std::string address = in.Str();
++            if (!in.ok)
++                break;
++            if (address.empty())
++                address = so.displayServer;
++            if (target->IsRendering()) {
++                Out o;
++                EncodeStatus(o, Status::Error("Render: a render is running."));
++                reply(OpSinkEnd, o);
++                break;
++            }
++            target->Wait();  // the previous render's thread, before its sink goes
++            std::unique_ptr<ImageSink> display;
++            if (!address.empty())
++                display = std::make_unique<DisplayServerSink>(address);
++            sink = std::make_unique<ServerSink>(replies, std::move(display));
++            Status s = target->Render(sink.get());
++            if (!s) {
++                if (!replies)
++                    return finish(s);
++                Out o;
++                EncodeStatus(o, s);
++                reply(OpSinkEnd, o);
++                break;
++            }
++            if (!replies) {  // a stream file: render to the end
++                if (Status w = target->Wait(); !w)
++                    return finish(w);
++            }
++            break;
++        }
++        case OpStop:
++            if (replies)
++                target->Stop();
++            break;
++        case OpHello:
++            return finish(Status::Error("scene API: a second hello."));
++        default:
++            return finish(Status::Error(StringPrintf("scene API: unknown record %d.", int(op))));
++        }
++        if (!in.ok)
++            return finish(Status::Error(StringPrintf("scene API: malformed record %d.", int(op))));
++    }
++}
++
++}  // namespace punkray
+diff --git a/src/pbrt/punkrayremote.h b/src/pbrt/punkrayremote.h
+new file mode 100644
+index 0000000..2d04c6b
+--- /dev/null
++++ b/src/pbrt/punkrayremote.h
+@@ -0,0 +1,166 @@
++// Punk Ray's scene API over a socket or a file (SCENEAPI.md section 6, step 3).
++// Copyright 2026 Jens Mårtensson. Licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++//
++// RemoteScene encodes each SceneInterface call as a binary record and sends
++// it to a `punkray --serve --api` process (or to ServeApi on the other end of a
++// socket), which decodes the records and calls a real Scene. The same records
++// make an API stream file (".prapi"): a delegate session captured with
++// PUNKRAY_API_CAPTURE=<file>, or punkray --to-api-trace --api-stream, replayed
++// with punkray --replay <file>.
++//
++// The format is private to Punk Ray: a stream header (magic, version,
++// sizeof(Float)) and then records (u64 payload bytes, u32 op, u32 fd count,
++// payload), native byte order. Both sides must be the same build; a version
++// mismatch is refused. Buffers of at least RemoteOptions::fdThreshold bytes
++// go over a socket as sealed memfd file descriptors (SCM_RIGHTS); the server
++// maps them and adopts the mapping without copying. In files, buffers are
++// written inline.
++//
++// Calls that return nothing over the wire (Create*, Set*, Delete...) are not
++// answered: their handles are allocated by the client, and an error the
++// server finds is returned by the next Commit, which then builds nothing.
++// Commit, WriteText and the hello are round trips; Render's sink events
++// come back as replies and reach the sink on the client's reply thread.
++
++#ifndef PBRT_PUNKRAYREMOTE_H
++#define PBRT_PUNKRAYREMOTE_H
++
++#include <pbrt/punkrayapi.h>
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <ostream>
++#include <string>
++
++namespace punkray {
++
++constexpr uint32_t kApiStreamVersion = 1;
++
++struct RemoteOptions {
++    // Where the server's render sends pixels (the display-server address, as
++    // DisplayServerSink); empty: the server's default (punkray --display-server).
++    std::string displayServer;
++    // Also write every record to this stream file; default: the
++    // PUNKRAY_API_CAPTURE environment variable, if set.
++    std::optional<std::string> capturePath;
++    // Buffers at least this many bytes go as memfd file descriptors (sockets).
++    size_t fdThreshold = 64 * 1024;
++};
++
++class RemoteScene : public SceneInterface {
++  public:
++    // Over a connected stream socket, which the RemoteScene owns from here
++    // (closed on failure too): sends the stream header and the scene's
++    // options and waits for the server to create its Scene.
++    static std::unique_ptr<RemoteScene> Connect(int fd, const SceneOptions &opts,
++                                                const RemoteOptions &ro = {},
++                                                Status *status = nullptr);
++    // To a stream file only: every call is recorded and succeeds (Commit,
++    // Render and Wait too); nothing renders.
++    static std::unique_ptr<RemoteScene> ToFile(const std::string &path,
++                                               const SceneOptions &opts,
++                                               Status *status = nullptr);
++    // Closes the connection (the server stops its render and exits its loop).
++    ~RemoteScene() override;
++
++    // Not an error from the server (those come from Commit): a broken
++    // connection or a failed write, once it has happened.
++    const std::string &LastError() const override;
++
++    BufferHandle CreateBuffer(ElemType type, size_t count,
++                              std::shared_ptr<const void> data) override;
++    BufferHandle CopyBuffer(ElemType type, size_t count, const void *data) override;
++
++    TextureHandle CreateFloatTexture(std::string_view type, Params p,
++                                     XformKeys xform = {}) override;
++    TextureHandle CreateSpectrumTexture(std::string_view type, Params p,
++                                        XformKeys xform = {}) override;
++    MaterialHandle CreateMaterial(std::string_view type, Params p) override;
++    MediumHandle CreateMedium(std::string_view type, Params p,
++                              XformKeys xform = {}) override;
++    ShapeHandle CreateShape(std::string_view type, Params p, ShapeBinding b = {}) override;
++    PrototypeHandle CreatePrototype(pstd::span<const ShapeHandle> shapes) override;
++    InstancesHandle CreateInstances(PrototypeHandle proto, BufferHandle worldFromInstance,
++                                    pstd::span<const pbrt::Float> keyTimes = {},
++                                    Params perInstance = {}) override;
++    LightHandle CreateLight(std::string_view type, Params p, XformKeys xform = {},
++                            MediumHandle medium = {}) override;
++    CameraHandle CreateCamera(std::string_view type, Params p, XformKeys xform = {},
++                              MediumHandle medium = {}) override;
++
++    void SetFilm(std::string_view type, Params p) override;
++    void SetSampler(std::string_view type, Params p) override;
++    void SetFilter(std::string_view type, Params p) override;
++    void SetIntegrator(std::string_view type, Params p) override;
++    void SetAccelerator(std::string_view type, Params p) override;
++    Status SetCamera(CameraHandle c) override;
++    Status SetOption(std::string_view name, std::string_view value) override;
++
++    Status SetBinding(ShapeHandle s, ShapeBinding b) override;
++    Status SetInstances(InstancesHandle i, BufferHandle worldFromInstance,
++                        pstd::span<const pbrt::Float> keyTimes = {},
++                        Params perInstance = {}) override;
++    Status UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
++                        size_t count) override;
++    Status SetRenderOrigin(Point3f p) override;
++
++    Status Commit(CommitReport *report = nullptr) override;
++    Status WriteText(std::ostream &os) const override;
++
++    Status Render(ImageSink *sink) override;
++    void Stop() override;
++    Status Wait() override;
++    bool IsRendering() const override;
++
++    // Statistics: records and payload bytes sent, buffers sent as file
++    // descriptors.
++    struct Counts {
++        size_t records = 0, bytes = 0, fdBuffers = 0;
++    };
++    Counts SentCounts() const;
++
++    struct Impl;
++
++  private:
++    RemoteScene();
++    Status setParams(uint64_t id, Params p, bool replace) override;
++    Status setTransform(uint64_t id, XformKeys xform) override;
++    Status deleteObject(uint64_t id) override;
++    std::unique_ptr<Impl> impl;
++};
++
++// A SceneInterface that prints each call as one line ("tex#3 =
++// CreateFloatTexture(...)", buffers as type, count and hash) and passes it on
++// to next (if any; without one, handles are numbered here).
++std::unique_ptr<SceneInterface> MakeTraceScene(std::ostream &os,
++                                               SceneInterface *next = nullptr);
++
++// The server side: reads a stream from fd and calls the API.
++struct ServeOptions {
++    // Socket: replies go back on fd. File: no replies; each Render renders
++    // to the end (Wait) before the next record, and Stop is ignored.
++    bool socket = true;
++    // The display server for renders whose Render record names none
++    // (punkray --display-server); empty: no pixels sent (the film still
++    // writes its file).
++    std::string displayServer;
++    // Overrides the stream's SceneOptions::device (the punkray binary's
++    // --gpu decides, as pbrt is initialized by then).
++    std::optional<std::string> device;
++    std::optional<bool> quiet;
++    // Print each call (MakeTraceScene); with apply false, only print.
++    std::ostream *trace = nullptr;
++    bool apply = true;
++};
++// Returns at the end of the stream (EOF), after stopping and waiting for a
++// render; an error for a malformed stream or a version mismatch.
++Status ServeApi(int fd, const ServeOptions &opts);
++
++// Whether a file starts with the API stream header.
++bool IsApiStream(const std::string &path);
++
++}  // namespace punkray
++
++#endif  // PBRT_PUNKRAYREMOTE_H
+diff --git a/src/pbrt/punkraytrace.cpp b/src/pbrt/punkraytrace.cpp
+index 0664342..3cd964d 100644
+--- a/src/pbrt/punkraytrace.cpp
++++ b/src/pbrt/punkraytrace.cpp
+@@ -128,7 +128,7 @@ std::string H(const char *prefix, Handle<Tag> h) {
+ 
+ struct Converter {
+     const Rec &r;
+-    Scene &scene;
++    SceneInterface &scene;
+     std::ostream *trace;
+     ConvertStats stats;
+     Status status;
+@@ -141,7 +141,7 @@ struct Converter {
+     std::map<std::string, PrototypeHandle> prototypes;
+     std::set<std::string> emptyPrototypes;
+ 
+-    Converter(const Rec &r, Scene &scene, std::ostream *trace)
++    Converter(const Rec &r, SceneInterface &scene, std::ostream *trace)
+         : r(r), scene(scene), trace(trace) {}
+ 
+     bool Fail(std::string message) {
+@@ -239,7 +239,8 @@ struct Converter {
+     }
+ 
+     // World from object as the builder had it (cameras: world from camera,
+-    // with the builder's exact inverse).
++    // with the builder's exact inverse; not needed for bit parity on the
++    // test scenes, but free).
+     static XformKeys Keys(const pbrt::PunkRayRecordedXform *x, bool camera = false) {
+         XformKeys k;
+         if (!x)
+@@ -259,7 +260,7 @@ struct Converter {
+         return k;
+     }
+ 
+-    void Setting(void (Scene::*set)(std::string_view, Params), const char *call,
++    void Setting(void (SceneInterface::*set)(std::string_view, Params), const char *call,
+                  const pbrt::SceneEntity &e) {
+         Params p;
+         if (!ToParams(e.parameters, &p, call))
+@@ -371,9 +372,12 @@ struct Converter {
+         if (!Made(buf, "CopyBuffer"))
+             return;
+         ++stats.buffers;
+-        Line(StringPrintf("%s = CopyBuffer(Matrix4, %d, hash %016x)", H("buf", buf),
++        // (TraceHashString takes a void pointer: Hash(Matrix4 *, ...) would
++        // find pbrt::Hash, which hashes the pointer.)
++        Line(StringPrintf("%s = CopyBuffer(Matrix4, %d, hash %s)", H("buf", buf),
+                           g.xforms.size(),
+-                          Hash(g.xforms.data(), g.xforms.size() * sizeof(Matrix4))));
++                          TraceHashString(g.xforms.data(),
++                                          g.xforms.size() * sizeof(Matrix4))));
+         Params per;
+         if (std::any_of(g.ids.begin(), g.ids.end(), [](int id) { return id != -1; }))
+             per.Int("punkrayinstanceid", g.ids);
+@@ -461,11 +465,11 @@ struct Converter {
+                 return s;
+             Line(StringPrintf("SetOption(\"%s\", \"%s\")", name, value));
+         }
+-        Setting(&Scene::SetFilm, "SetFilm", r.film);
+-        Setting(&Scene::SetSampler, "SetSampler", r.sampler);
+-        Setting(&Scene::SetFilter, "SetFilter", r.filter);
+-        Setting(&Scene::SetIntegrator, "SetIntegrator", r.integrator);
+-        Setting(&Scene::SetAccelerator, "SetAccelerator", r.accelerator);
++        Setting(&SceneInterface::SetFilm, "SetFilm", r.film);
++        Setting(&SceneInterface::SetSampler, "SetSampler", r.sampler);
++        Setting(&SceneInterface::SetFilter, "SetFilter", r.filter);
++        Setting(&SceneInterface::SetIntegrator, "SetIntegrator", r.integrator);
++        Setting(&SceneInterface::SetAccelerator, "SetAccelerator", r.accelerator);
+         if (!status)
+             return status;
+ 
+@@ -604,7 +608,21 @@ Status RecordedColorSpace(const Rec &r, std::string *name) {
+     return {};
+ }
+ 
+-Status ConvertRecord(const Rec &r, Scene &scene, std::ostream *trace,
++std::string TraceXform(const XformKeys &k) {
++    return XformString(k);
++}
++
++uint64_t TraceHash(const void *data, size_t bytes) {
++    return data ? Hash(data, bytes) : 0;
++}
++
++std::string TraceHashString(const void *data, size_t bytes) {
++    char s[17];
++    snprintf(s, sizeof(s), "%016llx", (unsigned long long)TraceHash(data, bytes));
++    return s;
++}
++
++Status ConvertRecord(const Rec &r, SceneInterface &scene, std::ostream *trace,
+                      ConvertStats *stats) {
+     Converter c(r, scene, trace);
+     Status s = c.Run();
+diff --git a/src/pbrt/punkraytrace.h b/src/pbrt/punkraytrace.h
+index 90f70a9..4fca59a 100644
+--- a/src/pbrt/punkraytrace.h
++++ b/src/pbrt/punkraytrace.h
+@@ -32,9 +32,14 @@ struct ConvertStats {
+ // Emits the API calls that describe the recorded scene into scene. With
+ // trace set, each call is also printed, one per line ("tex#3 = ..."), with
+ // buffers summarised by element type, count and hash.
+-Status ConvertRecord(const pbrt::BasicScene::PunkRayRecord &r, Scene &scene,
++Status ConvertRecord(const pbrt::BasicScene::PunkRayRecord &r, SceneInterface &scene,
+                      std::ostream *trace = nullptr, ConvertStats *stats = nullptr);
+ 
++// Trace formatting shared with MakeTraceScene (punkrayremote.h).
++std::string TraceXform(const XformKeys &k);
++uint64_t TraceHash(const void *data, size_t bytes);  // FNV-1a
++std::string TraceHashString(const void *data, size_t bytes);  // 16 hex digits
++
+ }  // namespace punkray
+ 
+ #endif  // PBRT_PUNKRAYTRACE_H
+-- 
+2.43.0
+

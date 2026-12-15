@@ -1,0 +1,330 @@
+From 4399e1bd4d922d26e979694146ef52cb4d63cff1 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 1 Dec 2026 07:12:33 +0100
+Subject: [PATCH 070/183] Punk Ray: render stage and progress to the display
+ server (--display-stats)
+
+GPUPLAN L11.1. Key/value stats as display directive 100 ("pid" first),
+sent by the display update thread when they change and again after a
+connect: stage (Loading scene, Building scene, the ProgressReporter's
+title, Denoising), progress 0..1 and its elapsed time from the
+ProgressReporter loop (CPU, wavefront, GPU). Off by default: tev doesn't
+know the directive.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cmd/pbrt.cpp              |  8 ++++
+ src/pbrt/cpu/render.cpp            |  3 ++
+ src/pbrt/film.cpp                  |  2 +
+ src/pbrt/util/display.cpp          | 70 ++++++++++++++++++++++++++++++
+ src/pbrt/util/display.h            |  9 ++++
+ src/pbrt/util/progressreporter.cpp | 10 +++++
+ src/pbrt/wavefront/wavefront.cpp   |  2 +
+ 7 files changed, 104 insertions(+)
+
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 5e778e7..8cf11fd 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -125,6 +125,8 @@ Rendering options:
+                                 "accepted", "declined", "done<TAB>ok|stopped".
+   --persistent                  Punk Ray, with --serve: keep the built world and render later
+                                 scenes that change only camera, film or sampler against it.
++  --display-stats               Punk Ray: also send render stage and progress to the
++                                --display-server (for the Punk Ray delegate, not tev).
+   --wavefront                   Use wavefront volumetric path integrator.
+   --write-partial-images        Periodically write the current image to disk, rather
+                                 than waiting for the end of rendering. Default: disabled.
+@@ -345,6 +347,7 @@ void ReadAll(const std::string &path, std::string *out) {
+                            timer.ElapsedSeconds());
+                     if (!displayServer.empty())
+                         ConnectToDisplayServer(displayServer);
++                    PunkRayDisplayStage("Camera change, world kept");
+                     if (useWavefront)
+                         PunkRayRenderWavefront(wavefront);
+                     else
+@@ -372,6 +375,7 @@ void ReadAll(const std::string &path, std::string *out) {
+             worldScene = std::make_unique<BasicScene>();
+             worldBuilder = std::make_unique<BasicSceneBuilder>(worldScene.get());
+             std::vector<std::string> files = {f[2]};
++            PunkRayDisplayStage("Loading scene");
+             ParseFiles(worldBuilder.get(), files);
+             if (!persistent) {
+                 if (useWavefront)
+@@ -417,6 +421,7 @@ int main(int argc, char *argv[]) {
+     std::string renderCoordSys = "cameraworld";
+     bool format = false, toPly = false;
+     bool serve = false, persistent = false;  // Punk Ray (GPUPLAN L4 A/B)
++    bool displayStats = false;               // Punk Ray (GPUPLAN L11.1)
+ 
+     // Process command-line arguments
+     for (auto iter = args.begin(); iter != args.end(); ++iter) {
+@@ -505,6 +510,7 @@ int main(int argc, char *argv[]) {
+             ParseArg(&iter, args.end(), "seed", &options.seed, onError) ||
+             ParseArg(&iter, args.end(), "serve", &serve, onError) ||
+             ParseArg(&iter, args.end(), "persistent", &persistent, onError) ||
++            ParseArg(&iter, args.end(), "display-stats", &displayStats, onError) ||
+             ParseArg(&iter, args.end(), "spp", &options.pixelSamples, onError) ||
+             ParseArg(&iter, args.end(), "stats", &options.printStatistics, onError) ||
+             ParseArg(&iter, args.end(), "toply", &toPly, onError) ||
+@@ -604,6 +610,7 @@ int main(int argc, char *argv[]) {
+     }
+ 
+     // Initialize pbrt
++    PunkRayEnableDisplayStats(displayStats);
+     InitPBRT(options);
+ 
+     if (serve) {
+@@ -622,6 +629,7 @@ int main(int argc, char *argv[]) {
+         // Parse provided scene description files
+         BasicScene scene;
+         BasicSceneBuilder builder(&scene);
++        PunkRayDisplayStage("Loading scene");
+         ParseFiles(&builder, filenames);
+ 
+         // Render the scene
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index c1e0b1d..c5f2899 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -10,6 +10,7 @@
+ #include <pbrt/cpu/aggregates.h>
+ #include <pbrt/cpu/integrators.h>
+ #include <pbrt/film.h>
++#include <pbrt/util/display.h>
+ #include <pbrt/filters.h>
+ #include <pbrt/lights.h>
+ #include <pbrt/materials.h>
+@@ -24,6 +25,7 @@
+ namespace pbrt {
+ 
+ void RenderCPU(BasicScene &parsedScene) {
++    PunkRayDisplayStage("Building scene");  // Punk Ray (GPUPLAN L11.1)
+     Allocator alloc;
+     ThreadLocal<Allocator> threadAllocators([]() { return Allocator(); });
+ 
+@@ -175,6 +177,7 @@ struct PunkRayCPUWorld {
+ };
+ 
+ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
++    PunkRayDisplayStage("Building scene");
+     PunkRayCPUWorld *world = new PunkRayCPUWorld;
+     world->media = scene.CreateMedia();
+     world->textures = scene.CreateTextures();
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 04bffa2..283254a 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -24,6 +24,7 @@
+ #include <pbrt/util/colorspace.h>
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/file.h>
++#include <pbrt/util/display.h>
+ #include <pbrt/util/gui.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/lowdiscrepancy.h>
+@@ -689,6 +690,7 @@ void RGBFilm::Denoise(Float splatScale) {
+     if (!denoise)
+         return;
+ #ifdef PBRT_HAS_OIDN
++    PunkRayDisplayStage("Denoising");  // Punk Ray (GPUPLAN L11.1)
+     const Point2i res(pixelBounds.Diagonal());
+     const size_t n = size_t(res.x) * res.y, bytes = 3 * n * sizeof(float);
+     std::vector<float> color(3 * n), albedo(3 * n), normal(3 * n), out(3 * n);
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index e8bc710..594f0d4 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -16,6 +16,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <map>
+ #include <mutex>
+ #include <thread>
+ 
+@@ -212,6 +213,7 @@ enum DisplayDirective : uint8_t {
+     CloseImage = 2,
+     UpdateImage = 3,
+     CreateImage = 4,
++    PunkRayStats = 100,  // Punk Ray: NUL-terminated key, value, key, value...
+ };
+ 
+ void Serialize(uint8_t **ptr, const std::string &s) {
+@@ -409,6 +411,68 @@ bool DisplayItem::SendOpenImage(IPCChannel &ipcChannel) {
+     return ipcChannel.Send(pstd::MakeSpan(buffer, ptr - buffer));
+ }
+ 
++// Punk Ray (GPUPLAN L11.1): render stats, sent by the update thread when
++// they changed (and again after every connect).
++static std::atomic<bool> statsEnabled{false};
++static std::mutex statsMutex;
++static std::map<std::string, std::string> stats;
++static uint64_t statsVersion = 0, statsSentVersion = 0;
++
++void PunkRayEnableDisplayStats(bool enable) {
++    statsEnabled = enable;
++}
++
++bool PunkRayDisplayStatsEnabled() {
++    return statsEnabled;
++}
++
++void PunkRayDisplayStat(const std::string &key, const std::string &value) {
++    if (!statsEnabled)
++        return;
++    std::lock_guard<std::mutex> lock(statsMutex);
++    std::string &v = stats[key];
++    if (v != value) {
++        v = value;
++        ++statsVersion;
++    }
++}
++
++void PunkRayDisplayStage(const std::string &stage) {
++    PunkRayDisplayStat("stage", stage);
++}
++
++static void SendStats(IPCChannel &ipcChannel) {
++    if (!statsEnabled)
++        return;
++    std::vector<uint8_t> buffer;
++    uint64_t version;
++    {
++        std::lock_guard<std::mutex> lock(statsMutex);
++        if (statsVersion == statsSentVersion)
++            return;
++        version = statsVersion;
++        // The pid first: the delegate ignores stats from stale processes.
++        std::vector<std::pair<std::string, std::string>> kv = {
++            {"pid", std::to_string(getpid())}};
++        for (const auto &e : stats)
++            kv.push_back(e);
++        size_t size = 4 + 1;
++        for (const auto &e : kv)
++            size += e.first.size() + e.second.size() + 2;
++        buffer.resize(size);
++        uint8_t *ptr = buffer.data() + 4;  // Send() writes the length
++        Serialize(&ptr, DisplayDirective::PunkRayStats);
++        for (const auto &e : kv) {
++            Serialize(&ptr, e.first);
++            Serialize(&ptr, e.second);
++        }
++    }
++    if (ipcChannel.Send(pstd::MakeSpan(buffer.data(), buffer.size()))) {
++        std::lock_guard<std::mutex> lock(statsMutex);
++        statsSentVersion = version;
++    }
++}
++
+ static std::atomic<bool> exitThread{false};
+ static std::mutex mutex;
+ static std::thread updateThread;
+@@ -434,12 +498,14 @@ static void updateDynamicItems() {
+         std::lock_guard<std::mutex> lock(mutex);
+         for (auto &item : dynamicItems)
+             item.Display(*channel);
++        SendStats(*channel);
+     }
+ 
+     // One last time to get the last bits
+     std::lock_guard<std::mutex> lock(mutex);
+     for (auto &item : dynamicItems)
+         item.Display(*channel);
++    SendStats(*channel);
+ 
+     dynamicItems.clear();
+     delete channel;
+@@ -449,6 +515,10 @@ static void updateDynamicItems() {
+ void ConnectToDisplayServer(const std::string &host) {
+     CHECK(channel == nullptr);
+     channel = new IPCChannel(host);
++    {
++        std::lock_guard<std::mutex> lock(statsMutex);
++        statsSentVersion = statsVersion - 1;  // a new connection gets them all
++    }
+ 
+     updateThread = std::thread(updateDynamicItems);
+ }
+diff --git a/src/pbrt/util/display.h b/src/pbrt/util/display.h
+index 5884177..001368a 100644
+--- a/src/pbrt/util/display.h
++++ b/src/pbrt/util/display.h
+@@ -23,6 +23,15 @@ namespace pbrt {
+ void ConnectToDisplayServer(const std::string &host);
+ void DisconnectFromDisplayServer();
+ 
++// Punk Ray (GPUPLAN L11.1): render stats for the display server (the delegate),
++// sent as key/value pairs (directive 100) whenever they change. Off unless
++// --display-stats: tev doesn't know the directive.
++void PunkRayEnableDisplayStats(bool enable);
++bool PunkRayDisplayStatsEnabled();
++void PunkRayDisplayStat(const std::string &key, const std::string &value);
++// The render's current stage ("Loading scene", "Building scene", "Rendering", ...).
++void PunkRayDisplayStage(const std::string &stage);
++
+ void DisplayStatic(
+     std::string title, Point2i resolution, std::vector<std::string> channelNames,
+     std::function<void(Bounds2i, pstd::span<pstd::span<float>>)> getValues);
+diff --git a/src/pbrt/util/progressreporter.cpp b/src/pbrt/util/progressreporter.cpp
+index 2a8af63..08b195e 100644
+--- a/src/pbrt/util/progressreporter.cpp
++++ b/src/pbrt/util/progressreporter.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <pbrt/util/progressreporter.h>
+ 
++#include <pbrt/util/display.h>
++
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/util.h>
+ #endif
+@@ -41,6 +43,10 @@ ProgressReporter::ProgressReporter(int64_t totalWork, std::string title, bool qu
+     : totalWork(std::max<int64_t>(1, totalWork)), title(title), quiet(quiet) {
+     workDone = 0;
+     exitThread = false;
++    if (!quiet) {  // Punk Ray (GPUPLAN L11.1): stage and progress for the delegate
++        PunkRayDisplayStage(title);
++        PunkRayDisplayStat("progress", "0");
++    }
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (gpu) {
+@@ -144,6 +150,8 @@ void ProgressReporter::printBar() {
+ 
+         // Update elapsed time and estimated time to completion
+         Float elapsed = ElapsedSeconds();
++        PunkRayDisplayStat("progress", StringPrintf("%.5f", percentDone));
++        PunkRayDisplayStat("progress_elapsed", StringPrintf("%.2f", elapsed));
+         Float estRemaining = elapsed / percentDone - elapsed;
+         if (exitThread)
+             printf(" (%.1fs)       ", *finishTime);
+@@ -184,6 +192,8 @@ void ProgressReporter::Done() {
+             if (updateThread.joinable())
+                 updateThread.join();
+             printf("\n");
++            PunkRayDisplayStat("progress", "1");
++            PunkRayDisplayStat("progress_elapsed", StringPrintf("%.2f", *finishTime));
+         }
+     }
+ }
+diff --git a/src/pbrt/wavefront/wavefront.cpp b/src/pbrt/wavefront/wavefront.cpp
+index ec84a46..2f1ee29 100644
+--- a/src/pbrt/wavefront/wavefront.cpp
++++ b/src/pbrt/wavefront/wavefront.cpp
+@@ -10,10 +10,12 @@
+ #include <pbrt/gpu/memory.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/wavefront/integrator.h>
++#include <pbrt/util/display.h>
+ 
+ namespace pbrt {
+ 
+ WavefrontPathIntegrator *PunkRayCreateWavefront(BasicScene &scene) {
++    PunkRayDisplayStage("Building scene");  // Punk Ray (GPUPLAN L11.1)
+     WavefrontPathIntegrator *integrator = nullptr;
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-- 
+2.43.0
+

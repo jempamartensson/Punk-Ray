@@ -1,0 +1,331 @@
+From 23dd3f8cc2b75cc08a957e74e047231b7f70249e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 12 Dec 2026 21:43:36 +0100
+Subject: [PATCH 168/183] Punk Ray: punkray:limitLoss, the light the limits per
+ bounce type removed (patch 167)
+
+PERFPLAN P13.4. With this AOV asked for, paths go on past a limit; what they find there goes to a
+light-path bucket of its own and is taken off the beauty, so beauty + limitLoss is the render without
+limits, path by path. Also files a BSSRDF exit's shadow rays before the next vertex replaces their
+classification (light-path AOVs on the wavefront and GPU).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YAMjfxE4zvfSrBLSB
+---
+ src/pbrt/cpu/integrators.cpp       | 45 +++++++++++++++++++++++-------
+ src/pbrt/film.cpp                  |  1 +
+ src/pbrt/film.h                    | 22 +++++++++++++--
+ src/pbrt/wavefront/film.cpp        |  2 ++
+ src/pbrt/wavefront/integrator.cpp  |  4 +++
+ src/pbrt/wavefront/integrator.h    |  1 +
+ src/pbrt/wavefront/media.cpp       | 10 +++++--
+ src/pbrt/wavefront/surfscatter.cpp | 13 +++++++--
+ 8 files changed, 81 insertions(+), 17 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 51bfb26..2b54a3e 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -416,6 +416,9 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+             visibleSurface.punkrayLpe = lpeBuckets;
+             for (SampledSpectrum &b : lpeBuckets)
+                 b *= cameraRay->weight;
++            // PERFPLAN P13.4: light past the limits per bounce type.
++            if (lpeFilm->PunkRayWantsLimitLoss())
++                L -= lpeBuckets[PunkRayLpeLimitLoss];
+             if (nGroups > 0) {
+                 visibleSurface.punkrayGroups = groupSums;
+                 for (int i = 0; i < nGroups; ++i)
+@@ -1280,10 +1283,22 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     int lpeKind = PunkRayLpeKindCamera, lpeSkip = 0;
+     bool lpeWalk = false;
+     SampledSpectrum lpeShare(0.f);
++    // PERFPLAN P13.4: with punkray:limitLoss paths go on past a limit. keep is
++    // the share of their light that is within the limits, and goes to the
++    // beauty; the rest goes to the loss. (beta doesn't get bounceScale then.)
++    const bool limitLoss =
++        bounceLimits.on && lpe && lpeFilm && lpeFilm->PunkRayWantsLimitLoss();
++    SampledSpectrum keep(1.f);
+     auto lpeAdd = [&](const SampledSpectrum &c, int group, bool background = false) {
+-        if (lpe)
+-            PunkRayLpeAdd(lpe, lpeGroups, lpeGa, group, lpeKind, lpeShare, depth - lpeSkip,
+-                          background, c);
++        if (!lpe)
++            return;
++        SampledSpectrum in = c;
++        if (limitLoss) {
++            in *= keep;
++            lpe[PunkRayLpeLimitLoss] += c - in;
++        }
++        PunkRayLpeAdd(lpe, lpeGroups, lpeGa, group, lpeKind, lpeShare, depth - lpeSkip,
++                      background, in);
+     };
+     int ldGroup = 0;  // SampleLd's light's group
+     // Punk Ray: scattering steps in the current subsurface walk (reset at surfaces).
+@@ -1381,7 +1396,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         // Punk Ray: a subsurface walk has its own budget (256
+                         // steps, as Typhoon and Cycles).
+                         if (mp.sss ? sssSteps++ >= 256
+-                                   : bounces.Over() || depth++ >= maxDepth) {
++                                   : (bounces.Over() && !limitLoss) ||
++                                         depth++ >= maxDepth) {
+                             terminated = true;
+                             return false;
+                         }
+@@ -1395,7 +1411,11 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         beta *= T_maj * mp.sigma_s / pdf;
+                         r_u *= T_maj * mp.sigma_s / pdf;
+                         if (bounceLimits.on) {  // Punk Ray (PERFPLAN P13)
+-                            beta *= bounceScale;
++                            if (limitLoss)
++                                keep *= bounces.Over() && !mp.sss ? SampledSpectrum(0.f)
++                                                                  : bounceScale;
++                            else
++                                beta *= bounceScale;
+                             bounceScale = SampledSpectrum(1.f);
+                         }
+ 
+@@ -1646,9 +1666,13 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         }
+         // Punk Ray (PERFPLAN P13): (a path straight through a thin wall takes
+         // them back: that isn't a vertex)
+-        const SampledSpectrum betaIn = beta, bounceScaleIn = bounceScale;
++        const SampledSpectrum betaIn = beta, bounceScaleIn = bounceScale, keepIn = keep;
++        const bool over = bounces.Over() && !limitLoss;
+         if (bounceLimits.on) {
+-            beta *= bounceScale;
++            if (limitLoss)
++                keep *= bounces.Over() ? SampledSpectrum(0.f) : bounceScale;
++            else
++                beta *= bounceScale;
+             bounceScale = SampledSpectrum(1.f);
+         }
+         gp.Surface(isect.p(), isect.wo, Vector3f(FaceForward(isect.shading.n, isect.wo)),
+@@ -1684,11 +1708,11 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         // pass straight through a thin wall, which isn't a bounce)
+         const int depthIn = depth;
+         const bool canPass = PunkRayCanPassThrough(bsdf);
+-        if (bounces.Over() && !canPass)  // Punk Ray (PERFPLAN P13)
++        if (over && !canPass)  // Punk Ray (PERFPLAN P13)
+             return L;
+         if (depth++ >= maxDepth && !canPass)
+             return L;
+-        const bool atMaxDepth = depth > maxDepth || bounces.Over();
++        const bool atMaxDepth = depth > maxDepth || over;
+         sssSteps = 0;
+         if (lpeWalk) {  // the walk's exit
+             ++lpeSkip;
+@@ -1761,6 +1785,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             if (bounceLimits.on) {
+                 beta = betaIn;
+                 bounceScale = bounceScaleIn;
++                keep = keepIn;
+             }
+             // Punk Ray: straight through a thin wall (see PunkRayPassThrough):
+             // no bounce; light sampling from the last vertex passes the wall
+@@ -1777,7 +1802,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             continue;
+         }
+         if (atMaxDepth) {
+-            if (bounces.Over())
++            if (over)
+                 depth = depthIn;  // (for punkray:pathDepth)
+             return L;
+         }
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 55f9727..03fff29 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -959,6 +959,7 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names,
+                        DT = 1u << PunkRayLpeDiffuseTransmission,
+                        T = 1u << PunkRayLpeTransmission, V = 1u << PunkRayLpeVolume;
+     static const struct { const char *name; unsigned mask; } lpe[] = {
++        {"punkray:limitLoss", 1u << PunkRayLpeLimitLoss},
+         {"punkray:emission", 1u << PunkRayLpeEmission},
+         {"punkray:background", 1u << PunkRayLpeBackground},
+         {"punkray:directEmission", 1u << PunkRayLpeEmission | 1u << PunkRayLpeBackground},
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index a4ad977..f148986 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -251,7 +251,10 @@ enum PunkRayLpeBucket {
+     PunkRayLpeDiffuseTransmission = 6,
+     PunkRayLpeTransmission = 8,
+     PunkRayLpeVolume = 10,
+-    PunkRayLpeBuckets = 12
++    // PERFPLAN P13.4: what the limits per bounce type removed (punkray:limitLoss).
++    // Not in the beauty: integrators take it off L.
++    PunkRayLpeLimitLoss = 12,
++    PunkRayLpeBuckets = 13
+ };
+ // Path kinds: what the first scattering vertex was.
+ enum PunkRayLpeKind {
+@@ -347,6 +350,10 @@ PBRT_CPU_GPU inline void PunkRayLpeAdd(SampledSpectrum *b, int kind,
+ struct PunkRayLpeState {
+     SampledSpectrum bucket[PunkRayLpeBuckets];
+     SampledSpectrum accounted, share, neeShare;
++    // PERFPLAN P13.4: the share of the path's light that is within the limits
++    // per bounce type (1 unless punkray:limitLoss is asked for), and the
++    // pending shadow ray's.
++    SampledSpectrum keep, neeKeep;
+     int kind, neeKind, neeVertex, skip, walk;
+     int neeGroup;  // PERFPLAN P11: the pending shadow ray's light group
+ 
+@@ -355,6 +362,7 @@ struct PunkRayLpeState {
+         for (SampledSpectrum &b : bucket)
+             b = SampledSpectrum(0.f);
+         accounted = share = neeShare = SampledSpectrum(0.f);
++        keep = neeKeep = SampledSpectrum(1.f);
+         kind = neeKind = PunkRayLpeKindCamera;
+         neeVertex = skip = walk = neeGroup = 0;
+     }
+@@ -362,7 +370,9 @@ struct PunkRayLpeState {
+     PBRT_CPU_GPU
+     void Add(int vertex, bool background, const SampledSpectrum &c, int group = 0,
+              SampledSpectrum *g = nullptr, const PunkRayGroupAovs *ga = nullptr) {
+-        PunkRayLpeAdd(bucket, g, ga, group, kind, share, vertex, background, c);
++        const SampledSpectrum in = c * keep;
++        bucket[PunkRayLpeLimitLoss] += c - in;
++        PunkRayLpeAdd(bucket, g, ga, group, kind, share, vertex, background, in);
+         accounted += c;
+     }
+     // Files L - accounted (the shadow rays' light) by the nee classification.
+@@ -372,7 +382,9 @@ struct PunkRayLpeState {
+         SampledSpectrum d = L - accounted;
+         if (!d)
+             return;
+-        PunkRayLpeAdd(bucket, g, ga, neeGroup, neeKind, neeShare, neeVertex, false, d);
++        const SampledSpectrum in = d * neeKeep;
++        bucket[PunkRayLpeLimitLoss] += d - in;
++        PunkRayLpeAdd(bucket, g, ga, neeGroup, neeKind, neeShare, neeVertex, false, in);
+         accounted = L;
+     }
+ };
+@@ -658,6 +670,10 @@ class RGBFilm : public FilmBase {
+     // VisibleSurface::punkrayLpe).
+     PBRT_CPU_GPU
+     bool PunkRayWantsLpe() const { return lpeMask != 0 || groupAovs.n > 0; }
++    // PERFPLAN P13.4: punkray:limitLoss asked for: paths go on past the limits
++    // per bounce type, and what they find there goes to its bucket.
++    PBRT_CPU_GPU
++    bool PunkRayWantsLimitLoss() const { return (lpeMask >> PunkRayLpeLimitLoss) & 1; }
+     // PERFPLAN P11: the light-group AOVs (integrators fill
+     // VisibleSurface::punkrayGroups, groupAovs.n spectra, when n > 0).
+     PBRT_CPU_GPU
+diff --git a/src/pbrt/wavefront/film.cpp b/src/pbrt/wavefront/film.cpp
+index dbe953b..dc66f02 100644
+--- a/src/pbrt/wavefront/film.cpp
++++ b/src/pbrt/wavefront/film.cpp
+@@ -51,6 +51,8 @@ void WavefrontPathIntegrator::UpdateFilm() {
+                 // Punk Ray (GPUPLAN L10.2)
+                 if (punkrayOcclusion && punkrayOcclusion[pixelIndex].set == 2)
+                     visibleSurface.punkrayOcclusion = punkrayOcclusion[pixelIndex].value;
++                if (punkrayLimitLoss)  // PERFPLAN P13.4: light past the limits
++                    Lw -= lpe[PunkRayLpeLimitLoss];
+                 film.AddSample(pPixel, Lw, lambda, &visibleSurface, filterWeight);
+ 
+             } else
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index a013d29..66f264b 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -328,6 +328,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsLpe())
+     {
+         punkrayLpe = alloc.allocate_object<PunkRayLpeState>(maxQueueSize);
++        punkrayLimitLoss = rf->PunkRayWantsLimitLoss();
+         for (int i = 0; i < maxQueueSize; ++i)
+             punkrayLpe[i].Reset();
+         // PERFPLAN P11: light-group AOV sums (reset with the state).
+@@ -440,6 +441,7 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+ #endif
+     if (newLpe)
+         punkrayGroupAovs = newRgbFilm->PunkRayGroups();  // (same count, see above)
++    punkrayLimitLoss = newLpe && newRgbFilm->PunkRayWantsLimitLoss();
+     camera = newCamera;
+     film = newFilm;
+     filter = film.GetFilter();
+@@ -713,6 +715,8 @@ Float WavefrontPathIntegrator::Render() {
+                     PunkRayLpeShadowRays();
+ 
+                     SampleSubsurface(wavefrontDepth);
++                    if (haveSubsurface)  // its shadow rays, before the next vertex
++                        PunkRayLpeShadowRays();
+ 
+                     // Punk Ray (W18): rays crossing an interface or medium boundary
+                     // are queued again at the same depth, so loop iterations aren't
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index f924758..c1af75a 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -276,6 +276,7 @@ class WavefrontPathIntegrator {
+     // limit is set (else nullptr).
+     PunkRayBounceLimits punkrayBounceLimits;
+     PunkRayBouncePath *punkrayBounces = nullptr;
++    bool punkrayLimitLoss = false;  // punkray:limitLoss asked for (P13.4)
+     // Punk Ray: the next surface's number for choosing a lobe, after a path went
+     // straight through a thin wall (else negative). Its samples go by depth,
+     // which a wall doesn't change, and the wall was passed because of "uc".
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 6118aeb..5d8db73 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -347,9 +347,14 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+             PunkRayBouncePath *bounces =
+                 punkrayBounces && !w.sss ? &punkrayBounces[w.pixelIndex] : nullptr;
+             if (bounces) {
+-                if (bounces->state.Over())
++                const bool over = bounces->state.Over();
++                if (punkrayLimitLoss) {  // (P13.4: volpath's keep)
++                    PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
++                    s.keep *= over ? SampledSpectrum(0.f) : bounces->scale;
++                } else if (over)
+                     return;
+-                betaIn *= bounces->scale;
++                else
++                    betaIn *= bounces->scale;
+                 bounces->scale = SampledSpectrum(1.f);
+                 bounces->state.Bounce(PunkRayBounceVolume);
+             }
+@@ -367,6 +372,7 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                         s.kind = PunkRayLpeKindVolume;
+                     s.neeKind = s.kind;
+                     s.neeShare = s.share;
++                    s.neeKeep = s.keep;
+                     s.neeVertex = w.depth + 1 - s.skip;
+                 }
+             }
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 5479b57..862a8fd 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -87,7 +87,9 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             PunkRayBouncePath *bounces = nullptr;
+             if constexpr (Limits)
+                 bounces = &punkrayBounces[w.pixelIndex];
+-            const bool over = bounces && bounces->state.Over();
++            // (P13.4: for punkray:limitLoss it goes on, with nothing kept.)
++            const bool loss = Limits && punkrayLimitLoss;
++            const bool over = bounces && bounces->state.Over() && !loss;
+             const bool atMaxDepth = w.depth >= maxDepth || over;
+             if (atMaxDepth && !std::is_same_v<ConcreteMaterial, PunkRayLayeredMaterial>)
+                 return;
+@@ -265,7 +267,14 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             if (atMaxDepth)
+                 return;
+             // Punk Ray (PERFPLAN P13): not for a path straight through a thin wall.
+-            const SampledSpectrum betaIn = bounces ? w.beta * bounces->scale : w.beta;
++            const SampledSpectrum betaIn =
++                bounces && !loss ? w.beta * bounces->scale : w.beta;
++            if (loss) {
++                lpeS->neeKeep = bounces->state.Over() ? SampledSpectrum(0.f)
++                                                      : lpeS->keep * bounces->scale;
++                if (!punkrayPassed)
++                    lpeS->keep = lpeS->neeKeep;
++            }
+             if (bsdfSample && !punkrayPassed) {
+                 // Compute updated path throughput and PDFs and enqueue indirect ray
+                 Vector3f wi = bsdfSample->wi;
+-- 
+2.43.0
+

@@ -329,6 +329,38 @@ complete, tested step.
     prototypes, motion-blurred shapes, normal-mapped materials, displacement textures, the
     L2 arena (device memory), path recorder worlds.
 
+- **P1.10 The GPU's never-edited group** (2026-12-15, patch 182; option (b) above, Jens).
+  - The first HIPRT build of an API world is still one flat geometry, now built refittable
+    (and compacted: HIPRT's update works on the nodes and header alone, which compaction
+    copies) with its vertices kept on the device. It stays as the group of shapes never
+    edited, as Embree's on the CPU (P3.3). A shape that changes leaves it: its slots in the
+    group's prims copy point at an empty BVH (a stale hit finds nothing), its triangles
+    collapse to the centre of their box, its custom leaves get inverted boxes, and the
+    group is refit; the shape gets geometries of its own as before. Every other path
+    (promoted instances, P1.6 refits, P1.9 adds and removes) is unchanged. A whole rebuild
+    (P1.7) makes a new group over every shape. Off under `--bvh-quality quality` (spatial
+    splits can't be refit: the old per-shape switch) or with `PUNKRAY_HIPRT_GROUP=0`.
+  - Where the collapsed triangles go decides render time. One vertex of the shape for all
+    of them stretched every node mixing the shape with others across it (shaderballs
+    +16-40% after the move); each triangle to its own vertex kept the dead subtree at full
+    size (rock +20% after its camera move re-dices it); the centre of the shape's box is
+    neutral on all four streams.
+  - HIPRT instance scenes are built without spatial splits now: the quality builder cut the
+    scene-wide group instance into pieces around a small cube added inside it, each
+    traversed again (+15% render time). No change without the group.
+  - Triangle geometries are built without an index buffer (HIPRT reads consecutive
+    triples; 35 MB at 2.9M triangles), which pays for keeping the group's vertices: opens
+    take as long as before (shaderballs 0.431 -> 0.432 s).
+  - Four streams on the GPU, `fast`, median of 3, product cache on (gpu_work/p9b:
+    timing5_gpu.md against timing4_gpu.md): shaderballs' first rigid move commit 0.202 ->
+    0.049 s (first image 0.623 -> 0.460 s). Slower, by the group's refit: removing a shape
+    still in the group 0.014 -> 0.031 s, rock's camera move (the first re-dice, its rocks
+    leave the group) 0.099 -> 0.115 s. Other commits within 8 ms, renders no slower.
+  - Tests: `pbrt_test --gpu --bvh-quality fast` (new option, as pbrt's) and without it, and
+    `--gpu-memory device`, PunkRayAPI* and GPUBackend*: all pass but the three
+    DeferredProcedural* tests in device mode, which fail on patch 181 too (open). Final images of the shaderballs stream pixel-identical
+    with the group on and off.
+
 **Checks for every step:**
 - an edit vs a cold render of the edited scene: CPU volpath bit-identical apart from L4 B's
   known render-origin rounding (mean within 0.05%); wavefront CPU and GPU the same;

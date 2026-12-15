@@ -1,0 +1,1029 @@
+From 32d570cbd6944b2a902fd867422111ed789b9554 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 14:20:57 +0100
+Subject: [PATCH 102/183] Punk Ray: shape edits keep wavefront and GPU worlds
+ (PERFPLAN P1.5)
+
+Wavefront aggregates keep the per-shape roots and remake the top level;
+the lights are preprocessed again for the new bounds. On GPU runs a world
+starts with the flat HIPRT geometries; its first shape edit switches to a
+HIPRT triangle and custom geometry per shape under two scenes with identity
+frames (one geometry of a kind is traversed alone), and later edits build
+only the changed shapes' geometries and the scenes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/cpu/render.cpp           |   6 +-
+ src/pbrt/cpu/render.h             |  11 +-
+ src/pbrt/gpu/hiprt.cpp            | 369 ++++++++++++++++++++++++++----
+ src/pbrt/gpu/hiprt.h              | 113 +++++++--
+ src/pbrt/punkrayapi.cpp           |  37 ++-
+ src/pbrt/punkrayapi_test.cpp      |  16 +-
+ src/pbrt/wavefront/aggregate.cpp  |  28 ++-
+ src/pbrt/wavefront/aggregate.h    |  11 +
+ src/pbrt/wavefront/integrator.cpp |  19 +-
+ src/pbrt/wavefront/integrator.h   |   7 +
+ src/pbrt/wavefront/wavefront.cpp  |   9 +
+ src/pbrt/wavefront/wavefront.h    |   5 +
+ 12 files changed, 543 insertions(+), 88 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index c24ae99..f69ba7d 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -380,9 +380,13 @@ PunkRayCPUWorld *PunkRayMakeLightWorld(const std::map<std::string, Medium> &medi
+                                        const NamedTextures &textures,
+                                        std::vector<Light> lights,
+                                        const std::map<int, pstd::vector<Light> *> &areaLights,
+-                                       const std::map<std::string, Material> &namedMaterials) {
++                                       const std::map<std::string, Material> &namedMaterials,
++                                       const std::vector<Material> &materials,
++                                       const ParameterDictionary *accelParams) {
+     PunkRayCPUWorld *world = new PunkRayCPUWorld;
+     world->namedMaterials = namedMaterials;
++    world->materials = materials;
++    world->accelParams = accelParams;
+     world->media = media;
+     world->textures = textures;
+     world->lights = std::move(lights);
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index 3ec88a9..e4c2eca 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -44,11 +44,15 @@ std::vector<Light> &PunkRayCPULights(PunkRayCPUWorld *world);
+ // The same record without an aggregate, for a wavefront integrator's lights
+ // (the functions here work on it; PunkRayDeleteCPUWorld deletes it).
+ class Material;
++// PERFPLAN P1.5: with accelParams (the scene's, BasicScene::punkrayKeepShapes),
++// shapes can be made again on it (PunkRayMakeCPUShape).
+ PunkRayCPUWorld *PunkRayMakeLightWorld(const std::map<std::string, Medium> &media,
+                                        const NamedTextures &textures,
+                                        std::vector<Light> lights,
+                                        const std::map<int, pstd::vector<Light> *> &areaLights,
+-                                       const std::map<std::string, Material> &namedMaterials);
++                                       const std::map<std::string, Material> &namedMaterials,
++                                       const std::vector<Material> &materials,
++                                       const ParameterDictionary *accelParams);
+ Medium PunkRayCPUMedium(PunkRayCPUWorld *world, const std::string &name,
+                         const FileLoc *loc);
+ // Punk Ray (PERFPLAN P1.3): the area lights of shape `shapeIndex` (BasicScene
+@@ -91,8 +95,9 @@ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+                                 const FileLoc *loc, Allocator alloc);
+ // Punk Ray (PERFPLAN P1.5): whether the world keeps a root per top-level
+ // static shape (BasicScene::punkrayKeepShapes); a shape's root made again
+-// from its entity (no area lights) in the default allocator; roots replaced
+-// by shape index and the top level built again in the default allocator.
++// from its entity (no area lights) in the default allocator (on a CPU world or
++// a wavefront integrator's light world); a CPU world's roots replaced by shape
++// index and the top level built again in the default allocator.
+ struct ShapeSceneEntity;
+ class Primitive;
+ bool PunkRayCPUKeepsShapes(const PunkRayCPUWorld *world);
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 3780043..95c2301 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -17,6 +17,7 @@
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/progressreporter.h>
+ #include <pbrt/gpu/memory.h>
++#include <pbrt/cpu/aggregates.h>
+ #include <pbrt/shapes.h>
+ 
+ #include <algorithm>
+@@ -32,7 +33,9 @@ HIPRT_DEVICE bool intersectFunc(uint32_t geomType, uint32_t rayType,
+                                 const hiprtFuncTableHeader &tableHeader,
+                                 const hiprtRay &ray, void *payload, hiprtHit &hit) {
+     pbrt::PunkRayHiprtPayload *p = (pbrt::PunkRayHiprtPayload *)payload;
+-    const pbrt::Primitive &prim = p->prims[p->index[hit.primID]];
++    const pbrt::Primitive &prim =
++        p->instPrims ? p->instPrims[hit.instanceID][p->instIndex[hit.instanceID][hit.primID]]
++                     : p->prims[p->index[hit.primID]];
+     if (!p->si) {
+         // Any hit: the traversal stops at the first accepted one.
+         if (!prim.IntersectP(*p->ray, p->tMax))
+@@ -105,27 +108,77 @@ static hiprtContext HiprtContext() {
+ // PERFPLAN P1.1: the geometries and function tables of the worlds built so
+ // far, destroyed when a world is freed (the world caches' clear; the GPU is
+ // idle then). Only one world lives at a time.
++// PERFPLAN P1.5: also HiprtShapes' scenes, device buffers and the
++// HiprtShapes themselves.
+ static std::mutex worldObjectsMutex;
+ static std::vector<hiprtGeometry> worldGeometries;
+ static std::vector<hiprtFuncTable> worldFuncTables;
+-static const bool worldObjectsRegistered = (PunkRayRegisterWorldCache([] {
+-                                               std::lock_guard<std::mutex> lock(
+-                                                   worldObjectsMutex);
+-                                               if (worldGeometries.empty() &&
+-                                                   worldFuncTables.empty())
+-                                                   return;
+-                                               GPU_CHECK(gpuDeviceSynchronize());
+-                                               hiprtContext context = HiprtContext();
+-                                               for (hiprtGeometry g : worldGeometries)
+-                                                   HIPRT_CHECK(
+-                                                       hiprtDestroyGeometry(context, g));
+-                                               for (hiprtFuncTable f : worldFuncTables)
+-                                                   HIPRT_CHECK(
+-                                                       hiprtDestroyFuncTable(context, f));
+-                                               worldGeometries.clear();
+-                                               worldFuncTables.clear();
+-                                           }),
+-                                           true);
++static std::vector<hiprtScene> worldScenes;
++static std::vector<void *> worldBuffers;
++static std::vector<HiprtShapes *> worldShapes;
++static const bool worldObjectsRegistered =
++    (PunkRayRegisterWorldCache([] {
++         std::lock_guard<std::mutex> lock(worldObjectsMutex);
++         for (HiprtShapes *s : worldShapes)
++             delete s;
++         worldShapes.clear();
++         if (worldGeometries.empty() && worldFuncTables.empty() && worldScenes.empty() &&
++             worldBuffers.empty())
++             return;
++         GPU_CHECK(gpuDeviceSynchronize());
++         hiprtContext context = HiprtContext();
++         for (hiprtScene sc : worldScenes)
++             HIPRT_CHECK(hiprtDestroyScene(context, sc));
++         for (hiprtGeometry g : worldGeometries)
++             HIPRT_CHECK(hiprtDestroyGeometry(context, g));
++         for (hiprtFuncTable f : worldFuncTables)
++             HIPRT_CHECK(hiprtDestroyFuncTable(context, f));
++         for (void *b : worldBuffers)
++             GPU_CHECK(gpuFree(b));
++         worldScenes.clear();
++         worldGeometries.clear();
++         worldFuncTables.clear();
++         worldBuffers.clear();
++     }),
++     true);
++
++// Removes one object from the world's (it is destroyed now).
++template <typename T>
++static bool Unregister(std::vector<T> &v, T x) {
++    std::lock_guard<std::mutex> lock(worldObjectsMutex);
++    auto it = std::find(v.begin(), v.end(), x);
++    if (it == v.end())
++        return false;
++    v.erase(it);
++    return true;
++}
++
++// A device copy of n Ts, freed with the world.
++template <typename T>
++static T *WorldBuffer(const T *data, size_t n) {
++    void *d;
++    GPU_CHECK(gpuMalloc(&d, std::max<size_t>(n, 1) * sizeof(T)));
++    if (n)
++        GPU_CHECK(gpuMemcpy(d, data, n * sizeof(T), gpuMemcpyHostToDevice));
++    std::lock_guard<std::mutex> lock(worldObjectsMutex);
++    worldBuffers.push_back(d);
++    return (T *)d;
++}
++
++static void FreeWorldBuffer(void *d) {
++    if (d && Unregister(worldBuffers, d))
++        GPU_CHECK(gpuFree(d));
++}
++
++static void DestroyWorldGeometry(hiprtGeometry g) {
++    if (g && Unregister(worldGeometries, g))
++        HIPRT_CHECK(hiprtDestroyGeometry(HiprtContext(), g));
++}
++
++static void DestroyWorldScene(hiprtScene sc) {
++    if (sc && Unregister(worldScenes, sc))
++        HIPRT_CHECK(hiprtDestroyScene(HiprtContext(), sc));
++}
+ 
+ // One HIPRT geometry (triangle mesh or AABB list) built on the GPU.
+ static hiprtGeometry BuildGeometry(hiprtContext context, hiprtGeometryBuildInput &input) {
+@@ -238,24 +291,29 @@ static bool HardwareTriangle(Primitive prim, Point3f v[3]) {
+     return tri && tri->PunkRayStaticVertices(v);
+ }
+ 
+-HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+-    HiprtAccel accel;
+-    if (n <= 0)
+-        return accel;
+-    if (const char *e = PunkRayGetenv("HIPRT"); e && std::string(e) == "0")
+-        return accel;
++static bool HiprtDisabled() {
++    const char *e = PunkRayGetenv("HIPRT");
++    return e && std::string(e) == "0";
++}
++
++// The geometries over n prims (registered with the world): hardware
++// triangles and custom leaves, with the prims index of each.
++struct HiprtGeometries {
++    hiprtGeometry tri = nullptr, custom = nullptr;
++    std::vector<int> triPrim, customPrim;
++};
++
++static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *prims, int n) {
++    HiprtGeometries out;
+     const bool hwTriangles = !(PunkRayGetenv("HIPRT_TRIANGLES") &&
+                                std::string(PunkRayGetenv("HIPRT_TRIANGLES")) == "0");
+-    hiprtContext context = HiprtContext();
+-    Timer timer;
+-    InHiprtCacheDir inCacheDir;
++    std::vector<int> &triPrim = out.triPrim, &customPrim = out.customPrim;
+ 
+     // Partition: hardware triangles (render-space soup) and custom leaves.
+     struct Box {
+         float lo[4], hi[4];
+     };
+     std::vector<hiprtFloat3> verts;
+-    std::vector<int> triPrim, customPrim;
+     std::vector<Box> boxes;
+     for (int i = 0; i < n; ++i) {
+         Point3f v[3];
+@@ -270,13 +328,6 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+             customPrim.push_back(i);
+         }
+     }
+-    Allocator alloc = GPUVisibleAllocator();
+-    auto copyIndex = [&](const std::vector<int> &v) -> const int * {
+-        int *d = alloc.allocate_object<int>(v.size());
+-        std::copy(v.begin(), v.end(), d);
+-        return d;
+-    };
+-
+     if (!triPrim.empty()) {
+         std::vector<hiprtInt3> tris(triPrim.size());
+         for (size_t t = 0; t < tris.size(); ++t)
+@@ -299,10 +350,9 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+         input.type = hiprtPrimitiveTypeTriangleMesh;
+         input.primitive.triangleMesh = mesh;
+         input.geomType = 0;
+-        accel.triGeom = BuildWorldGeometry(context, input);
++        out.tri = BuildWorldGeometry(context, input);
+         GPU_CHECK(gpuFree(dV));
+         GPU_CHECK(gpuFree(dT));
+-        accel.triPrim = copyIndex(triPrim);
+     }
+ 
+     if (!customPrim.empty()) {
+@@ -318,16 +368,47 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+         input.type = hiprtPrimitiveTypeAABBList;
+         input.primitive.aabbList = list;
+         input.geomType = 0;
+-        accel.geom = BuildWorldGeometry(context, input);
++        out.custom = BuildWorldGeometry(context, input);
+         GPU_CHECK(gpuFree(dBoxes));
++    }
++    return out;
++}
++
++// The function table for custom leaves (registered with the world).
++static hiprtFuncTable WorldFuncTable(hiprtContext context) {
++    hiprtFuncTable table;
++    HIPRT_CHECK(hiprtCreateFuncTable(context, 1, 1, table));
++    {
++        std::lock_guard<std::mutex> lock(worldObjectsMutex);
++        worldFuncTables.push_back(table);
++    }
++    hiprtFuncDataSet set;
++    HIPRT_CHECK(hiprtSetFuncTable(context, table, 0, 0, set));
++    return table;
++}
++
++HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
++    HiprtAccel accel;
++    if (n <= 0 || HiprtDisabled())
++        return accel;
++    hiprtContext context = HiprtContext();
++    Timer timer;
++    InHiprtCacheDir inCacheDir;
++    HiprtGeometries g = BuildGeometries(context, prims, n);
++    const std::vector<int> &triPrim = g.triPrim, &customPrim = g.customPrim;
++    Allocator alloc = GPUVisibleAllocator();
++    auto copyIndex = [&](const std::vector<int> &v) -> const int * {
++        int *d = alloc.allocate_object<int>(v.size());
++        std::copy(v.begin(), v.end(), d);
++        return d;
++    };
++    accel.triGeom = g.tri;
++    if (g.tri)
++        accel.triPrim = copyIndex(triPrim);
++    accel.geom = g.custom;
++    if (g.custom) {
+         accel.customPrim = copyIndex(customPrim);
+-        HIPRT_CHECK(hiprtCreateFuncTable(context, 1, 1, accel.funcTable));
+-        {
+-            std::lock_guard<std::mutex> lock(worldObjectsMutex);
+-            worldFuncTables.push_back(accel.funcTable);
+-        }
+-        hiprtFuncDataSet set;
+-        HIPRT_CHECK(hiprtSetFuncTable(context, accel.funcTable, 0, 0, set));
++        accel.funcTable = WorldFuncTable(context);
+     }
+ 
+     accel.prims = prims;
+@@ -337,6 +418,202 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+     return accel;
+ }
+ 
++// A scene over geometries in render space (identity frames), registered with
++// the world.
++static hiprtScene BuildWorldScene(hiprtContext context,
++                                  const std::vector<hiprtGeometry> &geoms) {
++    std::vector<hiprtInstance> instances(geoms.size());
++    for (size_t i = 0; i < geoms.size(); ++i) {
++        instances[i].type = hiprtInstanceTypeGeometry;
++        instances[i].geometry = geoms[i];
++    }
++    std::vector<hiprtFrameMatrix> frames(geoms.size());  // identities
++    void *dInst, *dFrames;
++    GPU_CHECK(gpuMalloc(&dInst, instances.size() * sizeof(hiprtInstance)));
++    GPU_CHECK(gpuMalloc(&dFrames, frames.size() * sizeof(hiprtFrameMatrix)));
++    GPU_CHECK(gpuMemcpy(dInst, instances.data(), instances.size() * sizeof(hiprtInstance),
++                        gpuMemcpyHostToDevice));
++    GPU_CHECK(gpuMemcpy(dFrames, frames.data(), frames.size() * sizeof(hiprtFrameMatrix),
++                        gpuMemcpyHostToDevice));
++    hiprtSceneBuildInput input;
++    input.instances = dInst;
++    input.instanceFrames = dFrames;
++    input.instanceCount = uint32_t(geoms.size());
++    input.frameCount = uint32_t(geoms.size());
++    input.frameType = hiprtFrameTypeMatrix;
++    hiprtBuildOptions options;
++    options.buildFlags = hiprtBuildFlagBitPreferHighQualityBuild;  // (few instances)
++    size_t tempSize;
++    HIPRT_CHECK(hiprtGetSceneBuildTemporaryBufferSize(context, input, options, tempSize));
++    hiprtDevicePtr temp = nullptr;
++    if (tempSize)
++        GPU_CHECK(gpuMalloc(&temp, tempSize));
++    hiprtScene scene;
++    HIPRT_CHECK(hiprtCreateScene(context, input, options, scene));
++    HIPRT_CHECK(
++        hiprtBuildScene(context, hiprtBuildOperationBuild, input, options, temp, 0, scene));
++    GPU_CHECK(gpuDeviceSynchronize());
++    if (temp)
++        GPU_CHECK(gpuFree(temp));
++    GPU_CHECK(gpuFree(dInst));
++    GPU_CHECK(gpuFree(dFrames));
++    std::lock_guard<std::mutex> lock(worldObjectsMutex);
++    worldScenes.push_back(scene);
++    return scene;
++}
++
++HiprtShapes *NewWorldHiprtShapes() {
++    HiprtShapes *s = new HiprtShapes;
++    std::lock_guard<std::mutex> lock(worldObjectsMutex);
++    worldShapes.push_back(s);
++    return s;
++}
++
++void HiprtShapes::Release(Entry &e) {
++    DestroyWorldGeometry(e.tri);
++    DestroyWorldGeometry(e.custom);
++    FreeWorldBuffer(e.triIndex);
++    FreeWorldBuffer(e.customIndex);
++    FreeWorldBuffer(e.copy);
++    e = Entry();
++}
++
++void HiprtShapes::Build(Entry &e, const Primitive *prims, int n) {
++    e.built = true;
++    if (n <= 0)
++        return;
++    HiprtGeometries g = BuildGeometries(HiprtContext(), prims, n);
++    e.prims = prims;
++    e.tri = g.tri;
++    e.custom = g.custom;
++    if (g.tri)
++        e.triIndex = WorldBuffer(g.triPrim.data(), g.triPrim.size());
++    if (g.custom)
++        e.customIndex = WorldBuffer(g.customPrim.data(), g.customPrim.size());
++}
++
++HiprtAccel HiprtShapes::Flat(Primitive top, const std::vector<Primitive> &shapeRoots,
++                             const std::vector<Primitive> &otherRoots) {
++    std::vector<Primitive> prims;
++    for (Primitive root : shapeRoots) {
++        if (!root)
++            continue;
++        if (const BVHAggregate *bvh = root.CastOrNullptr<BVHAggregate>())
++            prims.insert(prims.end(), bvh->PunkRayPrims(),
++                         bvh->PunkRayPrims() + bvh->PunkRayPrimCount());
++        else
++            prims.push_back(root);
++    }
++    prims.insert(prims.end(), otherRoots.begin(), otherRoots.end());
++    Primitive *copy = GPUVisibleAllocator().allocate_object<Primitive>(prims.size());
++    std::copy(prims.begin(), prims.end(), copy);
++    return BuildHiprtAccel(top, copy, int(prims.size()));
++}
++
++HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shapeRoots,
++                               const std::vector<Primitive> &otherRoots) {
++    HiprtAccel accel;
++    if (!top || HiprtDisabled())
++        return accel;
++    if (!updated) {
++        updated = true;
++        return flat = Flat(top, shapeRoots, otherRoots);
++    }
++    // (Its index arrays and prims copy are the world's memory.)
++    DestroyWorldGeometry(flat.triGeom);
++    DestroyWorldGeometry(flat.geom);
++    if (flat.funcTable && Unregister(worldFuncTables, flat.funcTable))
++        HIPRT_CHECK(hiprtDestroyFuncTable(HiprtContext(), flat.funcTable));
++    flat = HiprtAccel();
++    hiprtContext context = HiprtContext();
++    Timer timer;
++    InHiprtCacheDir inCacheDir;
++
++    // The shapes that changed (all at first).
++    entries.resize(shapeRoots.size());
++    int built = 0;
++    for (size_t i = 0; i < shapeRoots.size(); ++i) {
++        Entry &e = entries[i];
++        if (e.built && e.root == shapeRoots[i])
++            continue;
++        Release(e);
++        e.root = shapeRoots[i];
++        if (!e.root) {
++            e.built = true;
++            continue;
++        }
++        ++built;
++        if (const BVHAggregate *bvh = e.root.CastOrNullptr<BVHAggregate>())
++            Build(e, bvh->PunkRayPrims(), bvh->PunkRayPrimCount());
++        else {
++            e.copy = WorldBuffer(&e.root, 1);
++            Build(e, e.copy, 1);
++        }
++    }
++    if (!others.built) {
++        others.copy = WorldBuffer(otherRoots.data(), otherRoots.size());
++        Build(others, others.copy, int(otherRoots.size()));
++    }
++
++    // The scenes and their instance tables.
++    DestroyWorldScene(triScene);
++    DestroyWorldScene(customScene);
++    FreeWorldBuffer(tables);
++    triScene = customScene = nullptr;
++    std::vector<hiprtGeometry> triGeoms, customGeoms;
++    std::vector<const void *> triPrims, triIndex, customPrims, customIndex;
++    auto add = [&](const Entry &e) {
++        if (e.tri) {
++            triGeoms.push_back(e.tri);
++            triPrims.push_back(e.prims);
++            triIndex.push_back(e.triIndex);
++        }
++        if (e.custom) {
++            customGeoms.push_back(e.custom);
++            customPrims.push_back(e.prims);
++            customIndex.push_back(e.customIndex);
++        }
++    };
++    for (const Entry &e : entries)
++        add(e);
++    add(others);
++    std::vector<const void *> all;
++    for (auto *v : {&triPrims, &triIndex, &customPrims, &customIndex})
++        all.insert(all.end(), v->begin(), v->end());
++    const void **d = WorldBuffer(all.data(), all.size());
++    tables = (void *)d;
++    // One geometry of a kind is traversed alone (a scene costs up to 10%).
++    if (triGeoms.size() == 1) {
++        accel.triGeom = triGeoms[0];
++        accel.prims = (const Primitive *)triPrims[0];
++        accel.triPrim = (const int *)triIndex[0];
++    } else if (!triGeoms.empty()) {
++        triScene = BuildWorldScene(context, triGeoms);
++        accel.triScene = triScene;
++        accel.triInstPrims = (const Primitive *const *)d;
++        accel.triInstIndex = (const int *const *)(d + triPrims.size());
++    }
++    d += 2 * triPrims.size();
++    if (!customGeoms.empty() && !funcTable)
++        funcTable = WorldFuncTable(context);
++    if (customGeoms.size() == 1) {
++        accel.geom = customGeoms[0];
++        accel.funcTable = funcTable;
++        accel.customPrims = (const Primitive *)customPrims[0];
++        accel.customPrim = (const int *)customIndex[0];
++    } else if (!customGeoms.empty()) {
++        customScene = BuildWorldScene(context, customGeoms);
++        accel.customScene = customScene;
++        accel.funcTable = funcTable;
++        accel.customInstPrims = (const Primitive *const *)d;
++        accel.customInstIndex = (const int *const *)(d + customPrims.size());
++    }
++    accel.root = top;
++    LOG_VERBOSE("HIPRT: %d shapes built, %d triangle and %d custom instances, %.3f s", built,
++                int(triGeoms.size()), int(customGeoms.size()), timer.ElapsedSeconds());
++    return accel;
++}
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_GPU_HIP && PBRT_HIPRT
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index 50aad47..8d67417 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -38,6 +38,9 @@ struct PunkRayHiprtPayload {
+     const Ray *ray;
+     Float tMax;
+     pstd::optional<ShapeIntersection> *si;  // null: any hit (shadow rays)
++    // PERFPLAN P1.5: scene traversal: prims and index by instance.
++    const Primitive *const *instPrims = nullptr;
++    const int *const *instIndex = nullptr;
+ };
+ 
+ // Small, copied into kernels by value.
+@@ -50,13 +53,26 @@ struct HiprtAccel {
+     hiprtGeometry triGeom = nullptr;  // triangles (may be null)
+     hiprtFuncTable funcTable = nullptr;
+     const Primitive *prims = nullptr;
++    // PERFPLAN P1.5: the custom leaves' prims when not prims.
++    const Primitive *customPrims = nullptr;
+     const int *customPrim = nullptr;  // custom leaf -> prims index
+     const int *triPrim = nullptr;     // triangle -> prims index
+     // pbrt's own BVH over prims: exact fallback when pbrt's watertight test
+     // rejects the hardware's candidate (a ray along a shared edge).
+     Primitive root;
+-
+-    PBRT_CPU_GPU explicit operator bool() const { return geom || triGeom; }
++    // PERFPLAN P1.5 (HiprtShapes): instead of the two geometries (when there
++    // are more than one of a kind), a scene of per-shape triangle geometries
++    // and one of per-shape custom ones (identity frames: the shapes are in
++    // render space); a hit's prim is instPrims[instanceID][instIndex[instanceID][primID]].
++    hiprtScene triScene = nullptr, customScene = nullptr;
++    const Primitive *const *triInstPrims = nullptr;
++    const int *const *triInstIndex = nullptr;
++    const Primitive *const *customInstPrims = nullptr;
++    const int *const *customInstIndex = nullptr;
++
++    PBRT_CPU_GPU explicit operator bool() const {
++        return geom || triGeom || triScene || customScene;
++    }
+ 
+ #if defined(__HIPCC__)
+     // Device only (the host pass returns nothing: CPU code never calls it).
+@@ -64,21 +80,34 @@ struct HiprtAccel {
+                                                             Float tMax) const {
+ #ifdef PBRT_IS_GPU_CODE
+         pstd::optional<ShapeIntersection> si;
+-        if (triGeom) {
+-            hiprtGeomTraversalClosest tr(triGeom, ToHiprt(ray, tMax));
+-            hiprtHit hit = tr.getNextHit();
++        if (triGeom || triScene) {
++            hiprtHit hit;
++            if (triScene) {
++                hiprtSceneTraversalClosest tr(triScene, ToHiprt(ray, tMax));
++                hit = tr.getNextHit();
++            } else {
++                hiprtGeomTraversalClosest tr(triGeom, ToHiprt(ray, tMax));
++                hit = tr.getNextHit();
++            }
+             if (hit.hasHit()) {
+                 // pbrt's own test on the candidate (just past the hardware t).
+                 Float t = Float(hit.t) * Float(1.0001) + Float(1e-6);
+-                si = prims[triPrim[hit.primID]].Intersect(ray, t < tMax ? t : tMax);
++                si = TriPrim(hit).Intersect(ray, t < tMax ? t : tMax);
+                 if (si)
+                     tMax = si->tHit;
+                 else
+                     return root.Intersect(ray, tMax);
+             }
+         }
+-        if (geom) {
+-            PunkRayHiprtPayload payload{prims, customPrim, &ray, tMax, &si};
++        if (customScene) {
++            PunkRayHiprtPayload payload{nullptr,  nullptr, &ray,           tMax,
++                                        &si,      customInstPrims, customInstIndex};
++            hiprtSceneTraversalClosest tr(customScene, ToHiprt(ray, tMax), hiprtFullRayMask,
++                                          hiprtTraversalHintDefault, &payload, funcTable);
++            (void)tr.getNextHit();
++        } else if (geom) {
++            PunkRayHiprtPayload payload{customPrims ? customPrims : prims, customPrim, &ray,
++                                        tMax, &si};
+             hiprtGeomCustomTraversalClosest tr(geom, ToHiprt(ray, tMax),
+                                                hiprtTraversalHintDefault, &payload, funcTable);
+             (void)tr.getNextHit();
+@@ -90,17 +119,30 @@ struct HiprtAccel {
+     }
+     PBRT_CPU_GPU bool IntersectP(const Ray &ray, Float tMax) const {
+ #ifdef PBRT_IS_GPU_CODE
+-        if (triGeom) {
++        if (triGeom || triScene) {
+             // Static, alpha-free triangles: a hardware hit blocks.
+-            hiprtGeomTraversalAnyHit tr(triGeom, ToHiprt(ray, tMax));
+-            hiprtHit hit = tr.getNextHit();
++            hiprtHit hit;
++            if (triScene) {
++                hiprtSceneTraversalAnyHit tr(triScene, ToHiprt(ray, tMax));
++                hit = tr.getNextHit();
++            } else {
++                hiprtGeomTraversalAnyHit tr(triGeom, ToHiprt(ray, tMax));
++                hit = tr.getNextHit();
++            }
+             if (hit.hasHit())
+-                return prims[triPrim[hit.primID]].IntersectP(ray, tMax) ||
+-                       root.IntersectP(ray, tMax);
++                return TriPrim(hit).IntersectP(ray, tMax) || root.IntersectP(ray, tMax);
++        }
++        if (customScene) {
++            PunkRayHiprtPayload payload{nullptr, nullptr, &ray,           tMax,
++                                        nullptr, customInstPrims, customInstIndex};
++            hiprtSceneTraversalAnyHit tr(customScene, ToHiprt(ray, tMax), hiprtFullRayMask,
++                                         hiprtTraversalHintDefault, &payload, funcTable);
++            return tr.getNextHit().hasHit();
+         }
+         if (!geom)
+             return false;
+-        PunkRayHiprtPayload payload{prims, customPrim, &ray, tMax, nullptr};
++        PunkRayHiprtPayload payload{customPrims ? customPrims : prims, customPrim, &ray, tMax,
++                                    nullptr};
+         hiprtGeomCustomTraversalAnyHit tr(geom, ToHiprt(ray, tMax),
+                                           hiprtTraversalHintDefault, &payload, funcTable);
+         return tr.getNextHit().hasHit();
+@@ -110,6 +152,11 @@ struct HiprtAccel {
+     }
+ 
+   private:
++    PBRT_GPU const Primitive &TriPrim(const hiprtHit &hit) const {
++        if (triScene)
++            return triInstPrims[hit.instanceID][triInstIndex[hit.instanceID][hit.primID]];
++        return prims[triPrim[hit.primID]];
++    }
+     PBRT_GPU static hiprtRay ToHiprt(const Ray &r, Float tMax) {
+         hiprtRay h;
+         h.origin = {float(r.o.x), float(r.o.y), float(r.o.z)};
+@@ -125,6 +172,44 @@ struct HiprtAccel {
+ // HIPRT is disabled (PUNKRAY_HIPRT=0) or there is nothing to trace.
+ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n);
+ 
++// PERFPLAN P1.5: HIPRT kept per top-level root (a shape's BVH, or one
++// primitive), so a shape edit builds only the changed shapes' geometries and
++// the two small scenes. Update's roots are by index; a root that differs from
++// the last Update's is built again (its old geometries destroyed: the GPU
++// must be idle). Everything is freed with the world (the world caches' clear).
++// The other roots (animated shapes' primitives, instances) are one entry,
++// built at the first Update. The first Update builds one flat geometry of
++// each kind over every root's primitives (scenes cost up to ~6% render time;
++// a world that is never edited keeps it), later ones per shape. Made with
++// NewWorldHiprtShapes (freed with the world).
++class HiprtShapes {
++  public:
++    HiprtAccel Update(Primitive top, const std::vector<Primitive> &shapeRoots,
++                      const std::vector<Primitive> &otherRoots);
++
++  private:
++    struct Entry {
++        bool built = false;
++        Primitive root;
++        const Primitive *prims = nullptr;
++        hiprtGeometry tri = nullptr, custom = nullptr;
++        int *triIndex = nullptr, *customIndex = nullptr;
++        Primitive *copy = nullptr;  // prims of a root that is not a BVH
++    };
++    std::vector<Entry> entries;
++    Entry others;
++    bool updated = false;
++    HiprtAccel flat;  // until the second Update
++    HiprtAccel Flat(Primitive top, const std::vector<Primitive> &shapeRoots,
++                    const std::vector<Primitive> &otherRoots);
++    hiprtScene triScene = nullptr, customScene = nullptr;
++    hiprtFuncTable funcTable = nullptr;
++    void *tables = nullptr;
++    static void Release(Entry &e);
++    static void Build(Entry &e, const Primitive *prims, int n);
++};
++HiprtShapes *NewWorldHiprtShapes();
++
+ // GPUPLAN L4 A (pbrt --serve): creates the HIPRT context and builds (then
+ // frees) a one-triangle and a one-box geometry, so the build kernels are
+ // loaded before a scene arrives.
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index f71c844..829e055 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1082,11 +1082,15 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         k.U64(inPlace);
+         KeyWriter whole;
+         if (inPlace) {
++            // Also its type (splats emit) and whether it has media (wavefront
++            // worlds launch the medium kernels if any shape does).
+             bool nest = false;
+             for (const Params::Entry &e : sh.params.entries)
+                 nest |= e.name == "punkraydielectricpriority" && !e.ints.empty() &&
+                         e.ints[0] >= 0;
+             k.U64(nest);
++            k.Str(sh.type);
++            k.U64(bool(sh.binding.inside) || bool(sh.binding.outside));
+             std::swap(whole, k);
+         }
+         k.Str(sh.type);
+@@ -1170,7 +1174,9 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+         if (it->second != bytes)
+             shapesChanged.insert(ord);
+     }
+-    if (!shapesChanged.empty() && !(world->cpu && pbrt::PunkRayCPUKeepsShapes(world->cpu)))
++    if (!shapesChanged.empty() &&
++        !(world->cpu ? pbrt::PunkRayCPUKeepsShapes(world->cpu)
++                     : pbrt::PunkRayWavefrontKeepsShapes(world->wavefront)))
+         return false;
+     materialsChanged.clear();
+     for (const auto &[ord, bytes] : desc.materials) {
+@@ -1380,15 +1386,28 @@ void Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+     });
+     m->Begin();
+     std::vector<std::pair<int, pbrt::Primitive>> roots(entities.size());
++    pbrt::PunkRayCPUWorld *lw = world->Lights();
+     pbrt::ParallelFor(0, int64_t(entities.size()), [&](int64_t i) {
+-        roots[i] = {world->shapeIndex.at(ords[i]),
+-                    pbrt::PunkRayMakeCPUShape(world->cpu, entities[i])};
++        roots[i] = {world->shapeIndex.at(ords[i]), pbrt::PunkRayMakeCPUShape(lw, entities[i])};
+     });
+     m->End();
++    // The top level (on wavefront worlds and HIPRT); then a wavefront world's
++    // lights see the new bounds (as LightsBuild).
+     LightMemory top;
+     top.Begin();
+-    pbrt::PunkRayReplaceCPUShapes(world->cpu, roots);
++    if (world->cpu)
++        pbrt::PunkRayReplaceCPUShapes(world->cpu, roots);
++    else
++        pbrt::PunkRayWavefrontReplaceShapes(world->wavefront, roots);
+     top.End();
++    if (world->wavefront) {
++        LightMemory lights;
++        pbrt::Allocator alloc = lights.Begin();
++        pbrt::PunkRayWavefrontTakeLights(world->wavefront, alloc);
++        lights.End();
++        world->samplerMem.Free();
++        world->samplerMem = std::move(lights);
++    }
+     world->topMem.Free();
+     world->topMem = std::move(top);
+     for (int64_t o : ords) {
+@@ -1513,14 +1532,14 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+         scene.AddInstanceUses(uses);
+     scene.Done();
+ 
++    // PERFPLAN P1.5: a root per shape (one BVH each under the top level, and
++    // on GPU runs HIPRT geometries each under HIPRT scenes), so a changed
++    // shape is made again alone.
++    scene.punkrayKeepShapes = scene.accelerator.name == "bvh";
+     if (pbrt::Options->useGPU || pbrt::Options->wavefront)
+         w.wavefront = pbrt::PunkRayCreateWavefront(scene);
+-    else {
+-        // PERFPLAN P1.5: a root per shape (one BVH each under the top level),
+-        // so a changed shape is made again alone.
+-        scene.punkrayKeepShapes = scene.accelerator.name == "bvh";
++    else
+         w.cpu = pbrt::PunkRayBuildCPUWorld(scene);
+-    }
+     // SetOptions makes the film, camera and sampler in async jobs: done in
+     // worldMemory, not after it stops being the default.
+     scene.GetCamera();
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 6f9e6e5..99f37b5 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1638,8 +1638,7 @@ AttributeEnd
+         return t;
+     };
+     // The edits, in order, and what Commit should rebuild first ("lights":
+-    // the world kept; "shapes": on CPU volpath, a full rebuild elsewhere for
+-    // now). The PLY is rewritten in place before edit `plyEdit`.
++    // the world kept). The PLY is rewritten in place before edit `plyEdit`.
+     std::vector<std::pair<Look, std::string>> edits;
+     {
+         Look l;
+@@ -1722,12 +1721,6 @@ AttributeEnd
+         l.sphereY = 0.65f;
+         edits.push_back({l, "shapes"});  // after that rebuild
+     }
+-    // Shapes are made again alone on CPU volpath worlds only, for now.
+-    const bool keepsShapes = !Options->wavefront && !Options->useGPU;
+-    auto expected = [&](size_t i) {
+-        const std::string &e = edits[i].second;
+-        return e == "shapes" && !keepsShapes ? std::string("world") : e;
+-    };
+     const size_t plyEdit = 8;
+     ParityMesh moved = mesh;
+     for (Point3f &p : moved.p)
+@@ -1747,7 +1740,7 @@ AttributeEnd
+         float keptCamX = 0;
+         for (size_t i = 0; i < edits.size(); ++i) {
+             const Look &l = edits[i].first;
+-            if (expected(i) == "world")
++            if (edits[i].second == "world")
+                 keptCamX = l.camX;
+             if (i == plyEdit)
+                 writeMesh(moved, 10);
+@@ -1785,7 +1778,7 @@ AttributeEnd
+     EXPECT_TRUE(scene->Wait().ok);
+     std::string why;
+     for (size_t i = 0; i < edits.size(); ++i) {
+-        const std::string expect = expected(i);
++        const std::string expect = edits[i].second;
+         SCOPED_TRACE(StringPrintf("edit %d (%s)", int(i), expect));
+         if (i == plyEdit)
+             writeMesh(moved, 10);
+@@ -1886,7 +1879,6 @@ AttributeEnd
+     ASSERT_TRUE(bool(scene)) << st.message;
+     api::TextScene ts(*scene, "srgb");
+     ASSERT_TRUE(ts.Update(sceneText(0)).ok);
+-    const bool keepsShapes = !Options->wavefront && !Options->useGPU;
+     for (int e = 0; e <= edits; ++e) {
+         SCOPED_TRACE(StringPrintf("edit %d", e));
+         if (e > 0)
+@@ -1897,7 +1889,7 @@ AttributeEnd
+         ASSERT_FALSE(report.rebuilt.empty());
+         // Edit 7 moves nothing (e % 7 == 0): the lights are "made again".
+         if (e > 0 && e % 7)
+-            EXPECT_EQ(keepsShapes ? "shapes" : "world", report.rebuilt[0]);
++            EXPECT_EQ("shapes", report.rebuilt[0]);
+         ASSERT_TRUE(scene->Render(nullptr).ok);
+         EXPECT_TRUE(scene->Wait().ok);
+     }
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 152d1a6..c080851 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -35,6 +35,11 @@ CPUAggregate::CPUAggregate(
+     const std::vector<pbrt::Material> &materials) {
+     aggregate = scene.CreateAggregate(textures, shapeIndexToAreaLights, media,
+                                       namedMaterials, materials);
++    if (scene.punkrayKeepShapes) {  // PERFPLAN P1.5
++        punkrayShapeRoots = std::move(scene.punkrayShapeRoots);
++        punkrayOtherRoots = std::move(scene.punkrayOtherRoots);
++        punkrayAccelParams = &scene.accelerator.parameters;
++    }
+     auto thin = [](const pbrt::Material &m) {
+         if (const PunkRayLayeredMaterial *l = m.CastOrNullptr<PunkRayLayeredMaterial>())
+             return l->PunkRayThinWall();
+@@ -44,14 +49,33 @@ CPUAggregate::CPUAggregate(
+         punkrayThinWalls |= m && thin(m);
+     for (const auto &kv : namedMaterials)
+         punkrayThinWalls |= kv.second && thin(kv.second);
++    PunkRayBuildHiprt();
++}
++
++void CPUAggregate::PunkRayBuildHiprt() {
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+     // Punk Ray (GPUPLAN H3b): GPU runs traverse with HIPRT.
+-    if (Options->useGPU && !Options->gpuHybrid)
+-        if (const BVHAggregate *bvh = aggregate.CastOrNullptr<BVHAggregate>())
++    if (Options->useGPU && !Options->gpuHybrid) {
++        if (punkrayAccelParams) {  // PERFPLAN P1.5
++            if (!punkrayHiprtShapes)
++                punkrayHiprtShapes = NewWorldHiprtShapes();
++            hiprt = punkrayHiprtShapes->Update(aggregate, punkrayShapeRoots,
++                                               punkrayOtherRoots);
++        } else if (const BVHAggregate *bvh = aggregate.CastOrNullptr<BVHAggregate>())
+             hiprt = BuildHiprtAccel(aggregate, bvh->PunkRayPrims(), bvh->PunkRayPrimCount());
++    }
+ #endif
+ }
+ 
++void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots) {
++    CHECK(punkrayAccelParams);
++    for (const auto &[index, root] : roots)
++        punkrayShapeRoots.at(index) = root;
++    aggregate =
++        PunkRayCreateTopLevel(punkrayShapeRoots, punkrayOtherRoots, *punkrayAccelParams);
++    PunkRayBuildHiprt();
++}
++
+ PunkRayTracer CPUAggregate::Tracer() const {
+     PunkRayTracer t;
+     t.aggregate = aggregate;
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index bddbba9..baba218 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -97,11 +97,22 @@ class CPUAggregate : public WavefrontAggregate {
+ 
+     PunkRayTracer Tracer() const;
+ 
++    // Punk Ray (PERFPLAN P1.5): with BasicScene::punkrayKeepShapes, the
++    // top-level roots (by shape index; then animated shapes and instances);
++    // replaced roots make the top level (and HIPRT) again.
++    bool PunkRayKeepsShapes() const { return punkrayAccelParams != nullptr; }
++    void PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots);
++
+   private:
++    std::vector<Primitive> punkrayShapeRoots, punkrayOtherRoots;
++    const ParameterDictionary *punkrayAccelParams = nullptr;
++    void PunkRayBuildHiprt();
+     Primitive aggregate;
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+     // Punk Ray (GPUPLAN H3b): HIPRT over the root BVH's primitives (GPU runs).
+     HiprtAccel hiprt;
++    // PERFPLAN P1.5: with kept shapes, HIPRT per shape.
++    HiprtShapes *punkrayHiprtShapes = nullptr;
+ #endif
+ };
+ 
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index ff15e23..c873797 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -207,7 +207,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         scene.integrator.parameters.GetOneString("lightsampler", "bvh");
+     punkrayLights = PunkRayMakeLightWorld(
+         media, textures, std::vector<Light>(allLights.begin(), allLights.end()),
+-        shapeIndexToAreaLights, namedMaterials);
++        shapeIndexToAreaLights, namedMaterials, materials,
++        scene.punkrayKeepShapes ? &scene.accelerator.parameters : nullptr);
+ 
+     if (scene.integrator.name != "path" && scene.integrator.name != "volpath")
+         Warning(&scene.integrator.loc,
+@@ -414,6 +415,22 @@ bool WavefrontPathIntegrator::PunkRayMaterialFits(Material m) const {
+     return true;
+ }
+ 
++bool WavefrontPathIntegrator::PunkRayKeepsShapes() const {
++    const CPUAggregate *ca = dynamic_cast<const CPUAggregate *>(aggregate);
++    return ca && ca->PunkRayKeepsShapes();
++}
++
++void WavefrontPathIntegrator::PunkRayReplaceShapes(
++    const std::vector<std::pair<int, Primitive>> &roots) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU)
++        GPUWait();  // the previous render's kernels are done with the shapes
++#endif
++    CPUAggregate *ca = dynamic_cast<CPUAggregate *>(aggregate);
++    CHECK(ca);
++    ca->PunkRayReplaceShapes(roots);
++}
++
+ void WavefrontPathIntegrator::PunkRayTakeLights(Allocator alloc) {
+     // As the constructor.
+     const std::vector<Light> &lights = PunkRayCPULights(punkrayLights);
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index ce7c2e6..54c240f 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -31,6 +31,7 @@ namespace pbrt {
+ 
+ class BasicScene;
+ class GUI;
++class Primitive;
+ 
+ // WavefrontAggregate Definition
+ class WavefrontAggregate {
+@@ -212,6 +213,12 @@ class WavefrontPathIntegrator {
+     // Preprocesses punkrayLights' lights and makes the infinite-light list and
+     // light sampler again, in alloc.
+     void PunkRayTakeLights(Allocator alloc);
++    // PERFPLAN P1.5: whether the aggregate keeps a root per top-level shape;
++    // roots replaced by shape index and the top level (and the GPU's HIPRT)
++    // built again in the default allocator. PunkRayTakeLights after, for the
++    // new bounds.
++    bool PunkRayKeepsShapes() const;
++    void PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots);
+     // PERFPLAN P1.4: whether material m (made again) is evaluated by the
+     // kernels this integrator launches (its tag's basic or universal
+     // evaluation, subsurface).
+diff --git a/src/pbrt/wavefront/wavefront.cpp b/src/pbrt/wavefront/wavefront.cpp
+index 110d1df..7a20a37 100644
+--- a/src/pbrt/wavefront/wavefront.cpp
++++ b/src/pbrt/wavefront/wavefront.cpp
+@@ -63,6 +63,15 @@ bool PunkRayWavefrontMaterialFits(WavefrontPathIntegrator *integrator, Material
+     return integrator->PunkRayMaterialFits(m);
+ }
+ 
++bool PunkRayWavefrontKeepsShapes(WavefrontPathIntegrator *integrator) {
++    return integrator->PunkRayKeepsShapes();
++}
++
++void PunkRayWavefrontReplaceShapes(WavefrontPathIntegrator *integrator,
++                                   const std::vector<std::pair<int, Primitive>> &roots) {
++    integrator->PunkRayReplaceShapes(roots);
++}
++
+ void PunkRayDeleteWavefront(WavefrontPathIntegrator *integrator) {
+     if (!integrator)
+         return;
+diff --git a/src/pbrt/wavefront/wavefront.h b/src/pbrt/wavefront/wavefront.h
+index 744b424..d460e90 100644
+--- a/src/pbrt/wavefront/wavefront.h
++++ b/src/pbrt/wavefront/wavefront.h
+@@ -36,6 +36,11 @@ void PunkRayWavefrontTakeLights(WavefrontPathIntegrator *integrator, Allocator a
+ // PERFPLAN P1.4: WavefrontPathIntegrator::PunkRayMaterialFits.
+ class Material;
+ bool PunkRayWavefrontMaterialFits(WavefrontPathIntegrator *integrator, Material m);
++// PERFPLAN P1.5: WavefrontPathIntegrator::PunkRayKeepsShapes, PunkRayReplaceShapes.
++class Primitive;
++bool PunkRayWavefrontKeepsShapes(WavefrontPathIntegrator *integrator);
++void PunkRayWavefrontReplaceShapes(WavefrontPathIntegrator *integrator,
++                                   const std::vector<std::pair<int, Primitive>> &roots);
+ // Renders and writes the image (unless stopped).
+ void PunkRayRenderWavefront(WavefrontPathIntegrator *integrator);
+ 
+-- 
+2.43.0
+

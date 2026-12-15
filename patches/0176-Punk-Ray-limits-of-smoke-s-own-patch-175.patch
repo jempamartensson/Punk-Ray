@@ -1,0 +1,279 @@
+From 6958a7adf69bba8df1e1e2207e336b947339013b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 14 Dec 2026 19:09:21 +0100
+Subject: [PATCH 176/183] Punk Ray: limits of smoke's own (patch 175)
+
+A camera path that scatters in a medium before it reaches a surface takes
+the medium's set of limits ("integer punkraylimitset"), as in Karma.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp   | 11 ++++++++---
+ src/pbrt/cpu/punkrayrecord.cpp | 11 ++++++++---
+ src/pbrt/media.cpp             |  6 ++++++
+ src/pbrt/media.h               | 15 +++++++++++++++
+ src/pbrt/punkrayapi_test.cpp   | 29 +++++++++++++++++++++--------
+ src/pbrt/punkraybounces.h      | 16 +++++++++++-----
+ src/pbrt/wavefront/media.cpp   |  7 +++++++
+ 7 files changed, 76 insertions(+), 19 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 7c6514a..4a5af2e 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1379,7 +1379,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     PunkRayBounceState bounces;
+     SampledSpectrum bounceScale(1.f);
+     const uint64_t bounceSeed = bounceLimits.on ? Hash(ray.o, ray.d, lambda[0]) : 0;
+-    bool firstSurface = bounceLimits.sets.size() > 1;  // (P13.5: not reached yet)
++    bool firstObject = bounceLimits.sets.size() > 1;  // (P13.5: not met yet)
+     if (bounceLimits.on)
+         bounces = bounceLimits.Of(0).Start(bounceSeed);
+ 
+@@ -1463,6 +1463,11 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         Float pdf = T_maj[0] * mp.sigma_s[0];
+                         beta *= T_maj * mp.sigma_s / pdf;
+                         r_u *= T_maj * mp.sigma_s / pdf;
++                        if (firstObject && !mp.sss) {  // P13.5: smoke met first: its limits
++                            firstObject = false;
++                            if (const int set = PunkRayMediumLimitSet(ray.medium))
++                                bounces = bounceLimits.Of(set).Start(bounceSeed);
++                        }
+                         if (bounceLimits.on) {  // Punk Ray (PERFPLAN P13)
+                             if (limitLoss)
+                                 keep *= bounces.Over() && !mp.sss ? SampledSpectrum(0.f)
+@@ -1717,8 +1722,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             isect.SkipIntersection(&ray, si->tHit);
+             continue;
+         }
+-        if (firstSurface) {  // PERFPLAN P13.5: the first object's limits
+-            firstSurface = false;
++        if (firstObject) {  // PERFPLAN P13.5: the first object's limits
++            firstObject = false;
+             if (depth == 0 && isect.punkrayLimitSet > 0)
+                 bounces = bounceLimits.Of(isect.punkrayLimitSet).Start(bounceSeed);
+         }
+diff --git a/src/pbrt/cpu/punkrayrecord.cpp b/src/pbrt/cpu/punkrayrecord.cpp
+index b06062d..ebcc22e 100644
+--- a/src/pbrt/cpu/punkrayrecord.cpp
++++ b/src/pbrt/cpu/punkrayrecord.cpp
+@@ -133,7 +133,7 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+     PunkRayBounceState bounces;  // PERFPLAN P13, as volpath
+     SampledSpectrum bounceScale(1.f);
+     const uint64_t bounceSeed = bounceLimits.on ? Hash(ray.o, ray.d, lambda[0]) : 0;
+-    bool firstSurface = bounceLimits.sets.size() > 1;
++    bool firstObject = bounceLimits.sets.size() > 1;
+     if (bounceLimits.on)
+         bounces = bounceLimits.Of(0).Start(bounceSeed);
+     auto weight = [&]() { return beta / PunkRayMisAverage(r_u, lambda); };
+@@ -203,6 +203,11 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+                         ray.d = ps->wi;
+                         scattered = true;
+                         if (!mp.sss) {
++                            if (firstObject) {  // P13.5, as volpath
++                                firstObject = false;
++                                if (const int set = PunkRayMediumLimitSet(ray.medium))
++                                    bounces = bounceLimits.Of(set).Start(bounceSeed);
++                            }
+                             bounces.Bounce(PunkRayBounceVolume);
+                             link = 0;
+                             b.Vertex(kMedium, p, 0, weight());
+@@ -285,8 +290,8 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+             PunkRayFillOcclusion(*this, camera, isect, visibleSurf);
+         }
+ 
+-        if (firstSurface) {  // P13.5, as volpath
+-            firstSurface = false;
++        if (firstObject) {  // P13.5, as volpath
++            firstObject = false;
+             if (depth == 0 && isect.punkrayLimitSet > 0)
+                 bounces = bounceLimits.Of(isect.punkrayLimitSet).Start(bounceSeed);
+         }
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index e6a3543..9428f52 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -977,6 +977,12 @@ Medium Medium::Create(const std::string &name, const ParameterDictionary &parame
+     if (!m)
+         ErrorExit(loc, "%s: unable to create medium.", name);
+ 
++    const int limitSet = std::max(0, parameters.GetOneInt("punkraylimitset", 0));  // Punk Ray
++    if (limitSet > 0) {
++        auto set = [&](auto ptr) { return ptr->punkrayLimitSet = limitSet; };
++        m.DispatchCPU(set);
++    }
++
+     parameters.ReportUnused();
+     return m;
+ }
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index a69b184..2610e80 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -281,6 +281,9 @@ class DDAMajorantIterator {
+ // HomogeneousMedium Definition
+ class HomogeneousMedium {
+   public:
++    // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
++    int punkrayLimitSet = 0;
++
+     // HomogeneousMedium Public Type Definitions
+     using MajorantIterator = HomogeneousMajorantIterator;
+ 
+@@ -333,6 +336,9 @@ class HomogeneousMedium {
+ // GridMedium Definition
+ class GridMedium {
+   public:
++    // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
++    int punkrayLimitSet = 0;
++
+     // GridMedium Public Type Definitions
+     using MajorantIterator = DDAMajorantIterator;
+ 
+@@ -426,6 +432,9 @@ class GridMedium {
+ // RGBGridMedium Definition
+ class RGBGridMedium {
+   public:
++    // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
++    int punkrayLimitSet = 0;
++
+     // RGBGridMedium Public Type Definitions
+     using MajorantIterator = DDAMajorantIterator;
+ 
+@@ -504,6 +513,9 @@ class RGBGridMedium {
+ // CloudMedium Definition
+ class CloudMedium {
+   public:
++    // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
++    int punkrayLimitSet = 0;
++
+     // CloudMedium Public Type Definitions
+     using MajorantIterator = HomogeneousMajorantIterator;
+ 
+@@ -809,6 +821,9 @@ class PunkRayMediumGrid {
+ 
+ class NanoVDBMedium {
+   public:
++    // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
++    int punkrayLimitSet = 0;
++
+     using MajorantIterator = DDAMajorantIterator;
+     // NanoVDBMedium Public Methods
+     static NanoVDBMedium *Create(const ParameterDictionary &parameters,
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index bc8f45c..d6fed44 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1880,14 +1880,15 @@ static void RunLimitSetEdits(bool wavefront) {
+     std::filesystem::create_directories(dir);
+     struct Step {
+         const char *name, *sets;
+-        int ball, floor;  // their sets, 0: the scene's
++        int ball, floor, smoke;  // their sets, 0: the scene's
+     };
+-    const Step steps[] = {{"first", "", 0, 0},
+-                          {"object", "0 -1 -1 -1 -1", 1, 0},
+-                          {"value", "2 -1 -1 -1 -1", 1, 0},
+-                          {"two", "0 -1 -1 -1 -1 2 -1 -1 -1 -1", 2, 1},
+-                          {"renumbered", "2 -1 -1 -1 -1", 1, 0},
+-                          {"none", "", 0, 0}};
++    const Step steps[] = {{"first", "", 0, 0, 0},
++                          {"object", "0 -1 -1 -1 -1", 1, 0, 0},
++                          {"value", "2 -1 -1 -1 -1", 1, 0, 0},
++                          {"two", "0 -1 -1 -1 -1 2 -1 -1 -1 -1", 2, 1, 0},
++                          {"smoke", "0 -1 -1 0 -1 2 -1 -1 -1 -1", 2, 0, 1},
++                          {"renumbered", "2 -1 -1 -1 -1", 1, 0, 0},
++                          {"none", "", 0, 0, 0}};
+     auto sceneText = [&](const Step &s) {
+         auto shape = [&](const char *geo, int id, int set) {
+             return StringPrintf("Shape %s \"integer punkrayprimid\" %d", geo, id) +
+@@ -1908,7 +1909,18 @@ Material "diffuse" "rgb reflectance" [0.8 0.7 0.6]
+                                     : "") +
+                shape("\"sphere\" \"float radius\" 1", 1, s.ball) +
+                shape("\"bilinearmesh\" \"point3 P\" [-4 -1 -4  4 -1 -4  -4 -1 4  4 -1 4]", 2,
+-                     s.floor);
++                     s.floor) +
++               // Smoke in front of the ball, with limits of its own (patch 175).
++               StringPrintf(R"(AttributeBegin
++MakeNamedMedium "smoke" "string type" "homogeneous" "rgb sigma_a" [0 0 0] "rgb sigma_s" [1 1 1] %s
++MediumInterface "smoke" ""
++Material "interface"
++Translate 0.8 0 -2
++Shape "sphere" "float radius" 0.7
++AttributeEnd
++)",
++                            s.smoke ? StringPrintf("\"integer punkraylimitset\" %d", s.smoke).c_str()
++                                    : "");
+     };
+     api::SceneOptions opts;
+     opts.device = Options->useGPU ? "gpu" : "cpu";
+@@ -1947,6 +1959,7 @@ Material "diffuse" "rgb reflectance" [0.8 0.7 0.6]
+     EXPECT_FALSE(SameImage(cold("first"), cold("object"), &why));
+     EXPECT_FALSE(SameImage(cold("object"), cold("value"), &why));
+     EXPECT_FALSE(SameImage(cold("value"), cold("two"), &why));
++    EXPECT_FALSE(SameImage(cold("value"), cold("smoke"), &why));
+     EXPECT_TRUE(SameImage(cold("value"), cold("renumbered"), &why)) << why;
+     EXPECT_TRUE(SameImage(cold("first"), cold("none"), &why)) << why;
+     Options->imageFile.clear();
+diff --git a/src/pbrt/punkraybounces.h b/src/pbrt/punkraybounces.h
+index ded1285..131576e 100644
+--- a/src/pbrt/punkraybounces.h
++++ b/src/pbrt/punkraybounces.h
+@@ -82,10 +82,10 @@ struct PunkRayBounceLimits {
+ };
+ 
+ // PERFPLAN P13.5: the scene's limits (set 0) and those of objects with their
+-// own ("integer punkraylimitset" of a shape: 1, 2, ...). As in Karma the first
+-// object a camera path hits, be it a mirror or a thin glass, sets the limits
+-// for the whole path; a path that scatters in a medium before that has the
+-// scene's.
++// own ("integer punkraylimitset" of a shape or a medium: 1, 2, ...). As in Karma
++// the first object a camera path meets sets the limits for the whole path: a
++// surface it hits, be it a mirror or a thin glass, or smoke it scatters in (not
++// smoke it goes straight through).
+ struct PunkRayBounceTable {
+     bool on = false;  // any limit in any set
+     std::vector<PunkRayBounceLimits> sets{PunkRayBounceLimits()};
+@@ -115,6 +115,11 @@ PBRT_CPU_GPU inline Float PunkRayBounceRandom(Vector3f wi, Float lambda, int dep
+     return HashFloat(wi, lambda, depth);
+ }
+ 
++PBRT_CPU_GPU inline int PunkRayMediumLimitSet(Medium m) {
++    auto set = [](auto ptr) { return ptr->punkrayLimitSet; };
++    return m ? m.Dispatch(set) : 0;
++}
++
+ // Is a point in medium m inside a subsurface walk's object? No light reaches
+ // it there.
+ PBRT_CPU_GPU inline bool PunkRayInWalk(Medium m, Point3f p, const SampledWavelengths &lambda) {
+@@ -159,7 +164,8 @@ struct PunkRayBouncePath {
+     PunkRayBounceState state;
+     SampledSpectrum scale;
+     // Start's seed, and the limit set of the camera ray's last hit: the path
+-    // takes it at its first real surface (-1: it has).
++    // takes it at its first real surface, or the medium's where it scatters
++    // before that (-1: it has).
+     uint64_t seed = 0;
+     int set = 0;
+ };
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 5d8db73..71ff912 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -347,6 +347,13 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+             PunkRayBouncePath *bounces =
+                 punkrayBounces && !w.sss ? &punkrayBounces[w.pixelIndex] : nullptr;
+             if (bounces) {
++                if (bounces->set >= 0) {  // P13.5: smoke met before any surface: its limits
++                    const int set =
++                        punkrayBounceSetCount > 1 ? PunkRayMediumLimitSet(w.medium) : 0;
++                    if (w.depth == 0 && set > 0 && set < punkrayBounceSetCount)
++                        bounces->state = punkrayBounceSets[set].Start(bounces->seed);
++                    bounces->set = -1;
++                }
+                 const bool over = bounces->state.Over();
+                 if (punkrayLimitLoss) {  // (P13.4: volpath's keep)
+                     PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+-- 
+2.43.0
+

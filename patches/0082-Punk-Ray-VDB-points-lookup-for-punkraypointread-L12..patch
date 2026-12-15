@@ -1,0 +1,458 @@
+From 5edd24927f65a2f7b909c0068ba330df266daae8 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 2 Dec 2026 08:25:17 +0100
+Subject: [PATCH 082/183] Punk Ray: VDB points lookup for punkraypointread
+ (L12.3)
+
+punkraypointread now also reads NanoVDB point grids (.nvdb): the voxel
+buckets are the spatial index, walked leaf block by leaf block with box
+pruning into the same k-nearest heap and blend as the kd-tree backend.
+Atop order follows id, else voxel order. Parameters: attrib,
+radiusattrib, default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YgfPRdXwCTrMevaAK
+---
+ src/pbrt/textures.cpp         |  70 ++++++++++++-
+ src/pbrt/textures.h           | 102 ++++++++++++++++++-
+ src/pbrt/util/punkraypoints.h | 181 +++++++++++++++++++---------------
+ 3 files changed, 272 insertions(+), 81 deletions(-)
+
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 74c3ebe..0e4d428 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1568,6 +1568,65 @@ PunkRayShadePosition PunkRayShadePosition::Create(const Transform &renderFromTex
+     return r;
+ }
+ 
++// A NanoVDB point grid (GPUPLAN L12.3), loaded once per file and attribute
++// pair into the scene allocator (GPU-visible on GPU runs) and kept.
++static const PunkRayVdbPoints *PunkRayVdbPointsGet(const std::string &filename,
++                                                   const std::string &attrib,
++                                                   const std::string &radattrib,
++                                                   const FileLoc *loc, Allocator alloc) {
++    static std::mutex mutex;
++    static std::map<std::string, const PunkRayVdbPoints *> cache;
++    std::lock_guard<std::mutex> lock(mutex);
++    const std::string key = filename + "|" + attrib + "|" + radattrib;
++    auto it = cache.find(key);
++    if (it != cache.end())
++        return it->second;
++    const PunkRayVdbPoints *result = nullptr;
++    try {
++        NanoVDBBuffer buf(alloc);
++        auto *h = new nanovdb::GridHandle<NanoVDBBuffer>(
++            nanovdb::io::readGrid<NanoVDBBuffer>(filename, uint64_t(0), 0, buf));
++        const nanovdb::NanoGrid<uint32_t> *g = h->grid<uint32_t>();
++        if (!g || !g->isPointData())
++            Warning(loc, "punkraypointread: %s: not a VDB points file.", filename);
++        else {
++            PunkRayVdbPoints *v = alloc.new_object<PunkRayVdbPoints>();
++            v->grid = g;
++            const nanovdb::Vec3d vs = g->voxelSize();
++            v->voxelSize = Float(std::min({vs[0], vs[1], vs[2]}));
++            for (int i = 0; i < g->blindDataCount(); ++i) {
++                const nanovdb::GridBlindMetaData &m = g->blindMetaData(i);
++                const std::string name = m.mName;
++                const void *data = g->blindData(i);
++                if (name == "P" && m.mDataType == nanovdb::GridType::Vec3f)
++                    v->P = static_cast<const nanovdb::Vec3f *>(data);
++                if (name == "id" && m.mDataType == nanovdb::GridType::Int32)
++                    v->id32 = static_cast<const int32_t *>(data);
++                if (name == "id" && m.mDataType == nanovdb::GridType::Int64)
++                    v->id64 = static_cast<const int64_t *>(data);
++                if (name == radattrib && m.mDataType == nanovdb::GridType::Float)
++                    v->radius = static_cast<const float *>(data);
++                if (name == attrib && (m.mDataType == nanovdb::GridType::Float ||
++                                       m.mDataType == nanovdb::GridType::Vec3f)) {
++                    v->attr = static_cast<const float *>(data);
++                    v->width = m.mDataType == nanovdb::GridType::Float ? 1 : 3;
++                }
++            }
++            if (!v->P) {
++                Warning(loc, "punkraypointread: %s: no point positions.", filename);
++                v->grid = nullptr;
++            } else if (!v->attr)
++                Warning(loc, "punkraypointread: %s: no point attribute \"%s\" (reads 0).",
++                        filename, attrib);
++            result = v;
++        }
++    } catch (const std::exception &e) {
++        Warning(loc, "punkraypointread: %s: %s", filename, e.what());
++    }
++    cache[key] = result;
++    return result;
++}
++
+ static PunkRayPointRead PunkRayPointReadParams(const Transform &renderFromTexture,
+                                                const TextureParameterDictionary &parameters,
+                                                const FileLoc *loc, Allocator alloc) {
+@@ -1575,7 +1634,16 @@ static PunkRayPointRead PunkRayPointReadParams(const Transform &renderFromTextur
+     const std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));
+     if (filename.empty())
+         ErrorExit(loc, "punkraypointread: \"string filename\" is required.");
+-    r.cloud = PunkRayPointCloud::Get(filename, alloc);
++    const bool vdb = filename.size() > 5 && filename.compare(filename.size() - 5, 5, ".nvdb") == 0;
++    if (vdb)
++        r.vdb = PunkRayVdbPointsGet(filename, parameters.GetOneString("attrib", "Cd"),
++                                    parameters.GetOneString("radiusattrib", "pscale"), loc,
++                                    alloc);
++    else
++        r.cloud = PunkRayPointCloud::Get(filename, alloc);
++    std::vector<Float> d = parameters.GetFloatArray("default");
++    for (int c = 0; c < 3; ++c)
++        r.def[c] = d.empty() ? 0 : d[std::min<size_t>(c, d.size() - 1)];
+     PunkRayPointQuery &q = r.query;
+     q.radius = parameters.GetOneFloat("radius", 0.1f);
+     q.radiusScale = parameters.GetOneFloat("radiusscale", 1.f);
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index ce4af96..c9e52f9 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -387,17 +387,115 @@ struct PunkRayShadePosition {
+ // attribute of the nearest points of a point file around a position
+ // (util/punkraypoints.h). Float: one component; spectrum: RGB in the
+ // texture's color space.
++// Punk Ray (GPUPLAN L12.3): VDB points (an OpenVDB PointDataGrid converted
++// to a NanoVDB point grid by the delegate's vdb2nvdb --points). The voxel tree
++// is the spatial index: a lookup visits the voxels within the search radius
++// and gathers their points into the same k-nearest heap and blend as the
++// kd-tree cloud. P is stored per point relative to its voxel centre (index
++// units). Atop composites by "id" if the file has it, else in voxel order.
++struct PunkRayVdbPoints {
++    const nanovdb::NanoGrid<uint32_t> *grid = nullptr;
++    const nanovdb::Vec3f *P = nullptr;
++    const float *radius = nullptr;  // nullptr: no radius attribute
++    const float *attr = nullptr;    // nullptr: missing (reads 0)
++    int width = 3;
++    const int32_t *id32 = nullptr;
++    const int64_t *id64 = nullptr;
++    Float voxelSize = 1;            // smallest voxel side, world units
++
++    PBRT_CPU_GPU bool Lookup(Point3f p, const PunkRayPointQuery &q, Float out[3]) const {
++        out[0] = out[1] = out[2] = 0;
++        if (!grid || q.radius <= 0)
++            return false;
++        using Leaf = nanovdb::NanoLeaf<uint32_t>;
++        PunkRayPointHeap heap(q);
++        const nanovdb::Vec3f pi = grid->worldToIndexF(nanovdb::Vec3f(p.x, p.y, p.z));
++        const Float vs2 = Sqr(voxelSize);
++        const Float rI = q.radius / voxelSize;
++        // Voxel ijk holds points in [ijk - 0.5, ijk + 0.5].
++        int lo[3], hi[3];
++        for (int c = 0; c < 3; ++c) {
++            lo[c] = int(std::floor(pi[c] - rI + 0.5f));
++            hi[c] = int(std::floor(pi[c] + rI + 0.5f));
++        }
++        // Squared index-space distance from pi to the box [a - 0.5, b + 0.5].
++        auto boxD2 = [&](const int a[3], const int b[3]) {
++            Float d2 = 0;
++            for (int c = 0; c < 3; ++c) {
++                Float d = std::max<Float>(
++                    std::max<Float>(Float(a[c]) - 0.5f - pi[c], 0.f), pi[c] - Float(b[c]) - 0.5f);
++                d2 += d * d;
++            }
++            return d2;
++        };
++        auto acc = grid->getAccessor();
++        const int ldim = int(Leaf::DIM);
++        for (int bx = lo[0] & ~(ldim - 1); bx <= hi[0]; bx += ldim)
++            for (int by = lo[1] & ~(ldim - 1); by <= hi[1]; by += ldim)
++                for (int bz = lo[2] & ~(ldim - 1); bz <= hi[2]; bz += ldim) {
++                    const int la[3] = {bx, by, bz};
++                    const int lb[3] = {bx + ldim - 1, by + ldim - 1, bz + ldim - 1};
++                    if (boxD2(la, lb) * vs2 >= heap.Worst())
++                        continue;
++                    const Leaf *leaf = acc.probeLeaf(nanovdb::Coord(bx, by, bz));
++                    if (!leaf)
++                        continue;
++                    const uint32_t base = leaf->minimum();
++                    for (int x = std::max(bx, lo[0]); x <= std::min(lb[0], hi[0]); ++x)
++                        for (int y = std::max(by, lo[1]); y <= std::min(lb[1], hi[1]); ++y)
++                            for (int z = std::max(bz, lo[2]); z <= std::min(lb[2], hi[2]);
++                                 ++z) {
++                                const int v[3] = {x, y, z};
++                                if (boxD2(v, v) * vs2 >= heap.Worst())
++                                    continue;
++                                const uint32_t o =
++                                    Leaf::CoordToOffset(nanovdb::Coord(x, y, z));
++                                const uint32_t b = o ? leaf->getValue(o - 1) : 0,
++                                               e = leaf->getValue(o);
++                                for (uint32_t j = b; j < e; ++j) {
++                                    const uint32_t i = base + j;
++                                    const nanovdb::Vec3f w = grid->indexToWorldF(
++                                        nanovdb::Vec3f(x + P[i][0], y + P[i][1], z + P[i][2]));
++                                    const Float d2 = DistanceSquared(p, Point3f(w[0], w[1], w[2]));
++                                    if (d2 < heap.Worst())
++                                        heap.Push(d2, int(i));
++                                }
++                            }
++                }
++        return heap.Blend(
++            q,
++            [&](int i) {
++                return id64 ? double(id64[i]) : id32 ? double(id32[i]) : double(i);
++            },
++            [&](int i) { return radius ? radius[i] * q.radiusScale : q.radius; },
++            [&](int i, int ch) {
++                return attr ? Float(attr[size_t(i) * width + (width == 1 ? 0 : ch)]) : Float(0);
++            },
++            out);
++    }
++};
++
+ struct PunkRayPointRead {
+     const PunkRayPointCloud *cloud = nullptr;
++    const PunkRayVdbPoints *vdb = nullptr;
+     PunkRayPointQuery query;
+     PunkRayShadePosition pos;
++    // Punk Ray VDB Sample: the value where no point is within reach (Point
++    // Read: 0).
++    Float def[3] = {0, 0, 0};
+ };
+ 
+ PBRT_CPU_GPU inline void PunkRayPointReadEval(const PunkRayPointRead &r,
+                                               const TextureEvalContext &ctx, Float out[3]) {
+     out[0] = out[1] = out[2] = 0;
+-    if (r.cloud)
+-        r.cloud->Lookup(r.pos.At(ctx), r.query, out);
++    bool found = false;
++    if (r.vdb)
++        found = r.vdb->Lookup(r.pos.At(ctx), r.query, out);
++    else if (r.cloud)
++        found = r.cloud->Lookup(r.pos.At(ctx), r.query, out);
++    if (!found)
++        for (int c = 0; c < 3; ++c)
++            out[c] = r.def[c];
+ }
+ 
+ class FloatPunkRayPointReadTexture {
+diff --git a/src/pbrt/util/punkraypoints.h b/src/pbrt/util/punkraypoints.h
+index e3b746f..c0c3006 100644
+--- a/src/pbrt/util/punkraypoints.h
++++ b/src/pbrt/util/punkraypoints.h
+@@ -46,8 +46,8 @@ class PunkRayPointCloud {
+     PBRT_CPU_GPU int Width() const { return width; }
+ 
+     // The blended attribute at p (out[0..2]; a width-1 attribute fills all
+-    // three). Nothing within reach: 0.
+-    PBRT_CPU_GPU void Lookup(Point3f p, const PunkRayPointQuery &q, Float out[3]) const;
++    // three). Nothing within reach: 0 and false.
++    PBRT_CPU_GPU bool Lookup(Point3f p, const PunkRayPointQuery &q, Float out[3]) const;
+ 
+     // Use Get(); public for the allocator.
+     PunkRayPointCloud(Allocator alloc)
+@@ -90,19 +90,15 @@ PBRT_CPU_GPU inline Float PunkRayPointWeight(Float t, Float linearFalloff,
+     return Lerp(Clamp(linearFalloff, 0, 1), smooth, 1 - t);
+ }
+ 
+-PBRT_CPU_GPU inline void PunkRayPointCloud::Lookup(Point3f pq, const PunkRayPointQuery &q,
+-                                                   Float out[3]) const {
+-    out[0] = out[1] = out[2] = 0;
+-    if (nodes.empty() || q.radius <= 0)
+-        return;
+-    const int k = Clamp(q.maxPoints, 1, PunkRayPointsMaxK);
+-    // Max-heap of the k nearest within the radius (by squared distance).
+-    Float hd[PunkRayPointsMaxK];
+-    int hi[PunkRayPointsMaxK];
+-    int n = 0;
+-    Float r2 = Sqr(q.radius);
+-    auto worst = [&]() { return n < k ? r2 : hd[0]; };
+-    auto push = [&](Float d2, int i) {
++// The k nearest candidates within the search radius: a max-heap by squared
++// distance. Shared by the kd-tree (PunkRayPointCloud) and VDB points
++// (PunkRayVdbPoints in textures.h) lookups.
++struct PunkRayPointHeap {
++    PBRT_CPU_GPU PunkRayPointHeap(const PunkRayPointQuery &q)
++        : k(Clamp(q.maxPoints, 1, PunkRayPointsMaxK)), r2(Sqr(q.radius)) {}
++    // Squared distance a point must be under to be a candidate.
++    PBRT_CPU_GPU Float Worst() const { return n < k ? r2 : hd[0]; }
++    PBRT_CPU_GPU void Push(Float d2, int i) {
+         if (n < k) {
+             int c = n++;
+             while (c > 0) {
+@@ -136,7 +132,91 @@ PBRT_CPU_GPU inline void PunkRayPointCloud::Lookup(Point3f pq, const PunkRayPoin
+             hd[c] = d2;
+             hi[c] = i;
+         }
+-    };
++    }
++
++    // Karma's blend of the candidates into out[0..2]. order(i): the
++    // compositing order for Atop; radius(i): the point's falloff radius R
++    // (its radius attribute times radiusScale, or the search radius without
++    // one); attr(i, ch): the attribute. False if
++    // there were no candidates (out = 0).
++    template <typename OrderF, typename RadiusF, typename AttrF>
++    PBRT_CPU_GPU bool Blend(const PunkRayPointQuery &q, OrderF order, RadiusF radius,
++                            AttrF attr, Float out[3]) {
++        out[0] = out[1] = out[2] = 0;
++        if (n == 0)
++            return false;
++        // Atop composites in point order: sort the candidates by it.
++        if (q.blend == PunkRayPointBlend::Atop)
++            for (int i = 1; i < n; ++i) {
++                int x = hi[i];
++                Float y = hd[i];
++                int j = i - 1;
++                while (j >= 0 && order(hi[j]) > order(x)) {
++                    hi[j + 1] = hi[j];
++                    hd[j + 1] = hd[j];
++                    --j;
++                }
++                hi[j + 1] = x;
++                hd[j + 1] = y;
++            }
++        Float sum[3] = {0, 0, 0}, wsum = 0;
++        Float prod[3] = {1, 1, 1};
++        for (int j = 0; j < n; ++j) {
++            int i = hi[j];
++            Float R = radius(i);
++            Float w = R > 0 ? PunkRayPointWeight(std::sqrt(hd[j]) / R, q.linearFalloff,
++                                                 q.smoothRolloff)
++                            : 0;
++            Float c[3];
++            for (int ch = 0; ch < 3; ++ch)
++                c[ch] = attr(i, ch);
++            switch (q.blend) {
++            case PunkRayPointBlend::Average:
++                for (int ch = 0; ch < 3; ++ch)
++                    sum[ch] += w * c[ch];
++                wsum += w;
++                break;
++            case PunkRayPointBlend::Max:
++                for (int ch = 0; ch < 3; ++ch)
++                    sum[ch] = j == 0 ? w * c[ch] : std::max(sum[ch], w * c[ch]);
++                break;
++            case PunkRayPointBlend::Add:
++                for (int ch = 0; ch < 3; ++ch)
++                    sum[ch] += w * c[ch];
++                break;
++            case PunkRayPointBlend::Screen:
++                for (int ch = 0; ch < 3; ++ch)
++                    prod[ch] *= 1 - w * c[ch];
++                break;
++            case PunkRayPointBlend::Atop:
++                for (int ch = 0; ch < 3; ++ch)
++                    sum[ch] = w * c[ch] + (1 - w) * sum[ch];
++                break;
++            }
++        }
++        for (int ch = 0; ch < 3; ++ch) {
++            if (q.blend == PunkRayPointBlend::Average)
++                out[ch] = wsum > 0 ? sum[ch] / wsum : 0;
++            else if (q.blend == PunkRayPointBlend::Screen)
++                out[ch] = 1 - prod[ch];
++            else
++                out[ch] = sum[ch];
++        }
++        return true;
++    }
++
++    Float hd[PunkRayPointsMaxK];
++    int hi[PunkRayPointsMaxK];
++    int n = 0, k;
++    Float r2;
++};
++
++PBRT_CPU_GPU inline bool PunkRayPointCloud::Lookup(Point3f pq, const PunkRayPointQuery &q,
++                                                   Float out[3]) const {
++    out[0] = out[1] = out[2] = 0;
++    if (nodes.empty() || q.radius <= 0)
++        return false;
++    PunkRayPointHeap heap(q);
+     // Depth-first traversal, near child first.
+     int stack[64];
+     Float stackD[64];
+@@ -146,14 +226,14 @@ PBRT_CPU_GPU inline void PunkRayPointCloud::Lookup(Point3f pq, const PunkRayPoin
+     while (sp > 0) {
+         --sp;
+         int ni = stack[sp];
+-        if (stackD[sp] >= worst())
++        if (stackD[sp] >= heap.Worst())
+             continue;
+         const Node &nd = nodes[ni];
+         if (nd.axis < 0) {
+             for (int i = nd.a; i < nd.b; ++i) {
+                 Float d2 = DistanceSquared(pq, p[i]);
+-                if (d2 < worst())
+-                    push(d2, i);
++                if (d2 < heap.Worst())
++                    heap.Push(d2, i);
+             }
+             continue;
+         }
+@@ -166,65 +246,10 @@ PBRT_CPU_GPU inline void PunkRayPointCloud::Lookup(Point3f pq, const PunkRayPoin
+         stack[sp] = nearC;
+         stackD[sp++] = 0;
+     }
+-    if (n == 0)
+-        return;
+-    // Atop composites in file order: sort the candidates by it.
+-    if (q.blend == PunkRayPointBlend::Atop)
+-        for (int i = 1; i < n; ++i) {
+-            int x = hi[i];
+-            Float y = hd[i];
+-            int j = i - 1;
+-            while (j >= 0 && order[hi[j]] > order[x]) {
+-                hi[j + 1] = hi[j];
+-                hd[j + 1] = hd[j];
+-                --j;
+-            }
+-            hi[j + 1] = x;
+-            hd[j + 1] = y;
+-        }
+-    Float sum[3] = {0, 0, 0}, wsum = 0;
+-    Float prod[3] = {1, 1, 1};
+-    for (int j = 0; j < n; ++j) {
+-        int i = hi[j];
+-        Float R = radius.empty() ? q.radius : radius[i] * q.radiusScale;
+-        Float w = R > 0 ? PunkRayPointWeight(std::sqrt(hd[j]) / R, q.linearFalloff,
+-                                             q.smoothRolloff)
+-                        : 0;
+-        Float c[3];
+-        for (int ch = 0; ch < 3; ++ch)
+-            c[ch] = attr[size_t(i) * width + (width == 1 ? 0 : ch)];
+-        switch (q.blend) {
+-        case PunkRayPointBlend::Average:
+-            for (int ch = 0; ch < 3; ++ch)
+-                sum[ch] += w * c[ch];
+-            wsum += w;
+-            break;
+-        case PunkRayPointBlend::Max:
+-            for (int ch = 0; ch < 3; ++ch)
+-                sum[ch] = j == 0 ? w * c[ch] : std::max(sum[ch], w * c[ch]);
+-            break;
+-        case PunkRayPointBlend::Add:
+-            for (int ch = 0; ch < 3; ++ch)
+-                sum[ch] += w * c[ch];
+-            break;
+-        case PunkRayPointBlend::Screen:
+-            for (int ch = 0; ch < 3; ++ch)
+-                prod[ch] *= 1 - w * c[ch];
+-            break;
+-        case PunkRayPointBlend::Atop:
+-            for (int ch = 0; ch < 3; ++ch)
+-                sum[ch] = w * c[ch] + (1 - w) * sum[ch];
+-            break;
+-        }
+-    }
+-    for (int ch = 0; ch < 3; ++ch) {
+-        if (q.blend == PunkRayPointBlend::Average)
+-            out[ch] = wsum > 0 ? sum[ch] / wsum : 0;
+-        else if (q.blend == PunkRayPointBlend::Screen)
+-            out[ch] = 1 - prod[ch];
+-        else
+-            out[ch] = sum[ch];
+-    }
++    return heap.Blend(
++        q, [&](int i) { return order[i]; },
++        [&](int i) { return radius.empty() ? q.radius : radius[i] * q.radiusScale; },
++        [&](int i, int ch) { return attr[size_t(i) * width + (width == 1 ? 0 : ch)]; }, out);
+ }
+ 
+ }  // namespace pbrt
+-- 
+2.43.0
+

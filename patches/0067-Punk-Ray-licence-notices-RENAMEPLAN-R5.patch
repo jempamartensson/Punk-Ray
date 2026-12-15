@@ -1,0 +1,1529 @@
+From 4e42c8be179243fc92290b0520d0031aa2142dfa Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 30 Nov 2026 13:48:51 +0100
+Subject: [PATCH 067/183] Punk Ray: licence notices (RENAMEPLAN R5)
+
+Apache-2.0 4(b): each of the 95 modified pbrt-v4 files says below pbrt's header
+that it was modified for Punk Ray and for which features. The 10 files new in
+Punk Ray carry Punk Ray's copyright and SPDX header (punkraygraph.cpp also
+BSD-3-Clause for the MaterialX/OSL noise, whose Sony notice stays in full).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8VxiwRLpSSYekv87hJ
+---
+ CMakeLists.txt                     | 3 +++
+ src/pbrt/base/bxdf.h               | 2 ++
+ src/pbrt/base/light.h              | 2 ++
+ src/pbrt/base/material.h           | 2 ++
+ src/pbrt/base/shape.h              | 2 ++
+ src/pbrt/base/texture.h            | 2 ++
+ src/pbrt/bsdf.h                    | 2 ++
+ src/pbrt/bxdfs.cpp                 | 4 ++++
+ src/pbrt/bxdfs.h                   | 4 ++++
+ src/pbrt/cameras.cpp               | 2 ++
+ src/pbrt/cameras.h                 | 2 ++
+ src/pbrt/cmd/imgtool.cpp           | 2 ++
+ src/pbrt/cmd/pbrt.cpp              | 3 +++
+ src/pbrt/cmd/pspec_gpu.cpp         | 2 ++
+ src/pbrt/cmd/rgb2spec_opt.cpp      | 2 ++
+ src/pbrt/cpu/aggregates.cpp        | 2 ++
+ src/pbrt/cpu/aggregates.h          | 2 ++
+ src/pbrt/cpu/integrators.cpp       | 4 ++++
+ src/pbrt/cpu/primitive.cpp         | 3 +++
+ src/pbrt/cpu/primitive.h           | 3 +++
+ src/pbrt/cpu/render.cpp            | 2 ++
+ src/pbrt/cpu/render.h              | 2 ++
+ src/pbrt/film.cpp                  | 4 ++++
+ src/pbrt/film.h                    | 3 +++
+ src/pbrt/gpu/backend.cpp           | 5 ++---
+ src/pbrt/gpu/backend.h             | 5 ++---
+ src/pbrt/gpu/backend_test.cpp      | 5 ++---
+ src/pbrt/gpu/hiprt.cpp             | 5 ++---
+ src/pbrt/gpu/hiprt.h               | 5 ++---
+ src/pbrt/gpu/memory.cpp            | 3 +++
+ src/pbrt/gpu/memory.h              | 3 +++
+ src/pbrt/gpu/sycl_compat.h         | 5 ++---
+ src/pbrt/gpu/util.cpp              | 3 +++
+ src/pbrt/gpu/util.h                | 3 +++
+ src/pbrt/interaction.cpp           | 2 ++
+ src/pbrt/interaction.h             | 4 ++++
+ src/pbrt/lights.cpp                | 4 ++++
+ src/pbrt/lights.h                  | 4 ++++
+ src/pbrt/materials.cpp             | 4 ++++
+ src/pbrt/materials.h               | 4 ++++
+ src/pbrt/media.cpp                 | 3 +++
+ src/pbrt/media.h                   | 3 +++
+ src/pbrt/options.cpp               | 3 +++
+ src/pbrt/options.h                 | 3 +++
+ src/pbrt/paramdict.h               | 2 ++
+ src/pbrt/parser.cpp                | 2 ++
+ src/pbrt/pbrt.cpp                  | 2 ++
+ src/pbrt/pbrt.h                    | 2 ++
+ src/pbrt/pbrt.soa                  | 2 ++
+ src/pbrt/scene.cpp                 | 4 ++++
+ src/pbrt/scene.h                   | 3 +++
+ src/pbrt/shapes.cpp                | 4 ++++
+ src/pbrt/shapes.h                  | 4 ++++
+ src/pbrt/textures.cpp              | 3 +++
+ src/pbrt/textures.h                | 3 +++
+ src/pbrt/util/check.h              | 2 ++
+ src/pbrt/util/color.cpp            | 2 ++
+ src/pbrt/util/color.h              | 2 ++
+ src/pbrt/util/colorspace.cpp       | 2 ++
+ src/pbrt/util/colorspace.h         | 2 ++
+ src/pbrt/util/display.cpp          | 2 ++
+ src/pbrt/util/float.h              | 2 ++
+ src/pbrt/util/gui.cpp              | 2 ++
+ src/pbrt/util/gui.h                | 2 ++
+ src/pbrt/util/hash.h               | 2 ++
+ src/pbrt/util/image.h              | 2 ++
+ src/pbrt/util/log.cpp              | 2 ++
+ src/pbrt/util/log.h                | 2 ++
+ src/pbrt/util/math.h               | 2 ++
+ src/pbrt/util/mesh.cpp             | 3 +++
+ src/pbrt/util/mesh.h               | 3 +++
+ src/pbrt/util/mipmap.cpp           | 2 ++
+ src/pbrt/util/mipmap.h             | 2 ++
+ src/pbrt/util/noise.cpp            | 2 ++
+ src/pbrt/util/parallel.h           | 2 ++
+ src/pbrt/util/progressreporter.cpp | 2 ++
+ src/pbrt/util/progressreporter.h   | 2 ++
+ src/pbrt/util/pstd.cpp             | 2 ++
+ src/pbrt/util/pstd.h               | 2 ++
+ src/pbrt/util/punkrayenv.h         | 5 ++---
+ src/pbrt/util/punkraygraph.cpp     | 3 +++
+ src/pbrt/util/punkraygraph.h       | 3 +++
+ src/pbrt/util/punkrayprimvar.h     | 3 +++
+ src/pbrt/util/sampling.h           | 2 ++
+ src/pbrt/util/scattering.cpp       | 2 ++
+ src/pbrt/util/scattering.h         | 2 ++
+ src/pbrt/util/soa.h                | 2 ++
+ src/pbrt/util/spectrum.cpp         | 2 ++
+ src/pbrt/util/spectrum.h           | 3 +++
+ src/pbrt/util/transform.cpp        | 3 +++
+ src/pbrt/util/vecmath.h            | 2 ++
+ src/pbrt/wavefront/aggregate.cpp   | 3 +++
+ src/pbrt/wavefront/aggregate.h     | 3 +++
+ src/pbrt/wavefront/integrator.cpp  | 4 ++++
+ src/pbrt/wavefront/integrator.h    | 3 +++
+ src/pbrt/wavefront/intersect.h     | 2 ++
+ src/pbrt/wavefront/media.cpp       | 2 ++
+ src/pbrt/wavefront/samples.cpp     | 2 ++
+ src/pbrt/wavefront/subsurface.cpp  | 2 ++
+ src/pbrt/wavefront/surfscatter.cpp | 2 ++
+ src/pbrt/wavefront/wavefront.cpp   | 2 ++
+ src/pbrt/wavefront/wavefront.h     | 2 ++
+ src/pbrt/wavefront/workitems.h     | 2 ++
+ src/pbrt/wavefront/workitems.soa   | 2 ++
+ src/pbrt/wavefront/workqueue.h     | 2 ++
+ 105 files changed, 262 insertions(+), 21 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7edfb4b..86a6dbe 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,4 +1,7 @@
+ # pbrt-v4 top-level CMakeLists.txt
++# Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, procedural displacement, HIP
++#   backend, GPU ray tracing, HIPRT, GPU performance, SYCL backend, denoising, and more.
++# See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ cmake_minimum_required (VERSION 3.12)
+ 
+diff --git a/src/pbrt/base/bxdf.h b/src/pbrt/base/bxdf.h
+index 7c369b2..7b30fd3 100644
+--- a/src/pbrt/base/bxdf.h
++++ b/src/pbrt/base/bxdf.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: layered material.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BASE_BXDF_H
+ #define PBRT_BASE_BXDF_H
+diff --git a/src/pbrt/base/light.h b/src/pbrt/base/light.h
+index 6816767..90f27de 100644
+--- a/src/pbrt/base/light.h
++++ b/src/pbrt/base/light.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: emission textures.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BASE_LIGHT_H
+ #define PBRT_BASE_LIGHT_H
+diff --git a/src/pbrt/base/material.h b/src/pbrt/base/material.h
+index 8a63b47..b632d45 100644
+--- a/src/pbrt/base/material.h
++++ b/src/pbrt/base/material.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: layered material.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BASE_MATERIAL_H
+ #define PBRT_BASE_MATERIAL_H
+diff --git a/src/pbrt/base/shape.h b/src/pbrt/base/shape.h
+index 5917cea..199ed7a 100644
+--- a/src/pbrt/base/shape.h
++++ b/src/pbrt/base/shape.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: Gaussian splats.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BASE_SHAPE_H
+ #define PBRT_BASE_SHAPE_H
+diff --git a/src/pbrt/base/texture.h b/src/pbrt/base/texture.h
+index 2aeafd7..fda1e0e 100644
+--- a/src/pbrt/base/texture.h
++++ b/src/pbrt/base/texture.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: primvars.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BASE_TEXTURE_H
+ #define PBRT_BASE_TEXTURE_H
+diff --git a/src/pbrt/bsdf.h b/src/pbrt/bsdf.h
+index 313cd31..6d503c9 100644
+--- a/src/pbrt/bsdf.h
++++ b/src/pbrt/bsdf.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: thin walls.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BSDF_H
+ #define PBRT_BSDF_H
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index af1f840..eca285b 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: layered material, transmission tint,
++//   multiple-scattering compensation, thin film, reflection roughness, HIP backend, SYCL
++//   backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/bxdfs.h>
+ 
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index d1c5238..72a4bbf 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: layered material, transmission tint,
++//   EON diffuse, multiple-scattering compensation, thin film, subsurface random walk,
++//   thin walls, reflection roughness, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_BXDFS_H
+ #define PBRT_BXDFS_H
+diff --git a/src/pbrt/cameras.cpp b/src/pbrt/cameras.cpp
+index 2afb092..d74b2ae 100644
+--- a/src/pbrt/cameras.cpp
++++ b/src/pbrt/cameras.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: realistic camera, persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cameras.h>
+ #include <pbrt/util/string.h>
+diff --git a/src/pbrt/cameras.h b/src/pbrt/cameras.h
+index f69a98f..93eb803 100644
+--- a/src/pbrt/cameras.h
++++ b/src/pbrt/cameras.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: realistic camera, persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_CAMERAS_H
+ #define PBRT_CAMERAS_H
+diff --git a/src/pbrt/cmd/imgtool.cpp b/src/pbrt/cmd/imgtool.cpp
+index ea6b3cd..3a4bb1a 100644
+--- a/src/pbrt/cmd/imgtool.cpp
++++ b/src/pbrt/cmd/imgtool.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, HIP backend, Punk Ray binaries.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
+ 
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 66e452e..5e778e7 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: parent-process exit, HIP backend,
++//   HIPRT, GPU memory arena, warm spare process, persistent session, Punk Ray binaries.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
+ 
+diff --git a/src/pbrt/cmd/pspec_gpu.cpp b/src/pbrt/cmd/pspec_gpu.cpp
+index 263973b..7c5d9f3 100644
+--- a/src/pbrt/cmd/pspec_gpu.cpp
++++ b/src/pbrt/cmd/pspec_gpu.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ // pspec_gpu.cpp
+ 
+diff --git a/src/pbrt/cmd/rgb2spec_opt.cpp b/src/pbrt/cmd/rgb2spec_opt.cpp
+index 0f7277f..c1461c0 100644
+--- a/src/pbrt/cmd/rgb2spec_opt.cpp
++++ b/src/pbrt/cmd/rgb2spec_opt.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #if defined(_MSC_VER)
+ #ifndef NOMINMAX
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index a49a48a..e585b65 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: GPU ray tracing.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/aggregates.h>
+ 
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index 8447159..7d32c38 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: GPU ray tracing, HIPRT.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_CPU_AGGREGATES_H
+ #define PBRT_CPU_AGGREGATES_H
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index fad8de6..6a32eb9 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: depth output, prim and instance ids,
++//   coverage output, light linking, USD light behaviour, emitting interfaces, subsurface
++//   random walk, spectral MIS, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/integrators.h>
+ 
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index 79c9dd8..79cc968 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: prim and instance ids, N-key motion,
++//   light linking, primvars, instanced emitters, GPU ray tracing.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/primitive.h>
+ 
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index 0e2c0ea..1f282e2 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: prim and instance ids, N-key motion,
++//   light linking, primvars, instanced emitters, GPU ray tracing, GPU performance.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_CPU_PRIMITIVE_H
+ #define PBRT_CPU_PRIMITIVE_H
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 8d9d969..c1e0b1d 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/render.h>
+ 
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index 4435105..9438b1b 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_CPU_RENDER_H
+ #define PBRT_CPU_RENDER_H
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 3743091..04bffa2 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: depth output, prim and instance ids,
++//   coverage output, ACEScg, spectral lights and sensor, wavefront parity, denoising,
++//   film-stock sensor, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ // PhysLight code contributed by Anders Langlands and Luca Fascione
+ // Copyright (c) 2020, Weta Digital, Ltd.
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index c6e00cb..8edf67a 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: depth output, prim and instance ids,
++//   coverage output, ACEScg, spectral lights and sensor, denoising, camera sensors.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_FILM_H
+ #define PBRT_FILM_H
+diff --git a/src/pbrt/gpu/backend.cpp b/src/pbrt/gpu/backend.cpp
+index b44716a..6505723 100644
+--- a/src/pbrt/gpu/backend.cpp
++++ b/src/pbrt/gpu/backend.cpp
+@@ -1,6 +1,5 @@
+-// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+-// The pbrt source code is licensed under the Apache License, Version 2.0.
+-// SPDX: Apache-2.0
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
+ 
+ // Punk Ray (GPUPLAN H1): backend calls whose arguments differ between CUDA and
+ // HIP (see backend.h).
+diff --git a/src/pbrt/gpu/backend.h b/src/pbrt/gpu/backend.h
+index b6be228..0756fd1 100644
+--- a/src/pbrt/gpu/backend.h
++++ b/src/pbrt/gpu/backend.h
+@@ -1,6 +1,5 @@
+-// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+-// The pbrt source code is licensed under the Apache License, Version 2.0.
+-// SPDX: Apache-2.0
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
+ 
+ // Punk Ray (GPUPLAN H1): the GPU backend layer. Code outside gpu/backend.* uses
+ // the gpu* names below (and GPU_CHECK), never cuda* or hip* directly: each
+diff --git a/src/pbrt/gpu/backend_test.cpp b/src/pbrt/gpu/backend_test.cpp
+index fd2ddc3..96f102e 100644
+--- a/src/pbrt/gpu/backend_test.cpp
++++ b/src/pbrt/gpu/backend_test.cpp
+@@ -1,6 +1,5 @@
+-// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+-// The pbrt source code is licensed under the Apache License, Version 2.0.
+-// SPDX: Apache-2.0
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
+ 
+ // Punk Ray (GPUPLAN H1): the GPU backend runs kernels on this machine's device.
+ 
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index aac03c5..c01d8ae 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -1,6 +1,5 @@
+-// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+-// The pbrt source code is licensed under the Apache License, Version 2.0.
+-// SPDX: Apache-2.0
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
+ 
+ // Punk Ray (GPUPLAN H3b): see hiprt.h.
+ 
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index dcc6e69..50aad47 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -1,6 +1,5 @@
+-// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+-// The pbrt source code is licensed under the Apache License, Version 2.0.
+-// SPDX: Apache-2.0
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
+ 
+ // Punk Ray (GPUPLAN H3b): HIPRT traversal over pbrt's top-level primitives.
+ // HIPRT builds and traverses a BVH over the primitives' bounds (an AABB list);
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index 112ec4d..7bdd108 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, GPU ray tracing, Gaussian
++//   splats, GPU memory arena, persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/gpu/memory.h>
+ 
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index cad343b..7d56d03 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: GPU ray tracing, GPU delegate support,
++//   GPU memory arena, persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_GPU_MEMORY_H
+ #define PBRT_GPU_MEMORY_H
+diff --git a/src/pbrt/gpu/sycl_compat.h b/src/pbrt/gpu/sycl_compat.h
+index 392fc6d..7832050 100644
+--- a/src/pbrt/gpu/sycl_compat.h
++++ b/src/pbrt/gpu/sycl_compat.h
+@@ -1,6 +1,5 @@
+-// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+-// The pbrt source code is licensed under the Apache License, Version 2.0.
+-// SPDX: Apache-2.0
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
+ 
+ // Punk Ray (GPUPLAN S2): the CUDA device intrinsics pbrt's shared device code
+ // uses, for SYCL (HIP provides the same names itself). Included by pbrt.h in
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index 6690feb..0351c5a 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, GPU delegate support, SYCL
++//   backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/gpu/util.h>
+ 
+diff --git a/src/pbrt/gpu/util.h b/src/pbrt/gpu/util.h
+index c239a9d..626db19 100644
+--- a/src/pbrt/gpu/util.h
++++ b/src/pbrt/gpu/util.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, GPU performance, SYCL
++//   backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_GPU_UTIL_H
+ #define PBRT_GPU_UTIL_H
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index 495f2ed..98885c7 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: emission textures.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/interaction.h>
+ 
+diff --git a/src/pbrt/interaction.h b/src/pbrt/interaction.h
+index e994d3c..e0b1afc 100644
+--- a/src/pbrt/interaction.h
++++ b/src/pbrt/interaction.h
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: prim and instance ids, light linking,
++//   shadow terminator, primvars, instanced emitters, wavefront parity, GPU ray tracing,
++//   Gaussian splats.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_INTERACTION_H
+ #define PBRT_INTERACTION_H
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index a222de8..ca01540 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: light shaping, light linking, USD light
++//   behaviour, ACEScg, spectral lights and sensor, emission textures, instanced emitters,
++//   primvars, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ // PhysLight code contributed by Anders Langlands and Luca Fascione
+ // Copyright (c) 2020, Weta Digital, Ltd.
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 96bfc85..422dd64 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: light shaping, light linking, USD light
++//   behaviour, emission textures, instanced emitters, primvars, wavefront parity, HIP
++//   backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_LIGHTS_H
+ #define PBRT_LIGHTS_H
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index b992e9d..50725c1 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: layered material, transmission tint,
++//   EON diffuse, multiple-scattering compensation, thin film, subsurface random walk,
++//   reflection roughness, Burley diffuse, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/materials.h>
+ 
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index cbf64d1..1c23fba 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: layered material, transmission tint,
++//   EON diffuse, multiple-scattering compensation, thin film, subsurface random walk,
++//   reflection roughness, Burley diffuse, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_MATERIALS_H
+ #define PBRT_MATERIALS_H
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index c6febfa..5db2fff 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: subsurface random walk, pyro volumes,
++//   SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/media.h>
+ 
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index fc19dfe..7fb0cff 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: subsurface random walk, pyro volumes,
++//   HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_MEDIA_H
+ #define PBRT_MEDIA_H
+diff --git a/src/pbrt/options.cpp b/src/pbrt/options.cpp
+index 936c016..4aa5a7b 100644
+--- a/src/pbrt/options.cpp
++++ b/src/pbrt/options.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend, persistent
++//   session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/options.h>
+ 
+diff --git a/src/pbrt/options.h b/src/pbrt/options.h
+index 7174395..83c9012 100644
+--- a/src/pbrt/options.h
++++ b/src/pbrt/options.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, HIPRT, SYCL backend, GPU
++//   memory arena, persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_OPTIONS_H
+ #define PBRT_OPTIONS_H
+diff --git a/src/pbrt/paramdict.h b/src/pbrt/paramdict.h
+index 5ad6717..9a00afc 100644
+--- a/src/pbrt/paramdict.h
++++ b/src/pbrt/paramdict.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_PARAMDICT_H
+ #define PBRT_PARAMDICT_H
+diff --git a/src/pbrt/parser.cpp b/src/pbrt/parser.cpp
+index 9dfd071..7d2ae0b 100644
+--- a/src/pbrt/parser.cpp
++++ b/src/pbrt/parser.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: renamed extensions.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/parser.h>
+ 
+diff --git a/src/pbrt/pbrt.cpp b/src/pbrt/pbrt.cpp
+index fe24a02..9271784 100644
+--- a/src/pbrt/pbrt.cpp
++++ b/src/pbrt/pbrt.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
+ 
+diff --git a/src/pbrt/pbrt.h b/src/pbrt/pbrt.h
+index 1175e60..babe6d9 100644
+--- a/src/pbrt/pbrt.h
++++ b/src/pbrt/pbrt.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_PBRT_H
+ #define PBRT_PBRT_H
+diff --git a/src/pbrt/pbrt.soa b/src/pbrt/pbrt.soa
+index 00155ae..a07c378 100644
+--- a/src/pbrt/pbrt.soa
++++ b/src/pbrt/pbrt.soa
+@@ -2,6 +2,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ flat int;
+ flat Float;
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 0fec666..38945c2 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: prim and instance ids, N-key motion,
++//   light linking, USD light behaviour, primvars, emission textures, instanced emitters,
++//   HIP backend, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/scene.h>
+ 
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index fa99267..d3a26a4 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: prim and instance ids, N-key motion,
++//   light linking, instanced emitters, primvars, HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_SCENE_H
+ #define PBRT_SCENE_H
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 78ed766..7db218e 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: deformation motion blur, N-key motion,
++//   displacement, procedural displacement, primvars, HIP backend, GPU ray tracing, SYCL
++//   backend, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/shapes.h>
+ 
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 1d5a141..0a99c95 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: deformation motion blur, N-key motion,
++//   shadow terminator, primvars, emission textures, HIP backend, GPU ray tracing, GPU
++//   performance, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_SHAPES_H
+ #define PBRT_SHAPES_H
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 2d6f7bc..4b184b4 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, primvars, HIP backend, SYCL
++//   backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/punkrayenv.h>
+ #include <pbrt/textures.h>
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index a748efe..ef2a4d5 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, infrared reflectance,
++//   displacement, primvars, HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_TEXTURES_H
+ #define PBRT_TEXTURES_H
+diff --git a/src/pbrt/util/check.h b/src/pbrt/util/check.h
+index 38f4797..906387a 100644
+--- a/src/pbrt/util/check.h
++++ b/src/pbrt/util/check.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_CHECK_H
+ #define PBRT_UTIL_CHECK_H
+diff --git a/src/pbrt/util/color.cpp b/src/pbrt/util/color.cpp
+index d8c4862..453c8be 100644
+--- a/src/pbrt/util/color.cpp
++++ b/src/pbrt/util/color.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/color.h>
+ 
+diff --git a/src/pbrt/util/color.h b/src/pbrt/util/color.h
+index 2dcb986..3e829d2 100644
+--- a/src/pbrt/util/color.h
++++ b/src/pbrt/util/color.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_COLOR_H
+ #define PBRT_UTIL_COLOR_H
+diff --git a/src/pbrt/util/colorspace.cpp b/src/pbrt/util/colorspace.cpp
+index 9a62631..26ea559 100644
+--- a/src/pbrt/util/colorspace.cpp
++++ b/src/pbrt/util/colorspace.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/colorspace.h>
+ 
+diff --git a/src/pbrt/util/colorspace.h b/src/pbrt/util/colorspace.h
+index 9cc7651..ad4b9dd 100644
+--- a/src/pbrt/util/colorspace.h
++++ b/src/pbrt/util/colorspace.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_COLORSPACE_H
+ #define PBRT_UTIL_COLORSPACE_H
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index 19ea8bb..e8bc710 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: display channels, warm spare process.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/display.h>
+ 
+diff --git a/src/pbrt/util/float.h b/src/pbrt/util/float.h
+index 21ffb30..62d1601 100644
+--- a/src/pbrt/util/float.h
++++ b/src/pbrt/util/float.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_FLOAT_H
+ #define PBRT_UTIL_FLOAT_H
+diff --git a/src/pbrt/util/gui.cpp b/src/pbrt/util/gui.cpp
+index ec4492b..6a83ab0 100644
+--- a/src/pbrt/util/gui.cpp
++++ b/src/pbrt/util/gui.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/gui.h>
+ 
+diff --git a/src/pbrt/util/gui.h b/src/pbrt/util/gui.h
+index 2b83ab5..11b19eb 100644
+--- a/src/pbrt/util/gui.h
++++ b/src/pbrt/util/gui.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_GUI_H
+ #define PBRT_UTIL_GUI_H
+diff --git a/src/pbrt/util/hash.h b/src/pbrt/util/hash.h
+index 67340e4..4c71bb7 100644
+--- a/src/pbrt/util/hash.h
++++ b/src/pbrt/util/hash.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_HASH_H
+ #define PBRT_UTIL_HASH_H
+diff --git a/src/pbrt/util/image.h b/src/pbrt/util/image.h
+index cd41c33..7ed026b 100644
+--- a/src/pbrt/util/image.h
++++ b/src/pbrt/util/image.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_IMAGE_H
+ #define PBRT_UTIL_IMAGE_H
+diff --git a/src/pbrt/util/log.cpp b/src/pbrt/util/log.cpp
+index 1fa34cf..1cfc121 100644
+--- a/src/pbrt/util/log.cpp
++++ b/src/pbrt/util/log.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/log.h>
+ 
+diff --git a/src/pbrt/util/log.h b/src/pbrt/util/log.h
+index dac8e88..a8ff5cc 100644
+--- a/src/pbrt/util/log.h
++++ b/src/pbrt/util/log.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_LOG_H
+ #define PBRT_UTIL_LOG_H
+diff --git a/src/pbrt/util/math.h b/src/pbrt/util/math.h
+index 9232678..e03bb3b 100644
+--- a/src/pbrt/util/math.h
++++ b/src/pbrt/util/math.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_MATH_H
+ #define PBRT_UTIL_MATH_H
+diff --git a/src/pbrt/util/mesh.cpp b/src/pbrt/util/mesh.cpp
+index 03f2c20..859ebd2 100644
+--- a/src/pbrt/util/mesh.cpp
++++ b/src/pbrt/util/mesh.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: deformation motion blur, N-key motion,
++//   primvars.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/mesh.h>
+ 
+diff --git a/src/pbrt/util/mesh.h b/src/pbrt/util/mesh.h
+index b5e7e39..fabaf0b 100644
+--- a/src/pbrt/util/mesh.h
++++ b/src/pbrt/util/mesh.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: deformation motion blur, N-key motion,
++//   displacement, primvars.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_MESH_H
+ #define PBRT_UTIL_MESH_H
+diff --git a/src/pbrt/util/mipmap.cpp b/src/pbrt/util/mipmap.cpp
+index 7035ca4..5cb39ab 100644
+--- a/src/pbrt/util/mipmap.cpp
++++ b/src/pbrt/util/mipmap.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/mipmap.h>
+ 
+diff --git a/src/pbrt/util/mipmap.h b/src/pbrt/util/mipmap.h
+index 09b033a..b80dd57 100644
+--- a/src/pbrt/util/mipmap.h
++++ b/src/pbrt/util/mipmap.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_MIPMAP_H
+ #define PBRT_UTIL_MIPMAP_H
+diff --git a/src/pbrt/util/noise.cpp b/src/pbrt/util/noise.cpp
+index 883d0ba..5926325 100644
+--- a/src/pbrt/util/noise.cpp
++++ b/src/pbrt/util/noise.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/noise.h>
+ 
+diff --git a/src/pbrt/util/parallel.h b/src/pbrt/util/parallel.h
+index 037a16a..6f73427 100644
+--- a/src/pbrt/util/parallel.h
++++ b/src/pbrt/util/parallel.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_PARALLEL_H
+ #define PBRT_UTIL_PARALLEL_H
+diff --git a/src/pbrt/util/progressreporter.cpp b/src/pbrt/util/progressreporter.cpp
+index 9af3223..2a8af63 100644
+--- a/src/pbrt/util/progressreporter.cpp
++++ b/src/pbrt/util/progressreporter.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, warm spare process.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/progressreporter.h>
+ 
+diff --git a/src/pbrt/util/progressreporter.h b/src/pbrt/util/progressreporter.h
+index 94d3832..5907864 100644
+--- a/src/pbrt/util/progressreporter.h
++++ b/src/pbrt/util/progressreporter.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, warm spare process.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_PROGRESSREPORTER_H
+ #define PBRT_UTIL_PROGRESSREPORTER_H
+diff --git a/src/pbrt/util/pstd.cpp b/src/pbrt/util/pstd.cpp
+index 004ee65..df8d0b0 100644
+--- a/src/pbrt/util/pstd.cpp
++++ b/src/pbrt/util/pstd.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/pstd.h>
+ 
+diff --git a/src/pbrt/util/pstd.h b/src/pbrt/util/pstd.h
+index 032d9da..80e626e 100644
+--- a/src/pbrt/util/pstd.h
++++ b/src/pbrt/util/pstd.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_PSTD_H
+ #define PBRT_UTIL_PSTD_H
+diff --git a/src/pbrt/util/punkrayenv.h b/src/pbrt/util/punkrayenv.h
+index 8e162b2..406feb4 100644
+--- a/src/pbrt/util/punkrayenv.h
++++ b/src/pbrt/util/punkrayenv.h
+@@ -1,6 +1,5 @@
+-// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+-// The pbrt source code is licensed under the Apache License, Version 2.0.
+-// SPDX: Apache-2.0
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
+ 
+ #ifndef PBRT_UTIL_PUNKRAYENV_H
+ #define PBRT_UTIL_PUNKRAYENV_H
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index d788d4e..a354564 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -1,3 +1,6 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause (the noise functions, below)
++
+ // Punk Ray: procedural displacement graphs (see punkraygraph.h).
+ //
+ // The noise functions are a C++ transcription of MaterialX's
+diff --git a/src/pbrt/util/punkraygraph.h b/src/pbrt/util/punkraygraph.h
+index 3cd2420..36e891f 100644
+--- a/src/pbrt/util/punkraygraph.h
++++ b/src/pbrt/util/punkraygraph.h
+@@ -1,3 +1,6 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
+ // Punk Ray: procedural displacement graphs. Punk Ray compiles a MaterialX node
+ // graph (the displacement terminal's upstream nodes, nodegraph-implemented
+ // nodes expanded) into a small register program; plymesh evaluates it per
+diff --git a/src/pbrt/util/punkrayprimvar.h b/src/pbrt/util/punkrayprimvar.h
+index 5a743fe..f1f4f77 100644
+--- a/src/pbrt/util/punkrayprimvar.h
++++ b/src/pbrt/util/punkrayprimvar.h
+@@ -1,3 +1,6 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
+ // Punk Ray: per-vertex primvars on triangle meshes, read by "punkrayprimvar"
+ // textures at the hit point (barycentric interpolation).
+ 
+diff --git a/src/pbrt/util/sampling.h b/src/pbrt/util/sampling.h
+index cc7fe74..9583ded 100644
+--- a/src/pbrt/util/sampling.h
++++ b/src/pbrt/util/sampling.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_SAMPLING_H
+ #define PBRT_UTIL_SAMPLING_H
+diff --git a/src/pbrt/util/scattering.cpp b/src/pbrt/util/scattering.cpp
+index 5dde461..112e963 100644
+--- a/src/pbrt/util/scattering.cpp
++++ b/src/pbrt/util/scattering.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/scattering.h>
+ 
+diff --git a/src/pbrt/util/scattering.h b/src/pbrt/util/scattering.h
+index e0a7fde..c27d9fc 100644
+--- a/src/pbrt/util/scattering.h
++++ b/src/pbrt/util/scattering.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: layered material.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_SCATTERING_H
+ #define PBRT_UTIL_SCATTERING_H
+diff --git a/src/pbrt/util/soa.h b/src/pbrt/util/soa.h
+index a8f1039..57cabbb 100644
+--- a/src/pbrt/util/soa.h
++++ b/src/pbrt/util/soa.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_SOA_H
+ #define PBRT_UTIL_SOA_H
+diff --git a/src/pbrt/util/spectrum.cpp b/src/pbrt/util/spectrum.cpp
+index da24833..0835024 100644
+--- a/src/pbrt/util/spectrum.cpp
++++ b/src/pbrt/util/spectrum.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ // PhysLight code contributed by Anders Langlands and Luca Fascione
+ // Copyright (c) 2020, Weta Digital, Ltd.
+diff --git a/src/pbrt/util/spectrum.h b/src/pbrt/util/spectrum.h
+index 6f264fd..527ca9d 100644
+--- a/src/pbrt/util/spectrum.h
++++ b/src/pbrt/util/spectrum.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: spectral lights and sensor, wavefront
++//   parity, SYCL backend, camera sensors.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_SPECTRUM_H
+ #define PBRT_UTIL_SPECTRUM_H
+diff --git a/src/pbrt/util/transform.cpp b/src/pbrt/util/transform.cpp
+index 7649d37..278c8e7 100644
+--- a/src/pbrt/util/transform.cpp
++++ b/src/pbrt/util/transform.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: prim and instance ids, transform
++//   decomposition, light linking, shadow terminator, primvars.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/transform.h>
+ 
+diff --git a/src/pbrt/util/vecmath.h b/src/pbrt/util/vecmath.h
+index bd4aa25..c22abc6 100644
+--- a/src/pbrt/util/vecmath.h
++++ b/src/pbrt/util/vecmath.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_VECMATH_H
+ #define PBRT_UTIL_VECMATH_H
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index af30d43..b8019c4 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity, GPU ray tracing,
++//   HIPRT, GPU performance, SYCL backend, Gaussian splats.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/wavefront/aggregate.h>
+ 
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index 645facb..a03a2bb 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity, HIPRT, Gaussian
++//   splats.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_WAVEFRONT_AGGREGATE_H
+ #define PBRT_WAVEFRONT_AGGREGATE_H
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index b6d0246..490c538 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -1,6 +1,10 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity, HIP backend, GPU ray
++//   tracing, GPU delegate support, GPU performance, SYCL backend, denoising, Gaussian
++//   splats, and more.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/punkrayenv.h>
+ #include <pbrt/wavefront/integrator.h>
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index eabcb19..e3b4427 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend, persistent
++//   session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_WAVEFRONT_INTEGRATOR_H
+ #define PBRT_WAVEFRONT_INTEGRATOR_H
+diff --git a/src/pbrt/wavefront/intersect.h b/src/pbrt/wavefront/intersect.h
+index f751fec..07d84ad 100644
+--- a/src/pbrt/wavefront/intersect.h
++++ b/src/pbrt/wavefront/intersect.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity, GPU ray tracing.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_WAVEFRONT_INTERSECT_H
+ #define PBRT_WAVEFRONT_INTERSECT_H
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index d23a165..83b1a5e 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/wavefront/integrator.h>
+ #include <pbrt/wavefront/intersect.h>
+diff --git a/src/pbrt/wavefront/samples.cpp b/src/pbrt/wavefront/samples.cpp
+index e872b43..cf2a3ac 100644
+--- a/src/pbrt/wavefront/samples.cpp
++++ b/src/pbrt/wavefront/samples.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
+ 
+diff --git a/src/pbrt/wavefront/subsurface.cpp b/src/pbrt/wavefront/subsurface.cpp
+index cdbe721..0f6a00b 100644
+--- a/src/pbrt/wavefront/subsurface.cpp
++++ b/src/pbrt/wavefront/subsurface.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity, HIP backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
+ 
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index f9562ff..6612251 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
+ 
+diff --git a/src/pbrt/wavefront/wavefront.cpp b/src/pbrt/wavefront/wavefront.cpp
+index 2184f61..ec84a46 100644
+--- a/src/pbrt/wavefront/wavefront.cpp
++++ b/src/pbrt/wavefront/wavefront.cpp
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/wavefront/wavefront.h>
+ 
+diff --git a/src/pbrt/wavefront/wavefront.h b/src/pbrt/wavefront/wavefront.h
+index cc18ae2..0735796 100644
+--- a/src/pbrt/wavefront/wavefront.h
++++ b/src/pbrt/wavefront/wavefront.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_WAVEFRONT_WAVEFRONT_H
+ #define PBRT_WAVEFRONT_WAVEFRONT_H
+diff --git a/src/pbrt/wavefront/workitems.h b/src/pbrt/wavefront/workitems.h
+index 5372fe0..60ed9b2 100644
+--- a/src/pbrt/wavefront/workitems.h
++++ b/src/pbrt/wavefront/workitems.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_WAVEFRONT_WORKITEMS_H
+ #define PBRT_WAVEFRONT_WORKITEMS_H
+diff --git a/src/pbrt/wavefront/workitems.soa b/src/pbrt/wavefront/workitems.soa
+index c33b1fd..efa68e0 100644
+--- a/src/pbrt/wavefront/workitems.soa
++++ b/src/pbrt/wavefront/workitems.soa
+@@ -2,6 +2,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: wavefront parity.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ flat Float;
+ flat PhaseFunction;
+diff --git a/src/pbrt/wavefront/workqueue.h b/src/pbrt/wavefront/workqueue.h
+index 694c443..e8ffc3d 100644
+--- a/src/pbrt/wavefront/workqueue.h
++++ b/src/pbrt/wavefront/workqueue.h
+@@ -1,6 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: HIP backend, SYCL backend.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_WAVEFRONT_WORKQUEUE_H
+ #define PBRT_WAVEFRONT_WORKQUEUE_H
+-- 
+2.43.0
+

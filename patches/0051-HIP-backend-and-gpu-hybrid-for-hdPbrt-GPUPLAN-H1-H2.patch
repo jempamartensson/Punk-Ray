@@ -1,0 +1,3326 @@
+From 567d579e425b7fdd8573406d84cad887ce30ede2 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 28 Nov 2026 21:01:00 +0100
+Subject: [PATCH 051/183] HIP backend and --gpu-hybrid (for hdPbrt, GPUPLAN
+ H1/H2)
+
+PBRT_GPU_BACKEND=HIP (ROCm clang++, GPU_TARGETS=gfx1151) builds pbrt-hip: the
+files upstream compiles as CUDA compile as HIP with -fgpu-rdc. GPU code uses
+gpu/backend.h's gpu* runtime names and GPU_CHECK (CUDA or HIP); gpu/backend.cpp
+holds calls that differ and GPUSelfTest (pbrt_test GPUBackend.SelfTest).
+pbrt.h: PBRT_GPU_HIP / PBRT_GPU_CUDA / PBRT_GPU_LANG; HIP device code from
+__HIP_DEVICE_COMPILE__. HIP ports: work-queue and double atomics, hip_fp16,
+directed rounding through the CPU's conservative NextFloatUp/Down, device
+LogFatal trap, host-device definitions matching their declarations, NanoVDB
+in force_cuda_host_device, MemcpyToSymbol targets __device__ in both passes,
+texture objects without anisotropy and with sRGB for 8-bit texels only, AMD's
+workaround for a ROCm miscompile of DiffuseTransmissionBxDF::f. OptiX, the GL
+interop window and imgtool's OptiX commands are CUDA-only.
+
+Device-readable hdPbrt data: albedo tables copied to managed memory on GPU
+runs, mesh-emitter vectors and the IES image in the scene allocator, the
+aggregate's shapes in managed memory on GPU runs. GPU image textures honor
+"encoding" and "colorspace"; displacement gets CPU versions of its image
+textures.
+
+--gpu-hybrid: GPU kernels with CPUAggregate ray tracing (synchronized around
+each call). Matches CPU wavefront on all 76 comparison scenes. --gpu on HIP
+stops after loading until the HIPRT aggregate exists. CPU output unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                     |  76 ++++++++--
+ src/pbrt/bxdfs.cpp                 |  69 +++++++---
+ src/pbrt/bxdfs.h                   |   9 ++
+ src/pbrt/cmd/imgtool.cpp           |  42 +++---
+ src/pbrt/cmd/pbrt.cpp              |   6 +-
+ src/pbrt/cmd/pspec_gpu.cpp         |  22 ++-
+ src/pbrt/cpu/integrators.cpp       |   4 +-
+ src/pbrt/gpu/backend.cpp           | 136 ++++++++++++++++++
+ src/pbrt/gpu/backend.h             | 152 ++++++++++++++++++++
+ src/pbrt/gpu/backend_test.cpp      |  21 +++
+ src/pbrt/gpu/memory.cpp            |  25 +---
+ src/pbrt/gpu/util.cpp              |  71 ++++++----
+ src/pbrt/gpu/util.h                |  32 ++---
+ src/pbrt/lights.cpp                |  14 +-
+ src/pbrt/lights.h                  |  33 +++--
+ src/pbrt/media.h                   |  11 ++
+ src/pbrt/options.cpp               |   2 +-
+ src/pbrt/options.h                 |   7 +-
+ src/pbrt/paramdict.h               |   8 ++
+ src/pbrt/pbrt.h                    |  23 +++-
+ src/pbrt/scene.cpp                 |  53 +++++--
+ src/pbrt/scene.h                   |   3 +
+ src/pbrt/shapes.cpp                |   4 +-
+ src/pbrt/shapes.h                  |   4 +-
+ src/pbrt/textures.cpp              | 214 +++++++++++++++++------------
+ src/pbrt/textures.h                |  26 ++--
+ src/pbrt/util/check.h              |   1 +
+ src/pbrt/util/color.h              |   6 +-
+ src/pbrt/util/colorspace.cpp       |  22 +--
+ src/pbrt/util/colorspace.h         |  12 +-
+ src/pbrt/util/float.h              |  24 ++--
+ src/pbrt/util/gui.cpp              |  26 ++--
+ src/pbrt/util/gui.h                |  14 +-
+ src/pbrt/util/hash.h               |   2 +-
+ src/pbrt/util/image.h              |   2 +-
+ src/pbrt/util/log.cpp              |  19 ++-
+ src/pbrt/util/log.h                |  12 +-
+ src/pbrt/util/noise.cpp            |  14 +-
+ src/pbrt/util/parallel.h           |  16 ++-
+ src/pbrt/util/progressreporter.cpp |  20 +--
+ src/pbrt/util/progressreporter.h   |   8 +-
+ src/pbrt/util/sampling.h           |   2 +-
+ src/pbrt/util/scattering.cpp       |   4 +-
+ src/pbrt/util/spectrum.cpp         |   6 +-
+ src/pbrt/wavefront/integrator.cpp  |  63 ++++-----
+ src/pbrt/wavefront/integrator.h    |   9 ++
+ src/pbrt/wavefront/subsurface.cpp  |   2 +
+ src/pbrt/wavefront/workqueue.h     |   6 +-
+ 48 files changed, 972 insertions(+), 385 deletions(-)
+ create mode 100644 src/pbrt/gpu/backend.cpp
+ create mode 100644 src/pbrt/gpu/backend.h
+ create mode 100644 src/pbrt/gpu/backend_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fa755a3..c4a999f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -24,6 +24,11 @@ option (PBRT_NVML "Use NVML for GPU performance measurement" OFF)
+ option (PBRT_USE_PREGENERATED_RGB_TO_SPECTRUM_TABLES "Use pregenerated rgbspectrum_*.cpp files rather than running rgb2spec_opt to generate them at build time" OFF)
+ set (PBRT_OPTIX_PATH $ENV{PBRT_OPTIX_PATH} CACHE PATH "Path to OptiX SDK")
+ set (PBRT_GPU_SHADER_MODEL "" CACHE STRING "")
++# hdPbrt: GPU backend. CUDA = upstream's CUDA + OptiX (used when CUDA and
++# PBRT_OPTIX_PATH are found); HIP = AMD GPUs through ROCm (configure with
++# CMAKE_CXX_COMPILER=<rocm>/llvm/bin/clang++); the binary is then pbrt-hip.
++set (PBRT_GPU_BACKEND "CUDA" CACHE STRING "GPU backend: CUDA or HIP")
++set (GPU_TARGETS "gfx1151" CACHE STRING "AMD GPU targets for the HIP backend")
+ 
+ 
+ 
+@@ -175,9 +180,34 @@ add_library (cuda_build_configuration INTERFACE)
+ 
+ include (CheckLanguage)
+ 
++if (PBRT_GPU_BACKEND STREQUAL "HIP")
++  # hdPbrt: HIP. The files upstream compiles as CUDA are compiled as HIP with
++  # relocatable device code; everything else is plain C++ (host side of the HIP
++  # runtime only), as the CUDA build does with its host compiler.
++  list (APPEND CMAKE_PREFIX_PATH /opt/rocm /opt/rocm/lib/cmake)
++  find_package (hip REQUIRED CONFIG)
++  message (STATUS "HIP ${hip_VERSION}, targets ${GPU_TARGETS}")
++  list (APPEND PBRT_DEFINITIONS "PBRT_BUILD_GPU_RENDERER" "PBRT_GPU_HIP" "__HIP_PLATFORM_AMD__")
++  set (PBRT_HIP_ENABLED ON)
++  # -Wno-gpu-maybe-wrong-side: the wavefront kernels capture `this`; the
++  # integrator lives in managed memory on GPU runs (upstream's design).
++  set (PBRT_HIP_COMPILE_OPTIONS "-x" "hip" "-fgpu-rdc" "-Wno-gpu-maybe-wrong-side")
++  set (PBRT_HIP_LINK_OPTIONS "--hip-link" "-fgpu-rdc")
++  foreach (arch ${GPU_TARGETS})
++    list (APPEND PBRT_HIP_COMPILE_OPTIONS "--offload-arch=${arch}")
++    list (APPEND PBRT_HIP_LINK_OPTIONS "--offload-arch=${arch}")
++  endforeach ()
++  # AMD's port (hiprt-3.2): long branches in a function bigger than the
++  # s_branch range clobbered its return address (llvm/llvm-project#224205;
++  # coatedconductor hung); factor 0 avoids it.
++  list (APPEND PBRT_HIP_LINK_OPTIONS "SHELL:-mllvm -amdgpu-long-branch-factor=0")
++  # The device link must see every object of the static pbrt_lib.
++  list (APPEND PBRT_HIP_LINK_OPTIONS "SHELL:-Xoffload-linker --whole-archive")
++else ()
+ check_language(CUDA)
++endif ()
+ 
+-if (CMAKE_CUDA_COMPILER)
++if (CMAKE_CUDA_COMPILER AND NOT PBRT_HIP_ENABLED)
+   if (CUDA_VERSION_MAJOR LESS 11)
+     message (WARNING "pbrt-v4 requires CUDA version 11.0 or later but version ${CUDA_VERSION_MAJOR}.${CUDA_VERSION_MINOR}\
+ was found. GPU support is therefore disabled. If you have multiple versions\
+@@ -719,16 +749,29 @@ SET (PBRT_UTIL_SOURCE_HEADERS
+   src/pbrt/util/vecmath.h
+   )
+ 
+-if (PBRT_CUDA_ENABLED)
++if (PBRT_HIP_ENABLED)
++  set (PBRT_GPU_SOURCE
++    src/pbrt/gpu/backend.cpp
++    src/pbrt/gpu/memory.cpp
++    src/pbrt/gpu/util.cpp
++  )
++  set (PBRT_GPU_SOURCE_HEADERS
++    src/pbrt/gpu/backend.h
++    src/pbrt/gpu/memory.h
++    src/pbrt/gpu/util.h
++  )
++elseif (PBRT_CUDA_ENABLED)
+   set (PBRT_GPU_SOURCE
+     src/pbrt/gpu/optix/aggregate.cpp
+     src/pbrt/gpu/optix/denoiser.cpp
+     src/pbrt/gpu/optix/scaler.cpp
++    src/pbrt/gpu/backend.cpp
+     src/pbrt/gpu/memory.cpp
+     src/pbrt/gpu/util.cpp
+   )
+   set (PBRT_GPU_SOURCE_HEADERS
+     src/pbrt/gpu/optix/aggregate.h
++    src/pbrt/gpu/backend.h
+     src/pbrt/gpu/cudagl.h
+     src/pbrt/gpu/optix/denoiser.h
+     src/pbrt/gpu/optix/scaler.h
+@@ -736,8 +779,10 @@ if (PBRT_CUDA_ENABLED)
+     src/pbrt/gpu/optix/optix.h
+     src/pbrt/gpu/util.h
+   )
++endif ()
+ 
+-  set_source_files_properties (
++if (PBRT_CUDA_ENABLED OR PBRT_HIP_ENABLED)
++  set (PBRT_GPU_COMPILED_SOURCE
+    src/pbrt/bsdf.cpp
+    src/pbrt/bssrdf.cpp
+    src/pbrt/bxdfs.cpp
+@@ -795,11 +840,14 @@ if (PBRT_CUDA_ENABLED)
+     ${PBRT_GPU_SOURCE}
+ 
+     src/pbrt/cmd/pspec_gpu.cpp
+-
+-    PROPERTIES LANGUAGE CUDA
+   )
+-
+-  cuda_compile_and_embed (PBRT_EMBEDDED_PTX src/pbrt/gpu/optix/optix.cu optix.cu)
++  if (PBRT_HIP_ENABLED)
++    set_source_files_properties (${PBRT_GPU_COMPILED_SOURCE}
++      PROPERTIES COMPILE_OPTIONS "${PBRT_HIP_COMPILE_OPTIONS}")
++  else ()
++    set_source_files_properties (${PBRT_GPU_COMPILED_SOURCE} PROPERTIES LANGUAGE CUDA)
++    cuda_compile_and_embed (PBRT_EMBEDDED_PTX src/pbrt/gpu/optix/optix.cu optix.cu)
++  endif ()
+ endif ()
+ 
+ source_group ("Source Files" FILES ${PBRT_SOURCE})
+@@ -810,7 +858,7 @@ source_group ("Source Files/util" FILES ${PBRT_UTIL_SOURCE})
+ source_group ("Header Files/util" FILES ${PBRT_UTIL_SOURCE_HEADERS})
+ source_group ("Source Files/wavefront" FILES ${PBRT_WAVEFRONT_SOURCE})
+ source_group ("Header Files/wavefront" FILES ${PBRT_WAVEFRONT_SOURCE_HEADERS})
+-if (PBRT_CUDA_ENABLED)
++if (PBRT_CUDA_ENABLED OR PBRT_HIP_ENABLED)
+   source_group ("Source Files/gpu" FILES ${PBRT_GPU_SOURCE})
+   source_group ("Header Files/gpu" FILES ${PBRT_GPU_SOURCE_HEADERS})
+ endif ()
+@@ -927,6 +975,11 @@ set (ALL_PBRT_LIBS
+   glad
+   OpenGL::GL)
+ 
++if (PBRT_HIP_ENABLED)
++  target_link_libraries (pbrt_lib PUBLIC hip::host)
++  target_link_options (pbrt_lib INTERFACE ${PBRT_HIP_LINK_OPTIONS})
++endif ()
++
+ if (PBRT_CUDA_ENABLED)
+   set_property (TARGET pbrt_lib PROPERTY CUDA_SEPARABLE_COMPILATION ON)
+   add_library (pbrt_embedded_ptx_lib STATIC
+@@ -992,7 +1045,11 @@ target_compile_options (pbrt_exe PRIVATE ${PBRT_CXX_FLAGS})
+ target_include_directories (pbrt_exe PRIVATE src src/ext)
+ target_link_libraries (pbrt_exe PRIVATE ${ALL_PBRT_LIBS} pbrt_opt pbrt_warnings)
+ 
+-set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME pbrt)
++if (PBRT_HIP_ENABLED)
++  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME pbrt-hip)
++else ()
++  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME pbrt)
++endif ()
+ 
+ add_sanitizers (pbrt_exe)
+ 
+@@ -1093,6 +1150,7 @@ set_property (TARGET cyhair2pbrt PROPERTY FOLDER "cmd")
+ # Unit tests
+ 
+ set (PBRT_TEST_SOURCE
++  src/pbrt/gpu/backend_test.cpp
+   src/pbrt/bsdfs_test.cpp
+   src/pbrt/film_test.cpp
+   src/pbrt/filters_test.cpp
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index 368a722..7a5bc16 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include <pbrt/bxdfs.h>
+ 
++#ifdef PBRT_BUILD_GPU_RENDERER
++#include <pbrt/gpu/backend.h>
++#endif
++
+ #include <pbrt/bssrdf.h>
+ #include <pbrt/interaction.h>
+ #include <pbrt/media.h>
+@@ -1334,13 +1338,17 @@ std::string BxDF::ToString() const {
+ namespace {
+ constexpr int kAlbedoCos = 33, kAlbedoRough = 33, kAlbedoEta = 25;
+ constexpr Float kAlbedoEtaMax = 4;
+-float hdpbrtAlbedo[kAlbedoEta][kAlbedoRough][kAlbedoCos];
+-// Reflection albedo seen from inside (etaRel = 1 / eta, with TIR).
+-float hdpbrtAlbedoIn[kAlbedoEta][kAlbedoRough][kAlbedoCos];
+-// [0]: etaRel >= 1 (outside), [1]: etaRel = 1 / eta (inside), same eta axis.
+-float hdpbrtRTAlbedo[2][kAlbedoEta][kAlbedoRough][kAlbedoCos];
+ constexpr int kSheenCos = 33, kSheenAlpha = 33;
+-float hdpbrtSheenAlbedo[kSheenAlpha][kSheenCos];
++struct HdPbrtAlbedoTables {
++    float albedo[kAlbedoEta][kAlbedoRough][kAlbedoCos];
++    // Reflection albedo seen from inside (etaRel = 1 / eta, with TIR).
++    float albedoIn[kAlbedoEta][kAlbedoRough][kAlbedoCos];
++    // [0]: etaRel >= 1 (outside), [1]: etaRel = 1 / eta (inside), same eta axis.
++    float rt[2][kAlbedoEta][kAlbedoRough][kAlbedoCos];
++    float sheen[kSheenAlpha][kSheenCos];
++};
++// Filled once on the CPU (HdPbrtInitDielectricAlbedo).
++HdPbrtAlbedoTables hdpbrtTables;
+ std::once_flag hdpbrtAlbedoOnce;
+ 
+ Float AlbedoEtaAt(int i) {
+@@ -1350,6 +1358,20 @@ Float AlbedoEtaAt(int i) {
+ }
+ }  // namespace
+ 
++#ifdef PBRT_BUILD_GPU_RENDERER
++// hdPbrt (GPUPLAN H1.6): device code can't read host globals; GPU runs copy
++// the tables into managed memory and point this at them.
++PBRT_GPU const HdPbrtAlbedoTables *hdpbrtTablesGPU;
++#endif
++
++PBRT_CPU_GPU static inline const HdPbrtAlbedoTables &HdPbrtTables() {
++#ifdef PBRT_IS_GPU_CODE
++    return *hdpbrtTablesGPU;
++#else
++    return hdpbrtTables;
++#endif
++}
++
+ void HdPbrtInitDielectricAlbedo() {
+     std::call_once(hdpbrtAlbedoOnce, [] {
+         constexpr int n = 48;  // n x n stratified VNDF samples per entry
+@@ -1362,14 +1384,14 @@ void HdPbrtInitDielectricAlbedo() {
+                 for (int ic = 0; ic < kAlbedoCos; ++ic) {
+                     Float c = std::max<Float>(Float(ic) / (kAlbedoCos - 1), 1e-3f);
+                     // eta 1 and smooth interfaces lose nothing.
+-                    hdpbrtRTAlbedo[0][ie][ir][ic] = hdpbrtRTAlbedo[1][ie][ir][ic] = 1;
++                    hdpbrtTables.rt[0][ie][ir][ic] = hdpbrtTables.rt[1][ie][ir][ic] = 1;
+                     if (eta == 1) {
+-                        hdpbrtAlbedo[ie][ir][ic] = hdpbrtAlbedoIn[ie][ir][ic] = 0;
++                        hdpbrtTables.albedo[ie][ir][ic] = hdpbrtTables.albedoIn[ie][ir][ic] = 0;
+                         continue;
+                     }
+                     if (distrib.EffectivelySmooth()) {
+-                        hdpbrtAlbedo[ie][ir][ic] = FrDielectric(c, eta);
+-                        hdpbrtAlbedoIn[ie][ir][ic] = FrDielectric(c, 1 / eta);
++                        hdpbrtTables.albedo[ie][ir][ic] = FrDielectric(c, eta);
++                        hdpbrtTables.albedoIn[ie][ir][ic] = FrDielectric(c, 1 / eta);
+                         continue;
+                     }
+                     Vector3f wo(SafeSqrt(1 - c * c), 0, c);
+@@ -1385,7 +1407,7 @@ void HdPbrtInitDielectricAlbedo() {
+                             sum += FrDielectric(AbsDot(wo, wm), eta) *
+                                    distrib.G(wo, wi) / distrib.G1(wo);
+                         }
+-                    hdpbrtAlbedo[ie][ir][ic] = float(sum / (n * n));
++                    hdpbrtTables.albedo[ie][ir][ic] = float(sum / (n * n));
+                     double sumIn = 0;
+                     for (int a = 0; a < n; ++a)
+                         for (int b = 0; b < n; ++b) {
+@@ -1397,7 +1419,7 @@ void HdPbrtInitDielectricAlbedo() {
+                             sumIn += FrDielectric(AbsDot(wo, wm), 1 / eta) *
+                                      distrib.G(wo, wi) / distrib.G1(wo);
+                         }
+-                    hdpbrtAlbedoIn[ie][ir][ic] = float(std::min(sumIn / (n * n), 1.0));
++                    hdpbrtTables.albedoIn[ie][ir][ic] = float(std::min(sumIn / (n * n), 1.0));
+                     // R + T from both sides, VNDF sampled: per microfacet
+                     // normal, F G2 / G1 for reflection, (1 - F) G2 / G1 for
+                     // transmission (energy, no 1/eta^2).
+@@ -1418,7 +1440,7 @@ void HdPbrtInitDielectricAlbedo() {
+                                     wt.z < 0)
+                                     e += (1 - F) * distrib.G(wo, wt) / distrib.G1(wo);
+                             }
+-                        hdpbrtRTAlbedo[side][ie][ir][ic] = float(std::min(e / (n * n), 1.0));
++                        hdpbrtTables.rt[side][ie][ir][ic] = float(std::min(e / (n * n), 1.0));
+                     }
+                 }
+             }
+@@ -1441,9 +1463,18 @@ void HdPbrtInitDielectricAlbedo() {
+                         Vector3f wh = Normalize(wo + wi);
+                         sum += Pi * HdPbrtCharlieD(alpha, wh.z) * HdPbrtAshikhminV(c, wi.z);
+                     }
+-                hdpbrtSheenAlbedo[ia][ic] = float(std::min(sum / (m * m), 1.0));
++                hdpbrtTables.sheen[ia][ic] = float(std::min(sum / (m * m), 1.0));
+             }
+         });
++#ifdef PBRT_BUILD_GPU_RENDERER
++        if (Options->useGPU) {
++            HdPbrtAlbedoTables *t;
++            GPU_CHECK(gpuMallocManaged(&t, sizeof(HdPbrtAlbedoTables)));
++            *t = hdpbrtTables;
++            const HdPbrtAlbedoTables *ct = t;
++            GPU_CHECK(gpuMemcpyToSymbol(hdpbrtTablesGPU, &ct, sizeof(ct)));
++        }
++#endif
+     });
+ }
+ 
+@@ -1458,7 +1489,7 @@ PBRT_CPU_GPU Float HdPbrtDielectricAlbedoInside(Float cosTheta, Float alpha, Flo
+         c0 = std::min(int(fc), kAlbedoCos - 2);
+     Float te = fe - e0, tr = fr - r0, tc = fc - c0;
+     auto at = [&](int e, int r) {
+-        return Lerp(tc, Float(hdpbrtAlbedoIn[e][r][c0]), Float(hdpbrtAlbedoIn[e][r][c0 + 1]));
++        return Lerp(tc, Float(HdPbrtTables().albedoIn[e][r][c0]), Float(HdPbrtTables().albedoIn[e][r][c0 + 1]));
+     };
+     return Lerp(te, Lerp(tr, at(e0, r0), at(e0, r0 + 1)),
+                 Lerp(tr, at(e0 + 1, r0), at(e0 + 1, r0 + 1)));
+@@ -1475,7 +1506,7 @@ PBRT_CPU_GPU Float HdPbrtDielectricAlbedo(Float cosTheta, Float alpha, Float eta
+         c0 = std::min(int(fc), kAlbedoCos - 2);
+     Float te = fe - e0, tr = fr - r0, tc = fc - c0;
+     auto at = [&](int e, int r) {
+-        return Lerp(tc, Float(hdpbrtAlbedo[e][r][c0]), Float(hdpbrtAlbedo[e][r][c0 + 1]));
++        return Lerp(tc, Float(HdPbrtTables().albedo[e][r][c0]), Float(HdPbrtTables().albedo[e][r][c0 + 1]));
+     };
+     return Lerp(te, Lerp(tr, at(e0, r0), at(e0, r0 + 1)),
+                 Lerp(tr, at(e0 + 1, r0), at(e0 + 1, r0 + 1)));
+@@ -1492,8 +1523,8 @@ PBRT_CPU_GPU Float HdPbrtDielectricRTAlbedo(Float cosTheta, Float alpha, Float e
+         c0 = std::min(int(fc), kAlbedoCos - 2);
+     Float te = fe - e0, tr = fr - r0, tc = fc - c0;
+     auto at = [&](int e, int r) {
+-        return Lerp(tc, Float(hdpbrtRTAlbedo[side][e][r][c0]),
+-                    Float(hdpbrtRTAlbedo[side][e][r][c0 + 1]));
++        return Lerp(tc, Float(HdPbrtTables().rt[side][e][r][c0]),
++                    Float(HdPbrtTables().rt[side][e][r][c0 + 1]));
+     };
+     return Lerp(te, Lerp(tr, at(e0, r0), at(e0, r0 + 1)),
+                 Lerp(tr, at(e0 + 1, r0), at(e0 + 1, r0 + 1)));
+@@ -1505,7 +1536,7 @@ PBRT_CPU_GPU Float HdPbrtSheenAlbedo(Float cosTheta, Float alpha) {
+     int a0 = std::min(int(fa), kSheenAlpha - 2), c0 = std::min(int(fc), kSheenCos - 2);
+     Float ta = fa - a0, tc = fc - c0;
+     auto at = [&](int a) {
+-        return Lerp(tc, Float(hdpbrtSheenAlbedo[a][c0]), Float(hdpbrtSheenAlbedo[a][c0 + 1]));
++        return Lerp(tc, Float(HdPbrtTables().sheen[a][c0]), Float(HdPbrtTables().sheen[a][c0 + 1]));
+     };
+     return Lerp(ta, at(a0), at(a0 + 1));
+ }
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index 4cdc1c7..e14cdf7 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -151,7 +151,16 @@ class DiffuseTransmissionBxDF {
+ 
+     PBRT_CPU_GPU
+     SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
++#if defined(PBRT_GPU_HIP) && defined(PBRT_IS_GPU_CODE)
++        // hdPbrt (GPUPLAN H2), from AMD's port (d8dde6e): ROCm turns the
++        // choice between R and T into a select between their addresses and
++        // folds T's to a flat pointer without its aperture: fault at 0. Blend
++        // by value instead (R, T in [0, 1]: exact).
++        Float w = SameHemisphere(wo, wi) ? Float(1) : Float(0);
++        return (w * R + (1 - w) * T) * InvPi;
++#else
+         return SameHemisphere(wo, wi) ? (R * InvPi) : (T * InvPi);
++#endif
+     }
+ 
+     PBRT_CPU_GPU
+diff --git a/src/pbrt/cmd/imgtool.cpp b/src/pbrt/cmd/imgtool.cpp
+index 9291484..8a828de 100644
+--- a/src/pbrt/cmd/imgtool.cpp
++++ b/src/pbrt/cmd/imgtool.cpp
+@@ -7,10 +7,10 @@
+ #include <pbrt/filters.h>
+ #include <pbrt/options.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-#ifndef __HIP_PLATFORM_AMD__
++#ifdef PBRT_GPU_CUDA
+ #include <pbrt/gpu/optix/denoiser.h>
+ #include <pbrt/gpu/optix/scaler.h>
+-#endif // __HIP_PLATFORM_AMD__
++#endif  // PBRT_GPU_CUDA
+ #include <pbrt/gpu/util.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/util/args.h>
+@@ -142,7 +142,7 @@ static std::map<std::string, CommandUsage> commandUsage = {
+                        absolute value of per-pixel differences.
+     --reference <name> Filename for reference image
+ )")}},
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA  // hdPbrt: OptiX denoiser/scaler
+     {"denoise-optix",
+      {"denoise-optix [options] <filename>",
+       "Denoises the image using NVIDIA's OptiX denoiser which is\n"
+@@ -2231,7 +2231,7 @@ int makeequiarea(std::vector<std::string> args) {
+     return 0;
+ }
+ 
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA  // hdPbrt: OptiX denoiser/scaler
+ int denoise_optix(std::vector<std::string> args) {
+     std::string inFilename, outFilename;
+ 
+@@ -2257,7 +2257,7 @@ int denoise_optix(std::vector<std::string> args) {
+     ImageAndMetadata im = Image::Read(inFilename);
+     Image &image = im.image;
+ 
+-    CUDA_CHECK(cudaFree(nullptr));
++    GPU_CHECK(gpuFree(nullptr));
+ 
+     int nLayers = 3;
+     bool oldNormalNaming = false;
+@@ -2294,7 +2294,7 @@ int denoise_optix(std::vector<std::string> args) {
+ 
+     auto copyChannelsToGPU = [&](std::array<std::string, 3> ch, bool flipZ = false) {
+         void *bufGPU;
+-        CUDA_CHECK(cudaMalloc(&bufGPU, imageBytes));
++        GPU_CHECK(gpuMalloc(&bufGPU, imageBytes));
+         std::vector<float> hostStaging(imageBytes / sizeof(float));
+ 
+         ImageChannelDesc desc = image.GetChannelDesc(ch);
+@@ -2308,8 +2308,8 @@ int denoise_optix(std::vector<std::string> args) {
+                 for (int c = 0; c < 3; ++c)
+                     hostStaging[offset++] = v[c];
+             }
+-        CUDA_CHECK(
+-            cudaMemcpy(bufGPU, hostStaging.data(), imageBytes, cudaMemcpyHostToDevice));
++        GPU_CHECK(
++            gpuMemcpy(bufGPU, hostStaging.data(), imageBytes, gpuMemcpyHostToDevice));
+         return bufGPU;
+     };
+     RGB *rgbGPU = (RGB *)copyChannelsToGPU({"R", "G", "B"});
+@@ -2325,15 +2325,15 @@ int denoise_optix(std::vector<std::string> args) {
+     }
+ 
+     RGB *rgbResultGPU;
+-    CUDA_CHECK(cudaMalloc(&rgbResultGPU, imageBytes));
++    GPU_CHECK(gpuMalloc(&rgbResultGPU, imageBytes));
+ 
+     denoiser.Denoise(rgbGPU, normalGPU, albedoGPU, rgbResultGPU);
+ 
+-    CUDA_CHECK(cudaDeviceSynchronize());
++    GPU_CHECK(gpuDeviceSynchronize());
+ 
+     Image result(PixelFormat::Float, image.Resolution(), {"R", "G", "B"});
+-    CUDA_CHECK(cudaMemcpy(result.RawPointer({0, 0}), (const void *)rgbResultGPU,
+-                          imageBytes, cudaMemcpyDeviceToHost));
++    GPU_CHECK(gpuMemcpy(result.RawPointer({0, 0}), (const void *)rgbResultGPU,
++                          imageBytes, gpuMemcpyDeviceToHost));
+ 
+     ImageMetadata outMetadata;
+     outMetadata.cameraFromWorld = im.metadata.cameraFromWorld;
+@@ -2372,7 +2372,7 @@ int scale_optix(std::vector<std::string> args) {
+     ImageAndMetadata im = Image::Read(inFilename);
+     Image &image = im.image;
+ 
+-    CUDA_CHECK(cudaFree(nullptr));
++    GPU_CHECK(gpuFree(nullptr));
+ 
+     int nLayers = 3;
+     bool oldNormalNaming = false;
+@@ -2409,7 +2409,7 @@ int scale_optix(std::vector<std::string> args) {
+ 
+     auto copyChannelsToGPU = [&](std::array<std::string, 3> ch, bool flipZ = false) {
+         void *bufGPU;
+-        CUDA_CHECK(cudaMalloc(&bufGPU, imageBytes));
++        GPU_CHECK(gpuMalloc(&bufGPU, imageBytes));
+         std::vector<float> hostStaging(imageBytes / sizeof(float));
+ 
+         ImageChannelDesc desc = image.GetChannelDesc(ch);
+@@ -2423,8 +2423,8 @@ int scale_optix(std::vector<std::string> args) {
+                 for (int c = 0; c < 3; ++c)
+                     hostStaging[offset++] = v[c];
+             }
+-        CUDA_CHECK(
+-            cudaMemcpy(bufGPU, hostStaging.data(), imageBytes, cudaMemcpyHostToDevice));
++        GPU_CHECK(
++            gpuMemcpy(bufGPU, hostStaging.data(), imageBytes, gpuMemcpyHostToDevice));
+         return bufGPU;
+     };
+     RGB *rgbGPU = (RGB *)copyChannelsToGPU({"R", "G", "B"});
+@@ -2442,15 +2442,15 @@ int scale_optix(std::vector<std::string> args) {
+     RGB *rgbResultGPU;
+     Point2i destRes(image.Resolution().x * 2, image.Resolution().y * 2);
+     size_t destBytes = 3 * destRes.x * destRes.y * sizeof(float);
+-    CUDA_CHECK(cudaMalloc(&rgbResultGPU, destBytes));
++    GPU_CHECK(gpuMalloc(&rgbResultGPU, destBytes));
+ 
+     scaler.Scale(rgbGPU, normalGPU, albedoGPU, rgbResultGPU);
+ 
+-    CUDA_CHECK(cudaDeviceSynchronize());
++    GPU_CHECK(gpuDeviceSynchronize());
+ 
+     Image result(PixelFormat::Float, destRes, {"R", "G", "B"});
+-    CUDA_CHECK(cudaMemcpy(result.RawPointer({0, 0}), (const void *)rgbResultGPU,
+-                          destBytes, cudaMemcpyDeviceToHost));
++    GPU_CHECK(gpuMemcpy(result.RawPointer({0, 0}), (const void *)rgbResultGPU,
++                          destBytes, gpuMemcpyDeviceToHost));
+ 
+     ImageMetadata outMetadata;
+     outMetadata.cameraFromWorld = im.metadata.cameraFromWorld;
+@@ -2492,7 +2492,7 @@ int main(int argc, char *argv[]) {
+         return convert(args);
+     else if (cmd == "diff")
+         return diff(args);
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA  // hdPbrt: OptiX denoiser/scaler
+     else if (cmd == "denoise-optix")
+         return denoise_optix(args);
+     else if (cmd == "scale-optix")
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 41bf51f..b0ff8b8 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -55,7 +55,8 @@ Rendering options:
+ #ifdef PBRT_BUILD_GPU_RENDERER
+             R"(
+   --gpu                         Use the GPU for rendering. (Default: disabled)
+-  --gpu-device <index>          Use specified GPU for rendering.)"
++  --gpu-device <index>          Use specified GPU for rendering.
++  --gpu-hybrid                  GPU kernels with CPU ray tracing (development).)"
+ #endif
+             R"(
+   --help                        Print this help text.
+@@ -162,6 +163,7 @@ int main(int argc, char *argv[]) {
+         } else if (
+ #ifdef PBRT_BUILD_GPU_RENDERER
+             ParseArg(&iter, args.end(), "gpu", &options.useGPU, onError) ||
++            ParseArg(&iter, args.end(), "gpu-hybrid", &options.gpuHybrid, onError) ||
+             ParseArg(&iter, args.end(), "gpu-device", &options.gpuDevice, onError) ||
+ #endif
+             ParseArg(&iter, args.end(), "debugstart", &options.debugStart, onError) ||
+@@ -245,6 +247,8 @@ int main(int argc, char *argv[]) {
+     if (!options.mseReferenceOutput.empty() && options.mseReferenceImage.empty())
+         ErrorExit("Must provide MSE reference image via --mse-reference-image");
+ 
++    if (options.gpuHybrid)
++        options.useGPU = true;
+     if (options.pixelMaterial && options.useGPU) {
+         Warning("Disabling --use-gpu since --pixelmaterial was specified.");
+         options.useGPU = false;
+diff --git a/src/pbrt/cmd/pspec_gpu.cpp b/src/pbrt/cmd/pspec_gpu.cpp
+index ce5b1a1..0d23c4c 100644
+--- a/src/pbrt/cmd/pspec_gpu.cpp
++++ b/src/pbrt/cmd/pspec_gpu.cpp
+@@ -16,8 +16,6 @@
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/vecmath.h>
+ 
+-#include <cuda.h>
+-#include <cuda_runtime_api.h>
+ 
+ #include <vector>
+ 
+@@ -25,8 +23,8 @@ namespace pbrt {
+ 
+ struct Buffer {
+     bool used = false;
+-    cudaEvent_t finishedEvent;
+-    CUdeviceptr ptr = 0;
++    gpuEvent_t finishedEvent;
++    void *ptr = nullptr;  // device memory
+     void *hostPtr = nullptr;
+ };
+ 
+@@ -40,15 +38,15 @@ void UPSInit(int nPoints) {
+         void *ptr;
+         size_t sz = nPoints * sizeof(Point2f);
+         // GPU-side memory for sample points
+-        CUDA_CHECK(cudaMalloc(&ptr, sz));
+-        b.ptr = (CUdeviceptr)ptr;
++        GPU_CHECK(gpuMalloc(&ptr, sz));
++        b.ptr = ptr;
+ 
+         // Event to keep track of when the buffer has been processed on the
+         // GPU.
+-        CUDA_CHECK(cudaEventCreate(&b.finishedEvent));
++        GPU_CHECK(gpuEventCreate(&b.finishedEvent));
+ 
+         // Host-side staging buffer for async memcpy in pinned host memory.
+-        CUDA_CHECK(cudaMallocHost(&b.hostPtr, sz));
++        GPU_CHECK(gpuMallocHost(&b.hostPtr, sz));
+     }
+ }
+ 
+@@ -61,12 +59,12 @@ void UpdatePowerSpectrum(const std::vector<Point2f> &points, Image *pspec) {
+     else
+         // If it's been used previously, make sure that the kernel that
+         // consumed it has completed.
+-        CUDA_CHECK(cudaEventSynchronize(b.finishedEvent));
++        GPU_CHECK(gpuEventSynchronize(b.finishedEvent));
+ 
+     // Copy the sample points to host-side pinned memory
+     memcpy(b.hostPtr, points.data(), points.size() * sizeof(Point2f));
+-    CUDA_CHECK(cudaMemcpyAsync((void *)b.ptr, b.hostPtr, points.size() * sizeof(Point2f),
+-                               cudaMemcpyHostToDevice));
++    GPU_CHECK(gpuMemcpyAsync((void *)b.ptr, b.hostPtr, points.size() * sizeof(Point2f),
++                               gpuMemcpyHostToDevice));
+ 
+     int nPoints = points.size();
+ 
+@@ -90,7 +88,7 @@ void UpdatePowerSpectrum(const std::vector<Point2f> &points, Image *pspec) {
+                    });
+ 
+     // Indicate that the buffer has been consumed and is safe for reuse.
+-    CUDA_CHECK(cudaEventRecord(b.finishedEvent));
++    GPU_CHECK(gpuEventRecord(b.finishedEvent));
+ }
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 5c60a22..0498a8b 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1774,9 +1774,9 @@ struct Vertex {
+     // Vertex Public Methods
+     // Need to define these two to make compilers happy with the non-POD
+     // objects in the anonymous union above.
+-    Vertex(const Vertex &v) { memcpy(this, &v, sizeof(Vertex)); }
++    Vertex(const Vertex &v) { memcpy((void *)this, &v, sizeof(Vertex)); }
+     Vertex &operator=(const Vertex &v) {
+-        memcpy(this, &v, sizeof(Vertex));
++        memcpy((void *)this, &v, sizeof(Vertex));
+         return *this;
+     }
+ 
+diff --git a/src/pbrt/gpu/backend.cpp b/src/pbrt/gpu/backend.cpp
+new file mode 100644
+index 0000000..8179dff
+--- /dev/null
++++ b/src/pbrt/gpu/backend.cpp
+@@ -0,0 +1,136 @@
++// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
++// The pbrt source code is licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++
++// hdPbrt (GPUPLAN H1): backend calls whose arguments differ between CUDA and
++// HIP (see backend.h).
++
++#include <pbrt/gpu/backend.h>
++
++#include <pbrt/gpu/util.h>
++#include <pbrt/util/check.h>
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/log.h>
++#include <pbrt/util/print.h>
++
++namespace pbrt {
++
++#if defined(PBRT_GPU_HIP)
++
++// On an APU (gfx1151) CPU and GPU share one memory pool: the hints buy
++// nothing, and hipMemAdvise/hipMemPrefetchAsync need XNACK-enabled managed
++// memory on some targets. Revisit for discrete GPUs (HWPLAN.md, L2).
++void GPUMemAdviseReadMostly(const void *, size_t) {}
++void GPUMemAdvisePreferDevice(const void *, size_t) {}
++void GPUMemPrefetchToDevice(const void *, size_t) {}
++
++std::string GPUDeviceDescription(int device) {
++    hipDeviceProp_t prop;
++    GPU_CHECK(hipGetDeviceProperties(&prop, device));
++    return StringPrintf("%s (%s, %d CUs, %d MB)", prop.name, prop.gcnArchName,
++                        prop.multiProcessorCount, int(prop.totalGlobalMem >> 20));
++}
++
++#else  // CUDA
++
++static int CurrentDevice() {
++    int device;
++    GPU_CHECK(cudaGetDevice(&device));
++    return device;
++}
++
++void GPUMemAdviseReadMostly(const void *ptr, size_t bytes) {
++#if CUDART_VERSION >= 13000
++    cudaMemLocation location = {};
++    location.type = cudaMemLocationTypeDevice;
++    location.id = 0;  // ignored for ReadMostly
++    GPU_CHECK(cudaMemAdvise(ptr, bytes, cudaMemAdviseSetReadMostly, location));
++#else
++    GPU_CHECK(cudaMemAdvise(ptr, bytes, cudaMemAdviseSetReadMostly, /* ignored */ 0));
++#endif
++}
++
++void GPUMemAdvisePreferDevice(const void *ptr, size_t bytes) {
++#if CUDART_VERSION >= 13000
++    cudaMemLocation location = {};
++    location.type = cudaMemLocationTypeDevice;
++    location.id = CurrentDevice();
++    GPU_CHECK(cudaMemAdvise(ptr, bytes, cudaMemAdviseSetPreferredLocation, location));
++#else
++    GPU_CHECK(
++        cudaMemAdvise(ptr, bytes, cudaMemAdviseSetPreferredLocation, CurrentDevice()));
++#endif
++}
++
++void GPUMemPrefetchToDevice(const void *ptr, size_t bytes) {
++#if CUDART_VERSION >= 13000
++    cudaMemLocation location = {};
++    location.type = cudaMemLocationTypeDevice;
++    location.id = CurrentDevice();
++    GPU_CHECK(cudaMemPrefetchAsync(ptr, bytes, location, 0 /* stream */));
++#else
++    GPU_CHECK(cudaMemPrefetchAsync(ptr, bytes, CurrentDevice(), 0 /* stream */));
++#endif
++}
++
++std::string GPUDeviceDescription(int device) {
++    cudaDeviceProp prop;
++    GPU_CHECK(cudaGetDeviceProperties(&prop, device));
++    return StringPrintf("%s (sm_%d%d, %d SMs, %d MB)", prop.name, prop.major, prop.minor,
++                        prop.multiProcessorCount, int(prop.totalGlobalMem >> 20));
++}
++
++#endif  // PBRT_GPU_HIP
++
++// GPUPLAN H1 acceptance: a kernel fills a buffer, and the atomics the
++// wavefront queues and film use (int, float, double adds) count every thread.
++bool GPUSelfTest(std::string *report) {
++    constexpr int n = 1 << 20;
++    int *buf;
++    GPU_CHECK(gpuMallocManaged(&buf, n * sizeof(int)));
++    GPUParallelFor("GPU self-test fill", n, PBRT_CPU_GPU_LAMBDA(int i) { buf[i] = 2 * i + 1; });
++
++    struct Counters {
++        int count;
++        AtomicFloat f;
++        AtomicDouble d;
++    };
++    Counters *c;
++    GPU_CHECK(gpuMallocManaged(&c, sizeof(Counters)));
++    new (c) Counters{0, AtomicFloat(0.f), AtomicDouble(0.)};
++    GPUWait();
++    // The closure must capture the same in both compile passes: c is used
++    // outside the #ifdef (a device-only body would leave the host's closure
++    // empty and the kernel would read a garbage pointer).
++    GPUParallelFor("GPU self-test int atomics", n, PBRT_CPU_GPU_LAMBDA(int i) {
++        int *count = &c->count;
++#ifdef PBRT_IS_GPU_CODE
++        atomicAdd(count, 1);
++#else
++        (void)count;
++#endif
++    });
++    GPUWait();
++    GPUParallelFor("GPU self-test float atomics", n,
++                   PBRT_CPU_GPU_LAMBDA(int i) { c->f.Add(0.5f); });
++    GPUWait();
++    GPUParallelFor("GPU self-test double atomics", n,
++                   PBRT_CPU_GPU_LAMBDA(int i) { c->d.Add(0.25); });
++    GPUWait();
++
++    int bad = 0;
++    for (int i = 0; i < n; ++i)
++        bad += buf[i] != 2 * i + 1;
++    const bool ok = bad == 0 && c->count == n && float(c->f) == 0.5f * n &&
++                    double(c->d) == 0.25 * n;
++    if (report)
++        *report = StringPrintf("%s: fill %d/%d wrong, int %d, float %f, double %f "
++                               "(expected %d, %f, %f)",
++                               GPUDeviceDescription(0), bad, n, c->count, float(c->f),
++                               double(c->d), n, 0.5f * n, 0.25 * n);
++    GPU_CHECK(gpuFree(buf));
++    GPU_CHECK(gpuFree(c));
++    return ok;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/gpu/backend.h b/src/pbrt/gpu/backend.h
+new file mode 100644
+index 0000000..a5aa76b
+--- /dev/null
++++ b/src/pbrt/gpu/backend.h
+@@ -0,0 +1,152 @@
++// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
++// The pbrt source code is licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++
++// hdPbrt (GPUPLAN H1): the GPU backend layer. Code outside gpu/backend.* uses
++// the gpu* names below (and GPU_CHECK), never cuda* or hip* directly: each
++// name is the same runtime call or type with the backend's prefix (CUDA and
++// HIP mirror each other here). Calls that differ between backends are
++// functions in backend.cpp (GPUMemAdviseReadMostly, ...).
++
++#ifndef PBRT_GPU_BACKEND_H
++#define PBRT_GPU_BACKEND_H
++
++#include <pbrt/pbrt.h>
++
++#include <string>
++
++#ifdef PBRT_BUILD_GPU_RENDERER
++
++#if defined(PBRT_GPU_HIP)
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime_api.h>
++#define PBRT_GPU_API(name) hip##name
++#define PBRT_GPU_MAKE(name) make_hip##name
++#define PBRT_GPU_BACKEND_NAME "HIP"
++#else
++#include <cuda.h>
++#include <cuda_runtime_api.h>
++#define PBRT_GPU_API(name) cuda##name
++#define PBRT_GPU_MAKE(name) make_cuda##name
++#define PBRT_GPU_BACKEND_NAME "CUDA"
++#endif
++
++// Runtime names (generated from the identifiers pbrt uses).
++#define gpuAddressModeBorder PBRT_GPU_API(AddressModeBorder)
++#define gpuAddressModeClamp PBRT_GPU_API(AddressModeClamp)
++#define gpuAddressModeWrap PBRT_GPU_API(AddressModeWrap)
++#define gpuArray_t PBRT_GPU_API(Array_t)
++#define gpuChannelFormatDesc PBRT_GPU_API(ChannelFormatDesc)
++#define gpuChannelFormatKindFloat PBRT_GPU_API(ChannelFormatKindFloat)
++#define gpuChannelFormatKindUnsigned PBRT_GPU_API(ChannelFormatKindUnsigned)
++#define gpuCreateChannelDesc PBRT_GPU_API(CreateChannelDesc)
++#define gpuCreateTextureObject PBRT_GPU_API(CreateTextureObject)
++#define gpuDevAttrClockRate PBRT_GPU_API(DevAttrClockRate)
++#define gpuDevAttrConcurrentManagedAccess PBRT_GPU_API(DevAttrConcurrentManagedAccess)
++#define gpuDevAttrKernelExecTimeout PBRT_GPU_API(DevAttrKernelExecTimeout)
++#define gpuDevAttrUnifiedAddressing PBRT_GPU_API(DevAttrUnifiedAddressing)
++#define gpuDeviceGetAttribute PBRT_GPU_API(DeviceGetAttribute)
++#define gpuDeviceGetLimit PBRT_GPU_API(DeviceGetLimit)
++#define gpuDeviceProp PBRT_GPU_API(DeviceProp)
++#define gpuDeviceSetCacheConfig PBRT_GPU_API(DeviceSetCacheConfig)
++#define gpuDeviceSetLimit PBRT_GPU_API(DeviceSetLimit)
++#define gpuDeviceSynchronize PBRT_GPU_API(DeviceSynchronize)
++#define gpuDriverGetVersion PBRT_GPU_API(DriverGetVersion)
++#define gpuErrorNotReady PBRT_GPU_API(ErrorNotReady)
++#define gpuError_t PBRT_GPU_API(Error_t)
++#define gpuEventCreate PBRT_GPU_API(EventCreate)
++#define gpuEventElapsedTime PBRT_GPU_API(EventElapsedTime)
++#define gpuEventQuery PBRT_GPU_API(EventQuery)
++#define gpuEventRecord PBRT_GPU_API(EventRecord)
++#define gpuEventSynchronize PBRT_GPU_API(EventSynchronize)
++#define gpuEvent_t PBRT_GPU_API(Event_t)
++#define gpuExtent PBRT_GPU_API(Extent)
++#define gpuFilterModeLinear PBRT_GPU_API(FilterModeLinear)
++#define gpuFilterModePoint PBRT_GPU_API(FilterModePoint)
++#define gpuFree PBRT_GPU_API(Free)
++#define gpuFuncCachePreferL1 PBRT_GPU_API(FuncCachePreferL1)
++#define gpuGetDevice PBRT_GPU_API(GetDevice)
++#define gpuGetDeviceCount PBRT_GPU_API(GetDeviceCount)
++#define gpuGetDeviceProperties PBRT_GPU_API(GetDeviceProperties)
++#define gpuGetErrorString PBRT_GPU_API(GetErrorString)
++#define gpuGetLastError PBRT_GPU_API(GetLastError)
++#define gpuGetMipmappedArrayLevel PBRT_GPU_API(GetMipmappedArrayLevel)
++#define gpuLimitPrintfFifoSize PBRT_GPU_API(LimitPrintfFifoSize)
++#define gpuLimitStackSize PBRT_GPU_API(LimitStackSize)
++#define gpuMalloc PBRT_GPU_API(Malloc)
++#define gpuMallocHost PBRT_GPU_API(MallocHost)
++#define gpuMallocManaged PBRT_GPU_API(MallocManaged)
++#define gpuMallocMipmappedArray PBRT_GPU_API(MallocMipmappedArray)
++#define gpuMemcpy PBRT_GPU_API(Memcpy)
++#define gpuMemcpy2DToArray PBRT_GPU_API(Memcpy2DToArray)
++#define gpuMemcpyAsync PBRT_GPU_API(MemcpyAsync)
++#define gpuMemcpyDeviceToHost PBRT_GPU_API(MemcpyDeviceToHost)
++#define gpuMemcpyFromSymbol PBRT_GPU_API(MemcpyFromSymbol)
++#define gpuMemcpyHostToDevice PBRT_GPU_API(MemcpyHostToDevice)
++#define gpuMemcpyToSymbol PBRT_GPU_API(MemcpyToSymbol)
++#define gpuMemset PBRT_GPU_API(Memset)
++#define gpuMipmappedArray_t PBRT_GPU_API(MipmappedArray_t)
++#define gpuOccupancyMaxPotentialBlockSize PBRT_GPU_API(OccupancyMaxPotentialBlockSize)
++#define gpuReadModeElementType PBRT_GPU_API(ReadModeElementType)
++#define gpuReadModeNormalizedFloat PBRT_GPU_API(ReadModeNormalizedFloat)
++#define gpuResourceDesc PBRT_GPU_API(ResourceDesc)
++#define gpuResourceTypeMipmappedArray PBRT_GPU_API(ResourceTypeMipmappedArray)
++#define gpuRuntimeGetVersion PBRT_GPU_API(RuntimeGetVersion)
++#define gpuSetDevice PBRT_GPU_API(SetDevice)
++#define gpuStreamCreate PBRT_GPU_API(StreamCreate)
++#define gpuStreamSynchronize PBRT_GPU_API(StreamSynchronize)
++#define gpuStream_t PBRT_GPU_API(Stream_t)
++#define gpuSuccess PBRT_GPU_API(Success)
++#define gpuTextureAddressMode PBRT_GPU_API(TextureAddressMode)
++#define gpuTextureDesc PBRT_GPU_API(TextureDesc)
++#define gpuTextureObject_t PBRT_GPU_API(TextureObject_t)
++#define gpuTextureReadMode PBRT_GPU_API(TextureReadMode)
++
++#define make_gpuExtent PBRT_GPU_MAKE(Extent)
++#define gpuResourceTypeArray PBRT_GPU_API(ResourceTypeArray)
++
++#if defined(PBRT_GPU_HIP)
++// Names HIP spells differently.
++#undef gpuDeviceProp
++#define gpuDeviceProp hipDeviceProp_t
++#undef gpuDevAttrUnifiedAddressing
++#define gpuDevAttrUnifiedAddressing hipDeviceAttributeUnifiedAddressing
++#undef gpuDevAttrKernelExecTimeout
++#define gpuDevAttrKernelExecTimeout hipDeviceAttributeKernelExecTimeout
++#undef gpuDevAttrConcurrentManagedAccess
++#define gpuDevAttrConcurrentManagedAccess hipDeviceAttributeConcurrentManagedAccess
++#undef gpuDevAttrClockRate
++#define gpuDevAttrClockRate hipDeviceAttributeClockRate
++#undef gpuMallocHost
++#define gpuMallocHost(ptr, size) hipHostMalloc(ptr, size, hipHostMallocDefault)
++#endif
++
++#define GPU_CHECK(EXPR)                                                           \
++    do {                                                                          \
++        if ((EXPR) != gpuSuccess) {                                               \
++            gpuError_t error = gpuGetLastError();                                 \
++            LOG_FATAL(PBRT_GPU_BACKEND_NAME " error: %s", gpuGetErrorString(error)); \
++        }                                                                         \
++    } while (false) /* eat semicolon */
++
++namespace pbrt {
++
++// Calls whose arguments differ between backends.
++// Managed-memory hints: read mostly / preferred on the current device. No-ops
++// on HIP (on an APU CPU and GPU share memory; GPUPLAN H1.2).
++void GPUMemAdviseReadMostly(const void *ptr, size_t bytes);
++void GPUMemAdvisePreferDevice(const void *ptr, size_t bytes);
++void GPUMemPrefetchToDevice(const void *ptr, size_t bytes);
++
++// Device chosen with --gpu-device (default 0): name and architecture.
++std::string GPUDeviceDescription(int device);
++
++// Runs a fill kernel and atomic adds on the current device; true when every
++// result is right. report: what was measured.
++bool GPUSelfTest(std::string *report);
++
++}  // namespace pbrt
++
++#endif  // PBRT_BUILD_GPU_RENDERER
++
++#endif  // PBRT_GPU_BACKEND_H
+diff --git a/src/pbrt/gpu/backend_test.cpp b/src/pbrt/gpu/backend_test.cpp
+new file mode 100644
+index 0000000..15fba6a
+--- /dev/null
++++ b/src/pbrt/gpu/backend_test.cpp
+@@ -0,0 +1,21 @@
++// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
++// The pbrt source code is licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++
++// hdPbrt (GPUPLAN H1): the GPU backend runs kernels on this machine's device.
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++
++#ifdef PBRT_BUILD_GPU_RENDERER
++#include <pbrt/gpu/backend.h>
++
++#include <string>
++
++TEST(GPUBackend, SelfTest) {
++    std::string report;
++    EXPECT_TRUE(pbrt::GPUSelfTest(&report)) << report;
++    printf("%s\n", report.c_str());
++}
++#endif  // PBRT_BUILD_GPU_RENDERER
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index 607eb42..a4e8a60 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -8,20 +8,18 @@
+ #include <pbrt/util/check.h>
+ #include <pbrt/util/log.h>
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
+ 
+ namespace pbrt {
+ 
+ void *CUDAMemoryResource::do_allocate(size_t size, size_t alignment) {
+     void *ptr;
+-    CUDA_CHECK(cudaMallocManaged(&ptr, size));
++    GPU_CHECK(gpuMallocManaged(&ptr, size));
+     CHECK_EQ(0, intptr_t(ptr) % alignment);
+     return ptr;
+ }
+ 
+ void CUDAMemoryResource::do_deallocate(void *p, size_t bytes, size_t alignment) {
+-    CUDA_CHECK(cudaFree(p));
++    GPU_CHECK(gpuFree(p));
+ }
+ 
+ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+@@ -29,7 +27,7 @@ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+         return nullptr;
+ 
+     void *ptr;
+-    CUDA_CHECK(cudaMallocManaged(&ptr, size));
++    GPU_CHECK(gpuMallocManaged(&ptr, size));
+     DCHECK_EQ(0, intptr_t(ptr) % alignment);
+ 
+     std::lock_guard<std::mutex> lock(mutex);
+@@ -43,7 +41,7 @@ void CUDATrackedMemoryResource::do_deallocate(void *p, size_t size, size_t align
+     if (!p)
+         return;
+ 
+-    CUDA_CHECK(cudaFree(p));
++    GPU_CHECK(gpuFree(p));
+ 
+     std::lock_guard<std::mutex> lock(mutex);
+     auto iter = allocations.find(p);
+@@ -54,26 +52,17 @@ void CUDATrackedMemoryResource::do_deallocate(void *p, size_t size, size_t align
+ 
+ void CUDATrackedMemoryResource::PrefetchToGPU() const {
+     int deviceIndex;
+-    CUDA_CHECK(cudaGetDevice(&deviceIndex));
++    GPU_CHECK(gpuGetDevice(&deviceIndex));
+ 
+     std::lock_guard<std::mutex> lock(mutex);
+ 
+     LOG_VERBOSE("Prefetching %d allocations to GPU memory", allocations.size());
+     size_t bytes = 0;
+     for (auto iter : allocations) {
+-    #if CUDART_VERSION >= 13000
+-        cudaMemLocation location = {};
+-        location.type = cudaMemLocationTypeDevice;
+-        location.id = deviceIndex;
+-        CUDA_CHECK(
+-            cudaMemPrefetchAsync(iter.first, iter.second, location, 0 /* stream */));
+-    #else
+-        CUDA_CHECK(
+-            cudaMemPrefetchAsync(iter.first, iter.second, deviceIndex, 0 /* stream */));
+-    #endif
++        GPUMemPrefetchToDevice(iter.first, iter.second);
+         bytes += iter.second;
+     }
+-    CUDA_CHECK(cudaDeviceSynchronize());
++    GPU_CHECK(gpuDeviceSynchronize());
+     LOG_VERBOSE("Done prefetching: %d bytes total", bytes);
+ }
+ 
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index fcde9a2..c7b6e19 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -26,12 +26,12 @@
+ namespace pbrt {
+ 
+ void GPUInit() {
+-    cudaFree(nullptr);
++    (void)gpuFree(nullptr);  // initializes the runtime
+ 
+     int driverVersion;
+-    CUDA_CHECK(cudaDriverGetVersion(&driverVersion));
++    GPU_CHECK(gpuDriverGetVersion(&driverVersion));
+     int runtimeVersion;
+-    CUDA_CHECK(cudaRuntimeGetVersion(&runtimeVersion));
++    GPU_CHECK(gpuRuntimeGetVersion(&runtimeVersion));
+     auto versionToString = [](int version) {
+         int major = version / 1000;
+         int minor = (version - major * 1000) / 10;
+@@ -41,23 +41,23 @@ void GPUInit() {
+                 versionToString(runtimeVersion));
+ 
+     int nDevices;
+-    CUDA_CHECK(cudaGetDeviceCount(&nDevices));
++    GPU_CHECK(gpuGetDeviceCount(&nDevices));
+     std::string devices;
+     for (int i = 0; i < nDevices; ++i) {
+-        cudaDeviceProp deviceProperties;
+-        CUDA_CHECK(cudaGetDeviceProperties(&deviceProperties, i));
++        gpuDeviceProp deviceProperties;
++        GPU_CHECK(gpuGetDeviceProperties(&deviceProperties, i));
+         CHECK(deviceProperties.canMapHostMemory);
+ 
+     #if CUDART_VERSION >= 13000
+         int clockRateKHz = 0;
+-        cudaDeviceGetAttribute(&clockRateKHz, cudaDevAttrClockRate, i);
++        gpuDeviceGetAttribute(&clockRateKHz, gpuDevAttrClockRate, i);
+         float clockRate = clockRateKHz;
+     #else
+         float clockRate = deviceProperties.clockRate;
+     #endif
+ 
+         std::string deviceString = StringPrintf(
+-            "CUDA device %d (%s) with %f MiB, %d SMs running at %f MHz "
++            PBRT_GPU_BACKEND_NAME " device %d (%s) with %f MiB, %d SMs running at %f MHz "
+             "with shader model %d.%d",
+             i, deviceProperties.name, deviceProperties.totalGlobalMem / (1024. * 1024.),
+             deviceProperties.multiProcessorCount, clockRate / 1000.,
+@@ -82,23 +82,42 @@ void GPUInit() {
+ #ifdef NVTX
+     nvtxNameCuDevice(device, "PBRT_GPU");
+ #endif
+-    CUDA_CHECK(cudaSetDevice(device));
++    GPU_CHECK(gpuSetDevice(device));
+ 
+     int hasUnifiedAddressing;
+-    CUDA_CHECK(cudaDeviceGetAttribute(&hasUnifiedAddressing, cudaDevAttrUnifiedAddressing,
++    GPU_CHECK(gpuDeviceGetAttribute(&hasUnifiedAddressing, gpuDevAttrUnifiedAddressing,
+                                       device));
+     if (!hasUnifiedAddressing)
+         LOG_FATAL("The selected GPU device (%d) does not support unified addressing.",
+                   device);
+ 
+-    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 8192));
++#if defined(PBRT_GPU_HIP)
++    // hdPbrt (GPUPLAN H1): stack and cache limits are hints on AMD (some
++    // targets refuse them); HIP's printf doesn't use a FIFO limit.
++    if (gpuDeviceSetLimit(gpuLimitStackSize, 8192) != gpuSuccess)
++        (void)gpuGetLastError();
++    size_t stackSize = 0;
++    if (gpuDeviceGetLimit(&stackSize, gpuLimitStackSize) != gpuSuccess)
++        (void)gpuGetLastError();
++    LOG_VERBOSE("Stack size %d", stackSize);
++#else
++    GPU_CHECK(gpuDeviceSetLimit(gpuLimitStackSize, 8192));
+     size_t stackSize;
+-    CUDA_CHECK(cudaDeviceGetLimit(&stackSize, cudaLimitStackSize));
++    GPU_CHECK(gpuDeviceGetLimit(&stackSize, gpuLimitStackSize));
+     LOG_VERBOSE("Reset stack size to %d", stackSize);
+ 
+-    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPrintfFifoSize, 32 * 1024 * 1024));
++    GPU_CHECK(gpuDeviceSetLimit(gpuLimitPrintfFifoSize, 32 * 1024 * 1024));
++
++    GPU_CHECK(gpuDeviceSetCacheConfig(gpuFuncCachePreferL1));
++#endif
+ 
+-    CUDA_CHECK(cudaDeviceSetCacheConfig(cudaFuncCachePreferL1));
++    // hdPbrt (GPUPLAN 1b): name the device in use (several may be present).
++    if (!Options->quiet)
++    {
++        Printf("GPU %d: %s, %s\n", device, GPUDeviceDescription(device),
++               PBRT_GPU_BACKEND_NAME);
++        fflush(stdout);  // ErrorExit's quick_exit doesn't flush
++    }
+ 
+ #ifdef NVTX
+ #ifdef PBRT_IS_WINDOWS
+@@ -114,7 +133,7 @@ void GPUThreadInit() {
+         return;
+     int device = Options->gpuDevice ? *Options->gpuDevice : 0;
+     LOG_VERBOSE("Selecting GPU device %d", device);
+-    CUDA_CHECK(cudaSetDevice(device));
++    GPU_CHECK(gpuSetDevice(device));
+ }
+ 
+ void GPURegisterThread(const char *name) {
+@@ -127,7 +146,7 @@ void GPURegisterThread(const char *name) {
+ #endif
+ }
+ 
+-void GPUNameStream(cudaStream_t stream, const char *name) {
++void GPUNameStream(gpuStream_t stream, const char *name) {
+ #ifdef NVTX
+     nvtxNameCuStream(stream, name);
+ #endif
+@@ -147,17 +166,17 @@ static std::vector<KernelStats *> kernelStats;
+ 
+ struct ProfilerEvent {
+     ProfilerEvent() {
+-        CUDA_CHECK(cudaEventCreate(&start));
+-        CUDA_CHECK(cudaEventCreate(&stop));
++        GPU_CHECK(gpuEventCreate(&start));
++        GPU_CHECK(gpuEventCreate(&stop));
+     }
+ 
+     void Sync() {
+         CHECK(active);
+-        CUDA_CHECK(cudaEventSynchronize(start));
+-        CUDA_CHECK(cudaEventSynchronize(stop));
++        GPU_CHECK(gpuEventSynchronize(start));
++        GPU_CHECK(gpuEventSynchronize(stop));
+ 
+         float ms = 0;
+-        CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
++        GPU_CHECK(gpuEventElapsedTime(&ms, start, stop));
+ 
+         ++stats->numLaunches;
+         if (stats->numLaunches == 1)
+@@ -171,7 +190,7 @@ struct ProfilerEvent {
+         active = false;
+     }
+ 
+-    cudaEvent_t start, stop;
++    gpuEvent_t start, stop;
+     bool active = false;
+     KernelStats *stats = nullptr;
+ };
+@@ -180,7 +199,7 @@ struct ProfilerEvent {
+ static std::vector<ProfilerEvent> eventPool;
+ static size_t eventPoolOffset = 0;
+ 
+-std::pair<cudaEvent_t, cudaEvent_t> GetProfilerEvents(const char *description) {
++std::pair<gpuEvent_t, gpuEvent_t> GetProfilerEvents(const char *description) {
+     if (eventPool.empty())
+         eventPool.resize(1024);  // how many? This is probably more than we need...
+ 
+@@ -209,15 +228,15 @@ std::pair<cudaEvent_t, cudaEvent_t> GetProfilerEvents(const char *description) {
+ }
+ 
+ void GPUWait() {
+-    CUDA_CHECK(cudaDeviceSynchronize());
++    GPU_CHECK(gpuDeviceSynchronize());
+ }
+ 
+ void GPUMemset(void *ptr, int byte, size_t bytes) {
+-    CUDA_CHECK(cudaMemset(ptr, byte, bytes));
++    GPU_CHECK(gpuMemset(ptr, byte, bytes));
+ }
+ 
+ void ReportKernelStats() {
+-    CUDA_CHECK(cudaDeviceSynchronize());
++    GPU_CHECK(gpuDeviceSynchronize());
+ 
+     // Drain active profiler events
+     for (size_t i = 0; i < eventPool.size(); ++i)
+diff --git a/src/pbrt/gpu/util.h b/src/pbrt/gpu/util.h
+index 72b8cc4..52b467d 100644
+--- a/src/pbrt/gpu/util.h
++++ b/src/pbrt/gpu/util.h
+@@ -18,8 +18,7 @@
+ #include <utility>
+ #include <vector>
+ 
+-#include <cuda.h>
+-#include <cuda_runtime_api.h>
++#include <pbrt/gpu/backend.h>
+ 
+ #ifdef NVTX
+ #ifdef UNICODE
+@@ -32,11 +31,9 @@
+ #endif  // RGB
+ #endif
+ 
+-#define CUDA_CHECK(EXPR)                                        \
+-    if (EXPR != cudaSuccess) {                                  \
+-        cudaError_t error = cudaGetLastError();                 \
+-        LOG_FATAL("CUDA error: %s", cudaGetErrorString(error)); \
+-    } else /* eat semicolon */
++#ifdef PBRT_GPU_CUDA
++// The OptiX code (gpu/optix) still uses the CUDA names directly.
++#define CUDA_CHECK GPU_CHECK
+ 
+ #define CU_CHECK(EXPR)                                              \
+     do {                                                            \
+@@ -47,10 +44,11 @@
+             LOG_FATAL("CUDA error: %s", str);                       \
+         }                                                           \
+     } while (false) /* eat semicolon */
++#endif  // PBRT_GPU_CUDA
+ 
+ namespace pbrt {
+ 
+-std::pair<cudaEvent_t, cudaEvent_t> GetProfilerEvents(const char *description);
++std::pair<gpuEvent_t, gpuEvent_t> GetProfilerEvents(const char *description);
+ 
+ template <typename F>
+ inline int GetBlockSize(const char *description, F kernel) {
+@@ -64,15 +62,15 @@ inline int GetBlockSize(const char *description, F kernel) {
+         return iter->second;
+ 
+     int minGridSize, blockSize;
+-    CUDA_CHECK(
+-        cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, kernel, 0, 0));
++    GPU_CHECK(
++        gpuOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, kernel, 0, 0));
+     kernelBlockSizes[index] = blockSize;
+     LOG_VERBOSE("[%s]: block size %d", description, blockSize);
+ 
+     return blockSize;
+ }
+ 
+-#ifdef __NVCC__
++#ifdef PBRT_GPU_LANG
+ template <typename F>
+ __global__ void Kernel(F func, int nItems) {
+     int tid = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -94,18 +92,18 @@ void GPUParallelFor(const char *description, int nItems, F func) {
+     auto kernel = &Kernel<F>;
+ 
+     int blockSize = GetBlockSize(description, kernel);
+-    std::pair<cudaEvent_t, cudaEvent_t> events = GetProfilerEvents(description);
++    std::pair<gpuEvent_t, gpuEvent_t> events = GetProfilerEvents(description);
+ 
+ #ifdef PBRT_DEBUG_BUILD
+     LOG_VERBOSE("Launching %s", description);
+ #endif
+-    cudaEventRecord(events.first);
++    GPU_CHECK(gpuEventRecord(events.first));
+     int gridSize = (nItems + blockSize - 1) / blockSize;
+     kernel<<<gridSize, blockSize>>>(func, nItems);
+-    cudaEventRecord(events.second);
++    GPU_CHECK(gpuEventRecord(events.second));
+ 
+ #ifdef PBRT_DEBUG_BUILD
+-    CUDA_CHECK(cudaDeviceSynchronize());
++    GPU_CHECK(gpuDeviceSynchronize());
+     LOG_VERBOSE("Post-sync %s", description);
+ #endif
+ #ifdef NVTX
+@@ -113,7 +111,7 @@ void GPUParallelFor(const char *description, int nItems, F func) {
+ #endif
+ }
+ 
+-#endif  // __NVCC__
++#endif  // PBRT_GPU_LANG
+ 
+ // GPU Synchronization Function Declarations
+ void GPUWait();
+@@ -126,7 +124,7 @@ void GPUThreadInit();
+ void GPUMemset(void *ptr, int byte, size_t bytes);
+ 
+ void GPURegisterThread(const char *name);
+-void GPUNameStream(cudaStream_t stream, const char *name);
++void GPUNameStream(gpuStream_t stream, const char *name);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index fc95141..1a29878 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -259,10 +259,14 @@ HdPbrtShaping HdPbrtShaping::Create(const ParameterDictionary &parameters,
+         if (im.image.NChannels() < 1)
+             Warning(loc, "%s: can't read the IES table; ignored.", ies);
+         else
+-            s.ies = im.image.SelectChannels(im.image.AllChannelsDesc().size() == 1
+-                                                ? im.image.AllChannelsDesc()
+-                                                : im.image.GetChannelDesc({"R"}),
+-                                            alloc);
++        {
++            Image *img = alloc.new_object<Image>(alloc);
++            *img = im.image.SelectChannels(im.image.AllChannelsDesc().size() == 1
++                                               ? im.image.AllChannelsDesc()
++                                               : im.image.GetChannelDesc({"R"}),
++                                           alloc);
++            s.ies = img;
++        }
+     }
+     std::vector<Float> frame = parameters.GetFloatArray("shapingframe");
+     if (frame.size() == 9) {
+@@ -270,7 +274,7 @@ HdPbrtShaping HdPbrtShaping::Create(const ParameterDictionary &parameters,
+         for (int i = 0; i < 9; ++i)
+             s.frame[i] = frame[i];
+     }
+-    s.active = s.focus > 0 || s.coneCutoff < Pi || bool(s.ies);
++    s.active = s.focus > 0 || s.coneCutoff < Pi || (s.ies && bool(*s.ies));
+     return s;
+ }
+ 
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 8dd35e0..5c938d8 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -242,13 +242,13 @@ struct HdPbrtShaping {
+                 s = SmoothStep(theta, coneSmoothStart, coneCutoff);
+             f *= 1 - s;
+         }
+-        if (ies) {
++        if (ies && *ies) {
+             // Direction toward the light, as USD's reference (hdEmbree) does.
+             Float phi = std::atan2(-e.y, -e.x);
+             if (phi < 0)
+                 phi += 2 * Pi;
+-            const Float v = ies.BilerpChannel(Point2f(phi / (2 * Pi), theta / Pi), 0,
+-                                              WrapMode2D(WrapMode::Repeat, WrapMode::Clamp));
++            const Float v = ies->BilerpChannel(Point2f(phi / (2 * Pi), theta / Pi), 0,
++                                               WrapMode2D(WrapMode::Repeat, WrapMode::Clamp));
+             f *= std::max<Float>(v, 0);
+         }
+         return f;
+@@ -258,7 +258,10 @@ struct HdPbrtShaping {
+     Float focus = 0;
+     const RGBUnboundedSpectrum *focusTint = nullptr;  // null: black
+     Float coneCutoff = Pi, coneSmoothStart = Pi;    // radians
+-    Image ies;
++    // In the scene allocator, by pointer: copies of this struct (and pstd
++    // vectors copied or moved across allocators) would land in host memory,
++    // which the GPU can't read.
++    const Image *ies = nullptr;
+     // "float shapingframe" [9]: rotation (rows) from the light's frame to
+     // the shaping frame, for shapes written in a rotated frame (cylinders).
+     bool hasFrame = false;
+@@ -524,9 +527,12 @@ class DiffuseAreaLight;
+ 
+ struct HdPbrtLightXform {
+     // Static (no segments), or keyed: segment k spans times[k]..times[k + 1].
++    // pstd::vectors in the scene allocator: device code reads them (GPU).
++    explicit HdPbrtLightXform(Allocator alloc) : segs(alloc), times(alloc) {}
+     Transform fixed;
+-    std::vector<AnimatedTransform> segs;
+-    std::vector<Float> times;
++    pstd::vector<AnimatedTransform> segs;
++    pstd::vector<Float> times;
++    PBRT_CPU_GPU
+     Transform At(Float t) const {
+         if (segs.empty())
+             return fixed;
+@@ -535,6 +541,7 @@ struct HdPbrtLightXform {
+             ++k;
+         return segs[k].Interpolate(t);
+     }
++    PBRT_CPU_GPU
+     Bounds3f MotionBounds(const Bounds3f &b) const {
+         if (segs.empty())
+             return fixed(b);
+@@ -544,6 +551,7 @@ struct HdPbrtLightXform {
+         return r;
+     }
+     // Area scale of a surface with unit normal n under t: |det M| |M^-T n|.
++    PBRT_CPU_GPU
+     static Float AreaScale(const Transform &t, Normal3f n) {
+         const SquareMatrix<4> &m = t.GetMatrix();
+         SquareMatrix<3> m3(m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0],
+@@ -554,11 +562,14 @@ struct HdPbrtLightXform {
+ 
+ struct HdPbrtMeshEmitter {
+     // Per triangle (prototype space): its own light (emission parameters,
+-    // shape), area, unit geometric normal and bounds power.
+-    std::vector<const DiffuseAreaLight *> lights;
+-    std::vector<Float> area, phi;
+-    std::vector<Normal3f> normal;
+-    AliasTable alias{Allocator()};  // by power
++    // shape), area, unit geometric normal and bounds power. In the scene
++    // allocator (device code reads them on the GPU).
++    explicit HdPbrtMeshEmitter(Allocator alloc)
++        : lights(alloc), area(alloc), phi(alloc), normal(alloc), alias(alloc) {}
++    pstd::vector<const DiffuseAreaLight *> lights;
++    pstd::vector<Float> area, phi;
++    pstd::vector<Normal3f> normal;
++    AliasTable alias;  // by power
+     Bounds3f bounds;
+     DirectionCone cone;
+     bool twoSided = false;
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 53f963f..ee29ef9 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -21,9 +21,20 @@
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/transform.h>
+ 
++// hdPbrt (GPUPLAN H1): NanoVDB (submodule, 2021) marks its functions
++// __host__ __device__ only under nvcc, and defines some out of class without
++// the marks (nvcc accepts that, clang doesn't). HIP files make everything in
++// these headers host-device; clang only diagnoses device use of host-only
++// code where a kernel reaches it.
++#if defined(__HIPCC__)
++#pragma clang force_cuda_host_device begin
++#endif
+ #include <nanovdb/NanoVDB.h>
+ #include <nanovdb/util/GridHandle.h>
+ #include <nanovdb/util/SampleFromVoxels.h>
++#if defined(__HIPCC__)
++#pragma clang force_cuda_host_device end
++#endif
+ #if defined(PBRT_BUILD_GPU_RENDERER) && defined(__NVCC__)
+ #include <nanovdb/util/CudaDeviceBuffer.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+diff --git a/src/pbrt/options.cpp b/src/pbrt/options.cpp
+index 9f5e95c..5976dd0 100644
+--- a/src/pbrt/options.cpp
++++ b/src/pbrt/options.cpp
+@@ -17,7 +17,7 @@ PBRTOptions *Options;
+ __constant__ BasicPBRTOptions OptionsGPU;
+ 
+ void CopyOptionsToGPU() {
+-    CUDA_CHECK(cudaMemcpyToSymbol(OptionsGPU, Options, sizeof(OptionsGPU)));
++    GPU_CHECK(gpuMemcpyToSymbol(OptionsGPU, Options, sizeof(OptionsGPU)));
+ }
+ #endif
+ 
+diff --git a/src/pbrt/options.h b/src/pbrt/options.h
+index 56f8e67..416156b 100644
+--- a/src/pbrt/options.h
++++ b/src/pbrt/options.h
+@@ -36,6 +36,9 @@ struct BasicPBRTOptions {
+ // PBRTOptions Definition
+ struct PBRTOptions : BasicPBRTOptions {
+     int nThreads = 0;
++    // hdPbrt (GPUPLAN H2): --gpu-hybrid, GPU kernels with CPU ray tracing
++    // (CPUAggregate); development only.
++    bool gpuHybrid = false;
+     LogLevel logLevel = LogLevel::Error;
+     std::string logFile;
+     bool logUtilization = false;
+@@ -62,9 +65,9 @@ struct PBRTOptions : BasicPBRTOptions {
+ extern PBRTOptions *Options;
+ 
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+-#if defined(__CUDACC__)
++#if defined(PBRT_GPU_LANG)
+ extern __constant__ BasicPBRTOptions OptionsGPU;
+-#endif  // __CUDACC__
++#endif  // PBRT_GPU_LANG
+ 
+ void CopyOptionsToGPU();
+ #endif  // PBRT_BUILD_GPU_RENDERER
+diff --git a/src/pbrt/paramdict.h b/src/pbrt/paramdict.h
+index 749ae43..b62a5e4 100644
+--- a/src/pbrt/paramdict.h
++++ b/src/pbrt/paramdict.h
+@@ -88,6 +88,14 @@ struct NamedTextures {
+     std::map<std::string, SpectrumTexture> albedoSpectrumTextures;
+     std::map<std::string, SpectrumTexture> unboundedSpectrumTextures;
+     std::map<std::string, SpectrumTexture> illuminantSpectrumTextures;
++    // hdPbrt (GPUPLAN H2): on GPU runs, the float textures shapes see when
++    // they are created (displacement is evaluated on the CPU at load time):
++    // floatTextures with CPU versions of the image textures shapes displace
++    // by. Empty on CPU runs (shapes use floatTextures).
++    std::map<std::string, FloatTexture> hdpbrtShapeFloatTextures;
++    const std::map<std::string, FloatTexture> &ShapeFloatTextures() const {
++        return hdpbrtShapeFloatTextures.empty() ? floatTextures : hdpbrtShapeFloatTextures;
++    }
+ };
+ 
+ template <ParameterType PT>
+diff --git a/src/pbrt/pbrt.h b/src/pbrt/pbrt.h
+index 8207a48..68e5ce6 100644
+--- a/src/pbrt/pbrt.h
++++ b/src/pbrt/pbrt.h
+@@ -18,11 +18,30 @@
+ #endif  // PBRT_IS_WINDOWS
+ 
+ // GPU Macro Definitions
+-#if defined(__CUDA_ARCH__)
++// hdPbrt (GPUPLAN H1): backends. PBRT_GPU_HIP comes from CMake
++// (PBRT_GPU_BACKEND=HIP); a GPU build without it is CUDA (PBRT_GPU_CUDA).
++// PBRT_IS_GPU_CODE: the device pass of a CUDA or HIP compile.
++// PBRT_GPU_LANG: this file is compiled as CUDA or HIP (host and device
++// passes), i.e. kernels and __device__ code can be written here.
++#if defined(PBRT_BUILD_GPU_RENDERER) && !defined(PBRT_GPU_HIP)
++#define PBRT_GPU_CUDA
++#endif
++
++#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+ #define PBRT_IS_GPU_CODE
+ #endif
+ 
+-#if defined(PBRT_BUILD_GPU_RENDERER) && defined(__CUDACC__)
++#if defined(__CUDACC__) || defined(__HIPCC__)
++#define PBRT_GPU_LANG
++#endif
++
++// HIP-compiled files see the whole HIP runtime (atomics, intrinsics) first,
++// as nvcc gives CUDA files theirs.
++#if defined(__HIPCC__)
++#include <hip/hip_runtime.h>
++#endif
++
++#if defined(PBRT_BUILD_GPU_RENDERER) && defined(PBRT_GPU_LANG)
+ #ifndef PBRT_NOINLINE
+ #define PBRT_NOINLINE __attribute__((noinline))
+ #endif
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 5561d6c..2835a50 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1070,6 +1070,8 @@ void BasicScene::AddFloatTexture(std::string name, TextureSceneEntity texture) {
+             std::make_pair(std::move(name), std::move(texture)));
+         return;
+     }
++    if (Options->useGPU && texture.name == "imagemap")
++        hdpbrtImageFloatTextures[name] = texture;
+ 
+     std::string filename =
+         ResolveFilename(texture.parameters.GetOneString("filename", ""));
+@@ -1397,6 +1399,32 @@ NamedTextures BasicScene::CreateTextures() {
+         textures.illuminantSpectrumTextures[tex.first] = illumTex;
+     }
+ 
++    // hdPbrt (GPUPLAN H2): GPU runs make image textures GPU texture objects,
++    // which only kernels can read; displacement evaluates its texture on the
++    // CPU while shapes are created, so give those shapes CPU versions.
++    if (Options->useGPU) {
++        std::set<std::string> displaced;
++        auto scan = [&](const std::vector<ShapeSceneEntity> &v) {
++            for (const ShapeSceneEntity &sh : v)
++                if (std::string n = sh.parameters.GetTexture("displacement"); !n.empty())
++                    displaced.insert(n);
++        };
++        scan(shapes);
++        for (const auto &def : instanceDefinitions)
++            scan(def.second->shapes);
++        for (const std::string &n : displaced) {
++            auto it = hdpbrtImageFloatTextures.find(n);
++            if (it == hdpbrtImageFloatTextures.end())
++                continue;
++            if (textures.hdpbrtShapeFloatTextures.empty())
++                textures.hdpbrtShapeFloatTextures = textures.floatTextures;
++            TextureParameterDictionary texDict(&it->second.parameters, nullptr);
++            textures.hdpbrtShapeFloatTextures[n] = FloatTexture::Create(
++                it->second.name, it->second.renderFromObject.startTransform, texDict,
++                &it->second.loc, threadAllocators.Get(), false /* CPU */);
++        }
++    }
++
+     LOG_VERBOSE("Done creating textures");
+     return textures;
+ }
+@@ -1466,7 +1494,7 @@ std::vector<Light> BasicScene::CreateLights(
+ 
+         pstd::vector<pbrt::Shape> shapeObjects = Shape::Create(
+             sh.name, sh.renderFromObject, sh.objectFromRender, sh.reverseOrientation,
+-            sh.parameters, textures.floatTextures, &sh.loc, alloc);
++            sh.parameters, textures.ShapeFloatTextures(), &sh.loc, alloc);
+ 
+         FloatTexture alphaTex = getAlphaTexture(sh.parameters, &sh.loc);
+ 
+@@ -1527,7 +1555,7 @@ std::vector<Light> BasicScene::CreateLights(
+                 pstd::vector<Light> *tl = makeAreaLights(dshapes[i]);
+                 if (!tl || tl->empty())
+                     continue;
+-                HdPbrtMeshEmitter *m = alloc.new_object<HdPbrtMeshEmitter>();
++                HdPbrtMeshEmitter *m = alloc.new_object<HdPbrtMeshEmitter>(alloc);
+                 const int slot = int(slots.size());
+                 for (size_t k = 0; k < tl->size(); ++k) {
+                     DiffuseAreaLight *dl = (*tl)[k].Cast<DiffuseAreaLight>();
+@@ -1586,19 +1614,20 @@ std::vector<Light> BasicScene::CreateLights(
+             auto it = definitionEmitters.find(inst.name);
+             if (it == definitionEmitters.end())
+                 continue;
+-            HdPbrtLightXform *x = alloc.new_object<HdPbrtLightXform>();
++            HdPbrtLightXform *x = alloc.new_object<HdPbrtLightXform>(alloc);
+             if (inst.renderFromInstanceKeys) {
+                 const std::vector<Transform> &k = *inst.renderFromInstanceKeys;
+                 for (size_t j = 0; j + 1 < k.size(); ++j)
+                     x->segs.push_back(AnimatedTransform(k[j], inst.keyTimes[j], k[j + 1],
+                                                         inst.keyTimes[j + 1]));
+-                x->times = inst.keyTimes;
++                for (Float t : inst.keyTimes)
++                    x->times.push_back(t);
+             } else if (inst.renderFromInstance) {
+                 x->fixed = *inst.renderFromInstance;
+             } else {
+                 x->segs.push_back(*inst.renderFromInstanceAnim);
+-                x->times = {inst.renderFromInstanceAnim->startTime,
+-                            inst.renderFromInstanceAnim->endTime};
++                x->times.push_back(inst.renderFromInstanceAnim->startTime);
++                x->times.push_back(inst.renderFromInstanceAnim->endTime);
+             }
+             Light *arr = alloc.allocate_object<Light>(it->second.size());
+             for (size_t j = 0; j < it->second.size(); ++j) {
+@@ -1634,7 +1663,15 @@ Primitive BasicScene::CreateAggregate(
+     const std::map<std::string, Medium> &media,
+     const std::map<std::string, pbrt::Material> &namedMaterials,
+     const std::vector<pbrt::Material> &materials) {
++    // hdPbrt (GPUPLAN H2): on GPU runs the shapes made here (meshes, their
++    // primvars) are read by kernels through hits from the CPU aggregate
++    // (--gpu-hybrid): managed memory. CPU runs keep the default allocator.
++#ifdef PBRT_BUILD_GPU_RENDERER
++    Allocator alloc = Options->useGPU ? Allocator(&CUDATrackedMemoryResource::singleton)
++                                      : Allocator();
++#else
+     Allocator alloc;
++#endif
+     auto findMedium = [&media](const std::string &s, const FileLoc *loc) -> Medium {
+         if (s.empty())
+             return nullptr;
+@@ -1676,7 +1713,7 @@ Primitive BasicScene::CreateAggregate(
+             const auto &sh = shapes[i];
+             shapeVectors[i] = Shape::Create(
+                 sh.name, sh.renderFromObject, sh.objectFromRender, sh.reverseOrientation,
+-                sh.parameters, textures.floatTextures, &sh.loc, alloc);
++                sh.parameters, textures.ShapeFloatTextures(), &sh.loc, alloc);
+         });
+ 
+         std::vector<Primitive> primitives;
+@@ -1750,7 +1787,7 @@ Primitive BasicScene::CreateAggregate(
+         for (auto &sh : shapes) {
+             pstd::vector<pbrt::Shape> shapes =
+                 Shape::Create(sh.name, sh.identity, sh.identity, sh.reverseOrientation,
+-                              sh.parameters, textures.floatTextures, &sh.loc, alloc);
++                              sh.parameters, textures.ShapeFloatTextures(), &sh.loc, alloc);
+             if (shapes.empty())
+                 continue;
+ 
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index 4e2f3eb..5c38d5a 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -394,6 +394,9 @@ class BasicScene {
+     std::vector<std::pair<std::string, TextureSceneEntity>> asyncSpectrumTextures;
+     std::set<std::string> loadingTextureFilenames;
+     std::map<std::string, AsyncJob<FloatTexture> *> floatTextureJobs;
++    // hdPbrt (GPUPLAN H2): image float textures, kept on GPU runs to make
++    // CPU versions of those used for displacement (CreateTextures).
++    std::map<std::string, TextureSceneEntity> hdpbrtImageFloatTextures;
+     std::map<std::string, AsyncJob<SpectrumTexture> *> spectrumTextureJobs;
+     int nMissingTextures = 0;
+ 
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index eb9cd1d..27a2cce 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -158,7 +158,7 @@ void Triangle::Init(Allocator alloc) {
+     allMeshes = alloc.new_object<pstd::vector<const TriangleMesh *>>(alloc);
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+     if (Options->useGPU)
+-        CUDA_CHECK(cudaMemcpyToSymbol((const void *)&allTriangleMeshesGPU,
++        GPU_CHECK(gpuMemcpyToSymbol((const void *)&allTriangleMeshesGPU,
+                                      (const void *)&allMeshes, sizeof(allMeshes)));
+ #endif
+ }
+@@ -1063,7 +1063,7 @@ void BilinearPatch::Init(Allocator alloc) {
+     allMeshes = alloc.new_object<pstd::vector<const BilinearPatchMesh *>>(alloc);
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+     if (Options->useGPU)
+-        CUDA_CHECK(cudaMemcpyToSymbol((const void *)&allBilinearMeshesGPU,
++        GPU_CHECK(gpuMemcpyToSymbol((const void *)&allBilinearMeshesGPU,
+                                      (const void *)&allMeshes,
+                                      sizeof(allMeshes)));
+ #endif
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index fd450b2..c0dec72 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -814,7 +814,7 @@ inline Cylinder::Cylinder(const Transform *renderFromObject,
+       phiMax(Radians(Clamp(phiMax, 0, 360))) {}
+ 
+ // Triangle Declarations
+-#if defined(PBRT_BUILD_GPU_RENDERER) && defined(__CUDACC__)
++#if defined(PBRT_BUILD_GPU_RENDERER) && defined(PBRT_GPU_LANG)
+ extern PBRT_GPU pstd::vector<const TriangleMesh *> *allTriangleMeshesGPU;
+ #endif
+ 
+@@ -1323,7 +1323,7 @@ class Curve {
+ };
+ 
+ // BilinearPatch Declarations
+-#if defined(PBRT_BUILD_GPU_RENDERER) && defined(__CUDACC__)
++#if defined(PBRT_BUILD_GPU_RENDERER) && defined(PBRT_GPU_LANG)
+ extern PBRT_GPU pstd::vector<const BilinearPatchMesh *> *allBilinearMeshesGPU;
+ #endif
+ 
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index a302ce2..104cb4c 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -180,7 +180,7 @@ std::string SpectrumBilerpTexture::ToString() const {
+ }
+ 
+ // CheckerboardTexture Function Definitions
+-Float Checkerboard(TextureEvalContext ctx, TextureMapping2D map2D,
++PBRT_CPU_GPU Float Checkerboard(TextureEvalContext ctx, TextureMapping2D map2D,
+                    TextureMapping3D map3D) {
+     // Define 1D checkerboard filtered integral functions
+     auto d = [](Float x) {
+@@ -285,7 +285,7 @@ std::string SpectrumCheckerboardTexture::ToString() const {
+ }
+ 
+ // InsidePolkaDot Function Definition
+-bool InsidePolkaDot(Point2f st) {
++PBRT_CPU_GPU bool InsidePolkaDot(Point2f st) {
+     // Compute cell indices (_sCell_,_tCell_ for dots
+     int sCell = pstd::floor(st[0] + .5f), tCell = pstd::floor(st[1] + .5f);
+ 
+@@ -356,7 +356,7 @@ std::string FBmTexture::ToString() const {
+ }
+ 
+ // SpectrumImageTexture Method Definitions
+-SampledSpectrum SpectrumImageTexture::Evaluate(TextureEvalContext ctx,
++PBRT_CPU_GPU SampledSpectrum SpectrumImageTexture::Evaluate(TextureEvalContext ctx,
+                                                SampledWavelengths lambda) const {
+ #ifdef PBRT_IS_GPU_CODE
+     assert(!"Should not be called in GPU code");
+@@ -486,7 +486,7 @@ SpectrumImageTexture *SpectrumImageTexture::Create(
+ }
+ 
+ // MarbleTexture Method Definitions
+-SampledSpectrum MarbleTexture::Evaluate(TextureEvalContext ctx,
++PBRT_CPU_GPU SampledSpectrum MarbleTexture::Evaluate(TextureEvalContext ctx,
+                                         SampledWavelengths lambda) const {
+     TexCoord3D c = mapping.Map(ctx);
+     c.p *= scale;
+@@ -704,7 +704,7 @@ std::string SpectrumPtexTexture::ToString() const {
+     return StringPrintf("[ SpectrumPtexTexture %s ]", BaseToString());
+ }
+ 
+-Float FloatPtexTexture::Evaluate(TextureEvalContext ctx) const {
++PBRT_CPU_GPU Float FloatPtexTexture::Evaluate(TextureEvalContext ctx) const {
+ #ifdef PBRT_IS_GPU_CODE
+     LOG_FATAL("Ptex not supported with GPU renderer");
+     return 0;
+@@ -718,7 +718,7 @@ Float FloatPtexTexture::Evaluate(TextureEvalContext ctx) const {
+ #endif
+ }
+ 
+-SampledSpectrum SpectrumPtexTexture::Evaluate(TextureEvalContext ctx,
++PBRT_CPU_GPU SampledSpectrum SpectrumPtexTexture::Evaluate(TextureEvalContext ctx,
+                                               SampledWavelengths lambda) const {
+ #ifdef PBRT_IS_GPU_CODE
+     LOG_FATAL("Ptex not supported with GPU renderer");
+@@ -999,15 +999,15 @@ WrinkledTexture *WrinkledTexture::Create(const Transform &renderFromTexture,
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+ 
+ struct LuminanceTextureCacheItem {
+-    cudaMipmappedArray_t mipArray;
+-    cudaTextureReadMode readMode;
++    gpuMipmappedArray_t mipArray;
++    gpuTextureReadMode readMode;
+     int nMIPMapLevels;
+     bool originallySingleChannel;
+ };
+ 
+ struct RGBTextureCacheItem {
+-    cudaMipmappedArray_t mipArray;
+-    cudaTextureReadMode readMode;
++    gpuMipmappedArray_t mipArray;
++    gpuTextureReadMode readMode;
+     int nMIPMapLevels;
+     const RGBColorSpace *colorSpace;
+ };
+@@ -1018,21 +1018,21 @@ static std::map<std::string, RGBTextureCacheItem> rgbTextureCache;
+ 
+ STAT_MEMORY_COUNTER("Memory/ImageTextures", gpuImageTextureBytes);
+ 
+-static cudaMipmappedArray_t createSingleChannelTextureArray(
++static gpuMipmappedArray_t createSingleChannelTextureArray(
+     const Image &image, const RGBColorSpace *colorSpace, int *nMIPMapLevels) {
+     CHECK_EQ(1, image.NChannels());
+-    cudaMipmappedArray_t mipArray;
++    gpuMipmappedArray_t mipArray;
+ 
+-    cudaChannelFormatDesc channelDesc;
++    gpuChannelFormatDesc channelDesc;
+     switch (image.Format()) {
+     case PixelFormat::U256:
+-        channelDesc = cudaCreateChannelDesc(8, 0, 0, 0, cudaChannelFormatKindUnsigned);
++        channelDesc = gpuCreateChannelDesc(8, 0, 0, 0, gpuChannelFormatKindUnsigned);
+         break;
+     case PixelFormat::Half:
+-        channelDesc = cudaCreateChannelDesc(16, 0, 0, 0, cudaChannelFormatKindFloat);
++        channelDesc = gpuCreateChannelDesc(16, 0, 0, 0, gpuChannelFormatKindFloat);
+         break;
+     case PixelFormat::Float:
+-        channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
++        channelDesc = gpuCreateChannelDesc(32, 0, 0, 0, gpuChannelFormatKindFloat);
+         break;
+     default:
+         LOG_FATAL("Unhandled PixelFormat");
+@@ -1043,15 +1043,15 @@ static cudaMipmappedArray_t createSingleChannelTextureArray(
+     *nMIPMapLevels = mipmap.Levels();
+ 
+     const Image &baseImage = mipmap.GetLevel(0);
+-    cudaExtent extent =
+-        make_cudaExtent(baseImage.Resolution().x, baseImage.Resolution().y, 0);
+-    CUDA_CHECK(cudaMallocMipmappedArray(&mipArray, &channelDesc, extent, mipmap.Levels(),
++    gpuExtent extent =
++        make_gpuExtent(baseImage.Resolution().x, baseImage.Resolution().y, 0);
++    GPU_CHECK(gpuMallocMipmappedArray(&mipArray, &channelDesc, extent, mipmap.Levels(),
+                                         0 /* flags */));
+ 
+     for (int level = 0; level < mipmap.Levels(); ++level) {
+         const Image &levelImage = mipmap.GetLevel(level);
+-        cudaArray_t levelArray;
+-        CUDA_CHECK(cudaGetMipmappedArrayLevel(&levelArray, mipArray, level));
++        gpuArray_t levelArray;
++        GPU_CHECK(gpuGetMipmappedArrayLevel(&levelArray, mipArray, level));
+ 
+         int pitch;
+         switch (image.Format()) {
+@@ -1070,21 +1070,21 @@ static cudaMipmappedArray_t createSingleChannelTextureArray(
+ 
+         gpuImageTextureBytes += pitch * levelImage.Resolution().y;
+ 
+-        CUDA_CHECK(cudaMemcpy2DToArray(
++        GPU_CHECK(gpuMemcpy2DToArray(
+             levelArray, /* offset */ 0, 0, levelImage.RawPointer({0, 0}), pitch, pitch,
+-            levelImage.Resolution().y, cudaMemcpyHostToDevice));
++            levelImage.Resolution().y, gpuMemcpyHostToDevice));
+     }
+ 
+     return mipArray;
+ }
+ 
+-static cudaTextureAddressMode convertAddressMode(const std::string &mode) {
++static gpuTextureAddressMode convertAddressMode(const std::string &mode) {
+     if (mode == "repeat")
+-        return cudaAddressModeWrap;
++        return gpuAddressModeWrap;
+     else if (mode == "clamp")
+-        return cudaAddressModeClamp;
++        return gpuAddressModeClamp;
+     else if (mode == "black")
+-        return cudaAddressModeBorder;
++        return gpuAddressModeBorder;
+     else
+         ErrorExit("%s: texture wrap mode not supported", mode);
+ }
+@@ -1109,14 +1109,17 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+     ColorEncoding encoding = ColorEncoding::Get(encodingString, alloc);
+ 
+     // These have to be initialized one way or another in the below
+-    cudaMipmappedArray_t mipArray;
++    gpuMipmappedArray_t mipArray;
+     int nMIPMapLevels = 0;
+-    cudaTextureReadMode readMode;
++    gpuTextureReadMode readMode;
+     const RGBColorSpace *colorSpace = nullptr;
+     bool isSingleChannel = false;
+ 
++    // hdPbrt (GPUPLAN H2): the encoding decides the texels (see below), so it
++    // is part of the cache key.
++    const std::string cacheKey = filename + "|" + encodingString;
+     textureCacheMutex.lock();
+-    auto rgbIter = rgbTextureCache.find(filename);
++    auto rgbIter = rgbTextureCache.find(cacheKey);
+     if (rgbIter != rgbTextureCache.end()) {
+         LOG_VERBOSE("Found %s in RGB tex array cache!", filename);
+         mipArray = rgbIter->second.mipArray;
+@@ -1125,7 +1128,7 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+         colorSpace = rgbIter->second.colorSpace;
+         textureCacheMutex.unlock();
+     } else {
+-        auto lumIter = lumTextureCache.find(filename);
++        auto lumIter = lumTextureCache.find(cacheKey);
+         // We don't want to take it if it was originally an RGB texture and
+         // GPUFloatImageTexture converted it to single channel
+         if (lumIter != lumTextureCache.end() && lumIter->second.originallySingleChannel) {
+@@ -1140,12 +1143,17 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+             textureCacheMutex.unlock();
+ 
+             {
+-                ImageAndMetadata immeta = Image::Read(filename);
++                ImageAndMetadata immeta = Image::Read(filename, Allocator(), encoding);
+                 Image &image = immeta.image;
++                // hdPbrt (GPUPLAN H2): the hardware only decodes sRGB 8-bit
++                // texels; other encodings (linear, gamma) are decoded here, as
++                // the CPU texture does, into half floats.
++                if (image.Format() == PixelFormat::U256 && encoding != ColorEncoding::sRGB)
++                    image = image.ConvertToFormat(PixelFormat::Half);
+ 
+                 readMode = image.Format() == PixelFormat::U256
+-                               ? cudaReadModeNormalizedFloat
+-                               : cudaReadModeElementType;
++                               ? gpuReadModeNormalizedFloat
++                               : gpuReadModeElementType;
+                 colorSpace = immeta.metadata.GetColorSpace();
+ 
+                 ImageChannelDesc rgbDesc = image.GetChannelDesc({"R", "G", "B"});
+@@ -1159,19 +1167,19 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+ 
+                     switch (image.Format()) {
+                     case PixelFormat::U256: {
+-                        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(
+-                            8, 8, 8, 8, cudaChannelFormatKindUnsigned);
++                        gpuChannelFormatDesc channelDesc = gpuCreateChannelDesc(
++                            8, 8, 8, 8, gpuChannelFormatKindUnsigned);
+ 
+-                        cudaExtent extent = make_cudaExtent(baseImage.Resolution().x,
++                        gpuExtent extent = make_gpuExtent(baseImage.Resolution().x,
+                                                             baseImage.Resolution().y, 0);
+-                        CUDA_CHECK(cudaMallocMipmappedArray(&mipArray, &channelDesc,
++                        GPU_CHECK(gpuMallocMipmappedArray(&mipArray, &channelDesc,
+                                                             extent, mipmap.Levels(),
+                                                             0 /* flags */));
+                         for (int level = 0; level < mipmap.Levels(); ++level) {
+                             const Image &levelImage = mipmap.GetLevel(level);
+-                            cudaArray_t levelArray;
+-                            CUDA_CHECK(
+-                                cudaGetMipmappedArrayLevel(&levelArray, mipArray, level));
++                            gpuArray_t levelArray;
++                            GPU_CHECK(
++                                gpuGetMipmappedArrayLevel(&levelArray, mipArray, level));
+ 
+                             std::vector<uint8_t> rgba(4 * levelImage.Resolution().x *
+                                                       levelImage.Resolution().y);
+@@ -1187,28 +1195,28 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+                             int pitch = levelImage.Resolution().x * 4 * sizeof(uint8_t);
+                             gpuImageTextureBytes += pitch * levelImage.Resolution().y;
+ 
+-                            CUDA_CHECK(cudaMemcpy2DToArray(
++                            GPU_CHECK(gpuMemcpy2DToArray(
+                                 levelArray,
+                                 /* offset */ 0, 0, rgba.data(), pitch, pitch,
+-                                levelImage.Resolution().y, cudaMemcpyHostToDevice));
++                                levelImage.Resolution().y, gpuMemcpyHostToDevice));
+                         }
+                         break;
+                     }
+                     case PixelFormat::Half: {
+-                        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(
+-                            16, 16, 16, 16, cudaChannelFormatKindFloat);
++                        gpuChannelFormatDesc channelDesc = gpuCreateChannelDesc(
++                            16, 16, 16, 16, gpuChannelFormatKindFloat);
+ 
+-                        cudaExtent extent = make_cudaExtent(baseImage.Resolution().x,
++                        gpuExtent extent = make_gpuExtent(baseImage.Resolution().x,
+                                                             baseImage.Resolution().y, 0);
+-                        CUDA_CHECK(cudaMallocMipmappedArray(&mipArray, &channelDesc,
++                        GPU_CHECK(gpuMallocMipmappedArray(&mipArray, &channelDesc,
+                                                             extent, mipmap.Levels(),
+                                                             0 /* flags */));
+ 
+                         for (int level = 0; level < mipmap.Levels(); ++level) {
+                             const Image &levelImage = mipmap.GetLevel(level);
+-                            cudaArray_t levelArray;
+-                            CUDA_CHECK(
+-                                cudaGetMipmappedArrayLevel(&levelArray, mipArray, level));
++                            gpuArray_t levelArray;
++                            GPU_CHECK(
++                                gpuGetMipmappedArrayLevel(&levelArray, mipArray, level));
+ 
+                             std::vector<Half> rgba(4 * levelImage.Resolution().x *
+                                                    levelImage.Resolution().y);
+@@ -1225,28 +1233,28 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+                             int pitch = levelImage.Resolution().x * 4 * sizeof(Half);
+                             gpuImageTextureBytes += pitch * levelImage.Resolution().y;
+ 
+-                            CUDA_CHECK(cudaMemcpy2DToArray(
++                            GPU_CHECK(gpuMemcpy2DToArray(
+                                 levelArray,
+                                 /* offset */ 0, 0, rgba.data(), pitch, pitch,
+-                                levelImage.Resolution().y, cudaMemcpyHostToDevice));
++                                levelImage.Resolution().y, gpuMemcpyHostToDevice));
+                         }
+                         break;
+                     }
+                     case PixelFormat::Float: {
+-                        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(
+-                            32, 32, 32, 32, cudaChannelFormatKindFloat);
++                        gpuChannelFormatDesc channelDesc = gpuCreateChannelDesc(
++                            32, 32, 32, 32, gpuChannelFormatKindFloat);
+ 
+-                        cudaExtent extent = make_cudaExtent(baseImage.Resolution().x,
++                        gpuExtent extent = make_gpuExtent(baseImage.Resolution().x,
+                                                             baseImage.Resolution().y, 0);
+-                        CUDA_CHECK(cudaMallocMipmappedArray(&mipArray, &channelDesc,
++                        GPU_CHECK(gpuMallocMipmappedArray(&mipArray, &channelDesc,
+                                                             extent, mipmap.Levels(),
+                                                             0 /* flags */));
+ 
+                         for (int level = 0; level < mipmap.Levels(); ++level) {
+                             const Image &levelImage = mipmap.GetLevel(level);
+-                            cudaArray_t levelArray;
+-                            CUDA_CHECK(
+-                                cudaGetMipmappedArrayLevel(&levelArray, mipArray, level));
++                            gpuArray_t levelArray;
++                            GPU_CHECK(
++                                gpuGetMipmappedArrayLevel(&levelArray, mipArray, level));
+ 
+                             std::vector<float> rgba(4 * levelImage.Resolution().x *
+                                                     levelImage.Resolution().y);
+@@ -1262,10 +1270,10 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+                             int pitch = levelImage.Resolution().x * 4 * sizeof(float);
+                             gpuImageTextureBytes += pitch * levelImage.Resolution().y;
+ 
+-                            CUDA_CHECK(cudaMemcpy2DToArray(
++                            GPU_CHECK(gpuMemcpy2DToArray(
+                                 levelArray,
+                                 /* offset */ 0, 0, rgba.data(), pitch, pitch,
+-                                levelImage.Resolution().y, cudaMemcpyHostToDevice));
++                                levelImage.Resolution().y, gpuMemcpyHostToDevice));
+                         }
+                         break;
+                     }
+@@ -1274,7 +1282,7 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+                     }
+ 
+                     textureCacheMutex.lock();
+-                    rgbTextureCache[filename] = RGBTextureCacheItem{
++                    rgbTextureCache[cacheKey] = RGBTextureCacheItem{
+                         mipArray, readMode, nMIPMapLevels, colorSpace};
+                     textureCacheMutex.unlock();
+                 } else if (image.NChannels() == 1) {
+@@ -1282,7 +1290,7 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+                                                                &nMIPMapLevels);
+ 
+                     textureCacheMutex.lock();
+-                    lumTextureCache[filename] = LuminanceTextureCacheItem{
++                    lumTextureCache[cacheKey] = LuminanceTextureCacheItem{
+                         mipArray, readMode, nMIPMapLevels, true};
+                     textureCacheMutex.unlock();
+                     isSingleChannel = true;
+@@ -1294,33 +1302,49 @@ GPUSpectrumImageTexture *GPUSpectrumImageTexture::Create(
+         }
+     }
+ 
+-    cudaResourceDesc resDesc = {};
+-    resDesc.resType = cudaResourceTypeMipmappedArray;
++    gpuResourceDesc resDesc = {};
++    resDesc.resType = gpuResourceTypeMipmappedArray;
+     resDesc.res.mipmap.mipmap = mipArray;
+ 
+-    cudaTextureDesc texDesc = {};
++    gpuTextureDesc texDesc = {};
+     texDesc.addressMode[0] = convertAddressMode(wrapString);
+     texDesc.addressMode[1] = convertAddressMode(wrapString);
+-    texDesc.filterMode = filter == "point" ? cudaFilterModePoint : cudaFilterModeLinear;
++    texDesc.filterMode = filter == "point" ? gpuFilterModePoint : gpuFilterModeLinear;
+     texDesc.readMode = readMode;
+     texDesc.normalizedCoords = 1;
++#if !defined(PBRT_GPU_HIP)
++    // hdPbrt (GPUPLAN H1.7): HIP refuses any maxAnisotropy ("operation not
++    // supported", gfx1151, ROCm 7.16); MIP levels and filtering work.
+     texDesc.maxAnisotropy = Clamp(maxAniso, 1, 16);
++#endif
+     texDesc.maxMipmapLevelClamp = nMIPMapLevels - 1;
+     texDesc.minMipmapLevelClamp = 0;
+     texDesc.mipmapFilterMode =
+         (filter == "trilinear" || filter == "ewa" || filter == "EWA")
+-            ? cudaFilterModeLinear
+-            : cudaFilterModePoint;
++            ? gpuFilterModeLinear
++            : gpuFilterModePoint;
+     texDesc.borderColor[0] = texDesc.borderColor[1] = texDesc.borderColor[2] =
+         texDesc.borderColor[3] = 0.f;
++#if defined(PBRT_GPU_HIP)
++    // HIP rejects sRGB with half/float texels; it only decodes 8-bit ones.
++    texDesc.sRGB = readMode == gpuReadModeNormalizedFloat;
++#else
+     texDesc.sRGB = 1;
++#endif
+ 
+-    cudaTextureObject_t texObj;
+-    CUDA_CHECK(cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
++    gpuTextureObject_t texObj;
++    GPU_CHECK(gpuCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
+ 
+     TextureMapping2D mapping =
+         TextureMapping2D::Create(parameters, renderFromTexture, loc, alloc);
+ 
++    // hdPbrt (patch 36): "colorspace" overrides the file's primaries.
++    if (std::string cs = parameters.GetOneString("colorspace", ""); !cs.empty()) {
++        colorSpace = RGBColorSpace::GetNamed(cs);
++        if (!colorSpace)
++            ErrorExit(loc, "%s: color space unknown", cs);
++    }
++
+     return alloc.new_object<GPUSpectrumImageTexture>(filename, mapping, texObj, scale,
+                                                      invert, isSingleChannel, colorSpace,
+                                                      spectrumType);
+@@ -1351,12 +1375,13 @@ GPUFloatImageTexture *GPUFloatImageTexture::Create(
+     std::string encodingString = parameters.GetOneString("encoding", defaultEncoding);
+     ColorEncoding encoding = ColorEncoding::Get(encodingString, alloc);
+ 
+-    cudaMipmappedArray_t mipArray;
++    gpuMipmappedArray_t mipArray;
+     int nMIPMapLevels = 0;
+-    cudaTextureReadMode readMode;
++    gpuTextureReadMode readMode;
+ 
++    const std::string cacheKey = filename + "|" + encodingString;
+     textureCacheMutex.lock();
+-    auto iter = lumTextureCache.find(filename);
++    auto iter = lumTextureCache.find(cacheKey);
+     if (iter != lumTextureCache.end()) {
+         LOG_VERBOSE("Found %s in luminance tex array cache!", filename);
+         mipArray = iter->second.mipArray;
+@@ -1366,8 +1391,12 @@ GPUFloatImageTexture *GPUFloatImageTexture::Create(
+     } else {
+         textureCacheMutex.unlock();
+ 
+-        ImageAndMetadata immeta = Image::Read(filename);
++        ImageAndMetadata immeta = Image::Read(filename, Allocator(), encoding);
+         Image &image = immeta.image;
++        // hdPbrt (GPUPLAN H2): decode non-sRGB 8-bit texels here (see the
++        // spectrum texture).
++        if (image.Format() == PixelFormat::U256 && encoding != ColorEncoding::sRGB)
++            image = image.ConvertToFormat(PixelFormat::Half);
+         const RGBColorSpace *colorSpace = immeta.metadata.GetColorSpace();
+ 
+         bool convertedImage = false;
+@@ -1403,38 +1432,47 @@ GPUFloatImageTexture *GPUFloatImageTexture::Create(
+         }
+ 
+         mipArray = createSingleChannelTextureArray(image, colorSpace, &nMIPMapLevels);
+-        readMode = (image.Format() == PixelFormat::U256) ? cudaReadModeNormalizedFloat
+-                                                         : cudaReadModeElementType;
++        readMode = (image.Format() == PixelFormat::U256) ? gpuReadModeNormalizedFloat
++                                                         : gpuReadModeElementType;
+ 
+         textureCacheMutex.lock();
+-        lumTextureCache[filename] =
++        lumTextureCache[cacheKey] =
+             LuminanceTextureCacheItem{mipArray, readMode, nMIPMapLevels, !convertedImage};
+         textureCacheMutex.unlock();
+     }
+ 
+-    cudaResourceDesc resDesc = {};
+-    resDesc.resType = cudaResourceTypeMipmappedArray;
++    gpuResourceDesc resDesc = {};
++    resDesc.resType = gpuResourceTypeMipmappedArray;
+     resDesc.res.mipmap.mipmap = mipArray;
+ 
+-    cudaTextureDesc texDesc = {};
++    gpuTextureDesc texDesc = {};
+     texDesc.addressMode[0] = convertAddressMode(wrapString);
+     texDesc.addressMode[1] = convertAddressMode(wrapString);
+-    texDesc.filterMode = filter == "point" ? cudaFilterModePoint : cudaFilterModeLinear;
++    texDesc.filterMode = filter == "point" ? gpuFilterModePoint : gpuFilterModeLinear;
+     texDesc.readMode = readMode;
+     texDesc.normalizedCoords = 1;
++#if !defined(PBRT_GPU_HIP)
++    // hdPbrt (GPUPLAN H1.7): HIP refuses any maxAnisotropy ("operation not
++    // supported", gfx1151, ROCm 7.16); MIP levels and filtering work.
+     texDesc.maxAnisotropy = Clamp(maxAniso, 1, 16);
++#endif
+     texDesc.maxMipmapLevelClamp = nMIPMapLevels - 1;
+     texDesc.minMipmapLevelClamp = 0;
+     texDesc.mipmapFilterMode =
+         (filter == "trilinear" || filter == "ewa" || filter == "EWA")
+-            ? cudaFilterModeLinear
+-            : cudaFilterModePoint;
++            ? gpuFilterModeLinear
++            : gpuFilterModePoint;
+     texDesc.borderColor[0] = texDesc.borderColor[1] = texDesc.borderColor[2] =
+         texDesc.borderColor[3] = 0.f;
++#if defined(PBRT_GPU_HIP)
++    // HIP rejects sRGB with half/float texels; it only decodes 8-bit ones.
++    texDesc.sRGB = readMode == gpuReadModeNormalizedFloat;
++#else
+     texDesc.sRGB = 1;
++#endif
+ 
+-    cudaTextureObject_t texObj;
+-    CUDA_CHECK(cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
++    gpuTextureObject_t texObj;
++    GPU_CHECK(gpuCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
+ 
+     TextureMapping2D mapping =
+         TextureMapping2D::Create(parameters, renderFromTexture, loc, alloc);
+@@ -1602,11 +1640,11 @@ SpectrumTexture SpectrumTexture::Create(const std::string &name,
+ }
+ 
+ // UniversalTextureEvaluator Method Definitions
+-Float UniversalTextureEvaluator::operator()(FloatTexture tex, TextureEvalContext ctx) {
++PBRT_CPU_GPU Float UniversalTextureEvaluator::operator()(FloatTexture tex, TextureEvalContext ctx) {
+     return tex.Evaluate(ctx);
+ }
+ 
+-SampledSpectrum UniversalTextureEvaluator::operator()(SpectrumTexture tex,
++PBRT_CPU_GPU SampledSpectrum UniversalTextureEvaluator::operator()(SpectrumTexture tex,
+                                                       TextureEvalContext ctx,
+                                                       SampledWavelengths lambda) {
+     return tex.Evaluate(ctx, lambda);
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index b52a86d..17b09aa 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -223,7 +223,7 @@ class TextureMapping2D : public TaggedPointer<UVMapping, SphericalMapping,
+ };
+ 
+ // TextureMapping2D Inline Functions
+-inline TexCoord2D TextureMapping2D::Map(TextureEvalContext ctx) const {
++PBRT_CPU_GPU inline TexCoord2D TextureMapping2D::Map(TextureEvalContext ctx) const {
+     auto map = [&](auto ptr) { return ptr->Map(ctx); };
+     return Dispatch(map);
+ }
+@@ -263,7 +263,7 @@ class TextureMapping3D : public TaggedPointer<PointTransformMapping> {
+     TexCoord3D Map(TextureEvalContext ctx) const;
+ };
+ 
+-inline TexCoord3D TextureMapping3D::Map(TextureEvalContext ctx) const {
++PBRT_CPU_GPU inline TexCoord3D TextureMapping3D::Map(TextureEvalContext ctx) const {
+     auto map = [&](auto ptr) { return ptr->Map(ctx); };
+     return Dispatch(map);
+ }
+@@ -699,11 +699,15 @@ class SpectrumImageTexture : public ImageTextureBase {
+     SpectrumType spectrumType;
+ };
+ 
+-#if defined(PBRT_BUILD_GPU_RENDERER) && defined(__NVCC__)
++#if defined(PBRT_BUILD_GPU_RENDERER) && defined(PBRT_GPU_LANG)
++}  // namespace pbrt
++#include <pbrt/gpu/backend.h>
++namespace pbrt {
++
+ class GPUSpectrumImageTexture {
+   public:
+     GPUSpectrumImageTexture(std::string filename, TextureMapping2D mapping,
+-                            cudaTextureObject_t texObj, Float scale, bool invert,
++                            gpuTextureObject_t texObj, Float scale, bool invert,
+                             bool isSingleChannel, const RGBColorSpace *colorSpace,
+                             SpectrumType spectrumType)
+         : mapping(mapping),
+@@ -759,7 +763,7 @@ class GPUSpectrumImageTexture {
+ 
+     TextureMapping2D mapping;
+     std::string filename;
+-    cudaTextureObject_t texObj;
++    gpuTextureObject_t texObj;
+     Float scale;
+     bool invert, isSingleChannel;
+     const RGBColorSpace *colorSpace;
+@@ -769,7 +773,7 @@ class GPUSpectrumImageTexture {
+ class GPUFloatImageTexture {
+   public:
+     GPUFloatImageTexture(std::string filename, TextureMapping2D mapping,
+-                         cudaTextureObject_t texObj, Float scale, bool invert)
++                         gpuTextureObject_t texObj, Float scale, bool invert)
+         : mapping(mapping),
+           filename(filename),
+           texObj(texObj),
+@@ -802,12 +806,12 @@ class GPUFloatImageTexture {
+ 
+     TextureMapping2D mapping;
+     std::string filename;
+-    cudaTextureObject_t texObj;
++    gpuTextureObject_t texObj;
+     Float scale;
+     bool invert;
+ };
+ 
+-#else  // PBRT_BUILD_GPU_RENDERER && __NVCC__
++#else  // PBRT_BUILD_GPU_RENDERER && PBRT_GPU_LANG
+ 
+ class GPUSpectrumImageTexture {
+   public:
+@@ -844,7 +848,7 @@ class GPUFloatImageTexture {
+     std::string ToString() const { return "GPUFloatImageTexture"; }
+ };
+ 
+-#endif  // PBRT_BUILD_GPU_RENDERER && __NVCC__
++#endif  // PBRT_BUILD_GPU_RENDERER && PBRT_GPU_LANG
+ 
+ // MarbleTexture Definition
+ class MarbleTexture {
+@@ -1218,12 +1222,12 @@ class WrinkledTexture {
+     Float omega;
+ };
+ 
+-inline Float FloatTexture::Evaluate(TextureEvalContext ctx) const {
++PBRT_CPU_GPU inline Float FloatTexture::Evaluate(TextureEvalContext ctx) const {
+     auto eval = [&](auto ptr) { return ptr->Evaluate(ctx); };
+     return Dispatch(eval);
+ }
+ 
+-inline SampledSpectrum SpectrumTexture::Evaluate(TextureEvalContext ctx,
++PBRT_CPU_GPU inline SampledSpectrum SpectrumTexture::Evaluate(TextureEvalContext ctx,
+                                                  SampledWavelengths lambda) const {
+     auto eval = [&](auto ptr) { return ptr->Evaluate(ctx, lambda); };
+     return Dispatch(eval);
+diff --git a/src/pbrt/util/check.h b/src/pbrt/util/check.h
+index e2b513a..38f4797 100644
+--- a/src/pbrt/util/check.h
++++ b/src/pbrt/util/check.h
+@@ -10,6 +10,7 @@
+ #include <pbrt/util/log.h>
+ #include <pbrt/util/stats.h>
+ 
++#include <cassert>
+ #include <functional>
+ #include <string>
+ #include <vector>
+diff --git a/src/pbrt/util/color.h b/src/pbrt/util/color.h
+index ff48d5e..2dcb986 100644
+--- a/src/pbrt/util/color.h
++++ b/src/pbrt/util/color.h
+@@ -482,18 +482,18 @@ class GammaColorEncoding {
+     pstd::array<Float, 1024> inverseLUT;
+ };
+ 
+-inline void ColorEncoding::ToLinear(pstd::span<const uint8_t> vin,
++PBRT_CPU_GPU inline void ColorEncoding::ToLinear(pstd::span<const uint8_t> vin,
+                                     pstd::span<Float> vout) const {
+     auto tolin = [&](auto ptr) { return ptr->ToLinear(vin, vout); };
+     Dispatch(tolin);
+ }
+ 
+-inline Float ColorEncoding::ToFloatLinear(Float v) const {
++PBRT_CPU_GPU inline Float ColorEncoding::ToFloatLinear(Float v) const {
+     auto tfl = [&](auto ptr) { return ptr->ToFloatLinear(v); };
+     return Dispatch(tfl);
+ }
+ 
+-inline void ColorEncoding::FromLinear(pstd::span<const Float> vin,
++PBRT_CPU_GPU inline void ColorEncoding::FromLinear(pstd::span<const Float> vin,
+                                       pstd::span<uint8_t> vout) const {
+     auto fl = [&](auto ptr) { return ptr->FromLinear(vin, vout); };
+     Dispatch(fl);
+diff --git a/src/pbrt/util/colorspace.cpp b/src/pbrt/util/colorspace.cpp
+index df37c53..603f57b 100644
+--- a/src/pbrt/util/colorspace.cpp
++++ b/src/pbrt/util/colorspace.cpp
+@@ -12,11 +12,11 @@
+ namespace pbrt {
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-PBRT_CONST RGBColorSpace *RGBColorSpace_sRGB;
+-PBRT_CONST RGBColorSpace *RGBColorSpace_DCI_P3;
+-PBRT_CONST RGBColorSpace *RGBColorSpace_Rec2020;
+-PBRT_CONST RGBColorSpace *RGBColorSpace_ACES2065_1;
+-PBRT_CONST RGBColorSpace *RGBColorSpace_ACEScg;
++PBRT_GPU const RGBColorSpace *RGBColorSpace_sRGB;
++PBRT_GPU const RGBColorSpace *RGBColorSpace_DCI_P3;
++PBRT_GPU const RGBColorSpace *RGBColorSpace_Rec2020;
++PBRT_GPU const RGBColorSpace *RGBColorSpace_ACES2065_1;
++PBRT_GPU const RGBColorSpace *RGBColorSpace_ACEScg;
+ #endif
+ 
+ // RGBColorSpace Method Definitions
+@@ -41,7 +41,7 @@ SquareMatrix<3> ConvertRGBColorSpace(const RGBColorSpace &from, const RGBColorSp
+     return to.RGBFromXYZ * from.XYZFromRGB;
+ }
+ 
+-RGBSigmoidPolynomial RGBColorSpace::ToRGBCoeffs(RGB rgb) const {
++PBRT_CPU_GPU RGBSigmoidPolynomial RGBColorSpace::ToRGBCoeffs(RGB rgb) const {
+     DCHECK(rgb.r >= 0 && rgb.g >= 0 && rgb.b >= 0);
+     return (*rgbToSpectrumTable)(ClampZero(rgb));
+ }
+@@ -104,16 +104,16 @@ void RGBColorSpace::Init(Allocator alloc) {
+         GetNamedSpectrum("illum-acesD60"), RGBToSpectrumTable::ACEScg, alloc);
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (Options->useGPU) {
+-        CUDA_CHECK(cudaMemcpyToSymbol(RGBColorSpace_sRGB, &RGBColorSpace::sRGB,
++        GPU_CHECK(gpuMemcpyToSymbol(RGBColorSpace_sRGB, &RGBColorSpace::sRGB,
+                                       sizeof(RGBColorSpace_sRGB)));
+-        CUDA_CHECK(cudaMemcpyToSymbol(RGBColorSpace_DCI_P3, &RGBColorSpace::DCI_P3,
++        GPU_CHECK(gpuMemcpyToSymbol(RGBColorSpace_DCI_P3, &RGBColorSpace::DCI_P3,
+                                       sizeof(RGBColorSpace_DCI_P3)));
+-        CUDA_CHECK(cudaMemcpyToSymbol(RGBColorSpace_Rec2020, &RGBColorSpace::Rec2020,
++        GPU_CHECK(gpuMemcpyToSymbol(RGBColorSpace_Rec2020, &RGBColorSpace::Rec2020,
+                                       sizeof(RGBColorSpace_Rec2020)));
+-        CUDA_CHECK(cudaMemcpyToSymbol(RGBColorSpace_ACES2065_1,
++        GPU_CHECK(gpuMemcpyToSymbol(RGBColorSpace_ACES2065_1,
+                                       &RGBColorSpace::ACES2065_1,
+                                       sizeof(RGBColorSpace_ACES2065_1)));
+-        CUDA_CHECK(cudaMemcpyToSymbol(RGBColorSpace_ACEScg, &RGBColorSpace::ACEScg,
++        GPU_CHECK(gpuMemcpyToSymbol(RGBColorSpace_ACEScg, &RGBColorSpace::ACEScg,
+                                       sizeof(RGBColorSpace_ACEScg)));
+     }
+ #endif
+diff --git a/src/pbrt/util/colorspace.h b/src/pbrt/util/colorspace.h
+index 3b53f55..9b5c774 100644
+--- a/src/pbrt/util/colorspace.h
++++ b/src/pbrt/util/colorspace.h
+@@ -66,11 +66,13 @@ class RGBColorSpace {
+ };
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-extern PBRT_CONST RGBColorSpace *RGBColorSpace_sRGB;
+-extern PBRT_CONST RGBColorSpace *RGBColorSpace_DCI_P3;
+-extern PBRT_CONST RGBColorSpace *RGBColorSpace_Rec2020;
+-extern PBRT_CONST RGBColorSpace *RGBColorSpace_ACES2065_1;
+-extern PBRT_CONST RGBColorSpace *RGBColorSpace_ACEScg;
++// Set from the host with MemcpyToSymbol: __device__ in both passes (HIP
++// registers device variables in the host pass; PBRT_CONST is host-only there).
++extern PBRT_GPU const RGBColorSpace *RGBColorSpace_sRGB;
++extern PBRT_GPU const RGBColorSpace *RGBColorSpace_DCI_P3;
++extern PBRT_GPU const RGBColorSpace *RGBColorSpace_Rec2020;
++extern PBRT_GPU const RGBColorSpace *RGBColorSpace_ACES2065_1;
++extern PBRT_GPU const RGBColorSpace *RGBColorSpace_ACEScg;
+ #endif
+ 
+ SquareMatrix<3> ConvertRGBColorSpace(const RGBColorSpace &from, const RGBColorSpace &to);
+diff --git a/src/pbrt/util/float.h b/src/pbrt/util/float.h
+index 32c5036..0a2c162 100644
+--- a/src/pbrt/util/float.h
++++ b/src/pbrt/util/float.h
+@@ -16,8 +16,12 @@
+ #include <string>
+ 
+ #if defined(PBRT_BUILD_GPU_RENDERER) && defined(PBRT_IS_GPU_CODE)
++#if defined(PBRT_GPU_HIP)
++#include <hip/hip_fp16.h>
++#else
+ #include <cuda_fp16.h>
+ #endif
++#endif
+ 
+ namespace pbrt {
+ 
+@@ -202,7 +206,7 @@ PBRT_CPU_GPU inline double NextFloatUp(double v);
+ PBRT_CPU_GPU inline double NextFloatDown(double v);
+ 
+ inline PBRT_CPU_GPU Float AddRoundUp(Float a, Float b) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __dadd_ru(a, b);
+ #else
+@@ -213,7 +217,7 @@ inline PBRT_CPU_GPU Float AddRoundUp(Float a, Float b) {
+ #endif
+ }
+ inline PBRT_CPU_GPU Float AddRoundDown(Float a, Float b) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __dadd_rd(a, b);
+ #else
+@@ -232,7 +236,7 @@ inline PBRT_CPU_GPU Float SubRoundDown(Float a, Float b) {
+ }
+ 
+ inline PBRT_CPU_GPU Float MulRoundUp(Float a, Float b) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __dmul_ru(a, b);
+ #else
+@@ -244,7 +248,7 @@ inline PBRT_CPU_GPU Float MulRoundUp(Float a, Float b) {
+ }
+ 
+ inline PBRT_CPU_GPU Float MulRoundDown(Float a, Float b) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __dmul_rd(a, b);
+ #else
+@@ -256,7 +260,7 @@ inline PBRT_CPU_GPU Float MulRoundDown(Float a, Float b) {
+ }
+ 
+ inline PBRT_CPU_GPU Float DivRoundUp(Float a, Float b) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __ddiv_ru(a, b);
+ #else
+@@ -268,7 +272,7 @@ inline PBRT_CPU_GPU Float DivRoundUp(Float a, Float b) {
+ }
+ 
+ inline PBRT_CPU_GPU Float DivRoundDown(Float a, Float b) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __ddiv_rd(a, b);
+ #else
+@@ -280,7 +284,7 @@ inline PBRT_CPU_GPU Float DivRoundDown(Float a, Float b) {
+ }
+ 
+ inline PBRT_CPU_GPU Float SqrtRoundUp(Float a) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __dsqrt_ru(a);
+ #else
+@@ -292,7 +296,7 @@ inline PBRT_CPU_GPU Float SqrtRoundUp(Float a) {
+ }
+ 
+ inline PBRT_CPU_GPU Float SqrtRoundDown(Float a) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __dsqrt_rd(a);
+ #else
+@@ -304,7 +308,7 @@ inline PBRT_CPU_GPU Float SqrtRoundDown(Float a) {
+ }
+ 
+ inline PBRT_CPU_GPU Float FMARoundUp(Float a, Float b, Float c) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __fma_ru(a, b, c);  // FIXME: what to do here?
+ #else
+@@ -316,7 +320,7 @@ inline PBRT_CPU_GPU Float FMARoundUp(Float a, Float b, Float c) {
+ }
+ 
+ inline PBRT_CPU_GPU Float FMARoundDown(Float a, Float b, Float c) {
+-#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_GPU_HIP)  // HIP: no directed rounding
+ #ifdef PBRT_FLOAT_AS_DOUBLE
+     return __fma_rd(a, b, c);  // FIXME: what to do here?
+ #else
+diff --git a/src/pbrt/util/gui.cpp b/src/pbrt/util/gui.cpp
+index 51d219f..9a08eaf 100644
+--- a/src/pbrt/util/gui.cpp
++++ b/src/pbrt/util/gui.cpp
+@@ -5,9 +5,9 @@
+ #include <pbrt/util/gui.h>
+ 
+ #include <pbrt/options.h>
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+ #include <pbrt/gpu/util.h>
+-#endif  // PBRT_BUILD_GPU_RENDERER
++#endif  // PBRT_GPU_CUDA
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/parallel.h>
+@@ -225,6 +225,12 @@ void GUI::cursorPosCallback(GLFWwindow* window, double xpos, double ypos) {
+ 
+ GUI::GUI(std::string title, Vector2i resolution, Bounds3f sceneBounds)
+     : resolution(resolution) {
++#if defined(PBRT_GPU_HIP)
++    // hdPbrt (GPUPLAN H1): the interactive window's GPU framebuffer is CUDA-GL
++    // interop only; hdPbrt uses the display server instead.
++    if (Options->useGPU)
++        ErrorExit("--interactive is not supported with the HIP backend.");
++#endif
+ 
+     moveScale = Length(sceneBounds.Diagonal()) / 1000.f;
+ 
+@@ -254,18 +260,18 @@ GUI::GUI(std::string title, Vector2i resolution, Bounds3f sceneBounds)
+     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress))
+         LOG_FATAL("gladLoadGLLoader failed");
+ 
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+     if (Options->useGPU)
+         cudaFramebuffer = new CUDAOutputBuffer<RGB>(resolution.x, resolution.y);
+     else
+-#endif  // PBRT_BUILD_GPU_RENDERER
++#endif  // PBRT_GPU_CUDA
+         cpuFramebuffer = new RGB[resolution.x * resolution.y];
+ }
+ 
+ GUI::~GUI() {
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+     delete cudaFramebuffer;
+-#endif  // PBRT_BUILD_GPU_RENDERER
++#endif  // PBRT_GPU_CUDA
+     delete[] cpuFramebuffer;
+ 
+     glfwDestroyWindow(window);
+@@ -281,11 +287,11 @@ DisplayState GUI::RefreshDisplay() {
+     float pixelScales[2] = {(float)width / (float)windowWidth,
+                             (float)height / (float)windowHeight};
+ 
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+     if (Options->useGPU)
+         cudaFramebuffer->Draw(width, height);
+     else
+-#endif  // PBRT_BUILD_GPU_RENDERER
++#endif  // PBRT_GPU_CUDA
+     {
+         GL_CHECK(glEnable(GL_FRAMEBUFFER_SRGB));
+         GL_CHECK(glRasterPos2f(-1, 1));
+@@ -299,7 +305,7 @@ DisplayState GUI::RefreshDisplay() {
+ 
+     if (recordFrames) {
+         const RGB *fb = nullptr;
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+         if (cudaFramebuffer)
+             fb = cudaFramebuffer->GetReadbackPixels();
+         else
+@@ -323,7 +329,7 @@ DisplayState GUI::RefreshDisplay() {
+ 
+             ++frameNumber;
+         }
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+         if (cudaFramebuffer)
+             cudaFramebuffer->StartAsynchronousReadback();
+ #endif
+diff --git a/src/pbrt/util/gui.h b/src/pbrt/util/gui.h
+index 7983e8e..2b83ab5 100644
+--- a/src/pbrt/util/gui.h
++++ b/src/pbrt/util/gui.h
+@@ -10,9 +10,9 @@
+ 
+ #include <pbrt/pbrt.h>
+ 
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+ #include <pbrt/gpu/cudagl.h>
+-#endif  //  PBRT_BUILD_GPU_RENDERER
++#endif  // PBRT_GPU_CUDA
+ #include <pbrt/util/color.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/util/vecmath.h>
+@@ -30,18 +30,18 @@ class GUI {
+     ~GUI();
+ 
+     RGB *MapFramebuffer() {
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+         if (cudaFramebuffer)
+             return cudaFramebuffer->Map();
+         else
+-#endif  // PBRT_BUILD_GPU_RENDERER
++#endif  // PBRT_GPU_CUDA
+             return cpuFramebuffer;
+     }
+     void UnmapFramebuffer() {
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+         if (cudaFramebuffer)
+             cudaFramebuffer->Unmap();
+-#endif  // PBRT_BUILD_GPU_RENDERER
++#endif  // PBRT_GPU_CUDA
+     }
+ 
+     DisplayState RefreshDisplay();
+@@ -77,7 +77,7 @@ class GUI {
+     double lastX = 0.f;
+     double lastY = 0.f;
+ 
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+     CUDAOutputBuffer<RGB> *cudaFramebuffer = nullptr;
+ #endif
+     RGB *cpuFramebuffer = nullptr;
+diff --git a/src/pbrt/util/hash.h b/src/pbrt/util/hash.h
+index 2563869..67340e4 100644
+--- a/src/pbrt/util/hash.h
++++ b/src/pbrt/util/hash.h
+@@ -67,7 +67,7 @@ PBRT_CPU_GPU inline uint64_t MurmurHash64A(const unsigned char *key, size_t len,
+ // http://zimbry.blogspot.ch/2011/09/better-bit-mixing-improving-on.html
+ PBRT_CPU_GPU inline uint64_t MixBits(uint64_t v);
+ 
+-inline uint64_t MixBits(uint64_t v) {
++PBRT_CPU_GPU inline uint64_t MixBits(uint64_t v) {
+     v ^= (v >> 31);
+     v *= 0x7fb5d329728ea185;
+     v ^= (v >> 27);
+diff --git a/src/pbrt/util/image.h b/src/pbrt/util/image.h
+index 6258edb..2b5597d 100644
+--- a/src/pbrt/util/image.h
++++ b/src/pbrt/util/image.h
+@@ -427,7 +427,7 @@ class Image {
+ };
+ 
+ // Image Inline Method Definitions
+-inline void Image::SetChannel(Point2i p, int c, Float value) {
++PBRT_CPU_GPU inline void Image::SetChannel(Point2i p, int c, Float value) {
+     // CHECK(!IsNaN(value));
+     if (IsNaN(value)) {
+ #ifndef PBRT_IS_GPU_CODE
+diff --git a/src/pbrt/util/log.cpp b/src/pbrt/util/log.cpp
+index df730c0..a82b5a2 100644
+--- a/src/pbrt/util/log.cpp
++++ b/src/pbrt/util/log.cpp
+@@ -122,7 +122,7 @@ void InitLogging(LogLevel level, std::string logFile, bool logUtilization, bool
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (useGPU)
+-        CUDA_CHECK(cudaMemcpyToSymbol(LOGGING_LogLevelGPU, &logging::logLevel,
++        GPU_CHECK(gpuMemcpyToSymbol(LOGGING_LogLevelGPU, &logging::logLevel,
+                                       sizeof(logging::logLevel)));
+ #endif
+ 
+@@ -290,15 +290,15 @@ void ShutdownLogging() {
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ std::vector<GPULogItem> ReadGPULogs() {
+-    CUDA_CHECK(cudaDeviceSynchronize());
++    GPU_CHECK(gpuDeviceSynchronize());
+     int nItems;
+-    CUDA_CHECK(cudaMemcpyFromSymbol(&nItems, nRawLogItems, sizeof(nItems)));
++    GPU_CHECK(gpuMemcpyFromSymbol(&nItems, nRawLogItems, sizeof(nItems)));
+ 
+     nItems = std::min(nItems, MAX_LOG_ITEMS);
+     std::vector<GPULogItem> items(nItems);
+-    CUDA_CHECK(cudaMemcpyFromSymbol(items.data(), rawLogItems,
++    GPU_CHECK(gpuMemcpyFromSymbol(items.data(), rawLogItems,
+                                     nItems * sizeof(GPULogItem), 0,
+-                                    cudaMemcpyDeviceToHost));
++                                    gpuMemcpyDeviceToHost));
+ 
+     return items;
+ }
+@@ -327,7 +327,7 @@ std::string ToString(LogLevel level) {
+     }
+ }
+ 
+-void Log(LogLevel level, const char *file, int line, const char *s) {
++PBRT_CPU_GPU void Log(LogLevel level, const char *file, int line, const char *s) {
+ #ifdef PBRT_IS_GPU_CODE
+     auto strlen = [](const char *ptr) {
+         int len = 0;
+@@ -398,11 +398,16 @@ void Log(LogLevel level, const char *file, int line, const char *s) {
+ #endif
+ #endif
+ 
+-void LogFatal(LogLevel level, const char *file, int line, const char *s) {
++[[noreturn]] PBRT_CPU_GPU void LogFatal(LogLevel level, const char *file, int line,
++                                        const char *s) {
+ #ifdef PBRT_IS_GPU_CODE
+     Log(LogLevel::Fatal, file, line, s);
+     __threadfence();
++#if defined(__HIP_DEVICE_COMPILE__)
++    __builtin_trap();
++#else
+     asm("trap;");
++#endif
+ #else
+     static std::mutex mutex;
+     std::lock_guard<std::mutex> lock(mutex);
+diff --git a/src/pbrt/util/log.h b/src/pbrt/util/log.h
+index 0cde178..425d69a 100644
+--- a/src/pbrt/util/log.h
++++ b/src/pbrt/util/log.h
+@@ -44,7 +44,7 @@ extern FILE *logFile;
+ PBRT_CPU_GPU
+ void Log(LogLevel level, const char *file, int line, const char *s);
+ 
+-PBRT_CPU_GPU [[noreturn]] void LogFatal(LogLevel level, const char *file, int line,
++[[noreturn]] PBRT_CPU_GPU void LogFatal(LogLevel level, const char *file, int line,
+                                         const char *s);
+ 
+ template <typename... Args>
+@@ -52,7 +52,7 @@ PBRT_CPU_GPU inline void Log(LogLevel level, const char *file, int line, const c
+                              Args &&...args);
+ 
+ template <typename... Args>
+-PBRT_CPU_GPU [[noreturn]] inline void LogFatal(LogLevel level, const char *file, int line,
++[[noreturn]] PBRT_CPU_GPU inline void LogFatal(LogLevel level, const char *file, int line,
+                                                const char *fmt, Args &&...args);
+ 
+ #define TO_STRING(x) TO_STRING2(x)
+@@ -96,8 +96,8 @@ extern __constant__ LogLevel LOGGING_LogLevelGPU;
+ namespace pbrt {
+ 
+ template <typename... Args>
+-inline void Log(LogLevel level, const char *file, int line, const char *fmt,
+-                Args &&...args) {
++PBRT_CPU_GPU inline void Log(LogLevel level, const char *file, int line, const char *fmt,
++                             Args &&...args) {
+ #ifdef PBRT_IS_GPU_CODE
+     Log(level, file, line, fmt);  // just the format string #yolo
+ #else
+@@ -107,8 +107,8 @@ inline void Log(LogLevel level, const char *file, int line, const char *fmt,
+ }
+ 
+ template <typename... Args>
+-inline void LogFatal(LogLevel level, const char *file, int line, const char *fmt,
+-                     Args &&...args) {
++[[noreturn]] PBRT_CPU_GPU inline void LogFatal(LogLevel level, const char *file, int line,
++                                               const char *fmt, Args &&...args) {
+ #ifdef PBRT_IS_GPU_CODE
+     LogFatal(level, file, line, fmt);  // just the format string #yolo
+ #else
+diff --git a/src/pbrt/util/noise.cpp b/src/pbrt/util/noise.cpp
+index 77373be..883d0ba 100644
+--- a/src/pbrt/util/noise.cpp
++++ b/src/pbrt/util/noise.cpp
+@@ -53,7 +53,7 @@ static PBRT_CONST int NoisePerm[2 * NoisePermSize] = {
+ };
+ 
+ // Noise Function Definitions
+-Float Noise(Float x, Float y, Float z) {
++PBRT_CPU_GPU Float Noise(Float x, Float y, Float z) {
+     // Compute noise cell coordinates and offsets
+     // Avoid overflow when computing deltas if the coordinates are too large to store in
+     // int32s.
+@@ -87,11 +87,11 @@ Float Noise(Float x, Float y, Float z) {
+     return Lerp(wz, y0, y1);
+ }
+ 
+-Float Noise(Point3f p) {
++PBRT_CPU_GPU Float Noise(Point3f p) {
+     return Noise(p.x, p.y, p.z);
+ }
+ 
+-inline Float Grad(int x, int y, int z, Float dx, Float dy, Float dz) {
++PBRT_CPU_GPU inline Float Grad(int x, int y, int z, Float dx, Float dy, Float dz) {
+     int h = NoisePerm[NoisePerm[NoisePerm[x] + y] + z];
+     h &= 15;
+     Float u = h < 8 || h == 12 || h == 13 ? dx : dy;
+@@ -99,11 +99,11 @@ inline Float Grad(int x, int y, int z, Float dx, Float dy, Float dz) {
+     return ((h & 1) ? -u : u) + ((h & 2) ? -v : v);
+ }
+ 
+-inline Float NoiseWeight(Float t) {
++PBRT_CPU_GPU inline Float NoiseWeight(Float t) {
+     return 6 * Pow<5>(t) - 15 * Pow<4>(t) + 10 * Pow<3>(t);
+ }
+ 
+-Vector3f DNoise(Point3f p) {
++PBRT_CPU_GPU Vector3f DNoise(Point3f p) {
+     Float delta = .01f;
+     Float n = Noise(p);
+     Point3f noiseDelta(Noise(p + Vector3f(delta, 0, 0)), Noise(p + Vector3f(0, delta, 0)),
+@@ -111,7 +111,7 @@ Vector3f DNoise(Point3f p) {
+     return (noiseDelta - Point3f(n, n, n)) / delta;
+ }
+ 
+-Float FBm(Point3f p, Vector3f dpdx, Vector3f dpdy, Float omega, int maxOctaves) {
++PBRT_CPU_GPU Float FBm(Point3f p, Vector3f dpdx, Vector3f dpdy, Float omega, int maxOctaves) {
+     // Compute number of octaves for antialiased FBm
+     Float len2 = std::max(LengthSquared(dpdx), LengthSquared(dpdy));
+     Float n = Clamp(-1 - Log2(len2) / 2, 0, maxOctaves);
+@@ -130,7 +130,7 @@ Float FBm(Point3f p, Vector3f dpdx, Vector3f dpdy, Float omega, int maxOctaves)
+     return sum;
+ }
+ 
+-Float Turbulence(Point3f p, Vector3f dpdx, Vector3f dpdy, Float omega, int maxOctaves) {
++PBRT_CPU_GPU Float Turbulence(Point3f p, Vector3f dpdx, Vector3f dpdy, Float omega, int maxOctaves) {
+     // Compute number of octaves for antialiased FBm
+     Float len2 = std::max(LengthSquared(dpdx), LengthSquared(dpdy));
+     Float n = Clamp(-1 - Log2(len2) / 2, 0, maxOctaves);
+diff --git a/src/pbrt/util/parallel.h b/src/pbrt/util/parallel.h
+index 48bd6c0..1899c23 100644
+--- a/src/pbrt/util/parallel.h
++++ b/src/pbrt/util/parallel.h
+@@ -10,6 +10,12 @@
+ #include <pbrt/util/float.h>
+ #include <pbrt/util/vecmath.h>
+ 
++// hdPbrt (GPUPLAN H1): device code with a native atomicAdd(double *): CUDA
++// sm_60 and up, and every HIP target.
++#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600) || defined(__HIP_DEVICE_COMPILE__)
++#define PBRT_GPU_DOUBLE_ATOMICS
++#endif
++
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -182,7 +188,7 @@ class AtomicDouble {
+     // AtomicDouble Public Methods
+     PBRT_CPU_GPU
+     explicit AtomicDouble(double v = 0) {
+-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600)
++#if defined(PBRT_GPU_DOUBLE_ATOMICS)
+         value = v;
+ #else
+         bits = FloatToBits(v);
+@@ -191,7 +197,7 @@ class AtomicDouble {
+ 
+     PBRT_CPU_GPU
+     operator double() const {
+-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600)
++#if defined(PBRT_GPU_DOUBLE_ATOMICS)
+         return value;
+ #else
+         return BitsToFloat(bits);
+@@ -200,7 +206,7 @@ class AtomicDouble {
+ 
+     PBRT_CPU_GPU
+     double operator=(double v) {
+-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600)
++#if defined(PBRT_GPU_DOUBLE_ATOMICS)
+         value = v;
+         return value;
+ #else
+@@ -211,7 +217,7 @@ class AtomicDouble {
+ 
+     PBRT_CPU_GPU
+     void Add(double v) {
+-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600)
++#if defined(PBRT_GPU_DOUBLE_ATOMICS)
+         atomicAdd(&value, v);
+ #elif defined(__CUDA_ARCH__)
+         uint64_t old = bits, assumed;
+@@ -233,7 +239,7 @@ class AtomicDouble {
+ 
+   private:
+     // AtomicDouble Private Data
+-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600)
++#if defined(PBRT_GPU_DOUBLE_ATOMICS)
+     double value;
+ #elif defined(__CUDA_ARCH__)
+     uint64_t bits;
+diff --git a/src/pbrt/util/progressreporter.cpp b/src/pbrt/util/progressreporter.cpp
+index 899ec1e..98b1f31 100644
+--- a/src/pbrt/util/progressreporter.cpp
++++ b/src/pbrt/util/progressreporter.cpp
+@@ -46,8 +46,8 @@ ProgressReporter::ProgressReporter(int64_t totalWork, std::string title, bool qu
+         gpuEventsFinishedOffset = 0;
+ 
+         gpuEvents.resize(totalWork);
+-        for (cudaEvent_t &event : gpuEvents)
+-            CUDA_CHECK(cudaEventCreate(&event));
++        for (gpuEvent_t &event : gpuEvents)
++            GPU_CHECK(gpuEventCreate(&event));
+     }
+ #else
+     CHECK(gpu == false);
+@@ -117,13 +117,13 @@ void ProgressReporter::printBar() {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+         if (gpuEvents.size()) {
+             while (gpuEventsFinishedOffset < gpuEventsLaunchedOffset) {
+-                cudaError_t err = cudaEventQuery(gpuEvents[gpuEventsFinishedOffset]);
+-                if (err == cudaSuccess)
++                gpuError_t err = gpuEventQuery(gpuEvents[gpuEventsFinishedOffset]);
++                if (err == gpuSuccess)
+                     ++gpuEventsFinishedOffset;
+-                else if (err == cudaErrorNotReady)
++                else if (err == gpuErrorNotReady)
+                     break;
+                 else
+-                    LOG_FATAL("CUDA error: %s", cudaGetErrorString(err));
++                    LOG_FATAL("CUDA error: %s", gpuGetErrorString(err));
+             }
+             workDone = gpuEventsFinishedOffset;
+         }
+@@ -157,10 +157,10 @@ void ProgressReporter::Done() {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+         if (gpuEvents.size()) {
+             while (gpuEventsFinishedOffset < gpuEventsLaunchedOffset) {
+-                cudaError_t err =
+-                    cudaEventSynchronize(gpuEvents[gpuEventsFinishedOffset]);
+-                if (err != cudaSuccess)
+-                    LOG_FATAL("CUDA error: %s", cudaGetErrorString(err));
++                gpuError_t err =
++                    gpuEventSynchronize(gpuEvents[gpuEventsFinishedOffset]);
++                if (err != gpuSuccess)
++                    LOG_FATAL("CUDA error: %s", gpuGetErrorString(err));
+             }
+             workDone = gpuEvents.size();
+         }
+diff --git a/src/pbrt/util/progressreporter.h b/src/pbrt/util/progressreporter.h
+index f018f1b..4696e77 100644
+--- a/src/pbrt/util/progressreporter.h
++++ b/src/pbrt/util/progressreporter.h
+@@ -16,7 +16,7 @@
+ #include <thread>
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-#include <cuda_runtime.h>
++#include <pbrt/gpu/backend.h>
+ #include <vector>
+ #endif
+ 
+@@ -70,7 +70,7 @@ class ProgressReporter {
+     pstd::optional<float> finishTime;
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-    std::vector<cudaEvent_t> gpuEvents;
++    std::vector<gpuEvent_t> gpuEvents;
+     std::atomic<size_t> gpuEventsLaunchedOffset;
+     int gpuEventsFinishedOffset;
+ #endif
+@@ -85,8 +85,8 @@ inline void ProgressReporter::Update(int64_t num) {
+     if (gpuEvents.size() > 0) {
+         if (gpuEventsLaunchedOffset + num <= gpuEvents.size()) {
+             while (num-- > 0) {
+-                CHECK_EQ(cudaEventRecord(gpuEvents[gpuEventsLaunchedOffset]),
+-                         cudaSuccess);
++                CHECK_EQ(gpuEventRecord(gpuEvents[gpuEventsLaunchedOffset]),
++                         gpuSuccess);
+                 ++gpuEventsLaunchedOffset;
+             }
+         }
+diff --git a/src/pbrt/util/sampling.h b/src/pbrt/util/sampling.h
+index a69bf84..cc7fe74 100644
+--- a/src/pbrt/util/sampling.h
++++ b/src/pbrt/util/sampling.h
+@@ -1300,7 +1300,7 @@ class PiecewiseLinear2D {
+   private:
+     using FloatStorage = pstd::vector<float>;
+ 
+-#if !defined(_MSC_VER) && !defined(__CUDACC__)
++#if !defined(_MSC_VER) && !defined(__CUDACC__) && !defined(__HIPCC__)
+     static constexpr size_t ArraySize = Dimension;
+ #else
+     static constexpr size_t ArraySize = (Dimension != 0) ? Dimension : 1;
+diff --git a/src/pbrt/util/scattering.cpp b/src/pbrt/util/scattering.cpp
+index 0353d1a..5dde461 100644
+--- a/src/pbrt/util/scattering.cpp
++++ b/src/pbrt/util/scattering.cpp
+@@ -7,7 +7,7 @@
+ namespace pbrt {
+ 
+ // BSSRDF Utility Functions
+-Float FresnelMoment1(Float eta) {
++PBRT_CPU_GPU Float FresnelMoment1(Float eta) {
+     Float eta2 = eta * eta, eta3 = eta2 * eta, eta4 = eta3 * eta, eta5 = eta4 * eta;
+     if (eta < 1)
+         return 0.45966f - 1.73965f * eta + 3.37668f * eta2 - 3.904945 * eta3 +
+@@ -17,7 +17,7 @@ Float FresnelMoment1(Float eta) {
+                1.27198f * eta4 + 0.12746f * eta5;
+ }
+ 
+-Float FresnelMoment2(Float eta) {
++PBRT_CPU_GPU Float FresnelMoment2(Float eta) {
+     Float eta2 = eta * eta, eta3 = eta2 * eta, eta4 = eta3 * eta, eta5 = eta4 * eta;
+     if (eta < 1) {
+         return 0.27614f - 0.87350f * eta + 1.12077f * eta2 - 0.65095f * eta3 +
+diff --git a/src/pbrt/util/spectrum.cpp b/src/pbrt/util/spectrum.cpp
+index 89c149b..560a977 100644
+--- a/src/pbrt/util/spectrum.cpp
++++ b/src/pbrt/util/spectrum.cpp
+@@ -2591,9 +2591,9 @@ void Init(Allocator alloc) {
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (Options->useGPU) {
+-        CUDA_CHECK(cudaMemcpyToSymbol(xGPU, &x, sizeof(x)));
+-        CUDA_CHECK(cudaMemcpyToSymbol(yGPU, &y, sizeof(y)));
+-        CUDA_CHECK(cudaMemcpyToSymbol(zGPU, &z, sizeof(z)));
++        GPU_CHECK(gpuMemcpyToSymbol(xGPU, &x, sizeof(x)));
++        GPU_CHECK(gpuMemcpyToSymbol(yGPU, &y, sizeof(y)));
++        GPU_CHECK(gpuMemcpyToSymbol(zGPU, &z, sizeof(z)));
+     }
+ #endif
+ 
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 9344598..5775e15 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -8,8 +8,10 @@
+ #include <pbrt/cameras.h>
+ #include <pbrt/film.h>
+ #include <pbrt/filters.h>
+-#ifdef PBRT_BUILD_GPU_RENDERER
++#ifdef PBRT_GPU_CUDA
+ #include <pbrt/gpu/optix/aggregate.h>
++#endif
++#ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/memory.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/lights.h>
+@@ -36,8 +38,6 @@
+ #include <map>
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-#include <cuda.h>
+-#include <cuda_runtime.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ 
+ namespace pbrt {
+@@ -155,13 +155,18 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     filter = film.GetFilter();
+     sampler = scene.GetSampler();
+ 
+-    if (Options->useGPU) {
+-#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU && !Options->gpuHybrid) {
++#if defined(PBRT_GPU_CUDA)
+         CUDATrackedMemoryResource *mr =
+             dynamic_cast<CUDATrackedMemoryResource *>(memoryResource);
+         CHECK(mr);
+         aggregate = new OptiXAggregate(scene, mr, textures, shapeIndexToAreaLights, media,
+                                        namedMaterials, materials);
++#elif defined(PBRT_GPU_HIP)
++        // hdPbrt (GPUPLAN H1.9): no HIP ray tracing yet (H2: CPU rays with
++        // HIP shading; H3: HIPRT).
++        ErrorExit("--gpu: the HIP backend has no ray-tracing aggregate yet "
++                  "(--gpu-hybrid traces rays on the CPU).");
+ #else
+         LOG_FATAL("Options->useGPU was set without PBRT_BUILD_GPU_RENDERER enabled");
+ #endif
+@@ -410,10 +415,12 @@ Float WavefrontPathIntegrator::Render() {
+                     GenerateRaySamples(wavefrontDepth, sampleIndex);
+ 
+                     // Find closest intersections along active rays
++                    HybridSync();
+                     aggregate->IntersectClosest(
+                                                 maxQueueSize, CurrentRayQueue(wavefrontDepth), escapedRayQueue,
+                                                 hitAreaLightQueue, basicEvalMaterialQueue, universalEvalMaterialQueue,
+                                                 mediumSampleQueue, NextRayQueue(wavefrontDepth));
++                    HybridSync();
+ 
+                     if (wavefrontDepth > 0 && wavefrontDepth <= maxDepth) {
+                         // As above, with the indexing...
+@@ -607,10 +614,12 @@ void WavefrontPathIntegrator::HandleEmissiveIntersection() {
+ }
+ 
+ void WavefrontPathIntegrator::TraceShadowRays(int wavefrontDepth) {
++    HybridSync();
+     if (haveMedia)
+         aggregate->IntersectShadowTr(maxQueueSize, shadowRayQueue, &pixelSampleState);
+     else
+         aggregate->IntersectShadow(maxQueueSize, shadowRayQueue, &pixelSampleState);
++    HybridSync();
+     // Reset shadow ray queue
+     Do(
+         "Reset shadowRayQueue", PBRT_CPU_GPU_LAMBDA() {
+@@ -639,10 +648,10 @@ std::string WavefrontPathIntegrator::Stats::Print() const {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ void WavefrontPathIntegrator::PrefetchGPUAllocations() {
+     int deviceIndex;
+-    CUDA_CHECK(cudaGetDevice(&deviceIndex));
++    GPU_CHECK(gpuGetDevice(&deviceIndex));
+     int hasConcurrentManagedAccess;
+-    CUDA_CHECK(cudaDeviceGetAttribute(&hasConcurrentManagedAccess,
+-                                      cudaDevAttrConcurrentManagedAccess, deviceIndex));
++    GPU_CHECK(gpuDeviceGetAttribute(&hasConcurrentManagedAccess,
++                                      gpuDevAttrConcurrentManagedAccess, deviceIndex));
+ 
+     // Copy all of the scene data structures over to GPU memory.  This
+     // ensures that there isn't a big performance hitch for the first batch
+@@ -653,22 +662,8 @@ void WavefrontPathIntegrator::PrefetchGPUAllocations() {
+         // performance. (This makes it possible to use the values of things
+         // like WavefrontPathIntegrator::haveSubsurface to conditionally launch
+         // kernels according to what's in the scene...)
+-    #if CUDART_VERSION >= 13000
+-        cudaMemLocation location = {};
+-        location.type = cudaMemLocationTypeDevice;
+-        location.id = 0; // For ReadMostly: device ID is ignored
+-
+-        CUDA_CHECK(cudaMemAdvise(this, sizeof(*this), cudaMemAdviseSetReadMostly,
+-                                 location));
+-        location.id = deviceIndex;
+-        CUDA_CHECK(cudaMemAdvise(this, sizeof(*this), cudaMemAdviseSetPreferredLocation,
+-                                 location));
+-    #else
+-        CUDA_CHECK(cudaMemAdvise(this, sizeof(*this), cudaMemAdviseSetReadMostly,
+-                                 /* ignored argument */ 0));
+-        CUDA_CHECK(cudaMemAdvise(this, sizeof(*this), cudaMemAdviseSetPreferredLocation,
+-                                 deviceIndex));
+-    #endif
++        GPUMemAdviseReadMostly(this, sizeof(*this));
++        GPUMemAdvisePreferDevice(this, sizeof(*this));
+ 
+         // Copy all of the scene data structures over to GPU memory.  This
+         // ensures that there isn't a big performance hitch for the first batch
+@@ -693,8 +688,8 @@ void WavefrontPathIntegrator::StartDisplayThread() {
+     if (Options->useGPU) {
+         // Allocate staging memory on the GPU to store the current WIP
+         // image.
+-        CUDA_CHECK(cudaMalloc(&displayRGB, resolution.x * resolution.y * sizeof(RGB)));
+-        CUDA_CHECK(cudaMemset(displayRGB, 0, resolution.x * resolution.y * sizeof(RGB)));
++        GPU_CHECK(gpuMalloc(&displayRGB, resolution.x * resolution.y * sizeof(RGB)));
++        GPU_CHECK(gpuMemset(displayRGB, 0, resolution.x * resolution.y * sizeof(RGB)));
+ 
+         // Host-side memory for the WIP Image.  We'll just let this leak so
+         // that the lambda passed to DisplayDynamic below doesn't access
+@@ -712,26 +707,26 @@ void WavefrontPathIntegrator::StartDisplayThread() {
+             // Copy back to the CPU using a separate stream so that we can
+             // periodically but asynchronously pick up the latest results
+             // from the GPU.
+-            cudaStream_t memcpyStream;
+-            CUDA_CHECK(cudaStreamCreate(&memcpyStream));
++            gpuStream_t memcpyStream;
++            GPU_CHECK(gpuStreamCreate(&memcpyStream));
+             GPUNameStream(memcpyStream, "DISPLAY_SERVER_COPY_STREAM");
+ 
+             // Copy back to the host from the GPU buffer, without any
+             // synthronization.
+             while (!*exitCopyThread) {
+-                CUDA_CHECK(cudaMemcpyAsync(displayRGBHost, displayRGB,
++                GPU_CHECK(gpuMemcpyAsync(displayRGBHost, displayRGB,
+                                            resolution.x * resolution.y * sizeof(RGB),
+-                                           cudaMemcpyDeviceToHost, memcpyStream));
++                                           gpuMemcpyDeviceToHost, memcpyStream));
+                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
+ 
+-                CUDA_CHECK(cudaStreamSynchronize(memcpyStream));
++                GPU_CHECK(gpuStreamSynchronize(memcpyStream));
+             }
+ 
+             // Copy one more time to get the final image before exiting.
+-            CUDA_CHECK(cudaMemcpy(displayRGBHost, displayRGB,
++            GPU_CHECK(gpuMemcpy(displayRGBHost, displayRGB,
+                                   resolution.x * resolution.y * sizeof(RGB),
+-                                  cudaMemcpyDeviceToHost));
+-            CUDA_CHECK(cudaDeviceSynchronize());
++                                  gpuMemcpyDeviceToHost));
++            GPU_CHECK(gpuDeviceSynchronize());
+         });
+ 
+         // Now on the CPU side, give the display system a lambda that
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index ac00aaa..fa8f1b2 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -100,6 +100,15 @@ class WavefrontPathIntegrator {
+             pbrt::ParallelFor(0, nItems, func);
+     }
+ 
++    // hdPbrt (GPUPLAN H2): with --gpu-hybrid the CPU aggregate reads and
++    // fills queues the GPU kernels use: synchronize around each call.
++    void HybridSync() {
++#ifdef PBRT_BUILD_GPU_RENDERER
++        if (Options->gpuHybrid)
++            GPUWait();
++#endif
++    }
++
+     template <typename F>
+     void Do(const char *description, F &&func) {
+         if (Options->useGPU)
+diff --git a/src/pbrt/wavefront/subsurface.cpp b/src/pbrt/wavefront/subsurface.cpp
+index bbe1de2..4cb7d31 100644
+--- a/src/pbrt/wavefront/subsurface.cpp
++++ b/src/pbrt/wavefront/subsurface.cpp
+@@ -41,7 +41,9 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
+                                              w.mediumInterface, w.etaScale, w.pixelIndex);
+         });
+ 
++    HybridSync();
+     aggregate->IntersectOneRandom(maxQueueSize, subsurfaceScatterQueue);
++    HybridSync();
+ 
+     ForAllQueued(
+         "Handle out-scattering after SSS", subsurfaceScatterQueue, maxQueueSize,
+diff --git a/src/pbrt/wavefront/workqueue.h b/src/pbrt/wavefront/workqueue.h
+index 2f0827e..4f32eb2 100644
+--- a/src/pbrt/wavefront/workqueue.h
++++ b/src/pbrt/wavefront/workqueue.h
+@@ -17,7 +17,11 @@
+ #include <atomic>
+ #include <utility>
+ 
+-#ifdef __CUDACC__
++// hdPbrt (GPUPLAN H1): HIP has no libcu++ (cuda::atomic); its device code
++// uses the plain int counter with atomicAdd (the "legacy" CUDA path).
++#if defined(__HIPCC__)
++#define PBRT_USE_LEGACY_CUDA_ATOMICS
++#elif defined(__CUDACC__)
+ 
+ #ifdef PBRT_IS_WINDOWS
+ #if (__CUDA_ARCH__ < 700)
+-- 
+2.43.0
+

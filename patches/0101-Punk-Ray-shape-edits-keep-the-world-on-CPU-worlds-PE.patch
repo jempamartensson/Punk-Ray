@@ -1,0 +1,1220 @@
+From 33d0a51ca382c20a8fc25f542a65bb28799db9a9 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 12:59:22 +0100
+Subject: [PATCH 101/183] Punk Ray: shape edits keep the world on CPU worlds
+ (PERFPLAN P1.5)
+
+CPU worlds built through the scene API give each top-level static shape its
+own BVH under a top-level BVH (hits identical to one BVH over everything).
+A kept world's description carries such shapes (static, top level, no area
+lights, with a punkrayprimid) apart from the key; when only they changed
+(transform, parameters, a PLY rewritten), they are made again alone, in
+parallel and in memory of their own, and the top level is rebuilt. Wavefront
+and GPU worlds still rebuild for now.
+
+While objects are made again in memory of their own (lights, materials,
+textures, shapes), world caches (buffers, point clouds, VDB points, volume
+samples, ptex, measured BRDFs, graph images) neither give nor take: an entry
+would outlive that memory. GPUVisibleNew's per-thread buffers start over at
+each such memory (PunkRayAllocatorEpoch).
+
+Tests: LightsOnlyCommit gains shape edits; ShapeEdits makes 25 in a row
+(both bit-identical to cold builds, ASan clean); TextScene's rebuild edit
+adds a shape.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/bxdfs.cpp              |   2 +
+ src/pbrt/cpu/render.cpp         |  36 +++++-
+ src/pbrt/cpu/render.h           |  10 ++
+ src/pbrt/gpu/memory.h           |   8 +-
+ src/pbrt/punkrayapi.cpp         | 123 ++++++++++++++++++-
+ src/pbrt/punkrayapi_test.cpp    | 177 ++++++++++++++++++++++++---
+ src/pbrt/scene.cpp              | 210 ++++++++++++++++++++++++--------
+ src/pbrt/scene.h                |  22 ++++
+ src/pbrt/textures.cpp           |  25 +++-
+ src/pbrt/util/buffercache.h     |  10 ++
+ src/pbrt/util/memory.cpp        |  20 +++
+ src/pbrt/util/memory.h          |  15 ++-
+ src/pbrt/util/punkraygraph.cpp  |   7 +-
+ src/pbrt/util/punkraypoints.cpp |   7 +-
+ 14 files changed, 587 insertions(+), 85 deletions(-)
+
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index 4d07b6d..a979f0e 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -1193,6 +1193,8 @@ MeasuredBxDFData *MeasuredBxDF::BRDFDataFromFile(const std::string &filename,
+     static const bool registered =
+         (PunkRayRegisterWorldCache([] { loadedData.clear(); }), true);
+     (void)registered;
++    if (PunkRayOwnMemory())  // Punk Ray (PERFPLAN P1.4)
++        return MeasuredBxDFData::Create(filename, alloc);
+     if (loadedData.find(filename) == loadedData.end())
+         loadedData[filename] = MeasuredBxDFData::Create(filename, alloc);
+     return loadedData[filename];
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index ca55ba0..c24ae99 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -1,8 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+-// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session, lights-only
+-//   world changes.
++// Modified for Punk Ray by Jens Mårtensson, 2026: persistent session, edits on a
++//   kept world (lights, materials, textures, shapes).
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/render.h>
+@@ -180,6 +180,12 @@ struct PunkRayCPUWorld {
+     std::map<int, pstd::vector<Light> *> areaLights;
+     // Punk Ray (PERFPLAN P1.4)
+     std::map<std::string, Material> namedMaterials;
++    // Punk Ray (PERFPLAN P1.5): with BasicScene::punkrayKeepShapes, the
++    // top-level roots and what shapes are made again with (the scene's
++    // accelerator parameters: the scene outlives the world).
++    std::vector<Material> materials;
++    std::vector<Primitive> shapeRoots, otherRoots;
++    const ParameterDictionary *accelParams = nullptr;
+ };
+ 
+ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+@@ -196,6 +202,12 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+     world->namedMaterials = namedMaterials;
+     world->accel = scene.CreateAggregate(world->textures, shapeIndexToAreaLights,
+                                          world->media, namedMaterials, materials);
++    if (scene.punkrayKeepShapes) {
++        world->materials = materials;
++        world->shapeRoots = std::move(scene.punkrayShapeRoots);
++        world->otherRoots = std::move(scene.punkrayOtherRoots);
++        world->accelParams = &scene.accelerator.parameters;
++    }
+     bool haveLights = !world->lights.empty();
+     for (const auto &m : world->media)
+         haveLights |= m.second.IsEmissive();
+@@ -340,6 +352,26 @@ void PunkRayReplaceCPUTexture(PunkRayCPUWorld *world, const std::string &name,
+         CHECK(PunkRayMoveTexture(maps[i]->at(name), made.s[i], SpectrumTexture::Types()));
+ }
+ 
++bool PunkRayCPUKeepsShapes(const PunkRayCPUWorld *world) {
++    return world->accelParams != nullptr;
++}
++
++Primitive PunkRayMakeCPUShape(PunkRayCPUWorld *world, ShapeSceneEntity &shape) {
++    CHECK(world->accelParams);
++    return PunkRayCreateShapeRoot(shape, world->textures, world->media,
++                                  world->namedMaterials, world->materials,
++                                  *world->accelParams);
++}
++
++void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
++                             const std::vector<std::pair<int, Primitive>> &roots) {
++    CHECK(world->accelParams);
++    for (const auto &[index, root] : roots)
++        world->shapeRoots.at(index) = root;
++    world->accel =
++        PunkRayCreateTopLevel(world->shapeRoots, world->otherRoots, *world->accelParams);
++}
++
+ std::vector<Light> &PunkRayCPULights(PunkRayCPUWorld *world) {
+     return world->lights;
+ }
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index ca4a25b..3ec88a9 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -89,6 +89,16 @@ void PunkRayReplaceCPUTexture(PunkRayCPUWorld *world, const std::string &name,
+ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+                                 const std::string &type, const ParameterDictionary &params,
+                                 const FileLoc *loc, Allocator alloc);
++// Punk Ray (PERFPLAN P1.5): whether the world keeps a root per top-level
++// static shape (BasicScene::punkrayKeepShapes); a shape's root made again
++// from its entity (no area lights) in the default allocator; roots replaced
++// by shape index and the top level built again in the default allocator.
++struct ShapeSceneEntity;
++class Primitive;
++bool PunkRayCPUKeepsShapes(const PunkRayCPUWorld *world);
++Primitive PunkRayMakeCPUShape(PunkRayCPUWorld *world, ShapeSceneEntity &shape);
++void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
++                             const std::vector<std::pair<int, Primitive>> &roots);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index cd82023..436413a 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -152,9 +152,9 @@ inline bool PunkRayCacheAcrossWorlds() {
+ // hipMallocManaged per object took seconds for a million primitives); the
+ // buffers only align to 16 bytes, so over-aligned types (BVH nodes) and
+ // arrays use GPUVisibleAllocator. PERFPLAN P1.1: the buffers start over for
+-// each world (PunkRayWorldGeneration) or a new default allocator, so a freed
+-// world's buffers are never used again (the old resource objects leak: a few
+-// dozen bytes per thread and world).
++// each world or memory of objects made again (PunkRayAllocatorEpoch) or a new
++// default allocator, so freed buffers are never used again (the old resource
++// objects leak: a few dozen bytes per thread and epoch).
+ template <typename T, typename... Args>
+ T *GPUVisibleNew(Args &&...args) {
+     static_assert(alignof(T) <= 16, "GPUVisibleNew: over-aligned type");
+@@ -166,7 +166,7 @@ T *GPUVisibleNew(Args &&...args) {
+     static thread_local pstd::pmr::monotonic_buffer_resource *resource = nullptr;
+     static thread_local pstd::pmr::memory_resource *resourceUpstream = nullptr;
+     static thread_local int resourceGeneration = -1;
+-    const int generation = PunkRayWorldGeneration();
++    const int generation = PunkRayAllocatorEpoch();
+     if (!resource || resourceUpstream != upstream || resourceGeneration != generation) {
+         resource = new pstd::pmr::monotonic_buffer_resource(1024 * 1024, upstream);
+         resourceUpstream = upstream;
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 56ea229..f71c844 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -286,6 +286,8 @@ struct Scene::Impl {
+         pbrt::Allocator Begin() {
+             host = std::make_unique<pbrt::PunkRayCaptureResource>();
+             outside = pstd::pmr::set_default_resource(host.get());
++            pbrt::PunkRayNewAllocators();  // GPUVisibleNew's buffers: this memory's
++            pbrt::PunkRaySetOwnMemory(true);  // and no world caches
+ #ifdef PBRT_BUILD_GPU_RENDERER
+             if (pbrt::Options->useGPU) {
+                 gpuSet = pbrt::CUDATrackedMemoryResource::singleton.BeginCapture();
+@@ -297,6 +299,8 @@ struct Scene::Impl {
+         }
+         void End() {
+             pstd::pmr::set_default_resource(outside);
++            pbrt::PunkRayNewAllocators();
++            pbrt::PunkRaySetOwnMemory(false);
+ #ifdef PBRT_BUILD_GPU_RENDERER
+             if (gpuSet)
+                 pbrt::CUDATrackedMemoryResource::singleton.EndCapture(gpuSet);
+@@ -345,6 +349,14 @@ struct Scene::Impl {
+         std::map<int64_t, LightMemory> materialMem;
+         std::map<int64_t, std::string> textureBytes;  // likewise
+         std::map<int64_t, LightMemory> textureMem;
++        // PERFPLAN P1.5: shapes made again alone (CPU worlds that keep a root
++        // per shape): their bytes by shape position, their index in the
++        // scene's shapes, the memory of each one's last remake and of the
++        // last top level.
++        std::map<int64_t, std::string> shapeBytes;
++        std::map<int64_t, int> shapeIndex;
++        std::map<int64_t, std::shared_ptr<LightMemory>> shapeMem;
++        LightMemory topMem;
+         // The lights of either kind of world.
+         pbrt::PunkRayCPUWorld *Lights() const {
+             return cpu ? cpu : wavefront ? pbrt::PunkRayWavefrontLights(wavefront) : nullptr;
+@@ -469,12 +481,16 @@ struct Scene::Impl {
+         // PERFPLAN P1.4: materials and textures made again in place:
+         // parameters (textures: and transform) by position.
+         std::map<int64_t, std::string> materials, textures;
++        // PERFPLAN P1.5: shapes that can be made again alone (ShapeInPlace):
++        // all of each one by shape position.
++        std::map<int64_t, std::string> shapes;
+     };
+     WorldDesc Describe() const;
+     bool CanKeepWorld(const WorldDesc &desc);
+     std::vector<int64_t> areaChanged;  // CanKeepWorld's, for LightsBuild
+     std::set<int64_t> materialsChanged;  // likewise
+     std::set<int64_t> texturesChanged;   // likewise
++    std::set<int64_t> shapesChanged;     // likewise
+     bool lightsChanged = false;           // LightsBuild's, for the report
+     // A shape whose area lights FullBuild records for updates in place: a
+     // static top-level shape (not in a prototype, at most one key).
+@@ -488,7 +504,21 @@ struct Scene::Impl {
+                     return false;
+         return true;
+     }
++    // PERFPLAN P1.5: a shape that can be made again alone on a kept world: a
++    // static top-level shape without area lights, with a "punkrayprimid"
++    // (a dielectric nesting id comes from it; without one, from a counter).
++    static bool ShapeInPlace(const ShapeObj &sh, bool inPrototype) {
++        if (inPrototype || sh.binding.areaLight ||
++            sh.binding.xform.worldFromObject.size() > 1 ||
++            sh.binding.xform.objectFromWorld.size() > 1)
++            return false;
++        for (const Params::Entry &e : sh.params.entries)
++            if (e.name == "punkrayprimid" && e.ints.size() == 1 && e.ints[0] >= 0)
++                return true;
++        return false;
++    }
+     bool LightsBuild(const WorldDesc &desc);
++    void ShapesBuild(const WorldDesc &desc);
+     void FullBuild(WorldDesc desc);
+     bool ViewBuild();
+     void BeginCapture();
+@@ -839,10 +869,13 @@ void Scene::Impl::FreeWorld() {
+         lightMem.push_back(std::move(m));
+     for (auto &[ord, m] : world->textureMem)
+         lightMem.push_back(std::move(m));
++    std::map<int64_t, std::shared_ptr<LightMemory>> shapeMem = std::move(world->shapeMem);
++    lightMem.push_back(std::move(world->topMem));
+     world.reset();
+     pbrt::PunkRayClearWorldCaches();
+     for (LightMemory &m : lightMem)
+         m.Free();
++    shapeMem.clear();
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (gpuWorldSet) {
+         pbrt::CUDATrackedMemoryResource::singleton.FreeCaptured(gpuWorldSet);
+@@ -1042,6 +1075,20 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+     for (const auto &[id, sh] : shapes) {
+         int64_t n = int64_t(shapeOrd.size());
+         shapeOrd[id] = n;
++        // PERFPLAN P1.5: a shape made again alone goes to desc.shapes whole;
++        // the key keeps that it is one, and whether it sets a dielectric
++        // priority (any shape that does changes how the others nest).
++        const bool inPlace = ShapeInPlace(sh, inPrototype.count(id) > 0);
++        k.U64(inPlace);
++        KeyWriter whole;
++        if (inPlace) {
++            bool nest = false;
++            for (const Params::Entry &e : sh.params.entries)
++                nest |= e.name == "punkraydielectricpriority" && !e.ints.empty() &&
++                        e.ints[0] >= 0;
++            k.U64(nest);
++            std::swap(whole, k);
++        }
+         k.Str(sh.type);
+         params(sh.params);
+         const ShapeBinding &b = sh.binding;
+@@ -1067,6 +1114,10 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         k.I64(b.outside ? Ord(b.outside.id) : -1);
+         k.U64(b.reverseOrientation);
+         k.Xform(b.xform);
++        if (inPlace) {
++            std::swap(whole, k);
++            desc.shapes[n] = std::move(whole.s);
++        }
+     }
+     k.U64(prototypes.size());
+     for (const auto &[id, p] : prototypes) {
+@@ -1111,6 +1162,16 @@ bool Scene::Impl::CanKeepWorld(const WorldDesc &desc) {
+         if (it->second != bytes)
+             texturesChanged.insert(ord);
+     }
++    shapesChanged.clear();
++    for (const auto &[ord, bytes] : desc.shapes) {
++        auto it = world->shapeBytes.find(ord);
++        if (it == world->shapeBytes.end())
++            return false;
++        if (it->second != bytes)
++            shapesChanged.insert(ord);
++    }
++    if (!shapesChanged.empty() && !(world->cpu && pbrt::PunkRayCPUKeepsShapes(world->cpu)))
++        return false;
+     materialsChanged.clear();
+     for (const auto &[ord, bytes] : desc.materials) {
+         auto it = world->materialBytes.find(ord);
+@@ -1294,6 +1355,48 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+     return true;
+ }
+ 
++void Scene::Impl::ShapesBuild(const WorldDesc &desc) {
++    // PERFPLAN P1.5: the changed shapes made again alone, in parallel, in
++    // memory of their own (shared by those made together, freed when all of
++    // them have been made again), then the top level over the roots.
++    if (shapesChanged.empty())
++        return;
++    std::vector<pbrt::ShapeSceneEntity> entities;
++    std::vector<int64_t> ords;
++    int64_t ord = 0;
++    for (const auto &[id, sh] : shapes) {
++        if (shapesChanged.count(ord)) {
++            std::vector<pbrt::AnimatedShapeSceneEntity> animated;
++            const size_t before = entities.size();
++            AddShape(*world, sh, &entities, &animated);
++            CHECK(entities.size() == before + 1 && animated.empty());
++            ords.push_back(ord);
++        }
++        ++ord;
++    }
++    auto m = std::shared_ptr<LightMemory>(new LightMemory, [](LightMemory *p) {
++        p->Free();
++        delete p;
++    });
++    m->Begin();
++    std::vector<std::pair<int, pbrt::Primitive>> roots(entities.size());
++    pbrt::ParallelFor(0, int64_t(entities.size()), [&](int64_t i) {
++        roots[i] = {world->shapeIndex.at(ords[i]),
++                    pbrt::PunkRayMakeCPUShape(world->cpu, entities[i])};
++    });
++    m->End();
++    LightMemory top;
++    top.Begin();
++    pbrt::PunkRayReplaceCPUShapes(world->cpu, roots);
++    top.End();
++    world->topMem.Free();
++    world->topMem = std::move(top);
++    for (int64_t o : ords) {
++        world->shapeMem[o] = m;  // the previous remake's, if its last
++        world->shapeBytes[o] = desc.shapes.at(o);
++    }
++}
++
+ void Scene::Impl::FullBuild(WorldDesc desc) {
+     EndView();
+     FreeWorld();
+@@ -1307,6 +1410,7 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+     w.lightBytes = std::move(desc.lights);
+     w.materialBytes = std::move(desc.materials);
+     w.textureBytes = std::move(desc.textures);
++    w.shapeBytes = std::move(desc.shapes);
+     w.lightMem.resize(w.lightBytes.size());
+     w.worldFromRender = *worldFromRender;
+     w.nonAreaLights = lights.size();
+@@ -1380,6 +1484,8 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+             AddShape(w, sh, &topShapes, &topAnimated);
+             if (w.area.count(shapeOrd) && topShapes.size() == before + 1)
+                 w.areaShapeIndex[shapeOrd] = int(before);
++            if (w.shapeBytes.count(shapeOrd) && topShapes.size() == before + 1)
++                w.shapeIndex[shapeOrd] = int(before);
+             continue;
+         }
+         const std::string name = StringPrintf("shape%d", id);
+@@ -1409,8 +1515,12 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+ 
+     if (pbrt::Options->useGPU || pbrt::Options->wavefront)
+         w.wavefront = pbrt::PunkRayCreateWavefront(scene);
+-    else
++    else {
++        // PERFPLAN P1.5: a root per shape (one BVH each under the top level),
++        // so a changed shape is made again alone.
++        scene.punkrayKeepShapes = scene.accelerator.name == "bvh";
+         w.cpu = pbrt::PunkRayBuildCPUWorld(scene);
++    }
+     // SetOptions makes the film, camera and sampler in async jobs: done in
+     // worldMemory, not after it stops being the default.
+     scene.GetCamera();
+@@ -1905,14 +2015,19 @@ Status Scene::Commit(CommitReport *report) {
+         impl->Ordinals();
+         desc = impl->Describe();
+         if (impl->world && impl->CanKeepWorld(desc) && impl->LightsBuild(desc)) {
+-            // PERFPLAN P1.3/P1.4: only lights and materials' parameters
+-            // changed (the view may have too).
++            // PERFPLAN P1.3/P1.4/P1.5: only lights, materials' and textures'
++            // parameters and shapes made again alone changed (the view may
++            // have too).
++            impl->ShapesBuild(desc);
++            if (!impl->shapesChanged.empty())
++                r.rebuilt.push_back("shapes");
+             if (!impl->texturesChanged.empty())
+                 r.rebuilt.push_back("textures");
+             if (!impl->materialsChanged.empty())
+                 r.rebuilt.push_back("materials");
+             if (impl->lightsChanged ||
+-                (impl->materialsChanged.empty() && impl->texturesChanged.empty()))
++                (impl->materialsChanged.empty() && impl->texturesChanged.empty() &&
++                 impl->shapesChanged.empty()))
+                 r.rebuilt.push_back("lights");
+             full = false;
+         }
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index e6a924b..6f9e6e5 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1164,9 +1164,11 @@ TEST(PunkRayAPI, TextScene) {
+     EXPECT_TRUE(scene->Wait().ok);
+     EXPECT_TRUE(std::filesystem::exists(dir + "/moved.pfm"));
+ 
+-    // A world edit (a shape's) and an integrator change need a new Scene.
++    // A world edit (a shape more: a shape's parameters keep the world, PERFPLAN
++    // P1.5) and an integrator change need a new Scene.
+     const std::string edited = ReplaceAll(moved, "  NamedMaterial \"red\"\n  Shape \"sphere\" \"float radius\" 0.5",
+-                                          "  NamedMaterial \"red\"\n  Shape \"sphere\" \"float radius\" 0.45");
++                                          "  NamedMaterial \"red\"\n  Shape \"sphere\" \"float radius\" 0.5\n"
++                                          "  Shape \"sphere\" \"float radius\" 0.2 \"float zmax\" 0.1");
+     ASSERT_NE(edited, moved);
+     EXPECT_FALSE(ts.CanUpdate(edited));
+     EXPECT_FALSE(ts.Update(edited).ok);
+@@ -1536,6 +1538,8 @@ static void RunLightsOnly() {
+         float checkScale = 6.f;
+         std::string checkColor = "0.2 0.3 0.5";
+         float imgScale = 1.f, bump = 0.05f;
++        float sphereRadius = 0.5f, dispX = -1.2f, glowY = 1.2f;
++        bool extraSphere = false;
+     };
+     auto sceneText = [&](const Look &l) {
+         std::string t = StringPrintf(R"(
+@@ -1545,6 +1549,7 @@ Integrator "volpath" "integer maxdepth" 4
+ Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  %f -0.8 5 1]
+ Camera "perspective" "float fov" 45
+ WorldBegin
++Attribute "shape" "integer punkrayprimid" 5
+ MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [0.05 0.05 0.05]
+   "rgb sigma_s" [0.2 0.2 0.2]
+ LightSource "distant" "point3 from" [1 4 2] "point3 to" [0 0 0] "rgb L" [%f %f %f]
+@@ -1562,11 +1567,11 @@ AttributeEnd
+ AttributeBegin
+   Material "coateddiffuse" "rgb reflectance" [%s]
+   Translate 0.3 %f 0
+-  Shape "sphere" "float radius" 0.5
++  Shape "sphere" "float radius" %f
+ AttributeEnd
+ AttributeBegin
+   AreaLightSource "diffuse" "rgb L" [%f %f %f]
+-  Translate 1.2 1.2 -0.5
++  Translate 1.2 %f -0.5
+   Shape "sphere" "float radius" 0.15
+ AttributeEnd
+ AttributeBegin
+@@ -1580,8 +1585,9 @@ AttributeEnd
+ )",
+                                      dir.c_str(), l.camX, l.sun, l.sun, l.sun, l.dome, l.dome,
+                                      l.dome, l.pointI, l.pointI, l.pointI, dir.c_str(),
+-                                     l.sphereColor.c_str(), l.sphereY, 3 * l.glow, 2 * l.glow,
+-                                     l.glow, l.rect, l.rect, 0.8f * l.rect);
++                                     l.sphereColor.c_str(), l.sphereY, l.sphereRadius,
++                                     3 * l.glow, 2 * l.glow, l.glow, l.glowY, l.rect, l.rect,
++                                     0.8f * l.rect);
+         const std::string sphere =
+             StringPrintf("Material \"coateddiffuse\" \"rgb reflectance\" [%s]",
+                          l.sphereColor.c_str());
+@@ -1607,13 +1613,16 @@ AttributeEnd
+ Texture "bump" "float" "constant" "float value" %f
+ AttributeBegin
+   Material "diffuse" "texture reflectance" "img"
+-  Translate -1.2 0.2 0.5
++  Translate %f 0.2 0.5
+   Scale 0.5 0.5 0.5
+   Shape "plymesh" "string filename" "%s/mesh.ply" "texture displacement" "bump"
+     "float edgelength" 0.5
+ AttributeEnd
+ )",
+-                          dir.c_str(), l.imgScale, l.bump, dir.c_str());
++                          dir.c_str(), l.imgScale, l.bump, l.dispX, dir.c_str());
++        if (l.extraSphere)
++            t += "AttributeBegin\n  Translate -0.5 0.3 1\n"
++                 "  Shape \"sphere\" \"float radius\" 0.2\nAttributeEnd\n";
+         if (l.domeImage)
+             t = ReplaceAll(t, StringPrintf("LightSource \"infinite\" \"rgb L\" [%f %f %f]",
+                                            l.dome, l.dome, l.dome),
+@@ -1628,8 +1637,9 @@ AttributeEnd
+                  "  LightSource \"point\" \"rgb I\" [2 2 2]\nAttributeEnd\n";
+         return t;
+     };
+-    // The edits, in order, and what Commit should rebuild ("lights": the
+-    // world kept). The PLY is rewritten in place before edit `plyEdit`.
++    // The edits, in order, and what Commit should rebuild first ("lights":
++    // the world kept; "shapes": on CPU volpath, a full rebuild elsewhere for
++    // now). The PLY is rewritten in place before edit `plyEdit`.
+     std::vector<std::pair<Look, std::string>> edits;
+     {
+         Look l;
+@@ -1650,8 +1660,8 @@ AttributeEnd
+         l.sphereColor = "0.2 0.6 0.3";
+         edits.push_back({l, "materials"});  // a material's parameter
+         l.sphereY = 0.8f;
+-        edits.push_back({l, "world"});  // a shape's transform
+-        edits.push_back({l, "world"});  // the PLY rewritten in place, same name
++        edits.push_back({l, "shapes"});  // a shape's transform
++        edits.push_back({l, "shapes"});  // the PLY rewritten in place, same name
+         l.sun = 2.5f;
+         edits.push_back({l, "lights"});  // after a rebuild
+         l.glow = 2.f;
+@@ -1692,7 +1702,32 @@ AttributeEnd
+         edits.push_back({l, "materials"});  // after that rebuild
+         l.sphereDiffuse = true;
+         edits.push_back({l, "world"});  // a material's type
++        // PERFPLAN P1.5: shapes made again alone.
++        l.sphereY = 0.7f;
++        edits.push_back({l, "shapes"});  // a shape's transform
++        l.sphereRadius = 0.45f;
++        edits.push_back({l, "shapes"});  // a shape's parameter
++        l.sphereY = 0.75f;
++        l.sun = 3.f;
++        edits.push_back({l, "shapes"});  // a shape and a light
++        l.dispX = -1.1f;
++        edits.push_back({l, "shapes"});  // a displaced mesh's transform
++        l.dispX = -1.15f;
++        l.sphereRadius = 0.5f;
++        edits.push_back({l, "shapes"});  // two shapes
++        l.glowY = 1.3f;
++        edits.push_back({l, "world"});  // an emissive shape's transform
++        l.extraSphere = true;
++        edits.push_back({l, "world"});  // a shape more
++        l.sphereY = 0.65f;
++        edits.push_back({l, "shapes"});  // after that rebuild
+     }
++    // Shapes are made again alone on CPU volpath worlds only, for now.
++    const bool keepsShapes = !Options->wavefront && !Options->useGPU;
++    auto expected = [&](size_t i) {
++        const std::string &e = edits[i].second;
++        return e == "shapes" && !keepsShapes ? std::string("world") : e;
++    };
+     const size_t plyEdit = 8;
+     ParityMesh moved = mesh;
+     for (Point3f &p : moved.p)
+@@ -1712,7 +1747,7 @@ AttributeEnd
+         float keptCamX = 0;
+         for (size_t i = 0; i < edits.size(); ++i) {
+             const Look &l = edits[i].first;
+-            if (edits[i].second == "world")
++            if (expected(i) == "world")
+                 keptCamX = l.camX;
+             if (i == plyEdit)
+                 writeMesh(moved, 10);
+@@ -1750,7 +1785,7 @@ AttributeEnd
+     EXPECT_TRUE(scene->Wait().ok);
+     std::string why;
+     for (size_t i = 0; i < edits.size(); ++i) {
+-        const std::string &expect = edits[i].second;
++        const std::string expect = expected(i);
+         SCOPED_TRACE(StringPrintf("edit %d (%s)", int(i), expect));
+         if (i == plyEdit)
+             writeMesh(moved, 10);
+@@ -1772,6 +1807,120 @@ AttributeEnd
+     std::filesystem::remove_all(dir);
+ }
+ 
++// PERFPLAN P1.5: many edits in a row of the same shapes on one kept world
++// (each remake's memory is freed at the next), meshes big enough for
++// multi-level BVHs; the last image as a cold build's.
++static void RunShapeEdits() {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_shapeedits_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    {
++        // A wavy 80x80 grid.
++        const int n = 80;
++        std::vector<int> tri;
++        std::vector<Point3f> p;
++        std::vector<Normal3f> nn;
++        std::vector<Point2f> uv;
++        for (int y = 0; y <= n; ++y)
++            for (int x = 0; x <= n; ++x) {
++                const Float u = Float(x) / n, v = Float(y) / n;
++                p.push_back({2 * u - 1, 2 * v - 1, 0.1f * std::sin(9 * u) * std::cos(7 * v)});
++                nn.push_back({0, 0, 1});
++                uv.push_back({u, v});
++            }
++        for (int y = 0; y < n; ++y)
++            for (int x = 0; x < n; ++x) {
++                const int a = y * (n + 1) + x;
++                for (int i : {a, a + 1, a + n + 2, a, a + n + 2, a + n + 1})
++                    tri.push_back(i);
++            }
++        ASSERT_TRUE(WritePLY(dir + "/grid.ply", tri, {}, p, nn, uv, {}));
++    }
++    auto sceneText = [&](int edit) {
++        std::string t = StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/x.pfm"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 3
++Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  0 -0.5 6 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++Attribute "shape" "integer punkrayprimid" 3
++LightSource "distant" "point3 from" [1 4 2] "point3 to" [0 0 0] "rgb L" [3 3 3]
++LightSource "infinite" "rgb L" [0.2 0.2 0.2]
++)",
++                                     dir.c_str());
++        for (int i = 0; i < 4; ++i) {
++            // Shapes 1-3 move with each edit; shape 0 stays.
++            const Float dx = i == 0 ? 0 : 0.02f * (edit % 7) * (i % 2 ? 1 : -1);
++            t += StringPrintf(R"(AttributeBegin
++  Material "diffuse" "rgb reflectance" [%f 0.5 0.4]
++  Translate %f %f %f
++  Rotate %f 1 0 0
++  Shape "plymesh" "string filename" "%s/grid.ply"
++AttributeEnd
++)",
++                              0.2f * i + 0.1f, -1.5f + i + dx, 0.2f * i, -0.3f * i, -60.f + 10 * i,
++                              dir.c_str());
++        }
++        return t;
++    };
++    const int edits = 25;
++    {
++        api::SceneOptions opts;
++        opts.device = Options->useGPU ? "gpu" : "cpu";
++        api::Status st;
++        std::unique_ptr<api::Scene> cold = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(cold)) << st.message;
++        api::TextScene ts(*cold, "srgb");
++        ASSERT_TRUE(ts.Update(sceneText(edits)).ok);
++        Options->imageFile = dir + "/cold.pfm";
++        ASSERT_TRUE(cold->Commit().ok);
++        ASSERT_TRUE(cold->Render(nullptr).ok);
++        EXPECT_TRUE(cold->Wait().ok);
++    }
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(scene)) << st.message;
++    api::TextScene ts(*scene, "srgb");
++    ASSERT_TRUE(ts.Update(sceneText(0)).ok);
++    const bool keepsShapes = !Options->wavefront && !Options->useGPU;
++    for (int e = 0; e <= edits; ++e) {
++        SCOPED_TRACE(StringPrintf("edit %d", e));
++        if (e > 0)
++            ASSERT_TRUE(ts.Replace(sceneText(e)).ok);
++        Options->imageFile = dir + "/kept.pfm";
++        api::Scene::CommitReport report;
++        ASSERT_TRUE(scene->Commit(&report).ok);
++        ASSERT_FALSE(report.rebuilt.empty());
++        // Edit 7 moves nothing (e % 7 == 0): the lights are "made again".
++        if (e > 0 && e % 7)
++            EXPECT_EQ(keepsShapes ? "shapes" : "world", report.rebuilt[0]);
++        ASSERT_TRUE(scene->Render(nullptr).ok);
++        EXPECT_TRUE(scene->Wait().ok);
++    }
++    std::string why;
++    EXPECT_TRUE(SameImage(dir + "/cold.pfm", dir + "/kept.pfm", &why)) << why;
++    scene.reset();
++    punkrayWorldFromRender.reset();
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, ShapeEdits) {
++    if (!PunkRayCacheAcrossWorlds())
++        return;
++    for (bool wavefront : {false, true}) {
++        if (wavefront && Options->useGPU)
++            break;
++        Options->wavefront = wavefront;
++        RunShapeEdits();
++    }
++    Options->wavefront = false;
++}
++
+ // CPU volpath, CPU wavefront, and the GPU with pbrt_test --gpu.
+ TEST(PunkRayAPI, LightsOnlyCommit) {
+     // With the L2 arena (--gpu-memory device) every world change rebuilds.
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 184ce3f..0fe886a 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1774,6 +1774,124 @@ std::vector<Light> BasicScene::CreateLights(
+     return lights;
+ }
+ 
++// Punk Ray (PERFPLAN P1.5): one static shape's primitives from its made shapes,
++// as CreateAggregate makes them (`areaLights`: the shape's area lights, if
++// any). Frees the entity's parameters.
++static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shape> &shapes,
++                                   const pstd::vector<Light> *areaLights,
++                                   const NamedTextures &textures,
++                                   const std::map<std::string, Medium> &media,
++                                   const std::map<std::string, pbrt::Material> &namedMaterials,
++                                   const std::vector<pbrt::Material> &materials,
++                                   Allocator alloc, std::vector<Primitive> *primitives) {
++    auto findMedium = [&media](const std::string &s, const FileLoc *loc) -> Medium {
++        if (s.empty())
++            return nullptr;
++        auto iter = media.find(s);
++        if (iter == media.end())
++            ErrorExit(loc, "%s: medium not defined", s);
++        return iter->second;
++    };
++    FloatTexture alphaTex = nullptr;
++    std::string alphaTexName = sh.parameters.GetTexture("alpha");
++    if (!alphaTexName.empty()) {
++        if (auto iter = textures.floatTextures.find(alphaTexName);
++            iter != textures.floatTextures.end())
++            alphaTex = iter->second;
++        else
++            ErrorExit(&sh.loc, "%s: couldn't find float texture for \"alpha\" parameter.",
++                      alphaTexName);
++    } else if (Float alpha = sh.parameters.GetOneFloat("alpha", 1.f); alpha < 1.f)
++        alphaTex = alloc.new_object<FloatConstantTexture>(alpha);
++    // Punk Ray: id reported for hits on this shape.
++    const int punkrayPrimId = sh.parameters.GetOneInt("punkrayprimid", -1);
++    const uint64_t punkrayLinkMask = PunkRayLinkMask(sh.parameters);
++    const PunkRayShapePrimvars punkrayPv =
++        PunkRayReadShapePrimvars(sh.parameters, &sh.loc, alloc);
++    sh.parameters.ReportUnused();  // do now so can grab alpha...
++
++    pbrt::Material mtl = nullptr;
++    if (!sh.materialName.empty()) {
++        auto iter = namedMaterials.find(sh.materialName);
++        if (iter == namedMaterials.end())
++            ErrorExit(&sh.loc, "%s: no named material defined.", sh.materialName);
++        mtl = iter->second;
++    } else {
++        CHECK_LT(sh.materialIndex, materials.size());
++        mtl = materials[sh.materialIndex];
++    }
++
++    pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
++                             findMedium(sh.outsideMedium, &sh.loc));
++    const int punkrayNest = PunkRayReadNest(sh.parameters, mtl);
++
++    for (size_t j = 0; j < shapes.size(); ++j) {
++        // Possibly create area light for shape
++        Light area = nullptr;
++        // Will not be present in the map if it has an "interface"
++        // material...
++        if (sh.lightIndex != -1 && areaLights)
++            area = (*areaLights)[j];
++
++        if (!area && !mi.IsMediumTransition() && !alphaTex && punkrayPrimId < 0 &&
++            punkrayNest < 0 && punkrayLinkMask == ~uint64_t(0) && punkrayPv.n == 0)
++            primitives->push_back(GPUVisibleNew<SimplePrimitive>(shapes[j], mtl));
++        else {
++            GeometricPrimitive *gp =
++                GPUVisibleNew<GeometricPrimitive>(shapes[j], mtl, area, mi, alphaTex);
++            gp->SetPunkRayPrimId(punkrayPrimId);
++            gp->SetPunkRayNest(punkrayNest);
++            gp->SetPunkRayLinkMask(punkrayLinkMask);
++            gp->SetPunkRayShapePrimvars(punkrayPv.pv, punkrayPv.n, punkrayPv.count);
++            primitives->push_back(gp);
++        }
++    }
++    sh.parameters.FreeParameters();
++    sh = ShapeSceneEntity();
++}
++
++Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &textures,
++                                 const std::map<std::string, Medium> &media,
++                                 const std::map<std::string, pbrt::Material> &namedMaterials,
++                                 const std::vector<pbrt::Material> &materials,
++                                 const ParameterDictionary &accelParams) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    Allocator alloc = Options->useGPU ? Allocator(&CUDATrackedMemoryResource::singleton)
++                                      : Allocator();
++#else
++    Allocator alloc;
++#endif
++    CHECK_EQ(sh.lightIndex, -1);
++    pstd::vector<pbrt::Shape> shapes =
++        Shape::Create(sh.name, sh.renderFromObject, sh.objectFromRender,
++                      sh.reverseOrientation, sh.parameters, textures.ShapeFloatTextures(),
++                      &sh.loc, alloc);
++    std::vector<Primitive> prims;
++    if (shapes.empty()) {
++        sh.parameters.FreeParameters();
++        sh = ShapeSceneEntity();
++        return nullptr;
++    }
++    PunkRayShapePrimitives(sh, shapes, nullptr, textures, media, namedMaterials, materials,
++                           alloc, &prims);
++    if (prims.size() == 1)
++        return prims[0];
++    return BVHAggregate::Create(std::move(prims), accelParams);
++}
++
++Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
++                                const std::vector<Primitive> &otherRoots,
++                                const ParameterDictionary &accelParams) {
++    std::vector<Primitive> prims;
++    for (Primitive p : shapeRoots)
++        if (p)
++            prims.push_back(p);
++    prims.insert(prims.end(), otherRoots.begin(), otherRoots.end());
++    if (prims.empty())
++        return nullptr;
++    return BVHAggregate::Create(std::move(prims), accelParams);
++}
++
+ Primitive BasicScene::CreateAggregate(
+     const NamedTextures &textures,
+     const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
+@@ -1854,60 +1972,50 @@ Primitive BasicScene::CreateAggregate(
+             pstd::vector<pbrt::Shape> &shapes = shapeVectors[i];
+             if (shapes.empty())
+                 continue;
+-
+-            FloatTexture alphaTex = getAlphaTexture(sh.parameters, &sh.loc);
+-            // Punk Ray: id reported for hits on this shape.
+-            const int punkrayPrimId = sh.parameters.GetOneInt("punkrayprimid", -1);
+-            const uint64_t punkrayLinkMask = PunkRayLinkMask(sh.parameters);
+-            const PunkRayShapePrimvars punkrayPv =
+-                PunkRayReadShapePrimvars(sh.parameters, &sh.loc, alloc);
+-            sh.parameters.ReportUnused();  // do now so can grab alpha...
+-
+-            pbrt::Material mtl = nullptr;
+-            if (!sh.materialName.empty()) {
+-                auto iter = namedMaterials.find(sh.materialName);
+-                if (iter == namedMaterials.end())
+-                    ErrorExit(&sh.loc, "%s: no named material defined.", sh.materialName);
+-                mtl = iter->second;
+-            } else {
+-                CHECK_LT(sh.materialIndex, materials.size());
+-                mtl = materials[sh.materialIndex];
+-            }
+-
+-            pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
+-                                     findMedium(sh.outsideMedium, &sh.loc));
+-            const int punkrayNest = PunkRayReadNest(sh.parameters, mtl);
+-
+             auto iter = shapeIndexToAreaLights.find(i);
+-            for (size_t j = 0; j < shapes.size(); ++j) {
+-                // Possibly create area light for shape
+-                Light area = nullptr;
+-                // Will not be present in the map if it has an "interface"
+-                // material...
+-                if (sh.lightIndex != -1 && iter != shapeIndexToAreaLights.end())
+-                    area = (*iter->second)[j];
+-
+-                if (!area && !mi.IsMediumTransition() && !alphaTex && punkrayPrimId < 0 &&
+-                    punkrayNest < 0 && punkrayLinkMask == ~uint64_t(0) && punkrayPv.n == 0)
+-                    primitives.push_back(GPUVisibleNew<SimplePrimitive>(shapes[j], mtl));
+-                else {
+-                    GeometricPrimitive *gp =
+-                        GPUVisibleNew<GeometricPrimitive>(shapes[j], mtl, area, mi, alphaTex);
+-                    gp->SetPunkRayPrimId(punkrayPrimId);
+-                    gp->SetPunkRayNest(punkrayNest);
+-                    gp->SetPunkRayLinkMask(punkrayLinkMask);
+-                    gp->SetPunkRayShapePrimvars(punkrayPv.pv, punkrayPv.n, punkrayPv.count);
+-                    primitives.push_back(gp);
+-                }
+-            }
+-            sh.parameters.FreeParameters();
+-            sh = ShapeSceneEntity();
++            PunkRayShapePrimitives(sh, shapes,
++                                   iter == shapeIndexToAreaLights.end() ? nullptr
++                                                                        : iter->second,
++                                   textures, media, namedMaterials, materials, alloc,
++                                   &primitives);
+         }
+         return primitives;
+     };
+ 
+     LOG_VERBOSE("Starting shapes");
+-    std::vector<Primitive> primitives = CreatePrimitivesForShapes(shapes, shapeIndexToAreaLights);
++    std::vector<Primitive> primitives;
++    if (!punkrayKeepShapes)
++        primitives = CreatePrimitivesForShapes(shapes, shapeIndexToAreaLights);
++    else {
++        // Punk Ray (PERFPLAN P1.5): a root per top-level static shape (its BVH,
++        // or its one primitive), so one can be made again alone.
++        pstd::vector<pstd::vector<pbrt::Shape>> shapeVectors(shapes.size());
++        ParallelFor(0, shapes.size(), [&](int64_t i) {
++            const auto &sh = shapes[i];
++            shapeVectors[i] = Shape::Create(
++                sh.name, sh.renderFromObject, sh.objectFromRender, sh.reverseOrientation,
++                sh.parameters, textures.ShapeFloatTextures(), &sh.loc, alloc);
++        });
++        std::vector<std::vector<Primitive>> perShape(shapes.size());
++        for (size_t i = 0; i < shapes.size(); ++i) {
++            if (shapeVectors[i].empty())
++                continue;
++            auto iter = shapeIndexToAreaLights.find(i);
++            PunkRayShapePrimitives(shapes[i], shapeVectors[i],
++                                   iter == shapeIndexToAreaLights.end() ? nullptr
++                                                                        : iter->second,
++                                   textures, media, namedMaterials, materials, alloc,
++                                   &perShape[i]);
++        }
++        punkrayShapeRoots.assign(shapes.size(), nullptr);
++        ParallelFor(0, shapes.size(), [&](int64_t i) {
++            if (perShape[i].size() == 1)
++                punkrayShapeRoots[i] = perShape[i][0];
++            else if (!perShape[i].empty())
++                punkrayShapeRoots[i] =
++                    BVHAggregate::Create(std::move(perShape[i]), accelerator.parameters);
++        });
++    }
+ 
+     shapes.clear();
+     shapes.shrink_to_fit();
+@@ -2093,7 +2201,11 @@ Primitive BasicScene::CreateAggregate(
+     // Accelerator
+     Primitive aggregate = nullptr;
+     LOG_VERBOSE("Starting top-level accelerator");
+-    if (!primitives.empty())
++    if (punkrayKeepShapes) {
++        punkrayOtherRoots = std::move(primitives);
++        aggregate = PunkRayCreateTopLevel(punkrayShapeRoots, punkrayOtherRoots,
++                                          accelerator.parameters);
++    } else if (!primitives.empty())
+         aggregate = CreateAccelerator(accelerator.name, std::move(primitives),
+                                       accelerator.parameters);
+     LOG_VERBOSE("Finished top-level accelerator");
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index cf180f6..86c1742 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -290,6 +290,18 @@ struct TransformSet {
+ };
+ 
+ // BasicScene Definition
++// Punk Ray (PERFPLAN P1.5): see BasicScene::punkrayKeepShapes. A shape without
++// area lights; allocates from the default resource (managed memory on GPU
++// runs). Frees the entity's parameters.
++Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &textures,
++                                 const std::map<std::string, Medium> &media,
++                                 const std::map<std::string, Material> &namedMaterials,
++                                 const std::vector<Material> &materials,
++                                 const ParameterDictionary &accelParams);
++Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
++                                const std::vector<Primitive> &otherRoots,
++                                const ParameterDictionary &accelParams);
++
+ class BasicScene {
+   public:
+     // BasicScene Public Methods
+@@ -408,6 +420,16 @@ class BasicScene {
+     // Punk Ray (patch 48): per instance, its primvars (array, count).
+     std::vector<std::pair<const PunkRayMeshPrimvar *, int>> punkrayInstancePrimvars;
+     std::map<InternedString, InstanceDefinitionSceneEntity *> instanceDefinitions;
++    // Punk Ray (PERFPLAN P1.5): with punkrayKeepShapes (a "bvh" accelerator),
++    // CreateAggregate gives each top-level static shape its own root (its
++    // primitives' BVH, or its one primitive; null for none) in
++    // punkrayShapeRoots, by index in `shapes`. The other top-level
++    // primitives (animated shapes, instances) go to punkrayOtherRoots, and the
++    // aggregate is PunkRayCreateTopLevel over both. A shape can then be made
++    // again alone (PunkRayCreateShapeRoot) and the top level rebuilt; the
++    // hits are the same as with one BVH over everything.
++    bool punkrayKeepShapes = false;
++    std::vector<Primitive> punkrayShapeRoots, punkrayOtherRoots;
+ 
+   private:
+     // BasicScene Private Methods
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 59259d7..288981b 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -933,9 +933,11 @@ GPUFloatPtexTexture *GPUFloatPtexTexture::Create(
+ 
+     auto key = std::make_tuple(filename, encodingString, scale);
+     ++ptexCacheLookups;
++    // Punk Ray (PERFPLAN P1.4): not for textures in memory of their own.
++    const bool own = PunkRayOwnMemory();
+     ptexCacheMutex.lock();
+     if (auto iter = ptexFloatTextureCache.find(key);
+-        iter != ptexFloatTextureCache.end()) {
++        !own && iter != ptexFloatTextureCache.end()) {
+         GPUFloatPtexTexture *tex = iter->second;
+         ptexCacheMutex.unlock();
+         ++ptexCacheHits;
+@@ -945,6 +947,8 @@ GPUFloatPtexTexture *GPUFloatPtexTexture::Create(
+         ColorEncoding encoding = ColorEncoding::Get(encodingString, alloc);
+         GPUFloatPtexTexture *tex =
+             alloc.new_object<GPUFloatPtexTexture>(filename, encoding, scale, alloc);
++        if (own)
++            return tex;
+ 
+         ptexCacheMutex.lock();
+         CHECK(ptexFloatTextureCache.find(key) == ptexFloatTextureCache.end());
+@@ -1008,9 +1012,10 @@ GPUSpectrumPtexTexture *GPUSpectrumPtexTexture::Create(
+     Float scale = parameters.GetOneFloat("scale", 1.f);
+ 
+     auto key = std::make_tuple(filename, encodingString, scale);
++    const bool own = PunkRayOwnMemory();  // as GPUFloatPtexTexture's
+     ptexCacheMutex.lock();
+     if (auto iter = ptexSpectrumTextureCache.find(key);
+-        iter != ptexSpectrumTextureCache.end()) {
++        !own && iter != ptexSpectrumTextureCache.end()) {
+         GPUSpectrumPtexTexture *tex = iter->second;
+         ptexCacheMutex.unlock();
+         return tex;
+@@ -1019,6 +1024,8 @@ GPUSpectrumPtexTexture *GPUSpectrumPtexTexture::Create(
+         ColorEncoding encoding = ColorEncoding::Get(encodingString, alloc);
+         GPUSpectrumPtexTexture *tex = alloc.new_object<GPUSpectrumPtexTexture>(
+             filename, encoding, scale, spectrumType, alloc);
++        if (own)
++            return tex;
+ 
+         ptexCacheMutex.lock();
+         CHECK(ptexSpectrumTextureCache.find(key) == ptexSpectrumTextureCache.end());
+@@ -1743,8 +1750,10 @@ static const PunkRayVdbPoints *PunkRayVdbPointsGet(const std::string &filename,
+     (void)registered;
+     std::lock_guard<std::mutex> lock(mutex);
+     const std::string key = filename + "|" + attrib + "|" + radattrib;
++    // Punk Ray (PERFPLAN P1.4): not for textures in memory of their own.
++    const bool own = PunkRayOwnMemory();
+     auto it = cache.find(key);
+-    if (it != cache.end())
++    if (!own && it != cache.end())
+         return it->second;
+     const PunkRayVdbPoints *result = nullptr;
+     try {
+@@ -1788,7 +1797,8 @@ static const PunkRayVdbPoints *PunkRayVdbPointsGet(const std::string &filename,
+     } catch (const std::exception &e) {
+         Warning(loc, "punkraypointread: %s: %s", filename, e.what());
+     }
+-    cache[key] = result;
++    if (!own)
++        cache[key] = result;
+     return result;
+ }
+ 
+@@ -1845,8 +1855,10 @@ static PunkRayVolumeSample PunkRayVolumeSampleParams(const Transform &renderFrom
+     nanovdb::GridHandle<NanoVDBBuffer> *h = nullptr;
+     {
+         std::lock_guard<std::mutex> lock(mutex);
++        // Punk Ray (PERFPLAN P1.4): not for textures in memory of their own.
++        const bool own = PunkRayOwnMemory();
+         auto it = cache.find(filename);
+-        if (it != cache.end())
++        if (!own && it != cache.end())
+             h = it->second;
+         else {
+             NanoVDBBuffer buf(alloc);
+@@ -1857,7 +1869,8 @@ static PunkRayVolumeSample PunkRayVolumeSampleParams(const Transform &renderFrom
+                 Warning(loc, "punkrayvolumesample: %s: %s", filename, e.what());
+                 h = nullptr;
+             }
+-            cache[filename] = h;
++            if (!own)
++                cache[filename] = h;
+         }
+     }
+     if (h && *h) {
+diff --git a/src/pbrt/util/buffercache.h b/src/pbrt/util/buffercache.h
+index cfcc834..2a45d01 100644
+--- a/src/pbrt/util/buffercache.h
++++ b/src/pbrt/util/buffercache.h
+@@ -1,6 +1,9 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: world caches, edits on a kept
++//   world.
++// See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_BUFFERCACHE_H
+ #define PBRT_UTIL_BUFFERCACHE_H
+@@ -9,6 +12,7 @@
+ 
+ #include <pbrt/util/check.h>
+ #include <pbrt/util/hash.h>
++#include <pbrt/util/memory.h>
+ #include <pbrt/util/print.h>
+ #include <pbrt/util/pstd.h>
+ #include <pbrt/util/stats.h>
+@@ -32,6 +36,12 @@ class BufferCache {
+   public:
+     // BufferCache Public Methods
+     const T *LookupOrAdd(pstd::span<const T> buf, Allocator alloc) {
++        // Punk Ray (PERFPLAN P1.5): not for objects in memory of their own.
++        if (PunkRayOwnMemory()) {
++            T *ptr = alloc.allocate_object<T>(buf.size());
++            std::copy(buf.begin(), buf.end(), ptr);
++            return ptr;
++        }
+         ++nBufferCacheLookups;
+         // Return pointer to data if _buf_ contents are already in the cache
+         Buffer lookupBuffer(buf.data(), buf.size());
+diff --git a/src/pbrt/util/memory.cpp b/src/pbrt/util/memory.cpp
+index b68fe7c..4b40aed 100644
+--- a/src/pbrt/util/memory.cpp
++++ b/src/pbrt/util/memory.cpp
+@@ -84,11 +84,30 @@ size_t GetCurrentRSS() {
+ static std::mutex worldCachesMutex;
+ static std::vector<std::function<void()>> *worldCaches;
+ static std::atomic<int> worldGeneration{0};
++static std::atomic<int> allocatorEpoch{0};
+ 
+ int PunkRayWorldGeneration() {
+     return worldGeneration.load();
+ }
+ 
++int PunkRayAllocatorEpoch() {
++    return allocatorEpoch.load();
++}
++
++void PunkRayNewAllocators() {
++    ++allocatorEpoch;
++}
++
++static std::atomic<bool> ownMemory{false};
++
++bool PunkRayOwnMemory() {
++    return ownMemory.load(std::memory_order_relaxed);
++}
++
++void PunkRaySetOwnMemory(bool own) {
++    ownMemory = own;
++}
++
+ void PunkRayRegisterWorldCache(std::function<void()> clear) {
+     std::lock_guard<std::mutex> lock(worldCachesMutex);
+     if (!worldCaches)
+@@ -106,6 +125,7 @@ void PunkRayClearWorldCaches() {
+     for (const auto &clear : clears)
+         clear();
+     ++worldGeneration;
++    ++allocatorEpoch;
+ }
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/memory.h b/src/pbrt/util/memory.h
+index 32a5fdf..62049d8 100644
+--- a/src/pbrt/util/memory.h
++++ b/src/pbrt/util/memory.h
+@@ -215,9 +215,20 @@ class PunkRayCaptureResource : public pstd::pmr::memory_resource {
+ // Register once (a function-local static), from any thread.
+ void PunkRayRegisterWorldCache(std::function<void()> clear);
+ void PunkRayClearWorldCaches();
+-// Counts PunkRayClearWorldCaches calls: per-thread allocators of a world's
+-// objects (GPUVisibleNew) start over when it changes.
++// Counts PunkRayClearWorldCaches calls (the texture cache's world).
+ int PunkRayWorldGeneration();
++// Per-thread allocators of a world's objects (GPUVisibleNew) start over when
++// this changes: at each PunkRayClearWorldCaches and PunkRayNewAllocators
++// (PERFPLAN P1.5: objects made again in memory of their own, which may be
++// freed while the world lives; its address may come back for another).
++int PunkRayAllocatorEpoch();
++void PunkRayNewAllocators();
++// PERFPLAN P1.3-P1.5: set while objects are made again on a kept world in
++// memory of their own (freed when they're made again): what's made then
++// neither takes from nor adds to the world caches above (an entry would
++// outlive that memory, or point into memory freed before the entry's user).
++bool PunkRayOwnMemory();
++void PunkRaySetOwnMemory(bool own);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index 9d5c60b..fcd3b09 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -342,8 +342,10 @@ const bool imageCacheRegistered = (PunkRayRegisterWorldCache([] {
+ std::shared_ptr<const Image> LoadImage(const std::string &file, const std::string &encoding) {
+     std::string key = file + "|" + encoding;
+     std::lock_guard<std::mutex> lock(imageCacheMutex);
++    // Punk Ray (PERFPLAN P1.4): not for objects in memory of their own.
++    const bool own = PunkRayOwnMemory();
+     auto it = imageCache.find(key);
+-    if (it != imageCache.end())
++    if (!own && it != imageCache.end())
+         return it->second;
+     std::shared_ptr<const Image> img;
+     if (FileExists(file)) {
+@@ -353,7 +355,8 @@ std::shared_ptr<const Image> LoadImage(const std::string &file, const std::strin
+     } else {
+         Warning("%s: displacement graph image not found.", file);
+     }
+-    imageCache[key] = img;
++    if (!own)
++        imageCache[key] = img;
+     return img;
+ }
+ 
+diff --git a/src/pbrt/util/punkraypoints.cpp b/src/pbrt/util/punkraypoints.cpp
+index d2a8a4f..dcca6a0 100644
+--- a/src/pbrt/util/punkraypoints.cpp
++++ b/src/pbrt/util/punkraypoints.cpp
+@@ -78,8 +78,10 @@ const PunkRayPointCloud *PunkRayPointCloud::Get(const std::string &filename,
+                                     true);
+     (void)registered;
+     std::lock_guard<std::mutex> lock(mutex);
++    // Punk Ray (PERFPLAN P1.4): not for objects in memory of their own.
++    const bool own = PunkRayOwnMemory();
+     auto it = cache.find(filename);
+-    if (it != cache.end())
++    if (!own && it != cache.end())
+         return it->second;
+     const PunkRayPointCloud *result = nullptr;
+     std::ifstream in(filename, std::ios::binary);
+@@ -120,7 +122,8 @@ const PunkRayPointCloud *PunkRayPointCloud::Get(const std::string &filename,
+             result = pc;
+         }
+     }
+-    cache[filename] = result;
++    if (!own)
++        cache[filename] = result;
+     return result;
+ }
+ 
+-- 
+2.43.0
+

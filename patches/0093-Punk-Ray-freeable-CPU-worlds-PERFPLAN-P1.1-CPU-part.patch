@@ -1,0 +1,1089 @@
+From 4d822a62e1d2105a10a833bd5f0c32defb095016 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 4 Dec 2026 20:29:51 +0100
+Subject: [PATCH 093/183] Punk Ray: freeable CPU worlds (PERFPLAN P1.1, CPU
+ part)
+
+A full rebuild in punkray::Scene now frees the previous world on the CPU
+(volpath and wavefront) instead of retiring it. A world is built with the
+scene's capture resource as the default resource; FreeWorld deletes the
+CPU world and wavefront integrator, clears the world caches and frees
+everything the capture holds. GPU worlds are still retired.
+
+- World cache registry (util/memory): every global cache that holds
+  world-allocated objects registers a clear function (spectra, image
+  textures, ptex, VDB points/volumes, point clouds, measured BxDFs, gamma
+  encodings, triangle/bilinear meshes, buffer caches, displacement graph
+  images); PunkRayWorldGeneration restarts GPUVisibleNew's per-thread
+  buffers.
+- The BVH's nodes and prims and GPUVisibleNew come from the world's
+  allocator on the CPU too; the light spectrum cache uses new/delete.
+- Scene::Reset (stream version 2, OpReset) drops all entities;
+  TextScene::Replace takes a changed world in the same Scene.
+- glibc: a fixed 256 KB mmap threshold; the adaptive one fragmented the
+  per-thread arenas (~2 MB RSS per rebuild).
+- --replay takes several API streams in one process (--outfile "%s").
+
+Tests: FreedWorlds (50 rebuilds of a 180k-triangle world, RSS flat to
+<10 MB, image identical), TextScene Replace vs a cold render; 74 scenes
+in one process identical to text renders (volpath, wavefront), clean
+under ASan.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/bxdfs.cpp              |   4 +
+ src/pbrt/cmd/pbrt.cpp           |  28 ++++++-
+ src/pbrt/cpu/aggregates.cpp     |  12 +--
+ src/pbrt/cpu/aggregates.h       |   9 ++-
+ src/pbrt/cpu/render.cpp         |   4 +
+ src/pbrt/cpu/render.h           |   3 +
+ src/pbrt/gpu/memory.h           |  34 ++++++---
+ src/pbrt/lights.cpp             |   4 +-
+ src/pbrt/paramdict.cpp          |   3 +
+ src/pbrt/punkrayapi.cpp         |  78 +++++++++++++++++++-
+ src/pbrt/punkrayapi.h           |   1 +
+ src/pbrt/punkrayapi_test.cpp    | 126 ++++++++++++++++++++++++++++++++
+ src/pbrt/punkraybuilder.cpp     |  10 ++-
+ src/pbrt/punkraybuilder.h       |   5 +-
+ src/pbrt/punkrayclient.cpp      |   9 +++
+ src/pbrt/punkrayclient.h        |  10 ++-
+ src/pbrt/punkrayrecord.h        |   1 +
+ src/pbrt/punkrayremote.cpp      |   4 +
+ src/pbrt/shapes.cpp             |   4 +
+ src/pbrt/textures.cpp           |  26 +++++++
+ src/pbrt/util/buffercache.cpp   |  11 +++
+ src/pbrt/util/buffercache.h     |  10 +++
+ src/pbrt/util/color.cpp         |  10 ++-
+ src/pbrt/util/memory.cpp        |  33 +++++++++
+ src/pbrt/util/memory.h          |  14 +++-
+ src/pbrt/util/punkraygraph.cpp  |   8 ++
+ src/pbrt/util/punkraypoints.cpp |   8 ++
+ 27 files changed, 437 insertions(+), 32 deletions(-)
+
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index aa506da..4d07b6d 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -1189,6 +1189,10 @@ MeasuredBxDFData *MeasuredBxDFData::Create(const std::string &filename, Allocato
+ MeasuredBxDFData *MeasuredBxDF::BRDFDataFromFile(const std::string &filename,
+                                                  Allocator alloc) {
+     static std::map<std::string, MeasuredBxDFData *> loadedData;
++    // Punk Ray (P1.1): the data lives in a world's allocator.
++    static const bool registered =
++        (PunkRayRegisterWorldCache([] { loadedData.clear(); }), true);
++    (void)registered;
+     if (loadedData.find(filename) == loadedData.end())
+         loadedData[filename] = MeasuredBxDFData::Create(filename, alloc);
+     return loadedData[filename];
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index aca4d50..cbb4ba5 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -45,6 +45,7 @@
+ #include <sys/socket.h>
+ #include <unordered_map>
+ 
++#include <filesystem>
+ #include <string>
+ #include <thread>
+ #include <chrono>
+@@ -163,7 +164,9 @@ Scene API (Punk Ray):
+                                 An API stream as the input file (written here, or
+                                 captured with PUNKRAY_API_CAPTURE=<file> by a client):
+                                 --to-api-trace prints its calls, --replay renders it
+-                                (each Render record to the end).
++                                (each Render record to the end). Several streams are
++                                replayed one after another in one process; --outfile
++                                then needs "%%s" (each stream's name).
+   --api                         With --serve: take scene API records on stdin (a
+                                 socket; punkray::RemoteScene) instead of commands.
+ )",
+@@ -193,10 +196,29 @@ static void PunkRayReplayStream(const std::string &path, bool print, bool replay
+ // Punk Ray (SCENEAPI.md step 2): --to-api-trace and --replay.
+ static void PunkRayApiTrace(const std::vector<std::string> &filenames, bool print,
+                             bool replay, const std::string &apiStream) {
+-    if (filenames.size() == 1 && punkray::IsApiStream(filenames[0])) {
++    if (!filenames.empty() && punkray::IsApiStream(filenames[0])) {
+         if (!apiStream.empty())
+             ErrorExit("--api-stream: the input is an API stream already.");
+-        PunkRayReplayStream(filenames[0], print, replay);
++        // Several streams: one after another in this process, each world freed
++        // before the next (PERFPLAN P1.1's test); "%s" in --outfile is each
++        // stream's file name without its extension.
++        const std::string outfile = Options->imageFile;
++        if (filenames.size() > 1 && !outfile.empty() &&
++            outfile.find("%s") == std::string::npos)
++            ErrorExit("--outfile: with several API streams, it needs \"%%s\" (each "
++                      "stream's name).");
++        for (const std::string &f : filenames) {
++            if (!punkray::IsApiStream(f))
++                ErrorExit("%s: not an API stream (the first input is one).", f);
++            if (filenames.size() > 1 && !outfile.empty()) {
++                std::string stem = std::filesystem::path(f).stem().string();
++                std::string name = outfile;
++                name.replace(name.find("%s"), 2, stem);
++                Options->imageFile = name;
++            }
++            PunkRayReplayStream(f, print, replay);
++        }
++        Options->imageFile = outfile;
+         return;
+     }
+     std::unique_ptr<BasicScene> recorded = punkray::RecordFiles(filenames);
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index e585b65..64e751b 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -1,7 +1,8 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+-// Modified for Punk Ray by Jens Mårtensson, 2026: GPU ray tracing.
++// Modified for Punk Ray by Jens Mårtensson, 2026: GPU ray tracing, BVH memory from
++// an allocator (PERFPLAN P1.1).
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/cpu/aggregates.h>
+@@ -196,16 +197,17 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
+     treeBytes += totalNodes * sizeof(LinearBVHNode) + sizeof(*this) +
+                  primitives.size() * sizeof(primitives[0]);
+     // Punk Ray (GPUPLAN H3): GPU runs traverse this BVH in kernels.
+-    if (Options->useGPU) {
++    // Punk Ray (PERFPLAN P1.1): nodes and primitives from an allocator (the
++    // default one on the CPU), the build's vector freed.
++    {
+         Allocator alloc = GPUVisibleAllocator();
+         nodes = alloc.allocate_object<LinearBVHNode>(totalNodes);
+         Primitive *p = alloc.allocate_object<Primitive>(primitives.size());
+         for (size_t i = 0; i < primitives.size(); ++i)
+             p[i] = primitives[i];
+         this->prims = p;  // (the constructor's parameter is also "prims")
+-    } else {
+-        nodes = new LinearBVHNode[totalNodes];
+-        this->prims = primitives.data();
++        primCount = int(primitives.size());
++        std::vector<Primitive>().swap(primitives);
+     }
+     int offset = 0;
+     flattenBVH(root, &offset);
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index 7d32c38..0fb2262 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -69,14 +69,17 @@ class BVHAggregate {
+     // BVHAggregate Private Members
+     int maxPrimsInNode;
+     std::vector<Primitive> primitives;
+-    // Punk Ray (GPUPLAN H3): what Intersect reads: primitives.data(), or a
+-    // managed copy on GPU runs (nodes are managed there too).
++    // Punk Ray (GPUPLAN H3): what Intersect reads, in the allocator's memory
++    // (managed on GPU runs, as the nodes; PERFPLAN P1.1: on the CPU the
++    // default allocator, a world's in the scene API, so it is freed with the
++    // world: the aggregate's destructor never runs).
+     const Primitive *prims = nullptr;
++    int primCount = 0;
+ 
+   public:
+     // Punk Ray (GPUPLAN H3b): the leaves HIPRT traverses.
+     const Primitive *PunkRayPrims() const { return prims; }
+-    int PunkRayPrimCount() const { return int(primitives.size()); }
++    int PunkRayPrimCount() const { return primCount; }
+     SplitMethod splitMethod;
+     LinearBVHNode *nodes = nullptr;
+ };
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index c5f2899..40ee5f7 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -197,6 +197,10 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene) {
+     return world;
+ }
+ 
++void PunkRayDeleteCPUWorld(PunkRayCPUWorld *world) {
++    delete world;
++}
++
+ void PunkRayRenderCPUWorld(BasicScene &scene, PunkRayCPUWorld *world) {
+     Camera camera = scene.GetCamera();
+     Sampler sampler = scene.GetSampler();
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index 9438b1b..f49625b 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -23,6 +23,9 @@ PunkRayCPUWorld *PunkRayBuildCPUWorld(BasicScene &scene);
+ // Renders with scene's camera, film, sampler and integrator (scene may hold
+ // only those) against world, and writes the image unless stopped.
+ void PunkRayRenderCPUWorld(BasicScene &scene, PunkRayCPUWorld *world);
++// Deletes the world's host-side containers (PERFPLAN P1.1; what they point to
++// lives in the allocator the world was built with).
++void PunkRayDeleteCPUWorld(PunkRayCPUWorld *world);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index 7d56d03..0a7813a 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -13,6 +13,7 @@
+ #include <pbrt/options.h>
+ #include <pbrt/util/check.h>
+ #include <pbrt/util/math.h>
++#include <pbrt/util/memory.h>
+ #include <pbrt/util/pstd.h>
+ 
+ #include <atomic>
+@@ -105,24 +106,33 @@ inline Allocator GPUVisibleAllocator() {
+     return {};
+ }
+ 
+-// new T(args...) on CPU runs (unchanged), managed memory on GPU runs: for
+-// objects GPU kernels dereference (primitives, BVHs).
+-// Objects come from per-thread monotonic buffers over managed memory (one
++// Objects GPU kernels dereference (primitives, BVHs): managed memory on GPU
++// runs, the default allocator otherwise.
++// Objects come from per-thread monotonic buffers over that memory (one
+ // hipMallocManaged per object took seconds for a million primitives); the
+ // buffers only align to 16 bytes, so over-aligned types (BVH nodes) and
+-// arrays use GPUVisibleAllocator. Kept for the run.
++// arrays use GPUVisibleAllocator. PERFPLAN P1.1: the buffers start over for
++// each world (PunkRayWorldGeneration) or a new default allocator, so a freed
++// world's buffers are never used again (the old resource objects leak: a few
++// dozen bytes per thread and world).
+ template <typename T, typename... Args>
+ T *GPUVisibleNew(Args &&...args) {
++    static_assert(alignof(T) <= 16, "GPUVisibleNew: over-aligned type");
++    pstd::pmr::memory_resource *upstream =
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-    if (Options->useGPU) {
+-        static_assert(alignof(T) <= 16, "GPUVisibleNew: over-aligned type");
+-        static thread_local pstd::pmr::monotonic_buffer_resource *resource =
+-            new pstd::pmr::monotonic_buffer_resource(1024 * 1024,
+-                                                     &CUDATrackedMemoryResource::singleton);
+-        return Allocator(resource).new_object<T>(std::forward<Args>(args)...);
+-    }
++        Options->useGPU ? &CUDATrackedMemoryResource::singleton :
+ #endif
+-    return new T(std::forward<Args>(args)...);
++                        pstd::pmr::get_default_resource();
++    static thread_local pstd::pmr::monotonic_buffer_resource *resource = nullptr;
++    static thread_local pstd::pmr::memory_resource *resourceUpstream = nullptr;
++    static thread_local int resourceGeneration = -1;
++    const int generation = PunkRayWorldGeneration();
++    if (!resource || resourceUpstream != upstream || resourceGeneration != generation) {
++        resource = new pstd::pmr::monotonic_buffer_resource(1024 * 1024, upstream);
++        resourceUpstream = upstream;
++        resourceGeneration = generation;
++    }
++    return Allocator(resource).new_object<T>(std::forward<Args>(args)...);
+ }
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 9281752..333fa73 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -91,12 +91,14 @@ const DenselySampledSpectrum *LightBase::LookupSpectrum(Spectrum s) {
+     // Initialize _spectrumCache_ on first call
+     static std::mutex mutex;
+     mutex.lock();
++    // Punk Ray (P1.1): the process's allocator, not whichever world's is the
++    // default when the first light is made (the cache outlives worlds).
+     if (!spectrumCache)
+         spectrumCache = new InternCache<DenselySampledSpectrum>(
+ #ifdef PBRT_BUILD_GPU_RENDERER
+             Options->useGPU ? Allocator(&CUDATrackedMemoryResource::singleton) :
+ #endif
+-                            Allocator{});
++                            Allocator(pstd::pmr::new_delete_resource()));
+     mutex.unlock();
+ 
+     // Return unique _DenselySampledSpectrum_ from intern cache for _s_
+diff --git a/src/pbrt/paramdict.cpp b/src/pbrt/paramdict.cpp
+index de961a9..6a12428 100644
+--- a/src/pbrt/paramdict.cpp
++++ b/src/pbrt/paramdict.cpp
+@@ -369,6 +369,9 @@ std::vector<Normal3f> ParameterDictionary::GetNormal3fArray(
+ }
+ 
+ static std::map<std::string, Spectrum> cachedSpectra;
++// Punk Ray (P1.1): the spectra are made with a world's allocator.
++static const bool cachedSpectraRegistered =
++    (PunkRayRegisterWorldCache([] { cachedSpectra.clear(); }), true);
+ 
+ // TODO: move this functionality (but not the caching?) to a Spectrum method.
+ static Spectrum readSpectrumFromFile(const std::string &filename, Allocator alloc) {
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index b3172fe..9e02277 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include <pbrt/punkrayapi.h>
+ 
++#ifdef __GLIBC__
++#include <malloc.h>
++#endif
++
+ #include <pbrt/cameras.h>
+ #include <pbrt/cpu/render.h>
+ #include <pbrt/film.h>
+@@ -220,7 +224,10 @@ struct Scene::Impl {
+     pstd::optional<Transform> worldFromRender;
+ 
+     // Runtime. A world: the BasicScene and what was built from it. Rebuilt
+-    // worlds are retired, not freed: pbrt can't free a world yet (PERFPLAN P1.1).
++    // A world. On the CPU (volpath and wavefront) it is built with `worldMemory`
++    // as the default allocator and freed whole when the next one is built
++    // (PERFPLAN P1.1). GPU worlds are retired, not freed, until P1.1's GPU part
++    // (device memory, HIPRT, texture arrays).
+     struct World {
+         std::unique_ptr<pbrt::BasicScene> scene;
+         // Shapes and instances point into it (the builder's transformCache).
+@@ -230,6 +237,9 @@ struct Scene::Impl {
+     };
+     std::unique_ptr<World> world;
+     std::vector<std::unique_ptr<World>> retired;
++    pbrt::PunkRayCaptureResource worldMemory;
++    bool worldCaptured = false;  // world was built in worldMemory
++    void FreeWorld();
+     // A camera/film/sampler change on a kept world (patch 63): the scene with
+     // only those, allocated through `capture` and freed at the next commit.
+     std::unique_ptr<pbrt::BasicScene> view;
+@@ -643,10 +653,30 @@ void Scene::Impl::AddInstances(World &w, const std::string &protoName, const Mat
+     }
+ }
+ 
++// PERFPLAN P1.1: the containers first (their destructors read what they hold),
++// then the caches that point into the world, then its memory.
++void Scene::Impl::FreeWorld() {
++    if (!world)
++        return;
++    if (!worldCaptured) {
++        retired.push_back(std::move(world));
++        return;
++    }
++    if (world->cpu)
++        pbrt::PunkRayDeleteCPUWorld(world->cpu);
++    // The CPU wavefront integrator comes from new; what it holds, from worldMemory.
++    delete world->wavefront;
++    world->scene.reset();
++    world->transforms.reset();
++    world.reset();
++    pbrt::PunkRayClearWorldCaches();
++    worldMemory.FreeAll();
++    worldCaptured = false;
++}
++
+ void Scene::Impl::FullBuild() {
+     EndView();
+-    if (world)
+-        retired.push_back(std::move(world));
++    FreeWorld();
+ 
+     // The render-space origin: fixed at the first build.
+     if (!worldFromRender) {
+@@ -661,6 +691,11 @@ void Scene::Impl::FullBuild() {
+ 
+     world = std::make_unique<World>();
+     World &w = *world;
++    // The whole world in worldMemory (CPU runs; restored at the end).
++    worldCaptured = !pbrt::Options->useGPU;
++    pstd::pmr::memory_resource *outside = nullptr;
++    if (worldCaptured)
++        outside = pstd::pmr::set_default_resource(&worldMemory);
+     // GPU runs read shapes' transforms on the device (as the builder's cache).
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     pbrt::Allocator transformAlloc(pbrt::Options->useGPU
+@@ -747,6 +782,13 @@ void Scene::Impl::FullBuild() {
+         w.wavefront = pbrt::PunkRayCreateWavefront(scene);
+     else
+         w.cpu = pbrt::PunkRayBuildCPUWorld(scene);
++    if (worldCaptured) {
++        // SetOptions makes the film, camera and sampler in async jobs: done
++        // in worldMemory, not after it stops being the default.
++        scene.GetCamera();
++        scene.GetSampler();
++        pstd::pmr::set_default_resource(outside);
++    }
+ }
+ 
+ void Scene::Impl::BeginCapture() {
+@@ -794,6 +836,7 @@ Scene::~Scene() {
+     Stop();
+     Wait();
+     impl->EndView();
++    impl->FreeWorld();
+ }
+ 
+ std::unique_ptr<Scene> Scene::Create(const SceneOptions &opts, Status *status) {
+@@ -819,6 +862,14 @@ std::unique_ptr<Scene> Scene::Create(const SceneOptions &opts, Status *status) {
+     } else if (pbrt::Options->useGPU != (opts.device == "gpu"))
+         return fail("pbrt is already initialized for another device.");
+ 
++#ifdef __GLIBC__
++    // PERFPLAN P1.1: freed worlds give their memory back. glibc raises its mmap
++    // threshold after big blocks are freed, so later worlds' big blocks came
++    // from the per-thread arenas, which fragmented: RSS grew ~2 MB per rebuild
++    // of a 180k-triangle world, flat with this (FreedWorlds).
++    static const bool mmapThreshold = mallopt(M_MMAP_THRESHOLD, 256 * 1024);
++    (void)mmapThreshold;
++#endif
+     std::unique_ptr<Scene> scene(new Scene());
+     scene->impl->opts = opts;
+     scene->impl->colorSpace = pbrt::RGBColorSpace::GetNamed(opts.colorSpace);
+@@ -1184,6 +1235,27 @@ Status Scene::deleteObject(uint64_t id) {
+     return {};
+ }
+ 
++Status Scene::Reset() {
++    Impl &d = *impl;
++    d.kinds.clear();
++    d.buffers.clear();
++    d.textures.clear();
++    d.materials.clear();
++    d.media.clear();
++    d.shapes.clear();
++    d.prototypes.clear();
++    d.instances.clear();
++    d.lights.clear();
++    d.cameras.clear();
++    d.film = d.sampler = d.filter = d.integrator = d.accelerator = Setting();
++    d.options.clear();
++    d.activeCamera = {};
++    if (!d.opts.renderOrigin)
++        d.worldFromRender.reset();
++    d.worldDirty = d.viewDirty = true;
++    return {};
++}
++
+ Status Scene::SetRenderOrigin(Point3f p) {
+     impl->worldFromRender = pbrt::Translate(pbrt::Vector3f(ToPbrt(p)));
+     impl->worldDirty = true;
+diff --git a/src/pbrt/punkrayapi.h b/src/pbrt/punkrayapi.h
+index af81a61..1dc59a1 100644
+--- a/src/pbrt/punkrayapi.h
++++ b/src/pbrt/punkrayapi.h
+@@ -144,6 +144,7 @@ class Scene : public SceneInterface {
+     Status UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
+                         size_t count) override;
+     Status SetRenderOrigin(Point3f p) override;
++    Status Reset() override;
+ 
+     Status Commit(CommitReport *report = nullptr) override;
+     Status WriteText(std::ostream &os) const override;
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 3c4759e..3537cb4 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -21,6 +21,7 @@
+ #include <pbrt/wavefront/wavefront.h>
+ 
+ #include <fcntl.h>
++#include <malloc.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
+ #include <atomic>
+@@ -1163,12 +1164,137 @@ TEST(PunkRayAPI, TextScene) {
+     EXPECT_FALSE(ts.Update(edited).ok);
+     EXPECT_FALSE(ts.CanUpdate(ReplaceAll(moved, "\"integer maxdepth\" 4", "\"integer maxdepth\" 5")));
+ 
++    // Replace takes the edited world in the same Scene (the old world freed on
++    // the CPU): the same image as a cold render of the edited text.
++    const std::string editedCold = ReplaceAll(edited, "/text.pfm", "/edited_text.pfm");
++    punkrayWorldFromRender.reset();
++    RenderText(editedCold, dir + "/edited_text.pfm");
++    Options->imageFile = dir + "/edited.pfm";
++    st = ts.Replace(edited);
++    ASSERT_TRUE(st.ok) << st.message;
++    EXPECT_TRUE(ts.CanUpdate(edited));
++    ASSERT_TRUE(scene->Commit(&report).ok);
++    EXPECT_TRUE(report.fullRebuild);
++    ASSERT_TRUE(scene->Render(nullptr).ok);
++    EXPECT_TRUE(scene->Wait().ok);
++    EXPECT_TRUE(SameImage(dir + "/edited_text.pfm", dir + "/edited.pfm", &why)) << why;
++
+     scene.reset();
+     punkrayWorldFromRender.reset();
+     Options->imageFile.clear();
+     std::filesystem::remove_all(dir);
+ }
+ 
++// PERFPLAN P1.1: a full rebuild frees the old world on the CPU. Worlds with a
++// 180k-triangle mesh, an image texture (the MIPMap cache) and a sphere, rebuilt
++// after Reset 40 times: RSS stays flat (under 10 MB more; retired, each world
++// added ~15 MB; with glibc's adaptive mmap threshold, ~2 MB of fragmentation),
++// and the first world rebuilt at the end renders the same image as before.
++TEST(PunkRayAPI, FreedWorlds) {
++    if (Options->useGPU)
++        return;  // GPU worlds are retired until P1.1's GPU part
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_freed_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    {
++        Image img(PixelFormat::Float, {256, 256}, {"R", "G", "B"});
++        for (int y = 0; y < 256; ++y)
++            for (int x = 0; x < 256; ++x)
++                for (int c = 0; c < 3; ++c)
++                    img.SetChannel({x, y}, c, ((x / 16 + y / 16 + c) % 3) * 0.4f);
++        ASSERT_TRUE(img.Write(dir + "/tex.pfm"));
++    }
++    const int n = 300;  // grid vertices per side
++    std::vector<Point3f> P;
++    std::vector<int> indices;
++    for (int y = 0; y < n; ++y)
++        for (int x = 0; x < n; ++x)
++            P.push_back(Point3f(-2 + 4.f * x / (n - 1), -1 + 0.1f * std::sin(x * 0.3f),
++                                -2 + 4.f * y / (n - 1)));
++    for (int y = 0; y + 1 < n; ++y)
++        for (int x = 0; x + 1 < n; ++x) {
++            int a = y * n + x;
++            indices.insert(indices.end(), {a, a + 1, a + n, a + 1, a + n + 1, a + n});
++        }
++
++    auto build = [&](api::Scene &scene, int variant, const std::string &image) {
++        Options->imageFile = image;  // (read when Commit makes the film)
++        ASSERT_TRUE(scene.Reset().ok);
++        std::string text = R"(
++Film "rgb" "integer xresolution" 16 "integer yresolution" 16 "string filename" "@IMG@"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 3
++Transform [1 0 0 0  0 1 0 0  0 0 -1 0  0 0 5 1]
++Camera "perspective" "float fov" 60
++WorldBegin
++LightSource "distant" "point3 to" [0.1 -1 0.2] "rgb L" [3 3 3]
++Texture "img" "spectrum" "imagemap" "string filename" "@DIR@/tex.pfm" "float scale" @S@
++Material "diffuse" "texture reflectance" "img"
++Shape "sphere" "float radius" 0.5
++)";
++        text = ReplaceAll(ReplaceAll(ReplaceAll(text, "@IMG@", image), "@DIR@", dir), "@S@",
++                          variant % 2 ? "0.5" : "1");
++        api::SceneBuilder b(scene, "srgb");
++        api::Status st = b.Read(text);
++        ASSERT_TRUE(st.ok) << st.message;
++        ASSERT_TRUE(b.Finish().ok);
++        api::MaterialHandle m = scene.CreateMaterial(
++            "diffuse", api::Params().Texture("reflectance", b.FindTexture("img")));
++        api::BufferHandle pb = scene.CopyBuffer(api::ElemType::Point3, P.size(), P.data());
++        api::BufferHandle ib = scene.CopyBuffer(api::ElemType::Int, indices.size(),
++                                                indices.data());
++        api::ShapeBinding sb;
++        sb.material = m;
++        sb.xform = api::FromPbrt(Translate(Vector3f(0, 0.01f * variant, 0)).GetMatrix());
++        ASSERT_TRUE(bool(scene.CreateShape(
++            "trianglemesh", api::Params().Buffer("P", pb).Buffer("indices", ib), sb)))
++            << scene.LastError();
++        api::Scene::CommitReport report;
++        st = scene.Commit(&report);
++        ASSERT_TRUE(st.ok) << st.message;
++        EXPECT_TRUE(report.fullRebuild);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++    };
++    auto rssMB = []() {
++        malloc_trim(0);
++        return double(GetCurrentRSS()) / (1 << 20);
++    };
++
++    for (bool wavefront : {false, true}) {
++        Options->wavefront = wavefront;
++        api::SceneOptions opts;
++        opts.device = "cpu";
++        api::Status st;
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        build(*scene, 0, dir + "/first.pfm");
++        for (int i = 1; i < 10; ++i)
++            build(*scene, i, dir + "/w.pfm");
++        const double before = rssMB();
++        const int nWorlds = getenv("PUNKRAY_FW_N") ? atoi(getenv("PUNKRAY_FW_N")) : 40;
++        for (int i = 10; i < 10 + nWorlds; ++i) {
++            build(*scene, i, dir + "/w.pfm");
++            if (getenv("PUNKRAY_FW_N") && i % 10 == 9)
++                fprintf(stderr, "FW %s %d %.1f MB\n", wavefront ? "wf" : "vp", i + 1, rssMB());
++        }
++        const double after = rssMB();
++        EXPECT_LT(after - before, 10.0)
++            << (wavefront ? "wavefront" : "volpath") << ": RSS " << before << " -> "
++            << after << " MB over 40 worlds";
++        build(*scene, 0, dir + "/again.pfm");
++        std::string why;
++        EXPECT_TRUE(SameImage(dir + "/first.pfm", dir + "/again.pfm", &why))
++            << why << (wavefront ? " (wavefront)" : " (volpath)");
++        scene.reset();
++        punkrayWorldFromRender.reset();
++        Options->imageFile.clear();
++    }
++    Options->wavefront = false;
++    std::filesystem::remove_all(dir);
++}
++
+ TEST(PunkRayAPI, BuilderErrors) {
+     auto fails = [](const char *text, const char *expect) {
+         std::ostringstream sink;
+diff --git a/src/pbrt/punkraybuilder.cpp b/src/pbrt/punkraybuilder.cpp
+index b2e760e..c178f15 100644
+--- a/src/pbrt/punkraybuilder.cpp
++++ b/src/pbrt/punkraybuilder.cpp
+@@ -898,11 +898,19 @@ bool TextScene::CanUpdate(std::string_view text) const {
+     return worldText == world;
+ }
+ 
++Status TextScene::Replace(std::string_view text) {
++    sent = false;
++    camera = {};
++    if (Status s = scene.Reset(); !s)
++        return s;
++    return Update(text);
++}
++
+ Status TextScene::Update(std::string_view text) {
+     std::string view, worldText;
+     Split(text, &view, &worldText);
+     if (sent && worldText != world)
+-        return Status::Error("TextScene: the world changed (a new Scene takes it).");
++        return Status::Error("TextScene: the world changed (Replace takes it).");
+     const bool first = !sent;
+     sent = false;  // (until this update succeeds)
+     SceneBuilder b(scene, colorSpace);
+diff --git a/src/pbrt/punkraybuilder.h b/src/pbrt/punkraybuilder.h
+index bfbe1ff..befbe5a 100644
+--- a/src/pbrt/punkraybuilder.h
++++ b/src/pbrt/punkraybuilder.h
+@@ -175,7 +175,7 @@ class SceneBuilder {
+ // the view: the lines before WorldBegin other than Integrator, Accelerator,
+ // Option and ColorSpace (Film, Sampler, PixelFilter, Camera and its
+ // transform). Commit then rebinds the kept world (patch 63's camera path).
+-// A changed world needs a new Scene (CanUpdate false). Lines are directives:
++// A changed world needs Replace (CanUpdate false). Lines are directives:
+ // a directive's parameters must stay on its line before WorldBegin.
+ class TextScene {
+   public:
+@@ -185,6 +185,9 @@ class TextScene {
+     bool CanUpdate(std::string_view text) const;
+     // The first time all of text, then its view (CanUpdate must hold).
+     Status Update(std::string_view text);
++    // A changed world in the same Scene: Reset, then all of text (PERFPLAN
++    // P1.1: the next Commit frees the old world).
++    Status Replace(std::string_view text);
+     CameraHandle Camera() const { return camera; }
+     const SceneBuilder::Counts &counts() const { return n; }
+ 
+diff --git a/src/pbrt/punkrayclient.cpp b/src/pbrt/punkrayclient.cpp
+index 5deb003..24a681d 100644
+--- a/src/pbrt/punkrayclient.cpp
++++ b/src/pbrt/punkrayclient.cpp
+@@ -1129,6 +1129,11 @@ Status RemoteScene::SetRenderOrigin(Point3f p) {
+     return impl->Send(OpSetRenderOrigin, o);
+ }
+ 
++Status RemoteScene::Reset() {
++    impl->bufferTypes.clear();
++    return impl->Send(OpReset, Out{});
++}
++
+ Status RemoteScene::Commit(CommitReport *report) {
+     Impl &d = *impl;
+     uint64_t seq;
+@@ -1372,6 +1377,10 @@ class TraceScene : public SceneInterface {
+         Line(Printf("SetRenderOrigin(%f %f %f)", p.x, p.y, p.z));
+         return next ? next->SetRenderOrigin(p) : Status{};
+     }
++    Status Reset() override {
++        Line("Reset()");
++        return next ? next->Reset() : Status{};
++    }
+     Status Commit(CommitReport *report) override {
+         Line("Commit()");
+         return next ? next->Commit(report) : Status{};
+diff --git a/src/pbrt/punkrayclient.h b/src/pbrt/punkrayclient.h
+index 0fde0a1..565a55e 100644
+--- a/src/pbrt/punkrayclient.h
++++ b/src/pbrt/punkrayclient.h
+@@ -381,6 +381,13 @@ class SceneInterface {
+     }
+     // Moves the render-space origin (a full rebuild at the next Commit).
+     virtual Status SetRenderOrigin(Point3f p) = 0;
++    // Drops every object and returns the settings and options to their
++    // defaults: the description of a new Scene with the same SceneOptions
++    // (the render origin, unless SceneOptions fixes it, is taken from the
++    // next build's camera again). Handles made before are invalid; new ones
++    // don't reuse their ids. The next Commit is a full rebuild, which frees
++    // the old world (PERFPLAN P1.1: CPU).
++    virtual Status Reset() = 0;
+ 
+     // Builds the runtime from the description. Stage 1: any change but the
+     // active camera, film, sampler and filter rebuilds everything; those
+@@ -418,7 +425,7 @@ class SceneInterface {
+ ///////////////////////////////////////////////////////////////////////////
+ // The serialized transport
+ 
+-constexpr uint32_t kApiStreamVersion = 1;
++constexpr uint32_t kApiStreamVersion = 2;  // 2: Reset
+ 
+ struct RemoteOptions {
+     // Where the server's render sends pixels (the display-server address, as
+@@ -489,6 +496,7 @@ class RemoteScene : public SceneInterface {
+     Status UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
+                         size_t count) override;
+     Status SetRenderOrigin(Point3f p) override;
++    Status Reset() override;
+ 
+     Status Commit(CommitReport *report = nullptr) override;
+     Status WriteText(std::ostream &os) const override;
+diff --git a/src/pbrt/punkrayrecord.h b/src/pbrt/punkrayrecord.h
+index 3e5e785..9040a1b 100644
+--- a/src/pbrt/punkrayrecord.h
++++ b/src/pbrt/punkrayrecord.h
+@@ -111,6 +111,7 @@ enum Op : uint32_t {
+     OpWriteText,
+     OpRender,
+     OpStop,
++    OpReset,
+     // Replies (server to client).
+     OpHelloDone = 100,
+     OpCommitDone,
+diff --git a/src/pbrt/punkrayremote.cpp b/src/pbrt/punkrayremote.cpp
+index 95beb41..4c0e9e2 100644
+--- a/src/pbrt/punkrayremote.cpp
++++ b/src/pbrt/punkrayremote.cpp
+@@ -406,6 +406,10 @@ Status ServeApi(int fd, const ServeOptions &so) {
+             ids.erase(client);
+             break;
+         }
++        case OpReset:
++            ids.clear();
++            note(target->Reset());
++            break;
+         case OpSetRenderOrigin: {
+             Point3f p;
+             p.x = in.F();
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 9d6b279..d3bc4d6 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -165,6 +165,8 @@ PBRT_GPU_GLOBAL_DEF(pstd::vector<const TriangleMesh *> *, allTriangleMeshesGPU);
+ 
+ void Triangle::Init(Allocator alloc) {
+     allMeshes = alloc.new_object<pstd::vector<const TriangleMesh *>>(alloc);
++    // Punk Ray (P1.1): the meshes are a world's; triangles index this list.
++    PunkRayRegisterWorldCache([] { allMeshes->clear(); });
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+     if (Options->useGPU)
+         GPU_CHECK(gpuMemcpyToSymbol(allTriangleMeshesGPU, &allMeshes, sizeof(allMeshes)));
+@@ -1069,6 +1071,8 @@ PBRT_GPU_GLOBAL_DEF(pstd::vector<const BilinearPatchMesh *> *, allBilinearMeshes
+ 
+ void BilinearPatch::Init(Allocator alloc) {
+     allMeshes = alloc.new_object<pstd::vector<const BilinearPatchMesh *>>(alloc);
++    // Punk Ray (P1.1): the meshes are a world's; patches index this list.
++    PunkRayRegisterWorldCache([] { allMeshes->clear(); });
+ #if defined(PBRT_BUILD_GPU_RENDERER)
+     if (Options->useGPU)
+         GPU_CHECK(gpuMemcpyToSymbol(allBilinearMeshesGPU, &allMeshes,
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 0e4d428..15e8802 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -6,6 +6,7 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/punkrayenv.h>
++#include <pbrt/util/memory.h>
+ #include <pbrt/textures.h>
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+@@ -414,6 +415,9 @@ std::string TexInfo::ToString() const {
+ 
+ std::mutex ImageTextureBase::textureCacheMutex;
+ std::map<TexInfo, MIPMap *> ImageTextureBase::textureCache;
++// Punk Ray (P1.1): the MIPMaps are made with a world's allocator.
++static const bool textureCacheRegistered =
++    (PunkRayRegisterWorldCache([] { ImageTextureBase::ClearCache(); }), true);
+ 
+ FloatImageTexture *FloatImageTexture::Create(const Transform &renderFromTexture,
+                                              const TextureParameterDictionary &parameters,
+@@ -872,6 +876,13 @@ GPUSpectrumPtexTexture::GPUSpectrumPtexTexture(const std::string &filename,
+ 
+ static std::map<std::tuple<std::string, std::string, Float>, GPUSpectrumPtexTexture *>
+     ptexSpectrumTextureCache;
++// Punk Ray (P1.1): both made with a world's allocator.
++static const bool ptexCachesRegistered = (PunkRayRegisterWorldCache([] {
++                                              std::lock_guard<std::mutex> lock(ptexCacheMutex);
++                                              ptexFloatTextureCache.clear();
++                                              ptexSpectrumTextureCache.clear();
++                                          }),
++                                          true);
+ 
+ GPUSpectrumPtexTexture *GPUSpectrumPtexTexture::Create(
+     const Transform &renderFromTexture, const TextureParameterDictionary &parameters,
+@@ -1576,6 +1587,13 @@ static const PunkRayVdbPoints *PunkRayVdbPointsGet(const std::string &filename,
+                                                    const FileLoc *loc, Allocator alloc) {
+     static std::mutex mutex;
+     static std::map<std::string, const PunkRayVdbPoints *> cache;
++    // Punk Ray (P1.1): the grids live in a world's allocator.
++    static const bool registered = (PunkRayRegisterWorldCache([] {
++                                        std::lock_guard<std::mutex> lock(mutex);
++                                        cache.clear();
++                                    }),
++                                    true);
++    (void)registered;
+     std::lock_guard<std::mutex> lock(mutex);
+     const std::string key = filename + "|" + attrib + "|" + radattrib;
+     auto it = cache.find(key);
+@@ -1669,6 +1687,14 @@ static PunkRayVolumeSample PunkRayVolumeSampleParams(const Transform &renderFrom
+         ErrorExit(loc, "punkrayvolumesample: \"string filename\" is required.");
+     static std::mutex mutex;
+     static std::map<std::string, nanovdb::GridHandle<NanoVDBBuffer> *> cache;
++    // Punk Ray (P1.1): the grids live in a world's allocator (the handles
++    // themselves leak: a few bytes per file and world).
++    static const bool registered = (PunkRayRegisterWorldCache([] {
++                                        std::lock_guard<std::mutex> lock(mutex);
++                                        cache.clear();
++                                    }),
++                                    true);
++    (void)registered;
+     nanovdb::GridHandle<NanoVDBBuffer> *h = nullptr;
+     {
+         std::lock_guard<std::mutex> lock(mutex);
+diff --git a/src/pbrt/util/buffercache.cpp b/src/pbrt/util/buffercache.cpp
+index 2d32b99..53b2c57 100644
+--- a/src/pbrt/util/buffercache.cpp
++++ b/src/pbrt/util/buffercache.cpp
+@@ -1,9 +1,11 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: world caches (PERFPLAN P1.1).
+ 
+ #include <pbrt/util/buffercache.h>
+ 
++#include <pbrt/util/memory.h>
+ #include <pbrt/util/stats.h>
+ 
+ namespace pbrt {
+@@ -22,6 +24,15 @@ void InitBufferCaches() {
+     point3BufferCache = new BufferCache<Point3f>;
+     vector3BufferCache = new BufferCache<Vector3f>;
+     normal3BufferCache = new BufferCache<Normal3f>;
++    // Punk Ray (P1.1): the buffers live in the allocator of the world that
++    // added them.
++    PunkRayRegisterWorldCache([] {
++        intBufferCache->Clear();
++        point2BufferCache->Clear();
++        point3BufferCache->Clear();
++        vector3BufferCache->Clear();
++        normal3BufferCache->Clear();
++    });
+ }
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/buffercache.h b/src/pbrt/util/buffercache.h
+index 92baad9..cfcc834 100644
+--- a/src/pbrt/util/buffercache.h
++++ b/src/pbrt/util/buffercache.h
+@@ -17,6 +17,7 @@
+ #include <atomic>
+ #include <cstring>
+ #include <shared_mutex>
++#include <mutex>
+ #include <string>
+ #include <unordered_set>
+ 
+@@ -71,6 +72,15 @@ class BufferCache {
+ 
+     size_t BytesUsed() const { return bytesUsed; }
+ 
++    // Punk Ray (PERFPLAN P1.1): forgets every buffer (they are a world's).
++    void Clear() {
++        for (int i = 0; i < nShards; ++i) {
++            std::lock_guard<std::shared_mutex> lock(mutex[i]);
++            cache[i].clear();
++        }
++        bytesUsed = 0;
++    }
++
+   private:
+     // BufferCache::Buffer Definition
+     struct Buffer {
+diff --git a/src/pbrt/util/color.cpp b/src/pbrt/util/color.cpp
+index 453c8be..aefab66 100644
+--- a/src/pbrt/util/color.cpp
++++ b/src/pbrt/util/color.cpp
+@@ -1,10 +1,11 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+-// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg.
++// Modified for Punk Ray by Jens Mårtensson, 2026: ACEScg, world caches (P1.1).
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/util/color.h>
++#include <pbrt/util/memory.h>
+ 
+ #include <pbrt/options.h>
+ #include <pbrt/util/check.h>
+@@ -250,6 +251,13 @@ const ColorEncoding ColorEncoding::Get(const std::string &name, Allocator alloc)
+     else {
+         static std::map<float, ColorEncoding> cache;
+         static std::mutex mutex;
++        // Punk Ray (P1.1): the encodings are made with a world's allocator.
++        static const bool registered = (PunkRayRegisterWorldCache([] {
++                                            std::lock_guard<std::mutex> lock(mutex);
++                                            cache.clear();
++                                        }),
++                                        true);
++        (void)registered;
+ 
+         std::vector<std::string> params = SplitStringsFromWhitespace(name);
+         if (params.size() != 2 || params[0] != "gamma")
+diff --git a/src/pbrt/util/memory.cpp b/src/pbrt/util/memory.cpp
+index 0b1f091..b68fe7c 100644
+--- a/src/pbrt/util/memory.cpp
++++ b/src/pbrt/util/memory.cpp
+@@ -1,6 +1,7 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
++// Modified for Punk Ray by Jens Mårtensson, 2026: world caches (PERFPLAN P1.1).
+ 
+ #include <pbrt/util/memory.h>
+ 
+@@ -26,6 +27,10 @@
+ #include <mach/mach.h>
+ #endif  // PBRT_IS_OSX
+ 
++#include <atomic>
++#include <mutex>
++#include <vector>
++
+ namespace pbrt {
+ 
+ /*
+@@ -75,4 +80,32 @@ size_t GetCurrentRSS() {
+ #endif
+ }
+ 
++// Punk Ray (PERFPLAN P1.1)
++static std::mutex worldCachesMutex;
++static std::vector<std::function<void()>> *worldCaches;
++static std::atomic<int> worldGeneration{0};
++
++int PunkRayWorldGeneration() {
++    return worldGeneration.load();
++}
++
++void PunkRayRegisterWorldCache(std::function<void()> clear) {
++    std::lock_guard<std::mutex> lock(worldCachesMutex);
++    if (!worldCaches)
++        worldCaches = new std::vector<std::function<void()>>;
++    worldCaches->push_back(std::move(clear));
++}
++
++void PunkRayClearWorldCaches() {
++    std::vector<std::function<void()>> clears;
++    {
++        std::lock_guard<std::mutex> lock(worldCachesMutex);
++        if (worldCaches)
++            clears = *worldCaches;
++    }
++    for (const auto &clear : clears)
++        clear();
++    ++worldGeneration;
++}
++
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/memory.h b/src/pbrt/util/memory.h
+index 7db471c..1c67f59 100644
+--- a/src/pbrt/util/memory.h
++++ b/src/pbrt/util/memory.h
+@@ -1,7 +1,7 @@
+ // pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+ // The pbrt source code is licensed under the Apache License, Version 2.0.
+ // SPDX: Apache-2.0
+-// Modified for Punk Ray by Jens Mårtensson, 2026: PunkRayCaptureResource.
++// Modified for Punk Ray by Jens Mårtensson, 2026: PunkRayCaptureResource, world caches.
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #ifndef PBRT_UTIL_MEMORY_H
+@@ -16,6 +16,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstddef>
++#include <functional>
+ #include <list>
+ #include <memory>
+ #include <mutex>
+@@ -197,6 +198,17 @@ class PunkRayCaptureResource : public pstd::pmr::memory_resource {
+     std::unordered_map<void *, size_t> live;
+ };
+ 
++// Punk Ray (PERFPLAN P1.1): caches that keep objects made with a world's
++// allocator (textures, spectra, point clouds, VDB grids, ...) register a
++// function that empties them; PunkRayClearWorldCaches() runs them all before
++// a world's memory is freed, so the next world doesn't find freed objects.
++// Register once (a function-local static), from any thread.
++void PunkRayRegisterWorldCache(std::function<void()> clear);
++void PunkRayClearWorldCaches();
++// Counts PunkRayClearWorldCaches calls: per-thread allocators of a world's
++// objects (GPUVisibleNew) start over when it changes.
++int PunkRayWorldGeneration();
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_UTIL_MEMORY_H
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index a354564..9d5c60b 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -34,6 +34,7 @@
+ // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include <pbrt/util/punkraygraph.h>
++#include <pbrt/util/memory.h>
+ 
+ #include <pbrt/util/color.h>
+ #include <pbrt/util/error.h>
+@@ -330,6 +331,13 @@ const OpInfo kOps[] = {
+ 
+ std::mutex imageCacheMutex;
+ std::map<std::string, std::shared_ptr<const Image>> imageCache;
++// PERFPLAN P1.1: the images live in a world's allocator (parts of them do
++// whatever allocator Image::Read is given).
++const bool imageCacheRegistered = (PunkRayRegisterWorldCache([] {
++                                       std::lock_guard<std::mutex> lock(imageCacheMutex);
++                                       imageCache.clear();
++                                   }),
++                                   true);
+ 
+ std::shared_ptr<const Image> LoadImage(const std::string &file, const std::string &encoding) {
+     std::string key = file + "|" + encoding;
+diff --git a/src/pbrt/util/punkraypoints.cpp b/src/pbrt/util/punkraypoints.cpp
+index a45ea61..d2a8a4f 100644
+--- a/src/pbrt/util/punkraypoints.cpp
++++ b/src/pbrt/util/punkraypoints.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include <pbrt/util/punkraypoints.h>
++#include <pbrt/util/memory.h>
+ 
+ #include <pbrt/util/error.h>
+ 
+@@ -69,6 +70,13 @@ const PunkRayPointCloud *PunkRayPointCloud::Get(const std::string &filename,
+                                                 Allocator alloc) {
+     static std::mutex mutex;
+     static std::map<std::string, const PunkRayPointCloud *> cache;
++    // PERFPLAN P1.1: the clouds live in a world's allocator.
++    static const bool registered = (PunkRayRegisterWorldCache([] {
++                                        std::lock_guard<std::mutex> lock(mutex);
++                                        cache.clear();
++                                    }),
++                                    true);
++    (void)registered;
+     std::lock_guard<std::mutex> lock(mutex);
+     auto it = cache.find(filename);
+     if (it != cache.end())
+-- 
+2.43.0
+

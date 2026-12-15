@@ -1,0 +1,327 @@
+From 9050c6a4058da919cbad7ed19cbeda53e68e7eed Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 5 Dec 2026 21:01:29 +0100
+Subject: [PATCH 111/183] Punk Ray: splats from buffers; big buffers hashed and
+ compared once (SCENEAPI step 18)
+
+punkraygaussians reads its splats from parameters when it has no file
+("float positions", "orientations", "scales", "opacities",
+"shcoefficients", "integer shdegree"), so hosts can send them as
+buffers. Test ChunkSplats: bit-identical to the same cloud from a file;
+a move with the same buffers is one SetTransform.
+
+A buffer's hash for describe is kept until UpdateBuffer, and ChunkScene
+doesn't compare a kept buffer's bytes with the same data, so edits to
+objects with big buffers no longer touch all their bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YSX5ovN4vDNefg6Mr
+---
+ src/pbrt/punkrayapi.cpp      |  17 ++++-
+ src/pbrt/punkrayapi_test.cpp | 126 +++++++++++++++++++++++++++++++++++
+ src/pbrt/punkraybuilder.cpp  |   4 +-
+ src/pbrt/shapes.cpp          |  78 ++++++++++++++++------
+ 4 files changed, 202 insertions(+), 23 deletions(-)
+
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 974e095..a054ae4 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -125,6 +125,9 @@ struct BufferObj {
+     ElemType type;
+     size_t count;
+     std::shared_ptr<const void> data;
++    // Its bytes' hash for describe, computed once per data (SCENEAPI step 18).
++    mutable uint64_t hash = 0;
++    mutable bool hashed = false;
+ };
+ struct TextureObj {
+     bool spectrum;
+@@ -1072,6 +1075,15 @@ uint64_t HashBytes(const void *data, size_t n) {
+     return h ^ (h >> 29);
+ }
+ 
++// HashBytes of a buffer, kept until its data changes (UpdateBuffer).
++static uint64_t BufferHash(const BufferObj &b) {
++    if (!b.hashed) {
++        b.hash = HashBytes(b.data.get(), ByteSize(b));
++        b.hashed = true;
++    }
++    return b.hash;
++}
++
+ }  // namespace
+ 
+ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+@@ -1097,7 +1109,7 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+                 const BufferObj &b = buffers.at(e.buffer);
+                 k.U64(uint64_t(b.type));
+                 k.U64(b.count);
+-                k.U64(HashBytes(b.data.get(), ByteSize(b)));
++                k.U64(BufferHash(b));
+             } else
+                 k.U64(~uint64_t(0));
+             k.U64(e.materials.size());
+@@ -1318,7 +1330,7 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         k.I64(Ord(in.proto.id));
+         const BufferObj &b = buffers.at(in.xforms.id);
+         k.U64(b.count);
+-        k.U64(HashBytes(b.data.get(), ByteSize(b)));
++        k.U64(BufferHash(b));
+         k.Vec(in.keyTimes);
+         params(in.perInstance);
+         cache.pieces[id].key = k.s.substr(at);
+@@ -2270,6 +2282,7 @@ Status Scene::UpdateBuffer(BufferHandle b, std::shared_ptr<const void> data,
+     const bool resized = buf.count != count;
+     buf.data = std::move(data);
+     buf.count = count;
++    buf.hashed = false;
+     // The same size: only the objects using the buffer are described again
+     // (SCENEAPI step 14); a new size may move what follows, so everything.
+     if (resized)
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index abee88d..6b14d94 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -2659,6 +2659,132 @@ TEST(PunkRayAPI, ChunkBuffers) {
+     RunChunkBuffers();
+ }
+ 
++// SCENEAPI step 18: a punkraygaussians cloud from host buffers renders as
++// the same cloud from a splat file; moving it with the same buffers sends
++// only the transform.
++static void RunChunkSplats() {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_chunksplat_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    const std::string header = StringPrintf(R"(Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/a.pfm"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 2
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  0 0 4 1]
++Camera "perspective" "float fov" 45
++)",
++                                            dir.c_str());
++    const int n = 300, degree = 1, nc = 4;
++    RNG rng(7);
++    auto uni = [&](float a, float b) { return a + (b - a) * rng.Uniform<float>(); };
++    std::vector<float> pos, quat, scl, opa, sh;
++    for (int i = 0; i < n; ++i) {
++        pos.insert(pos.end(), {uni(-1, 1), uni(-1, 1), uni(-1, 1)});
++        float q[4] = {uni(-1, 1), uni(-1, 1), uni(-1, 1), uni(-1, 1)};
++        float l = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
++        for (float v : q)
++            quat.push_back(v / l);
++        scl.insert(scl.end(), {uni(0.02f, 0.1f), uni(0.02f, 0.1f), uni(0.02f, 0.1f)});
++        opa.push_back(uni(0.3f, 1));
++        for (int k = 0; k < 3 * nc; ++k)
++            sh.push_back(k < 3 ? uni(0.5f, 1.5f) : uni(-0.2f, 0.2f));
++    }
++    {
++        FILE *f = fopen((dir + "/c.bin").c_str(), "wb");
++        ASSERT_TRUE(f);
++        const uint32_t h[3] = {1u, uint32_t(n), uint32_t(degree)};
++        fwrite("HDPBRTGS", 1, 8, f);
++        fwrite(h, 4, 3, f);
++        for (const std::vector<float> *a : {&pos, &quat, &scl, &opa, &sh})
++            fwrite(a->data(), sizeof(float), a->size(), f);
++        fclose(f);
++    }
++    auto share = [](const std::vector<float> &v) {
++        auto p = std::make_shared<std::vector<float>>(v);
++        return std::shared_ptr<const void>(p, p->data());
++    };
++    std::vector<api::ChunkScene::Buffer> bufs = {
++        {"pos", api::ElemType::Float, pos.size(), share(pos)},
++        {"quat", api::ElemType::Float, quat.size(), share(quat)},
++        {"scl", api::ElemType::Float, scl.size(), share(scl)},
++        {"opa", api::ElemType::Float, opa.size(), share(opa)},
++        {"sh", api::ElemType::Float, sh.size(), share(sh)}};
++    const std::string light = "LightSource \"infinite\" \"rgb L\" [.2 .2 .2]\n";
++    auto cloud = [&](bool buffers, const char *xf) {
++        std::string t = std::string("AttributeBegin\nTranslate ") + xf + "\nShape \"punkraygaussians\"";
++        if (buffers)
++            t += " \"buffer positions\" \"pos\" \"buffer orientations\" \"quat\" \"buffer scales\" "
++                 "\"scl\" \"buffer opacities\" \"opa\" \"buffer shcoefficients\" \"sh\" "
++                 "\"integer shdegree\" 1";
++        else
++            t += " \"string filename\" \"" + dir + "/c.bin\"";
++        t += " \"float scale\" 2\nAttributeEnd\n";
++        return std::vector<api::ChunkScene::Chunk>{
++            {"light", light, {}},
++            {"cloud", t, buffers ? bufs : std::vector<api::ChunkScene::Buffer>{}}};
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    Options->imageFile = dir + "/a.pfm";
++    auto render = [&](api::Scene &scene, const std::string &copy) {
++        ASSERT_TRUE(scene.Commit().ok);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++        std::filesystem::copy_file(dir + "/a.pfm", dir + "/" + copy,
++                                   std::filesystem::copy_options::overwrite_existing);
++    };
++    // Buffers: first, then moved (the same buffers: one SetTransform).
++    {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::ChunkScene chunks(*scene, "srgb");
++        api::Status u = chunks.Update(header, cloud(true, "0 0 0"));
++        ASSERT_TRUE(u.ok) << u.message;
++        render(*scene, "buf0.pfm");
++        u = chunks.Update(header, cloud(true, "0.3 0 0"));
++        ASSERT_TRUE(u.ok) << u.message;
++        EXPECT_EQ(1u, chunks.stats().edited);
++        EXPECT_EQ(1u, chunks.stats().calls);
++        render(*scene, "buf1.pfm");
++    }
++    punkrayWorldFromRender.reset();
++    // Files, cold, at both places.
++    int step = 0;
++    for (const char *xf : {"0 0 0", "0.3 0 0"}) {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::ChunkScene chunks(*scene, "srgb");
++        api::Status u = chunks.Update(header, cloud(false, xf));
++        ASSERT_TRUE(u.ok) << u.message;
++        render(*scene, StringPrintf("file%d.pfm", step++));
++        scene.reset();
++        punkrayWorldFromRender.reset();
++    }
++    auto differ = [&](const char *x, const char *y) {
++        ImageAndMetadata a = Image::Read(dir + "/" + x), b = Image::Read(dir + "/" + y);
++        int d = 0;
++        for (int py = 0; py < a.image.Resolution().y; ++py)
++            for (int px = 0; px < a.image.Resolution().x; ++px)
++                for (int ch = 0; ch < 3; ++ch)
++                    d += a.image.GetChannel({px, py}, ch) != b.image.GetChannel({px, py}, ch);
++        return d;
++    };
++    EXPECT_EQ(0, differ("buf0.pfm", "file0.pfm"));
++    EXPECT_EQ(0, differ("buf1.pfm", "file1.pfm"));
++    EXPECT_LT(0, differ("file0.pfm", "file1.pfm"));  // the move shows
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, ChunkSplats) {
++    if (!PunkRayCacheAcrossWorlds())
++        return;
++    setenv("PUNKRAY_PROMOTE", "0", 1);  // made again, so bit-identical to cold builds
++    RunChunkSplats();
++    unsetenv("PUNKRAY_PROMOTE");
++}
++
+ TEST(PunkRayAPI, ChunkFileRewrite) {
+     if (!PunkRayCacheAcrossWorlds())
+         return;
+diff --git a/src/pbrt/punkraybuilder.cpp b/src/pbrt/punkraybuilder.cpp
+index 1a5e1a1..2c4c24c 100644
+--- a/src/pbrt/punkraybuilder.cpp
++++ b/src/pbrt/punkraybuilder.cpp
+@@ -1384,8 +1384,10 @@ struct ChunkScene::Impl {
+             const uint64_t id = a.id;
+             switch (a.kind) {
+             case ChunkOp::Buffer:
++                // (The same data: not compared, a big buffer's bytes cost.)
+                 if (a.count != b.count ||
+-                    std::memcmp(a.data.get(), b.data.get(), ChunkByteSize(b)) != 0) {
++                    (a.data != b.data &&
++                     std::memcmp(a.data.get(), b.data.get(), ChunkByteSize(b)) != 0)) {
+                     if (Status s = edit(scene.UpdateBuffer(BufferHandle{id}, b.data, b.count)); !s)
+                         return s;
+                     a.count = b.count;
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 63219f9..89dd51f 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -1443,27 +1443,65 @@ pstd::vector<Shape> PunkRayGaussian::Create(const Transform *renderFromObject,
+                                            const ParameterDictionary &parameters,
+                                            const FileLoc *loc, Allocator alloc) {
+     std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));
+-    if (filename.empty())
+-        ErrorExit(loc, "punkraygaussians: \"string filename\" is required.");
+-    FILE *f = fopen(filename.c_str(), "rb");
+-    if (!f)
+-        ErrorExit(loc, "%s: %s", filename, strerror(errno));
+-    char magic[8];
+-    uint32_t header[3];
+-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "HDPBRTGS", 8) != 0 ||
+-        fread(header, 4, 3, f) != 3 || header[0] != 1)
+-        ErrorExit(loc, "%s: not a Punk Ray splat file (version 1).", filename);
+-    const size_t n = header[1];
+-    const int degree = int(header[2]);
+-    if (degree < 0 || degree > 3)
+-        ErrorExit(loc, "%s: SH degree %d (0-3 supported).", filename, degree);
++    size_t n = 0;
++    int degree = 0;
++    std::vector<float> pos, quat, scl, opa, sh;
++    if (filename.empty()) {
++        // Punk Ray (scene API, SCENEAPI step 18): the splats from parameters
++        // (host buffers): "float positions" [3n], "float orientations" [4n,
++        // x y z w], "float scales" [3n], "float opacities" [n], "float
++        // shcoefficients" [3n (degree+1)^2], "integer shdegree".
++        filename = "punkraygaussians (parameters)";
++        auto get = [&](const char *name) {
++            std::vector<Float> v = parameters.GetFloatArray(name);
++            if constexpr (std::is_same_v<Float, float>)
++                return v;
++            else
++                return std::vector<float>(v.begin(), v.end());
++        };
++        pos = get("positions");
++        if (pos.empty() || pos.size() % 3)
++            ErrorExit(loc, "punkraygaussians: \"string filename\" or \"float positions\" "
++                           "(3 per splat) is required.");
++        n = pos.size() / 3;
++        degree = parameters.GetOneInt("shdegree", 0);
++        if (degree < 0 || degree > 3)
++            ErrorExit(loc, "%s: SH degree %d (0-3 supported).", filename, degree);
++        quat = get("orientations");
++        scl = get("scales");
++        opa = get("opacities");
++        sh = get("shcoefficients");
++        const size_t nc = size_t(degree + 1) * (degree + 1);
++        if (quat.size() != 4 * n || scl.size() != 3 * n || opa.size() != n ||
++            sh.size() != 3 * n * nc)
++            ErrorExit(loc, "%s: %d splats need 4, 3, 1 and %d values each in "
++                           "orientations, scales, opacities and shcoefficients.",
++                      filename, int(n), int(3 * nc));
++    } else {
++        FILE *f = fopen(filename.c_str(), "rb");
++        if (!f)
++            ErrorExit(loc, "%s: %s", filename, strerror(errno));
++        char magic[8];
++        uint32_t header[3];
++        if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "HDPBRTGS", 8) != 0 ||
++            fread(header, 4, 3, f) != 3 || header[0] != 1)
++            ErrorExit(loc, "%s: not a Punk Ray splat file (version 1).", filename);
++        n = header[1];
++        degree = int(header[2]);
++        if (degree < 0 || degree > 3)
++            ErrorExit(loc, "%s: SH degree %d (0-3 supported).", filename, degree);
++        const int nc = (degree + 1) * (degree + 1);
++        pos.resize(3 * n);
++        quat.resize(4 * n);
++        scl.resize(3 * n);
++        opa.resize(n);
++        sh.resize(3 * n * nc);
++        for (std::vector<float> *a : {&pos, &quat, &scl, &opa, &sh})
++            if (fread(a->data(), sizeof(float), a->size(), f) != a->size())
++                ErrorExit(loc, "%s: file too short for %d splats.", filename, int(n));
++        fclose(f);
++    }
+     const int nCoeffs = (degree + 1) * (degree + 1);
+-    std::vector<float> pos(3 * n), quat(4 * n), scl(3 * n), opa(n),
+-        sh(3 * n * nCoeffs);
+-    for (std::vector<float> *a : {&pos, &quat, &scl, &opa, &sh})
+-        if (fread(a->data(), sizeof(float), a->size(), f) != a->size())
+-            ErrorExit(loc, "%s: file too short for %d splats.", filename, int(n));
+-    fclose(f);
+ 
+     PunkRayGaussianCloud *c = alloc.new_object<PunkRayGaussianCloud>();
+     c->n = int(n);
+-- 
+2.43.0
+

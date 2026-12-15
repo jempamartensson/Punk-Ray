@@ -1,0 +1,209 @@
+From 00b30495f60d63abae44ca7cebf1a61fff418d85 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 13 Dec 2026 10:05:55 +0100
+Subject: [PATCH 171/183] Punk Ray: triangles share vertices in Embree's copy
+ (patch 170)
+
+PERFPLAN P8.3. Each triangle had three vertices of its own in Embree's buffers (48 bytes with its
+indices); now the mesh's vertices once, unless the triangles are a small part of it. Images unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YAMjfxE4zvfSrBLSB
+---
+ src/pbrt/cpu/punkrayembree.cpp | 146 ++++++++++++++++++++++++++-------
+ 1 file changed, 115 insertions(+), 31 deletions(-)
+
+diff --git a/src/pbrt/cpu/punkrayembree.cpp b/src/pbrt/cpu/punkrayembree.cpp
+index 2d81c6f..d8ca7b6 100644
+--- a/src/pbrt/cpu/punkrayembree.cpp
++++ b/src/pbrt/cpu/punkrayembree.cpp
+@@ -19,12 +19,16 @@
+ #include <embree4/rtcore.h>
+ #endif
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <deque>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+ #include <set>
++#include <unordered_map>
++#include <utility>
++#include <vector>
+ 
+ namespace pbrt {
+ 
+@@ -392,6 +396,111 @@ static RTCBuildQuality Quality(const std::string &q) {
+     return RTC_BUILD_QUALITY_MEDIUM;
+ }
+ 
++// PERFPLAN P8.3: vertex and index buffers of the triangles g.tris of geom, whose
++// vertices are p(mesh, pose, vertex index). Triangles of one mesh share its
++// vertices, unless the mesh has more of them than the triangles have corners (a
++// small part of a big mesh: then three for each triangle).
++template <typename F>
++static void TriangleBuffers(RTCGeometry geom, const std::vector<const GeometricPrimitive *> &tris,
++                            int nPoses, F p) {
++    struct Run {
++        size_t start, n;
++        const TriangleMesh *mesh;
++        size_t base;
++        bool shared;
++    };
++    auto tri = [&](size_t t) { return tris[t]->PunkRayShape().CastOrNullptr<Triangle>(); };
++    // Runs of triangles of one mesh.
++    std::vector<Run> runs;
++    std::mutex mutex;
++    ParallelFor(0, int64_t(tris.size()), [&](int64_t b, int64_t e) {
++        std::vector<Run> part;
++        for (int64_t t = b; t < e; ++t) {
++            const TriangleMesh *mesh = tri(t)->PunkRayMesh();
++            if (part.empty() || part.back().mesh != mesh)
++                part.push_back({size_t(t), 0, mesh, 0, false});
++            ++part.back().n;
++        }
++        std::lock_guard<std::mutex> lock(mutex);
++        runs.insert(runs.end(), part.begin(), part.end());
++    });
++    std::sort(runs.begin(), runs.end(),
++              [](const Run &a, const Run &b) { return a.start < b.start; });
++    std::unordered_map<const TriangleMesh *, size_t> count, base;
++    for (const Run &run : runs)
++        count[run.mesh] += run.n;
++    size_t nVertices = 0;
++    std::vector<std::pair<const TriangleMesh *, size_t>> meshes;
++    for (Run &run : runs) {
++        run.shared = size_t(run.mesh->nVertices) <= 3 * count[run.mesh];
++        if (run.shared) {
++            auto [it, isNew] = base.insert({run.mesh, nVertices});
++            run.base = it->second;
++            if (isNew) {
++                meshes.push_back({run.mesh, nVertices});
++                nVertices += run.mesh->nVertices;
++            }
++        } else {
++            run.base = nVertices;
++            nVertices += 3 * run.n;
++        }
++    }
++    CHECK_LT(nVertices, size_t(1) << 32);
++
++    std::vector<float *> vb(nPoses);
++    for (int k = 0; k < nPoses; ++k)
++        vb[k] = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, k,
++                                                 RTC_FORMAT_FLOAT3, 3 * sizeof(float),
++                                                 nVertices);
++    unsigned *ib = (unsigned *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_INDEX, 0,
++                                                       RTC_FORMAT_UINT3,
++                                                       3 * sizeof(unsigned), tris.size());
++    auto put = [&](size_t to, const TriangleMesh *mesh, int v) {
++        for (int k = 0; k < nPoses; ++k) {
++            const Point3f q = p(mesh, k, v);
++            vb[k][3 * to] = q.x;
++            vb[k][3 * to + 1] = q.y;
++            vb[k][3 * to + 2] = q.z;
++        }
++    };
++    // One pass over all shared vertices (a loop per mesh cost 0.2 s for 50k cubes).
++    // sharedStart: where each mesh's are in the pass.
++    std::vector<size_t> sharedStart;
++    size_t nShared = 0;
++    for (const auto &m : meshes) {
++        sharedStart.push_back(nShared);
++        nShared += m.first->nVertices;
++    }
++    ParallelFor(0, int64_t(nShared), [&](int64_t b, int64_t e) {
++        size_t m = std::upper_bound(sharedStart.begin(), sharedStart.end(), size_t(b)) -
++                   sharedStart.begin() - 1;
++        for (int64_t i = b; i < e; ++i) {
++            while (size_t(i) >= sharedStart[m] + meshes[m].first->nVertices)
++                ++m;
++            const size_t v = i - sharedStart[m];
++            put(meshes[m].second + v, meshes[m].first, int(v));
++        }
++    });
++    ParallelFor(0, int64_t(tris.size()), [&](int64_t b, int64_t e) {
++        auto run = std::upper_bound(runs.begin(), runs.end(), size_t(b),
++                                    [](size_t t, const Run &r) { return t < r.start; }) -
++                   1;
++        for (int64_t t = b; t < e; ++t) {
++            if (size_t(t) >= run->start + run->n)
++                ++run;
++            const int *v = &run->mesh->vertexIndices[3 * size_t(tri(t)->PunkRayTriIndex())];
++            for (int c = 0; c < 3; ++c)
++                if (run->shared)
++                    ib[3 * t + c] = unsigned(run->base + v[c]);
++                else {
++                    const size_t to = run->base + 3 * (t - run->start) + c;
++                    put(to, run->mesh, v[c]);
++                    ib[3 * t + c] = unsigned(to);
++                }
++        }
++    });
++}
++
+ struct EmbreeBuilder {
+     RTCBuildQuality quality = RTC_BUILD_QUALITY_MEDIUM;
+     bool instances = true;
+@@ -529,22 +638,12 @@ struct EmbreeBuilder {
+             g.kind = EmbreeGeom::Triangles;
+             g.tris.resize(triIdx.size());
+             RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
+-            float *vb = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 0,
+-                                                         RTC_FORMAT_FLOAT3,
+-                                                         3 * sizeof(float),
+-                                                         3 * triIdx.size());
+-            unsigned *ib = (unsigned *)rtcSetNewGeometryBuffer(
+-                geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3, 3 * sizeof(unsigned),
+-                triIdx.size());
+             ParallelFor(0, triIdx.size(), [&](int64_t t) {
+                 Point3f v[3];
+                 g.tris[t] = NativeTriangle(prims[triIdx[t]], v);
+-                for (int k = 0; k < 3; ++k) {
+-                    vb[9 * t + 3 * k] = v[k].x;
+-                    vb[9 * t + 3 * k + 1] = v[k].y;
+-                    vb[9 * t + 3 * k + 2] = v[k].z;
+-                    ib[3 * t + k] = unsigned(3 * t + k);
+-                }
++            });
++            TriangleBuffers(geom, g.tris, 1, [](const TriangleMesh *mesh, int, int v) {
++                return mesh->p[v];
+             });
+             Attach(s, geom, id, ids);
+             nEmbreeTriangles += triIdx.size();
+@@ -588,28 +687,13 @@ struct EmbreeBuilder {
+             g.tris.resize(idx.size());
+             RTCGeometry geom = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
+             rtcSetGeometryTimeStepCount(geom, unsigned(nPoses));
+-            std::vector<float *> vb(nPoses);
+-            for (int k = 0; k < nPoses; ++k)
+-                vb[k] = (float *)rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, k,
+-                                                         RTC_FORMAT_FLOAT3,
+-                                                         3 * sizeof(float), 3 * idx.size());
+-            unsigned *ib = (unsigned *)rtcSetNewGeometryBuffer(
+-                geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3, 3 * sizeof(unsigned),
+-                idx.size());
+             ParallelFor(0, idx.size(), [&](int64_t t) {
+                 const TriangleMesh *mesh;
+                 int tri;
+                 g.tris[t] = MotionTriangle(prims[idx[t]], &mesh, &tri);
+-                const int *v = &mesh->vertexIndices[3 * tri];
+-                for (int k = 0; k < nPoses; ++k)
+-                    for (int c = 0; c < 3; ++c) {
+-                        Point3f p = mesh->poseP[k][v[c]];
+-                        vb[k][9 * t + 3 * c] = p.x;
+-                        vb[k][9 * t + 3 * c + 1] = p.y;
+-                        vb[k][9 * t + 3 * c + 2] = p.z;
+-                    }
+-                for (int c = 0; c < 3; ++c)
+-                    ib[3 * t + c] = unsigned(3 * t + c);
++            });
++            TriangleBuffers(geom, g.tris, nPoses, [](const TriangleMesh *mesh, int k, int v) {
++                return mesh->poseP[k][v];
+             });
+             Attach(s, geom, id, ids);
+             nEmbreeMotionTriangles += idx.size();
+-- 
+2.43.0
+
