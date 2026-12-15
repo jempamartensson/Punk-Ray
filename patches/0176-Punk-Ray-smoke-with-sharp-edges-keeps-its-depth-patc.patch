@@ -1,0 +1,153 @@
+From 470d0e10a242bf524037e39b7624e68b48bbf4dd Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 14 Dec 2026 20:24:55 +0100
+Subject: [PATCH 176/177] Punk Ray: smoke with sharp edges keeps its depth
+ (patch 176)
+
+NanoVDBMedium's bounds came from worldBBox, which starts at the centre of the
+first active voxel, while the interpolated density starts a voxel before it.
+The bounds now go one voxel past the outermost centres on both sides.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/media.cpp      |  9 ++-----
+ src/pbrt/media.h        | 20 ++++++++++++++--
+ src/pbrt/media_test.cpp | 52 +++++++++++++++++++++++++++++++++++++----
+ 3 files changed, 68 insertions(+), 13 deletions(-)
+
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 9428f52..6cf68f3 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -545,9 +545,7 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+     sigma_a_spec.Scale(sigmaScale);
+     sigma_s_spec.Scale(sigmaScale);
+ 
+-    nanovdb::BBox<nanovdb::Vec3R> bbox = densityFloatGrid.worldBBox();
+-    bounds = Bounds3f(Point3f(bbox.min()[0], bbox.min()[1], bbox.min()[2]),
+-                      Point3f(bbox.max()[0], bbox.max()[1], bbox.max()[2]));
++    bounds = densityFloatGrid.SampledBounds();
+ 
+     if (temperatureGrid) {
+         temperatureFloatGrid = PunkRayMediumGrid(temperatureGrid);
+@@ -559,10 +557,7 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+             LOG_VERBOSE("Max temperature: %f", maxTemperature);
+         }
+ 
+-        nanovdb::BBox<nanovdb::Vec3R> bbox = temperatureFloatGrid.worldBBox();
+-        bounds =
+-            Union(bounds, Bounds3f(Point3f(bbox.min()[0], bbox.min()[1], bbox.min()[2]),
+-                                   Point3f(bbox.max()[0], bbox.max()[1], bbox.max()[2])));
++        bounds = Union(bounds, temperatureFloatGrid.SampledBounds());
+     }
+ 
+     majorantGrid.bounds = bounds;
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 2610e80..a85e4c7 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -744,8 +744,24 @@ class PunkRayMediumGrid {
+     PBRT_CPU_GPU Vec worldToIndexF(const Vec &p) const {
+         return Visit([&](const auto *g) { return g->worldToIndexF(p); });
+     }
+-    nanovdb::BBox<nanovdb::Vec3R> worldBBox() const {
+-        return Visit([](const auto *g) { return g->worldBBox(); });
++    // Everywhere Sample can be nonzero: to one voxel past the centres of the
++    // outermost active voxels. (NanoVDB's worldBBox starts at the first one's
++    // centre, which made smoke with sharp edges half a voxel too thin.)
++    Bounds3f SampledBounds() const {
++        return Visit([](const auto *g) {
++            const nanovdb::CoordBBox b = g->indexBBox();
++            Bounds3f w;
++            if (b.empty())
++                return w;
++            for (int c = 0; c < 8; ++c) {
++                const nanovdb::Vec3R p = g->indexToWorld(
++                    nanovdb::Vec3R((c & 1) ? b.max()[0] + 1 : b.min()[0] - 1,
++                                   (c & 2) ? b.max()[1] + 1 : b.min()[1] - 1,
++                                   (c & 4) ? b.max()[2] + 1 : b.min()[2] - 1));
++                w = Union(w, Point3f(p[0], p[1], p[2]));
++            }
++            return w;
++        });
+     }
+     nanovdb::CoordBBox indexBBox() const {
+         return Visit([](const auto *g) { return g->indexBBox(); });
+diff --git a/src/pbrt/media_test.cpp b/src/pbrt/media_test.cpp
+index 6e3f567..0c41bb4 100644
+--- a/src/pbrt/media_test.cpp
++++ b/src/pbrt/media_test.cpp
+@@ -161,6 +161,44 @@ TEST(NanoVDBMedium, HalfBitsSampleAsFloat) {
+     }
+ }
+ 
++// Punk Ray (patch 176): smoke with sharp edges keeps its whole optical depth: a
++// cube of 4^3 voxels of density 1 is 4 voxels deep, from either side.
++TEST(NanoVDBMedium, SharpEdgesKeepTheirDepth) {
++    const double voxel = 0.1;
++    nanovdb::GridBuilder<float> fb(0.f);
++    auto fa = fb.getAccessor();
++    for (int z = -2; z < 2; ++z)
++        for (int y = -2; y < 2; ++y)
++            for (int x = -2; x < 2; ++x)
++                fa.setValue(nanovdb::Coord(x, y, z), 1.f);
++    Allocator alloc;
++    NanoVDBBuffer buf{alloc};
++    ConstantSpectrum zero(0.f), one(1.f);
++    NanoVDBMedium medium(Transform(), &zero, &one, 1.f, 0.f,
++                         fb.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
++                             voxel, nanovdb::Vec3d(0), "density", nanovdb::AbsDiff(), buf),
++                         {}, 0.f, 0.f, 1.f, alloc);
++    const SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
++    for (int axis = 0; axis < 3; ++axis)
++        for (Float side : {-1.f, 1.f}) {
++            Ray ray(Point3f(-0.05f, -0.05f, -0.05f), Vector3f(0, 0, 0));
++            ray.o[axis] = side * 2;
++            ray.d[axis] = -side;
++            auto iter = medium.SampleRay(ray, Infinity, lambda);
++            double depth = 0;
++            while (pstd::optional<RayMajorantSegment> seg = iter.Next()) {
++                const int n = 200;
++                for (int i = 0; i < n; ++i) {
++                    const Float t = Lerp((i + 0.5f) / n, seg->tMin, seg->tMax);
++                    const Float s = medium.SamplePoint(ray(t), lambda).sigma_s[0];
++                    EXPECT_LE(s, seg->sigma_maj[0] * 1.0001f);
++                    depth += s * (seg->tMax - seg->tMin) / n;
++                }
++            }
++            EXPECT_NEAR(4 * voxel, depth, 1e-3 * voxel) << "axis " << axis << " side " << side;
++        }
++}
++
+ // Punk Ray (PERFPLAN P6a.2): quantized grids (opt-in) sample within their
+ // codec's error of the float grid.
+ TEST(NanoVDBMedium, QuantizedSampleNearFloat) {
+@@ -338,15 +376,21 @@ TEST(NanoVDBMedium, PyroFireLightUnbiased) {
+     const SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
+     const Point3f o(-1.f, 2.5f, 3.f);
+     const LightSampleContext ctx{Point3fi(o), Normal3f(0, 0, 0), Normal3f(0, 0, 0)};
+-    // Render-space box [0, 6]^3 (index 0..40 x 0.1 x 1.5); sigma_t 1.5 (per
+-    // unit of render-space distance: SampleT_maj's t, as pbrt's media).
+-    const Bounds3f box(Point3f(0, 0, 0), Point3f(6, 6, 6));
++    // Render-space box: voxel centres [0, 5.85]^3 (index 0..39 x 0.1 x 1.5) and
++    // the voxel around them where the interpolated density falls to 0 (patch
++    // 176). Its density is integrated, per unit of render-space distance
++    // (SampleT_maj's t, as pbrt's media).
++    const Bounds3f box(Point3f(-0.15f, -0.15f, -0.15f), Point3f(6, 6, 6));
+     auto transmittance = [&](Point3f p) {
+         Float t0, t1;
+         const Vector3f w = p - o;
+         if (!box.IntersectP(o, w, 1.f, &t0, &t1))
+             return Float(1);
+-        return std::exp(-1.5f * (t1 - t0) * Length(w));
++        const int steps = 64;
++        Float sum = 0;
++        for (int i = 0; i < steps; ++i)
++            sum += medium.SamplePoint(o + Lerp((i + 0.5f) / steps, t0, t1) * w, lambda).sigma_a[0];
++        return std::exp(-sum / steps * (t1 - t0) * Length(w));
+     };
+     const int n = 400000;
+     RNG rng;
+-- 
+2.43.0
+

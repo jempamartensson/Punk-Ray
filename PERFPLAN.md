@@ -2746,11 +2746,29 @@ each possible rule has an exact value (relative to limit 0 everywhere):
   byte-identical in all three, section 4 80/80, Typhoon's classes unchanged with 0 failed, pbrt_test 505
   (CPU) and 506 (GPU) passed; only `gen_splats_only` seed 2 on the GPU differs (known). GPU time not
   measured yet.
-- **Found on the way, not about limits:** smoke with sharp edges is too thin by about 0.6 of a voxel along the
-  ray (optical depth against Karma's 1.003: 0.926, 0.965 and 0.985 with voxels of 0.05, 0.025 and
-  0.0125, the slab 0.4 thick). Likely `NanoVDBMedium`'s bounds (NanoVDB's `worldBBox`), which start at the first voxel's
-  centre while its interpolated density starts one voxel before. Smoke that fades out at its edges isn't
-  affected. And the light-path expression `CD.*[LO]` gives black: only `C<RD>.*[LO]` is understood.
+- **Found on the way, not about limits:** smoke with sharp edges was too thin by 0.6 of a voxel along the ray.
+  **Fixed (patch 176 and the converter, 2026-12-14).** `NanoVDBMedium`'s bounds came from NanoVDB's `worldBBox`,
+  which starts at the first voxel's centre (half a voxel of the interpolated density lost), and
+  `punkray_vdb2nvdb`'s box stopped half a voxel past the last centre (an eighth lost). Both now go one voxel
+  past the outermost centres. Optical depth of the slab, 0.4 thick, through husk:
+
+  | voxel | before | CPU | GPU | Karma |
+  |---|---|---|---|---|
+  | 0.05 | 0.926 | 1.004 | 1.002 | 1.003 |
+  | 0.025 | 0.965 | 1.005 | 1.004 | 1.002 |
+  | 0.0125 | 0.985 | 1.005 | 1.003 | 1.003 |
+
+  Every render with VDB smoke changes a little; smoke that fades out at its edges hardly does.
+  `PyroFireLightUnbiased`'s reference assumed a hard-edged block and now integrates the real density.
+- **`CD.*[LO]` was black:** only `C<RD>.*[LO]` was understood. Patch 177: `CD`, `C[GS]` (also `C<.D>`, `C<.[GS]>`)
+  are reflected and transmitted light together, `punkray:anyDiffuse`, `punkray:anySpecular` with Direct and
+  Indirect. Test: `tests/diagnostics/lpe_shorthand.py` (the sums per pixel, and Karma's within 2%).
+- **Regression, 177 against 175 (2026-12-15):** only the six VDB scenes (volume_scene, pyro_f1-f5) differ, in all
+  three modes, 74 identical; section 4 80/80; pbrt_test 506 (CPU) and 507 (GPU) passed; Typhoon materials 34/8/0,
+  usdlux 326/328, linking 2/2/1, 0 failed, classes unchanged; limits, smoke-first, loss, path caches, light-path
+  outputs all PASS.
+- **Open, found with that test:** standard_surface's and OpenPBR's thin-walled subsurface is written as a
+  reflecting diffuse (`material.cpp`); Karma transmits it. A leaf lit from behind stays dark.
 - **Checks:** the table above within 0.5%; all objects with the scene's own limits = byte-identical to none;
   no limits = byte-identical to patch 173 on the 80 scenes; volpath = wavefront = GPU; GPU time within 1%.
 - **Results:** volpath, CPU wavefront and GPU give the series to 0.1% (`tests/bounces/objects.py`, 20

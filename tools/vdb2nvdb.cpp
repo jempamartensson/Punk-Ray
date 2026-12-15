@@ -434,7 +434,8 @@ int main(int argc, char **argv)
         }
         nanovdb::io::writeGrids(out, handles);
 
-        // World-space bounds of the active voxels (voxel corners), of the
+        // World-space bounds of the active voxels as pbrt samples them (linear
+        // interpolation reaches one voxel past the outermost centres), of the
         // temperature grid too (fire can reach past the smoke).
         openvdb::BBoxd wb;
         for (const openvdb::FloatGrid::Ptr &g : {density, temperature}) {
@@ -443,8 +444,8 @@ int main(int argc, char **argv)
             const openvdb::CoordBBox ib = g->evalActiveVoxelBoundingBox();
             if (ib.empty())
                 continue;
-            const openvdb::Vec3d lo = ib.min().asVec3d() - openvdb::Vec3d(0.5);
-            const openvdb::Vec3d hi = ib.max().asVec3d() + openvdb::Vec3d(0.5);
+            const openvdb::Vec3d lo = ib.min().asVec3d() - openvdb::Vec3d(1);
+            const openvdb::Vec3d hi = ib.max().asVec3d() + openvdb::Vec3d(1);
             for (int c = 0; c < 8; ++c) {
                 openvdb::Vec3d p((c & 1) ? hi.x() : lo.x(), (c & 2) ? hi.y() : lo.y(),
                                  (c & 4) ? hi.z() : lo.z());

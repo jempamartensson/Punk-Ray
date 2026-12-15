@@ -96,11 +96,14 @@ static const char *const _lpeAovs[] = {
     "punkray:diffuseTransmissionIndirect",
     "punkray:transmission", "punkray:transmissionDirect", "punkray:transmissionIndirect",
     "punkray:volume", "punkray:volumeDirect", "punkray:volumeIndirect",
+    "punkray:anyDiffuse", "punkray:anyDiffuseDirect", "punkray:anyDiffuseIndirect",
+    "punkray:anySpecular", "punkray:anySpecularDirect", "punkray:anySpecularIndirect",
     "punkray:limitLoss"};  // PERFPLAN P13.4: no LPE means it
 
 // The pbrt light-path AOV for an LPE (spaces removed), or nullptr. Punk Ray
 // splits paths by their first scattering event only, so these are the
-// expressions it can answer: C<RD>, C<R[GS]>, C<TD>, C<T[GS]>, CV followed by
+// expressions it can answer: C<RD>, C<R[GS]>, C<TD>, C<T[GS]>, CD and C[GS]
+// (either way, also written C<.D>, C<.[GS]>), CV followed by
 // nothing (direct), .+ (indirect) or .* (both), then L or [LO]; CO (emitters
 // seen by the camera), C[LO] (those and the background).
 static const char *_LpeAov(const std::string &e)
@@ -110,18 +113,20 @@ static const char *_LpeAov(const std::string &e)
     if (e == "C[LO]" || e == "C[OL]" || e == "CL")
         return "punkray:directEmission";
     static const std::regex re(
-        R"(C(?:<([RT])(D|G|S|\[GS\]|\[SG\])>|(V))(\.\*|\.\+|)(?:L|\[LO\]|\[OL\]))");
+        R"(C(?:<([RT.])(D|G|S|\[GS\]|\[SG\])>|(V)|(D|G|S|\[GS\]|\[SG\]))(\.\*|\.\+|)(?:L|\[LO\]|\[OL\]))");
     std::smatch m;
     if (!std::regex_match(e, m, re))
         return nullptr;
     std::string name = "punkray:";
     if (m[3].matched)
         name += "volume";
+    else if (m[4].matched || m[1] == ".")
+        name += m[2] == "D" || m[4] == "D" ? "anyDiffuse" : "anySpecular";
     else if (m[2] == "D")
         name += m[1] == "R" ? "diffuse" : "diffuseTransmission";
     else
         name += m[1] == "R" ? "specular" : "transmission";
-    name += m[4] == ".+" ? "Indirect" : m[4] == "" ? "Direct" : "";
+    name += m[5] == ".+" ? "Indirect" : m[5] == "" ? "Direct" : "";
     for (const char *a : _lpeAovs)
         if (name == a)
             return a;
