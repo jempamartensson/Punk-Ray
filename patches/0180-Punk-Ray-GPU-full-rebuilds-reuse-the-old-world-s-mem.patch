@@ -1,7 +1,7 @@
 From 71121c19fc7f9d22254841ed765010d05c365e3a Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 15 Dec 2026 15:11:57 +0100
-Subject: [PATCH 180/182] Punk Ray: GPU full rebuilds reuse the old world's
+Subject: [PATCH 180/183] Punk Ray: GPU full rebuilds reuse the old world's
  memory; GPU stack 12 KiB (patch 180)
 
 A full rebuild on the GPU spent 0.33 s freeing the old world's managed

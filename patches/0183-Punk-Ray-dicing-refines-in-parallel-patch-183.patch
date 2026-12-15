@@ -1,0 +1,793 @@
+From 13d7e675a4cf74885f4f783e8f3958776383d47b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 15 Dec 2026 21:00:41 +0100
+Subject: [PATCH 183/183] Punk Ray: dicing refines in parallel (patch 183)
+
+PERFPLAN P1.11. TriQuadMesh::Displace refined a mesh's triangles on one
+thread. Each base triangle's refinement depends on its own corners alone:
+they are now refined in parallel (RefineAll) and numbered as before, with
+a table only for vertices on the base mesh's edges. Split edges are
+measured once, not by each half. Vertices are grouped by position (and
+position + uv, for tangents) in parallel (FirstEqual). The triangle budget
+now also stops inside a triangle. Same bits: PunkRayMesh.* compares with
+the serial algorithm.
+
+Two rocks of 0.5M triangles made again: 0.150 -> 0.043 s (CPU). Timing
+lines for the stages ("displace: ...").
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8WM3dJTgATcAo3G5nJ
+---
+ CMakeLists.txt              |   1 +
+ src/pbrt/shapes.cpp         |   4 +
+ src/pbrt/util/mesh.h        | 457 ++++++++++++++++++++++++++++--------
+ src/pbrt/util/mesh_test.cpp | 189 +++++++++++++++
+ 4 files changed, 555 insertions(+), 96 deletions(-)
+ create mode 100644 src/pbrt/util/mesh_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 63f0b18..1c14372 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1425,6 +1425,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/util/hash_test.cpp
+   src/pbrt/util/image_test.cpp
+   src/pbrt/util/math_test.cpp
++  src/pbrt/util/mesh_test.cpp
+   src/pbrt/util/parallel_test.cpp
+   src/pbrt/util/print_test.cpp
+   src/pbrt/util/pstd_test.cpp
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 72e6830..c8ac40c 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -2362,6 +2362,7 @@ pstd::vector<Shape> Shape::Create(
+                 PunkRayStoreDicedMesh(productName, plyMesh, displacedPoses, displacedTimes);
+         }
+ 
++        Timer meshTimer;
+         if (!plyMesh.triIndices.empty()) {
+             TriangleMesh *mesh = alloc.new_object<TriangleMesh>(
+                 *renderFromObject, reverseOrientation, plyMesh.triIndices, plyMesh.p,
+@@ -2419,6 +2420,9 @@ pstd::vector<Shape> Shape::Create(
+                 }
+             }
+             shapes = Triangle::CreateTriangles(mesh, alloc);
++            if (displacedMesh)
++                LOG_VERBOSE("Punk Ray timing: displace: triangle mesh %.4f s",
++                            meshTimer.ElapsedSeconds());
+         }
+ 
+         if (!plyMesh.quadIndices.empty()) {
+diff --git a/src/pbrt/util/mesh.h b/src/pbrt/util/mesh.h
+index fabaf0b..58ed889 100644
+--- a/src/pbrt/util/mesh.h
++++ b/src/pbrt/util/mesh.h
+@@ -14,11 +14,16 @@
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/hash.h>
+ #include <pbrt/util/punkrayprimvar.h>
++#include <pbrt/util/log.h>
+ #include <pbrt/util/parallel.h>
++#include <pbrt/util/progressreporter.h>
+ #include <pbrt/util/pstd.h>
+ #include <pbrt/util/vecmath.h>
+ 
++#include <algorithm>
+ #include <array>
++#include <atomic>
++#include <memory>
+ #include <string>
+ #include <type_traits>
+ #include <unordered_map>
+@@ -176,6 +181,14 @@ struct TriQuadMesh {
+         if (uv.empty())
+             ErrorExit(loc, "Vertex uvs are currently required by Displace(). Sorry.\n");
+ 
++        // PERFPLAN P1.11: where the time goes ("Punk Ray timing:" lines).
++        Timer timer;
++        double last = 0;
++        auto lap = [&](const char *what) {
++            const double now = timer.ElapsedSeconds();
++            LOG_VERBOSE("Punk Ray timing: displace: %s %.4f s", what, now - last);
++            last = now;
++        };
+         // Prepare the output mesh
+         TriQuadMesh outputMesh = *this;
+         outputMesh.ConvertToOnlyTriangles();
+@@ -187,17 +200,12 @@ struct TriQuadMesh {
+         const size_t baseCount = outputMesh.p.size();
+ 
+         // Refine
+-        HashMap<std::pair<int, int>, int, HashIntPair> edgeSplit({});
+-        for (int i = 0; i < oldTriIndices.size() / 3; ++i) {
+-            outputMesh.Refine(dist, maxDist, oldTriIndices[3 * i],
+-                              oldTriIndices[3 * i + 1], oldTriIndices[3 * i + 2],
+-                              edgeSplit);
+-            if (maxTris > 0 && outputMesh.triIndices.size() / 3 > maxTris) {
+-                if (overBudget)
+-                    *overBudget = true;
+-                return outputMesh;
+-            }
++        if (!outputMesh.RefineAll(dist, maxDist, oldTriIndices, maxTris)) {
++            if (overBudget)
++                *overBudget = true;
++            return outputMesh;
+         }
++        lap("refine");
+ 
+         // The other poses: their normals before refinement (as for this
+         // one), then the same splits.
+@@ -251,40 +259,42 @@ struct TriQuadMesh {
+         };
+ 
+         // Group the vertices by position (before displacement, this pose).
+-        struct HashPoint {
+-            size_t operator()(const Point3f &q) const { return Hash(q.x, q.y, q.z); }
+-        };
+         const size_t nv = outputMesh.p.size();
+-        std::vector<int> group;
+-        int nGroups = 0;
++        std::vector<int> group;  // the first vertex at the same position
++        bool grouped = false;
+         if (weldByPosition) {
+-            group.resize(nv);
+-            std::unordered_map<Point3f, int, HashPoint> first;
+-            first.reserve(nv);
+-            for (size_t i = 0; i < nv; ++i) {
+-                auto it = first.find(outputMesh.p[i]);
+-                if (it == first.end())
+-                    it = first.emplace(outputMesh.p[i], nGroups++).first;
+-                group[i] = it->second;
+-            }
++            group = FirstEqual(
++                nv,
++                [&](size_t i) {
++                    const Point3f &q = outputMesh.p[i];
++                    return Hash(q.x, q.y, q.z);
++                },
++                [&](size_t i, size_t j) { return outputMesh.p[i] == outputMesh.p[j]; });
++            for (size_t i = 0; i < nv && !grouped; ++i)
++                grouped = group[i] != int(i);
+         }
++        lap("group by position");
+         auto averageOverGroups = [&](std::vector<Normal3f> &nn) {
+-            if (!weldByPosition || nGroups == (int)nv)
++            if (!grouped)
+                 return;
+-            std::vector<Normal3f> sum(nGroups, Normal3f(0, 0, 0));
++            std::vector<Normal3f> sum(nv, Normal3f(0, 0, 0));
+             for (size_t i = 0; i < nv; ++i)
+                 sum[group[i]] += nn[i];
+-            for (size_t i = 0; i < nv; ++i) {
+-                Normal3f s = sum[group[i]];
++            ParallelFor(0, int64_t(nv), [&](int64_t i) {
++                const Normal3f s = sum[group[i]];
+                 nn[i] = LengthSquared(s) > 0 ? Normalize(s) : nn[i];
+-            }
++            });
+         };
+         auto finish = [&](TriQuadMesh &m) {
+             std::vector<Normal3f> dispN(m.n);
+             averageOverGroups(dispN);
++            lap("average normals");
+             callDisplace(m, dispN.data());
++            lap("displace");
+             m.ComputeNormals();
++            lap("normals");
+             averageOverGroups(m.n);
++            lap("average normals again");
+         };
+         finish(outputMesh);
+         for (size_t k = 0; k < poseMeshes.size(); ++k) {
+@@ -311,25 +321,11 @@ struct TriQuadMesh {
+     // over the triangles around each (position, uv), made orthogonal to nn.
+     void ComputeTangents(const Normal3f *nn, std::vector<Vector3f> *dpdu,
+                          std::vector<Vector3f> *dpdv) const {
+-        struct HashPointUV {
+-            size_t operator()(const std::pair<Point3f, Point2f> &k) const {
+-                return Hash(k.first.x, k.first.y, k.first.z, k.second.x, k.second.y);
+-            }
+-        };
+         const size_t nv = p.size();
+-        std::vector<int> key(nv);
+-        int nKeys = 0;
+-        {
+-            std::unordered_map<std::pair<Point3f, Point2f>, int, HashPointUV> first;
+-            first.reserve(nv);
+-            for (size_t i = 0; i < nv; ++i) {
+-                auto it = first.find({p[i], uv[i]});
+-                if (it == first.end())
+-                    it = first.emplace(std::make_pair(p[i], uv[i]), nKeys++).first;
+-                key[i] = it->second;
+-            }
+-        }
+-        std::vector<Vector3f> su(nKeys, Vector3f(0, 0, 0)), sv(nKeys, Vector3f(0, 0, 0));
++        const std::vector<int> key = FirstEqual(
++            nv, [&](size_t i) { return Hash(p[i].x, p[i].y, p[i].z, uv[i].x, uv[i].y); },
++            [&](size_t i, size_t j) { return p[i] == p[j] && uv[i] == uv[j]; });
++        std::vector<Vector3f> su(nv, Vector3f(0, 0, 0)), sv(nv, Vector3f(0, 0, 0));
+         for (size_t t = 0; t + 2 < triIndices.size(); t += 3) {
+             const int i0 = triIndices[t], i1 = triIndices[t + 1], i2 = triIndices[t + 2];
+             const Vector3f dp1 = p[i1] - p[i0], dp2 = p[i2] - p[i0];
+@@ -367,64 +363,333 @@ struct TriQuadMesh {
+ 
+   private:
+     // TriQuadMesh Private Methods
++    // For each of n items the first one equal to it, in parallel: the items
++    // are dealt out by their hash, each part has a table of its own.
++    template <typename HashOf, typename Equal>
++    static std::vector<int> FirstEqual(size_t n, HashOf &&hashOf, Equal &&equal) {
++        constexpr int partBits = 6, nParts = 1 << partBits;
++        std::vector<uint64_t> hash(n);
++        ParallelFor(0, int64_t(n), [&](int64_t i) { hash[i] = hashOf(size_t(i)); });
++        auto part = [&](size_t i) { return size_t(hash[i] >> (64 - partBits)); };
++        std::vector<size_t> begin(nParts + 1, 0);
++        for (size_t i = 0; i < n; ++i)
++            ++begin[part(i) + 1];
++        for (int k = 0; k < nParts; ++k)
++            begin[k + 1] += begin[k];
++        std::vector<int> items(n);
++        {
++            std::vector<size_t> at(begin.begin(), begin.end() - 1);
++            for (size_t i = 0; i < n; ++i)
++                items[at[part(i)]++] = int(i);
++        }
++        std::vector<int> first(n);
++        ParallelFor(0, nParts, [&](int64_t k) {
++            const size_t count = begin[k + 1] - begin[k];
++            size_t size = 16;
++            while (size < 2 * count)
++                size *= 2;
++            std::vector<int> table(size, -1);
++            for (size_t j = begin[k]; j < begin[k + 1]; ++j) {
++                const int i = items[j];
++                size_t slot = hash[i] & (size - 1);
++                while (table[slot] >= 0 &&
++                       !(hash[table[slot]] == hash[i] && equal(table[slot], i)))
++                    slot = (slot + 1) & (size - 1);
++                if (table[slot] < 0)
++                    table[slot] = i;
++                first[i] = table[slot];
++            }
++        });
++        return first;
++    }
++
++    // Edge (two vertex numbers, in either order) -> its midpoint's number.
++    class EdgeTable {
++      public:
++        EdgeTable() : slots(64) {}
++        void Clear() {
++            count = 0;
++            if (++generation == 0) {
++                std::fill(slots.begin(), slots.end(), Slot());
++                generation = 1;
++            }
++        }
++        // The number stored for the edge; value is stored if there is none.
++        int FindOrInsert(int a, int b, int value) {
++            if (2 * (count + 1) > slots.size())
++                Grow();
++            const uint64_t key = a < b ? (uint64_t(uint32_t(a)) << 32) | uint32_t(b)
++                                       : (uint64_t(uint32_t(b)) << 32) | uint32_t(a);
++            Slot &s = Find(key);
++            if (s.generation != generation) {
++                s = {key, value, generation};
++                ++count;
++            }
++            return s.value;
++        }
++
++      private:
++        struct Slot {
++            uint64_t key = 0;
++            int value = 0;
++            uint32_t generation = 0;
++        };
++        Slot &Find(uint64_t key) {
++            size_t i = MixBits(key) & (slots.size() - 1);
++            while (slots[i].generation == generation && slots[i].key != key)
++                i = (i + 1) & (slots.size() - 1);
++            return slots[i];
++        }
++        void Grow() {
++            std::vector<Slot> old(2 * slots.size());
++            std::swap(old, slots);
++            for (const Slot &s : old)
++                if (s.generation == generation)
++                    Find(s.key) = s;
++        }
++        std::vector<Slot> slots;
++        size_t count = 0;
++        uint32_t generation = 1;
++    };
++
++    // A run of base triangles being refined. Each triangle's vertices are
++    // together, its three corners first, numbered from 0 within it.
+     template <typename Dist>
+-    void Refine(Dist &&distance, Float maxDist, int v0, int v1, int v2,
+-                HashMap<std::pair<int, int>, int, HashIntPair> &edgeSplit) {
+-        Point3f p0 = p[v0], p1 = p[v1], p2 = p[v2];
+-        Float d01 = distance(p0, p1), d12 = distance(p1, p2), d20 = distance(p2, p0);
+-
+-        if (d01 < maxDist && d12 < maxDist && d20 < maxDist) {
+-            triIndices.push_back(v0);
+-            triIndices.push_back(v1);
+-            triIndices.push_back(v2);
+-            return;
++    struct RefineChunk {
++        struct Vertex {
++            Point3f p;
++            Normal3f n;
++            Point2f uv;
++            int parent[2];  // within the triangle
++            // The triangle's edges it lies on (bits): the neighbours' too.
++            int edges;
++        };
++        struct Base {
++            size_t vertex, tri;  // where its vertices and triangles start
++        };
++        Dist &distance;
++        const Float maxDist;
++        const size_t maxTris;
++        const std::vector<int> &attrWidth;
++        bool hasNormals, hasUVs;
++        std::vector<Vertex> v;
++        std::vector<std::vector<Float>> attr;
++        std::vector<int> tri;  // numbers within the triangle
++        std::vector<Base> base;
++        std::vector<int> global;  // v's numbers in the mesh; ~number: not made here
++        EdgeTable split;
++        size_t first = 0;  // the current triangle's first vertex
++        bool over = false;
++
++        void Refine(int v0, int v1, int v2, Float d01, Float d12, Float d20) {
++            if (d01 < maxDist && d12 < maxDist && d20 < maxDist) {
++                tri.push_back(v0);
++                tri.push_back(v1);
++                tri.push_back(v2);
++                over |= maxTris > 0 && tri.size() / 3 > maxTris;
++                return;
++            }
++            if (over)
++                return;
++            // Order so that the first two vertices have the longest edge;
++            // d1, d2: from the second to the third, the third to the first.
++            int a, b, c;
++            Float d1, d2;
++            if (d01 > d12 && d01 > d20) {
++                a = v0, b = v1, c = v2, d1 = d12, d2 = d20;
++            } else if (!(d01 > d12) && d12 > d20) {
++                a = v1, b = v2, c = v0, d1 = d20, d2 = d01;
++            } else {
++                a = v2, b = v0, c = v1, d1 = d01, d2 = d12;
++            }
++            // Has the edge been split before?
++            const int next = int(v.size() - first);
++            const int m = split.FindOrInsert(a, b, next);
++            if (m == next) {
++                const Vertex &va = v[first + a], &vb = v[first + b];
++                Vertex vm;
++                vm.p = (va.p + vb.p) / 2;
++                if (hasNormals) {
++                    vm.n = va.n + vb.n;
++                    if (LengthSquared(vm.n) > 0)
++                        vm.n = Normalize(vm.n);
++                }
++                if (hasUVs)
++                    vm.uv = (va.uv + vb.uv) / 2;
++                vm.parent[0] = a;
++                vm.parent[1] = b;
++                vm.edges = va.edges & vb.edges;
++                v.push_back(vm);
++                for (size_t k = 0; k < attr.size(); ++k) {
++                    const size_t w = attrWidth[k];
++                    std::vector<Float> &d = attr[k];
++                    for (size_t j = 0; j < w; ++j)
++                        d.push_back((d[(first + a) * w + j] + d[(first + b) * w + j]) / 2);
++                }
++            }
++            // (Lengths don't depend on the direction: each edge once.)
++            const Point3f pm = v[first + m].p;
++            const Float dam = distance(v[first + a].p, pm);
++            const Float dmb = distance(pm, v[first + b].p);
++            const Float dmc = distance(pm, v[first + c].p);
++            Refine(a, m, c, dam, dmc, d2);
++            Refine(m, b, c, dmb, d1, dmc);
+         }
++    };
+ 
+-        // order so that the first two vertices have the longest edge
+-        std::array<int, 3> v;
+-        if (d01 > d12) {
+-            if (d01 > d20)
+-                v = {v0, v1, v2};
+-            else
+-                v = {v2, v0, v1};
+-        } else {
+-            if (d12 > d20)
+-                v = {v1, v2, v0};
+-            else
+-                v = {v2, v0, v1};
++    // Splits the longest edges of the triangles baseTris until all are
++    // shorter than maxDist. False: more than maxTris (when > 0), the mesh is
++    // left as it was. Each triangle's refinement depends on its own corners
++    // alone, so they are made in parallel (PERFPLAN P1.11) and then numbered
++    // as if made one after the other: a vertex on an edge of the base mesh
++    // belongs to the first triangle that made it.
++    template <typename Dist>
++    bool RefineAll(Dist &distance, Float maxDist, const std::vector<int> &baseTris,
++                   size_t maxTris) {
++        const int64_t nBase = baseTris.size() / 3;
++        if (nBase == 0)
++            return true;
++        // Faces with the same three vertices (two-sided geometry) share their
++        // inner vertices too.
++        std::vector<uint8_t> shareAll(nBase, 0);
++        {
++            auto corners = [&](size_t i) {
++                std::array<int, 3> c = {baseTris[3 * i], baseTris[3 * i + 1],
++                                        baseTris[3 * i + 2]};
++                std::sort(c.begin(), c.end());
++                return c;
++            };
++            const std::vector<int> same = FirstEqual(
++                nBase,
++                [&](size_t i) {
++                    const std::array<int, 3> c = corners(i);
++                    return Hash(c[0], c[1], c[2]);
++                },
++                [&](size_t i, size_t j) { return corners(i) == corners(j); });
++            for (int64_t i = 0; i < nBase; ++i) {
++                const std::array<int, 3> c = corners(i);
++                if (same[i] != i)
++                    shareAll[i] = shareAll[same[i]] = 1;
++                else if (c[0] == c[1] || c[1] == c[2])
++                    shareAll[i] = 1;
++            }
+         }
+ 
+-        // has the edge been spilt before?
+-        std::pair<int, int> edge(v[0], v[1]);
+-        if (v[0] > v[1])
+-            std::swap(edge.first, edge.second);
+-
+-        int vmid;
+-        if (edgeSplit.HasKey(edge)) {
+-            vmid = edgeSplit[edge];
+-        } else {
+-            vmid = p.size();
+-            edgeSplit.Insert(edge, vmid);
+-            p.push_back((p[v[0]] + p[v[1]]) / 2);
+-            if (!n.empty()) {
+-                Normal3f nn = n[v[0]] + n[v[1]];
+-                if (LengthSquared(nn) > 0)
+-                    nn = Normalize(nn);
+-                n.push_back(nn);
++        using Chunk = RefineChunk<Dist>;
++        const int64_t perChunk = std::max<int64_t>(1, nBase / 512);
++        const int64_t nChunks = (nBase + perChunk - 1) / perChunk;
++        std::vector<std::unique_ptr<Chunk>> chunks(nChunks);
++        std::atomic<size_t> total{0};
++        ParallelFor(0, nChunks, [&](int64_t k) {
++            chunks[k].reset(new Chunk{distance, maxDist, maxTris, attrWidth, !n.empty(),
++                                      !uv.empty()});
++            Chunk &c = *chunks[k];
++            c.attr.resize(attr.size());
++            for (int64_t i = k * perChunk; i < std::min(nBase, (k + 1) * perChunk); ++i) {
++                if (maxTris > 0 && total > maxTris)
++                    return;
++                c.first = c.v.size();
++                const size_t firstTri = c.tri.size();
++                c.base.push_back({c.first, firstTri});
++                c.split.Clear();
++                // Corners 0, 1, 2 lie on edges 01 and 20, 01 and 12, 12 and 20.
++                const int edges[3] = {1 | 4, 1 | 2, 2 | 4};
++                for (int j = 0; j < 3; ++j) {
++                    const int g = baseTris[3 * i + j];
++                    typename Chunk::Vertex vx;
++                    vx.p = p[g];
++                    if (c.hasNormals)
++                        vx.n = n[g];
++                    if (c.hasUVs)
++                        vx.uv = uv[g];
++                    vx.parent[0] = vx.parent[1] = -1;
++                    vx.edges = shareAll[i] ? 7 : edges[j];
++                    c.v.push_back(vx);
++                    for (size_t a = 0; a < attr.size(); ++a) {
++                        const size_t w = attrWidth[a];
++                        c.attr[a].insert(c.attr[a].end(), attr[a].begin() + g * w,
++                                         attr[a].begin() + (g + 1) * w);
++                    }
++                }
++                const Point3f p0 = c.v[c.first].p, p1 = c.v[c.first + 1].p,
++                              p2 = c.v[c.first + 2].p;
++                c.Refine(0, 1, 2, distance(p0, p1), distance(p1, p2), distance(p2, p0));
++                total += (c.tri.size() - firstTri) / 3;
++                if (c.over)
++                    return;
+             }
+-            if (!uv.empty())
+-                uv.push_back((uv[v[0]] + uv[v[1]]) / 2);
+-            for (size_t a = 0; a < attr.size(); ++a) {
+-                const int w = attrWidth[a];
+-                std::vector<Float> &d = attr[a];
+-                for (int k = 0; k < w; ++k)
+-                    d.push_back((d[size_t(v[0]) * w + k] + d[size_t(v[1]) * w + k]) / 2);
++            c.base.push_back({c.v.size(), c.tri.size()});
++            c.global.resize(c.v.size());
++        });
++        if (maxTris > 0 && total > maxTris)
++            return false;
++
++        // Number the vertices.
++        EdgeTable shared;
++        int nVertices = int(p.size());
++        std::vector<size_t> triBegin(nChunks + 1, 0);
++        for (int64_t k = 0; k < nChunks; ++k) {
++            Chunk &c = *chunks[k];
++            for (size_t b = 0; b + 1 < c.base.size(); ++b) {
++                const size_t first = c.base[b].vertex;
++                for (int j = 0; j < 3; ++j)
++                    c.global[first + j] = ~baseTris[3 * (k * perChunk + b) + j];
++                auto number = [&](int i) {
++                    const int g = c.global[first + i];
++                    return g < 0 ? ~g : g;
++                };
++                for (size_t i = first + 3; i < c.base[b + 1].vertex; ++i) {
++                    const typename Chunk::Vertex &vx = c.v[i];
++                    int g = nVertices;
++                    if (vx.edges)
++                        g = shared.FindOrInsert(number(vx.parent[0]), number(vx.parent[1]), g);
++                    c.global[i] = g == nVertices ? nVertices++ : ~g;
++                }
+             }
+-            splitParents.push_back({v[0], v[1]});
++            triBegin[k + 1] = triBegin[k] + c.tri.size();
+         }
+ 
+-        Refine(distance, maxDist, v[0], vmid, v[2], edgeSplit);
+-        Refine(distance, maxDist, vmid, v[1], v[2], edgeSplit);
++        // Fill the mesh.
++        const size_t nOld = p.size();
++        p.resize(nVertices);
++        if (!n.empty())
++            n.resize(nVertices);
++        if (!uv.empty())
++            uv.resize(nVertices);
++        for (size_t a = 0; a < attr.size(); ++a)
++            attr[a].resize(size_t(nVertices) * attrWidth[a]);
++        splitParents.resize(nVertices - nOld);
++        triIndices.resize(triBegin[nChunks]);
++        ParallelFor(0, nChunks, [&](int64_t k) {
++            const Chunk &c = *chunks[k];
++            for (size_t b = 0; b + 1 < c.base.size(); ++b) {
++                const size_t first = c.base[b].vertex;
++                auto number = [&](int i) {
++                    const int g = c.global[first + i];
++                    return g < 0 ? ~g : g;
++                };
++                for (size_t i = first + 3; i < c.base[b + 1].vertex; ++i) {
++                    const int g = c.global[i];
++                    if (g < 0)
++                        continue;
++                    const typename Chunk::Vertex &vx = c.v[i];
++                    p[g] = vx.p;
++                    if (c.hasNormals)
++                        n[g] = vx.n;
++                    if (c.hasUVs)
++                        uv[g] = vx.uv;
++                    for (size_t a = 0; a < attr.size(); ++a) {
++                        const size_t w = attrWidth[a];
++                        std::copy_n(c.attr[a].begin() + i * w, w, attr[a].begin() + g * w);
++                    }
++                    splitParents[g - nOld] = {number(vx.parent[0]), number(vx.parent[1])};
++                }
++                for (size_t t = c.base[b].tri; t < c.base[b + 1].tri; ++t)
++                    triIndices[triBegin[k] + t] = number(c.tri[t]);
++            }
++            chunks[k].reset();
++        });
++        return true;
+     }
+ };
+ 
+diff --git a/src/pbrt/util/mesh_test.cpp b/src/pbrt/util/mesh_test.cpp
+new file mode 100644
+index 0000000..de05307
+--- /dev/null
++++ b/src/pbrt/util/mesh_test.cpp
+@@ -0,0 +1,189 @@
++// Punk Ray (PERFPLAN P1.11): TriQuadMesh::Displace refines its triangles in
++// parallel and must give what refining them one after the other gives, bit for
++// bit: vertices, their order, triangles, attributes and motion poses.
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/mesh.h>
++#include <pbrt/util/rng.h>
++
++#include <cstring>
++#include <map>
++
++using namespace pbrt;
++
++namespace {
++
++Float EdgeLength(Point3f a, Point3f b) {
++    // (Finer near the origin, as dicing from a camera.)
++    return Distance(a, b) / (0.3f + Distance((a + b) / 2, Point3f(0, 0, 0)));
++}
++
++// The serial refinement, as before patch 183.
++struct Serial {
++    TriQuadMesh m;
++    std::vector<TriQuadMesh::Pose> poses;
++    std::map<std::pair<int, int>, int> split;
++    Float maxDist;
++
++    static Normal3f Mid(Normal3f a, Normal3f b) {
++        Normal3f n = a + b;
++        return LengthSquared(n) > 0 ? Normalize(n) : n;
++    }
++    void Refine(int v0, int v1, int v2) {
++        Float d01 = EdgeLength(m.p[v0], m.p[v1]), d12 = EdgeLength(m.p[v1], m.p[v2]),
++              d20 = EdgeLength(m.p[v2], m.p[v0]);
++        if (d01 < maxDist && d12 < maxDist && d20 < maxDist) {
++            m.triIndices.insert(m.triIndices.end(), {v0, v1, v2});
++            return;
++        }
++        std::array<int, 3> v;
++        if (d01 > d12)
++            v = d01 > d20 ? std::array<int, 3>{v0, v1, v2} : std::array<int, 3>{v2, v0, v1};
++        else
++            v = d12 > d20 ? std::array<int, 3>{v1, v2, v0} : std::array<int, 3>{v2, v0, v1};
++        const std::pair<int, int> edge(std::min(v[0], v[1]), std::max(v[0], v[1]));
++        auto it = split.find(edge);
++        if (it == split.end()) {
++            it = split.emplace(edge, int(m.p.size())).first;
++            m.p.push_back((m.p[v[0]] + m.p[v[1]]) / 2);
++            m.n.push_back(Mid(m.n[v[0]], m.n[v[1]]));
++            m.uv.push_back((m.uv[v[0]] + m.uv[v[1]]) / 2);
++            for (size_t a = 0; a < m.attr.size(); ++a)
++                for (int k = 0, w = m.attrWidth[a]; k < w; ++k)
++                    m.attr[a].push_back((m.attr[a][v[0] * w + k] + m.attr[a][v[1] * w + k]) /
++                                        2);
++            for (TriQuadMesh::Pose &q : poses) {
++                q.p.push_back((q.p[v[0]] + q.p[v[1]]) / 2);
++                q.n.push_back(Mid(q.n[v[0]], q.n[v[1]]));
++            }
++        }
++        const int mid = it->second;
++        Refine(v[0], mid, v[2]);
++        Refine(mid, v[1], v[2]);
++    }
++};
++
++template <typename T>
++bool SameBits(const std::vector<T> &a, const std::vector<T> &b) {
++    return a.size() == b.size() &&
++           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
++}
++
++// A bumpy grid with an unwelded seam, and the extra triangles given.
++TriQuadMesh Grid(int res, std::vector<int> extra = {}) {
++    TriQuadMesh m;
++    RNG rng(7);
++    for (int half = 0; half < 2; ++half) {
++        const int base = int(m.p.size());
++        for (int y = 0; y <= res; ++y)
++            for (int x = 0; x <= res; ++x) {
++                const Float fx = Float(x) / res + half, fy = Float(y) / res;
++                const Float z = (x == 0 || x == res) ? 0 : 0.2f * rng.Uniform<Float>();
++                m.p.push_back(Point3f(fx - 1, fy - 0.5f, z));
++                m.uv.push_back(Point2f(fx / 2, fy));
++            }
++        for (int y = 0; y < res; ++y)
++            for (int x = 0; x < res; ++x) {
++                const int a = base + y * (res + 1) + x, b = a + 1, c = a + res + 1, d = c + 1;
++                for (int i : {a, b, d, a, d, c})
++                    m.triIndices.push_back(i);
++            }
++    }
++    m.triIndices.insert(m.triIndices.end(), extra.begin(), extra.end());
++    m.attrWidth = {1, 3};
++    m.attr.resize(2);
++    for (size_t i = 0; i < m.p.size(); ++i) {
++        m.attr[0].push_back(rng.Uniform<Float>());
++        for (int k = 0; k < 3; ++k)
++            m.attr[1].push_back(rng.Uniform<Float>());
++    }
++    m.ComputeNormals();
++    return m;
++}
++
++void Check(const TriQuadMesh &base, Float maxDist, size_t minTris) {
++    std::vector<TriQuadMesh::Pose> poses(1);
++    for (const Point3f &p : base.p)
++        poses[0].p.push_back(Point3f(p.x, p.y * 1.5f, p.z + 0.1f));
++    poses[0].n = base.n;
++
++    Serial s;
++    s.m = base;
++    s.m.triIndices.clear();
++    s.poses = poses;
++    s.maxDist = maxDist;
++    for (size_t t = 0; t < base.triIndices.size(); t += 3)
++        s.Refine(base.triIndices[t], base.triIndices[t + 1], base.triIndices[t + 2]);
++    ASSERT_GE(s.m.triIndices.size() / 3, minTris);
++
++    // The displacement sees the refined mesh; it leaves it as it is.
++    std::vector<std::vector<Point3f>> seenP;
++    std::vector<std::vector<Normal3f>> seenN;
++    std::vector<Point2f> seenUV;
++    const TriQuadMesh d = base.Displace(
++        EdgeLength, maxDist,
++        [&](Point3f *p, const Normal3f *n, const Point2f *uv, int count) {
++            seenP.push_back(std::vector<Point3f>(p, p + count));
++            seenN.push_back(std::vector<Normal3f>(n, n + count));
++            seenUV.assign(uv, uv + count);
++        },
++        nullptr, /*weldByPosition=*/false, 0, nullptr, false, &poses);
++
++    EXPECT_EQ(d.triIndices, s.m.triIndices);
++    ASSERT_EQ(seenP.size(), 2);
++    EXPECT_TRUE(SameBits(seenP[0], s.m.p));
++    EXPECT_TRUE(SameBits(seenN[0], s.m.n));
++    EXPECT_TRUE(SameBits(seenUV, s.m.uv));
++    EXPECT_TRUE(SameBits(d.attr[0], s.m.attr[0]));
++    EXPECT_TRUE(SameBits(d.attr[1], s.m.attr[1]));
++    EXPECT_TRUE(SameBits(seenP[1], s.poses[0].p));
++    EXPECT_TRUE(SameBits(seenN[1], s.poses[0].n));
++}
++
++}  // namespace
++
++TEST(PunkRayMesh, RefineMatchesSerial) {
++    Check(Grid(40), 0.02f, 20000);
++    Check(Grid(1), 0.01f, 20000);    // few, large triangles
++    Check(Grid(60), 10.f, 14400);    // nothing to split
++}
++
++TEST(PunkRayMesh, RefineSharedFaces) {
++    // Two-sided faces (the same vertices, turned and rotated), one three
++    // times, triangles with a vertex twice, and three on one edge.
++    Check(Grid(4, {0, 6, 1, 6, 1, 0, 0, 1, 6, 2, 2, 8, 3, 9, 3, 0, 1, 13}), 0.03f, 3000);
++}
++
++TEST(PunkRayMesh, RefineBudget) {
++    const TriQuadMesh m = Grid(8);
++    auto none = [](Point3f *, const Normal3f *, const Point2f *, int) {};
++    const size_t count =
++        m.Displace(EdgeLength, 0.03f, none, nullptr, false, 0, nullptr, false)
++            .triIndices.size() / 3;
++    bool over = false;
++    EXPECT_EQ(m.Displace(EdgeLength, 0.03f, none, nullptr, false, count, &over, false)
++                  .triIndices.size() / 3, count);
++    EXPECT_FALSE(over);
++    m.Displace(EdgeLength, 0.03f, none, nullptr, false, count - 1, &over, false);
++    EXPECT_TRUE(over);
++}
++
++TEST(PunkRayMesh, WeldedSeam) {
++    // Vertices at the same position (the seam) get the same normal.
++    const TriQuadMesh m = Grid(10);
++    const TriQuadMesh d = m.Displace(
++        EdgeLength, 0.05f, [](Point3f *, const Normal3f *, const Point2f *, int) {}, nullptr,
++        /*weldByPosition=*/true, 0, nullptr, false);
++    std::map<std::array<Float, 3>, Normal3f> at;
++    int seam = 0;
++    for (size_t i = 0; i < d.p.size(); ++i) {
++        auto [it, made] = at.emplace(std::array<Float, 3>{d.p[i].x, d.p[i].y, d.p[i].z}, d.n[i]);
++        if (!made) {
++            ++seam;
++            EXPECT_EQ(it->second, d.n[i]);
++        }
++    }
++    EXPECT_GE(seam, 11);
++}
+-- 
+2.43.0
+

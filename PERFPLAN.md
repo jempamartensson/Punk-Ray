@@ -361,6 +361,27 @@ complete, tested step.
     DeferredProcedural* tests in device mode, which fail on patch 181 too (open). Final images of the shaderballs stream pixel-identical
     with the group on and off.
 
+- **P1.11 Dicing in parallel** (2026-12-15, patch 183; rock's camera move).
+  - rock's camera step moves the camera about 0.11 units at 1.3 units from the rocks: past
+    the dicing camera's tolerance, so both rocks are diced again, rightly. 0.10 of the
+    0.15 s that took (CPU) was the refinement, one thread per mesh, 0.018 s the grouping
+    of vertices by position.
+  - Each base triangle's refinement depends on its own corners alone, so they are refined
+    in parallel and then numbered in the old order; only vertices on the base mesh's edges
+    need a table. Diced meshes are byte-identical to patch 182's (rock's six, and scalar
+    and vector displacement in tests/displacement's first scene).
+  - rock, no product cache (a camera position is new in real use; the cache only helps when
+    the stream is played again), median of 3, commit: camera move GPU `fast` 0.238 ->
+    0.145 s, CPU wavefront 0.180 -> 0.077 s; open 0.351 -> 0.266 / 0.196 -> 0.095 s; rigid
+    move 0.159 -> 0.084 / 0.145 -> 0.056 s; deformation 0.169 -> 0.093 / 0.149 -> 0.059 s
+    (gpu_work/p9b: timing5_nocache.md, timing7_nocache.md).
+  - Left in the GPU's camera move: HIPRT 0.066 s (two 0.5M-triangle geometries, and the
+    refit of a group whose triangles have nearly all left), pbrt's own BVH of the two
+    0.033 s (needed for edge hits), dicing 0.035 s.
+  - Tried, not adopted: the per-shape HIPRT builds in one batch (branch `hiprt-batch` in the
+    pbrt checkout). With the group an edit builds one or two geometries, so no edit stream
+    changed; 54 at once (shaderballs, group off) took 0.165 s against 0.146 s one by one.
+
 **Checks for every step:**
 - an edit vs a cold render of the edited scene: CPU volpath bit-identical apart from L4 B's
   known render-origin rounding (mean within 0.05%); wavefront CPU and GPU the same;

@@ -1,7 +1,7 @@
 From 0fc6e6009e2526da4004320e44b0faad53b674ee Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 15 Dec 2026 02:38:48 +0100
-Subject: [PATCH 178/182] Punk Ray: diffuse transmission on the layered
+Subject: [PATCH 178/183] Punk Ray: diffuse transmission on the layered
  material (patch 178)
 
 punkraylayered "diffusetransmittance": a Lambertian transmission lobe beside
