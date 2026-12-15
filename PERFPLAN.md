@@ -1742,6 +1742,156 @@ shapes, shapes added or removed, and anything on a discrete GPU, where uploads c
 **Decision:** adopt as `pbrt:device = auto`, meaning CPU first and GPU for convergence. It's
 the default when both devices are present, if the checks pass.
 
+### P9b design (2026-12-15)
+
+**What changed since the sketch above.** P1.3–P1.7 and P10 made GPU edits nearly as quick as CPU
+ones. The numbers recorded since then:
+
+| Edit | CPU | GPU |
+|---|---|---|
+| texture edit (in place) | 0.18 s | 0.27 s |
+| dome light edit | 0.36 s | 0.45 s |
+| deformation | 0.28–0.33 s | 0.37 s |
+| 2M-triangle deformation, commit only | 0.05 s | 0.11 s |
+| rock, first render through husk (first pixel) | 1.51 s | 0.4 s |
+
+So on common edits the hand-off would gain about 0.1 s, and on scene open the GPU can already be
+first. Where it could still gain more: edits that rebuild the whole world (texture type changes,
+topology changes, prims added or removed), heavy volumes (GPU renders fire 2.3x slower than the
+CPU), and discrete GPUs (uploads over PCIe; not testable here).
+
+**Step 0: measure before building (half a day).** For each kind of edit, time to first pixel with
+the CPU wavefront, CPU volpath and the GPU: camera move, light, material, texture, texture type,
+rigid move, deformation, topology change, prim added, scene open. Scenes: shaderballs, rock, a
+pyro scene, the 5000 cubes. The P1 harness (`world_edits.py`) was in a scratchpad and is gone; a
+new one goes in `tests/perf/`. Also time the GPU commit while the CPU renders: on the APU the GPU
+world is mostly built by CPU threads, so the CPU render can slow the GPU commit it is covering for.
+
+**Gate:** build P9b only if the CPU wavefront is first by 0.2 s or more on edits Jens makes often.
+Otherwise write the numbers here, close P9b, and speed up the GPU's slow kinds of edits directly.
+
+**Step 0 results (2026-12-15, patch 179).** `tests/perf/edit_capture.py` (hython: the delegate on
+the CPU records the scene API stream of 7-10 edits at 1280x720, 1 spp) and `tests/perf/edit_timing.py`
+(replays each stream per device after a warm-up stream, with a product cache as the delegate has
+one; median of 3, the first run fills the cache). First full image = commit + 1-spp render, seconds:
+
+| Scene | Edit | CPU wavefront | CPU volpath | GPU | world |
+|---|---|---|---|---|---|
+| shaderballs | open | 1.14 | 0.40 | 0.84 | rebuilt |
+| | camera, light, material, texture file | 0.97 | 0.26-0.27 | 0.37 | kept |
+| | texture disconnected | 0.98 | 0.26 | 0.37 | kept |
+| | first move of a ball (promotion) | 1.08 | 0.37 | 0.78 | kept |
+| | deformation (3038 points) | 1.04 | 0.33 | 0.44 | kept |
+| | prim added | 1.20 | 0.42 | 1.22 | rebuilt |
+| | prim removed | 0.87 | 0.28 | 1.12 | rebuilt |
+| rock (displaced) | open | 0.64 | 0.33 | 0.37 | rebuilt |
+| | camera (re-dices) | 0.62 | 0.32 | 0.21 | kept |
+| | light, material, texture file | 0.57-0.63 | 0.13 | 0.12-0.13 | kept |
+| | texture disconnected | 0.73 | 0.32 | 0.61 | rebuilt |
+| | rigid move, deformation | 0.64-0.65 | 0.28 | 0.18-0.20 | kept |
+| | prim added / removed | 0.73 / 0.42 | 0.32 / 0.27 | 0.60 / 0.55 | rebuilt |
+| pyro | camera, light, moves | 0.37-0.43 | 0.08-0.10 | 0.08-0.11 | kept |
+| | prim added / removed | 0.55 / 0.48 | 0.16 / 0.13 | 0.52 / 0.49 | rebuilt |
+| 5000 cubes | camera, light, moves | 0.65-0.68 | 0.09-0.12 | 0.11-0.17 | kept |
+| | prim added / removed | 0.84 / 0.81 | 0.20 / 0.20 | 0.58 / 0.59 | rebuilt |
+
+(CPU volpath from the run without a product cache; its numbers hardly depend on it. Without the
+cache the GPU's rebuilds took 0.5-0.8 s longer on shaderballs and rock.)
+
+- **The gate fails.** The CPU wavefront is never first by 0.2 s, and on most edits it is
+  0.3-0.6 s behind the GPU. Its best case is removing a prim on shaderballs (0.87 vs 1.12 s).
+- **The CPU wavefront is slow per sample, not slow to start:** shaderballs 1/4/16 spp take
+  0.64/2.53/9.83 s (0.61 s per spp, 0.03 s fixed), volpath 0.14/0.52/1.93 s. So in a hand-off
+  it would be the slowest of the three, even during the GPU's build.
+- **CPU volpath would be first** on every rebuild, by 0.3-0.8 s, but merging it with the GPU is
+  only unbiased (P9). A version that shows its image until the GPU's first one and then discards
+  it needs no merge, but costs a second process and world for 0.3-0.8 s earlier pixels on
+  rebuilds only.
+- **Where the GPU's rebuild goes** (shaderballs, prim added, 0.83 s full build; CPU 0.21 s):
+  0.32 s at the start with no log line (likely freeing the old GPU world, not confirmed), HIPRT
+  0.15 s, 0.23 s after HIPRT before the camera (likely the wavefront queues allocated again), shapes
+  and per-shape BVHs about 0.1 s. Prims added or removed and a disconnected texture rebuild the
+  whole world on every device.
+- Not measured, since the gate failed: the GPU's commit while the CPU renders.
+
+**P9b closed (Jens, 2026-12-15).** The gate failed; the GPU's full-rebuild cost is attacked
+directly instead (below).
+
+**GPU full rebuilds, step 1 (2026-12-15, patch 180).** The rebuild split, confirmed with new
+timing lines (shaderballs, prim added, warm product cache): freeing the old world's GPU capture
+set 0.32-0.33 s (one `hipFree` per tracked block), the integrator's queues 0.25-0.26 s (one
+`hipMallocManaged` per array), pixel state 0.02 s, HIPRT 0.15 s. Now `FullBuild` frees the old
+world with recycling: `FreeCaptured(set, true)` keeps the set's blocks in a size-keyed cache
+(zeroed with one `hipMemset` each), the next world's allocations of the same size take them, and
+what is left is freed after the build (`FreeRecycled`). Freeing 0.33 -> 0.038 s (the zeroing),
+queues 0.26 -> 0.0005 s, leftovers 0.002 s: full build 0.83 -> 0.245 s. Renders no slower. Final
+images byte-identical to patch 179 on the shaderballs, rock, pyro and cubes streams.
+
+**Found on the way: GPU crash after a shape's first move (patch 179 and earlier).** "Illegal memory
+access" in a render after the first move of a shape (promotion, P1.5b), in ~40% of runs, always
+with `PUNKRAY_HIPRT=0`. A stack overflow, not a bad pointer: the trace kernels recurse through
+`Primitive::Intersect` (~2-3 KiB per level), `IntersectShadow`'s fixed stack is 8736 bytes per lane,
+and a hit inside a promoted shape (or any instance) needs up to ~8.4 KiB; pbrt sets 8192. Measured
+needs: shaderballs unpromoted 5-6 KiB, promoted 8.2-8.4 KiB. On gfx1151 12288 costs no time on any
+of the four scenes, 13312 and up halve occupancy (2x render time). Default now 12288
+(`PUNKRAY_GPU_STACK` overrides); 12/12 runs pass, byte-identical. Deeper nesting can't happen on
+the GPU today (procedurals are expanded at build there, no chunk level; pbrt doesn't nest
+instances; promotion is top-level only); if it ever can, shrink the recursive frame (the dispatch inlines all nine primitive types'
+bodies) or traverse instances without recursion. Debug aids kept: `PUNKRAY_GPU_SYNC=1` (wait for
+each kernel, log its name), `PUNKRAY_CHECK_GPU_POINTERS=1` (walk everything the traversal reaches
+and check it is in live tracked GPU memory). The checker found nothing here.
+`PUNKRAY_GPU_RECYCLE=0` frees the old world as before.
+
+Open, found on the way (not from patch 180: the same with recycling off and the old stack):
+`pbrt_test --gpu --gpu-memory device` fails PunkRayAPI.DeferredProceduralAcrossViews (black image)
+and DeferredProceduralEdits(Wavefront) (every edit a full rebuild); managed memory and CPU pass all
+45. Device mode was last checked in full at patch 117, before procedurals (145).
+
+Next: in-place prim add/remove (both devices), then the rest of the GPU world build (~0.19 s).
+
+**Design, if the gate passes.**
+
+- **Two processes**, `punkray --serve --api` (CPU wavefront) and `punkray-hip --gpu --serve --api`,
+  each with its own world. Every commit goes to both (the same chunks). One process with both worlds
+  would mean undoing `Options->useGPU`, which is process-wide (allocators, ParallelFor, textures).
+  Memory: two worlds. On the APU that's two copies in the same 128 GB.
+- **The CPU always runs the wavefront integrator**, the GPU's estimator. Volpath on the CPU would be
+  unbiased but not the same image (P9's finding).
+- **The hand-off is a resume.** L16 checkpoints already hold everything the film has: colour and
+  weight sums, alpha, denoise guides, AOV and light-path sums, the adaptive state. A resumed render
+  equals an uninterrupted one bit for bit. The sequence after an edit:
+  1. both processes commit; the CPU renders from sample 0 as soon as its commit is done;
+  2. when the GPU's commit is done, the CPU is told to stop at the end of its current sample
+     (sample k - 1), and the GPU starts at sample k at once, into an empty film;
+  3. the CPU finishes sample k - 1 and writes its film in checkpoint form (shared memory);
+  4. the GPU adds it to its own film between two passes (new: `RGBFilm::PunkRayAddCheckpoint`;
+     sums add, depth and ids keep the nearer hit) and only then starts sending pixels.
+  The delegate shows the CPU's stream until the GPU reports the merge. If the CPU hasn't finished
+  a sample by step 2, it is cancelled and the GPU starts at 0. If the CPU reaches the target first,
+  the GPU does nothing.
+- **Exactness:** each sample index is rendered once, by one device. The image equals a single render
+  up to the CPU/GPU wavefront difference already tested (section 4) and the order of the double
+  additions.
+- **Not in the first version** (GPU alone, as now): adaptive sampling (its rounds plan from the
+  whole film; hand-off at a round boundary later), bakes, path recording, and batch renders unless
+  Jens wants them (first pixel matters less there, and L16 limits would have to count both devices).
+- **Settings:** `pbrt:device` gains `auto` (CPU first, GPU for convergence). Render stats show the
+  hand-off ("CPU 0-3, GPU 3-"). Threads for the CPU render: all but 2, unless step 0 shows the GPU
+  commit needs more.
+
+**Steps after the gate:**
+
+| Step | What | Days |
+|---|---|---|
+| P9b.1 | pbrt: stop at a sample, film to shared memory, add a film between passes (CPU, GPU); tests | 1–1.5 |
+| P9b.2 | delegate: two sessions, commits to both, hand-off, display switch, stats | 2–3 |
+| P9b.3 | checks below, Houdini scenes, regression and Typhoon | 0.5–1 |
+
+**Checks** (as listed above, made concrete): CPU [0, k) + GPU [k, N) against GPU [0, N) within the
+section 4 tolerance, for k = 1, 4, 16 on the 80 scenes; light-path and light-group AOVs sum to the
+beauty after the merge; depth, ids and alpha equal the single render's; first pixel after each edit
+kind no later than the faster device alone; time to 256 spp no worse than the GPU alone.
+
 ## P10. Runtime format — design first
 
 Goal: the scene the API built (P1) can be written out and mapped back in, so a render server

@@ -1,0 +1,536 @@
+From 71121c19fc7f9d22254841ed765010d05c365e3a Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 15 Dec 2026 15:11:57 +0100
+Subject: [PATCH 180/180] Punk Ray: GPU full rebuilds reuse the old world's
+ memory; GPU stack 12 KiB (patch 180)
+
+A full rebuild on the GPU spent 0.33 s freeing the old world's managed
+blocks and 0.26 s allocating the integrator's queues again. FreeWorld now
+hands the old world's blocks to a recycling cache (zeroed, one sync), the
+new world takes exact-size blocks from it, and FullBuild frees what was
+left unused at the end. On shaderballs with a prim added the full build
+drops from 0.83 s to 0.25 s (free 0.038 s, queues 0.0005 s); final images
+are byte-identical. PUNKRAY_GPU_RECYCLE=0 frees as before.
+
+Fixes the GPU crash ("illegal memory access") after a shape's first move.
+It was a stack overflow: the trace kernels recurse through
+Primitive::Intersect at ~2-3 KiB per level, IntersectShadow's fixed part
+is 8736 bytes, and a hit inside a promoted shape or instance needs up to
+~8.4 KiB, past the 8192 bytes pbrt asked for. The HIP stack is now 12288
+bytes; on gfx1151 that costs no time, 13312 and up halve the occupancy.
+PUNKRAY_GPU_STACK overrides it.
+
+Debug aids: PUNKRAY_GPU_SYNC=1 logs and syncs after every kernel launch;
+PUNKRAY_CHECK_GPU_POINTERS=1 walks the primitives, materials, lights and
+mesh arrays before the HIPRT build and reports pointers outside the live
+GPU allocations (CUDATrackedMemoryResource::LiveRanges). Timing laps for
+the full build, FreeWorld and the integrator's allocations.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8Z7RfS7RjAozVPttKm
+---
+ src/pbrt/cpu/aggregates.h         |   2 +
+ src/pbrt/cpu/primitive.h          |   1 +
+ src/pbrt/gpu/memory.cpp           |  48 +++++++++++-
+ src/pbrt/gpu/memory.h             |  13 ++-
+ src/pbrt/gpu/util.cpp             |  14 +++-
+ src/pbrt/gpu/util.h               |   9 +++
+ src/pbrt/punkrayapi.cpp           |  31 +++++++-
+ src/pbrt/wavefront/aggregate.cpp  | 126 ++++++++++++++++++++++++++++++
+ src/pbrt/wavefront/integrator.cpp |   9 +++
+ 9 files changed, 246 insertions(+), 7 deletions(-)
+
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index 9b91d16..9dd194e 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -86,6 +86,8 @@ class BVHAggregate {
+   public:
+     // Punk Ray (GPUPLAN H3b): the leaves HIPRT traverses.
+     const Primitive *PunkRayPrims() const { return prims; }
++    const LinearBVHNode *PunkRayNodes() const { return nodes; }  // (checks)
++    int PunkRayNodeCount() const { return punkrayNodeCount; }
+     int PunkRayPrimCount() const { return primCount; }
+     // Punk Ray (PERFPLAN P1.6): the nodes' bounds made again from the
+     // primitives' (same tree; for primitives whose geometry moved in place).
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index 6847ed8..1583029 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -90,6 +90,7 @@ class GeometricPrimitive {
+     // Punk Ray (GPUPLAN H5): for hardware triangle traversal.
+     Shape PunkRayShape() const { return shape; }
+     bool PunkRayHasAlpha() const { return bool(data->alpha); }
++    const PunkRayPrimitiveData *PunkRayData() const { return data; }  // (checks)
+     // Punk Ray (PERFPLAN P3): what Intersect adds to an alpha-free shape hit
+     // (host only; the Embree aggregate's fallback when pbrt's own triangle test
+     // misses a triangle Embree hit).
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index 424d5f5..19e3dfc 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -164,6 +164,17 @@ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+         return ArenaAllocate(size, std::max<size_t>(alignment, 16));
+ 
+     void *ptr;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        if (auto it = recycled.find(size); it != recycled.end()) {  // (zeroed)
++            ptr = it->second;
++            recycled.erase(it);
++            allocations[ptr] =
++                Allocation{size, captureSets.empty() || processDepth ? 0 : captureSets.back()};
++            bytesAllocated += size;
++            return ptr;
++        }
++    }
+ #if defined(PBRT_GPU_HIP)
+     if (hostMode)
+         GPU_CHECK(hipHostMalloc(&ptr, size, hipHostMallocDefault));
+@@ -212,7 +223,9 @@ void CUDATrackedMemoryResource::FreeCapturesAfter(int mark) {
+         FreeCaptured(s);
+ }
+ 
+-void CUDATrackedMemoryResource::FreeCaptured(int id) {
++void CUDATrackedMemoryResource::FreeCaptured(int id, bool recycle) {
++    if (recycle)
++        FreeRecycled();  // one world's blocks at most
+     std::vector<std::pair<void *, size_t>> ptrs;
+     {
+         std::lock_guard<std::mutex> lock(mutex);
+@@ -235,9 +248,42 @@ void CUDATrackedMemoryResource::FreeCaptured(int id) {
+                 continue;
+             bytesAllocated -= iter->second.size;
+             allocations.erase(iter);
++            if (recycle) {
++                recycled.insert({size, p});
++                continue;
++            }
+         }
+         FreeUnregistered(p);
+     }
++    if (recycle) {
++        // Zero, as fresh pages: the next world's constructors write on the host.
++        for (const auto &[size, p] : recycled)
++            GPU_CHECK(gpuMemset(p, 0, size));
++        GPU_CHECK(gpuDeviceSynchronize());
++    }
++}
++
++std::vector<std::pair<uintptr_t, uintptr_t>> CUDATrackedMemoryResource::LiveRanges() const {
++    std::vector<std::pair<uintptr_t, uintptr_t>> r;
++    std::lock_guard<std::mutex> lock(mutex);
++    for (const auto &[p, a] : allocations)
++        r.push_back({uintptr_t(p), uintptr_t(p) + a.size});
++#if defined(PBRT_GPU_HIP)
++    if (arenaBase)
++        r.push_back({uintptr_t(arenaBase), uintptr_t(arenaBase) + arenaUsed});
++#endif
++    std::sort(r.begin(), r.end());
++    return r;
++}
++
++void CUDATrackedMemoryResource::FreeRecycled() {
++    std::multimap<size_t, void *> rest;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        rest.swap(recycled);
++    }
++    for (const auto &[size, p] : rest)
++        FreeUnregistered(p);
+ }
+ 
+ #if defined(PBRT_GPU_HIP)
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index 4b0d845..4c8e483 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -19,6 +19,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <memory>
++#include <map>
+ #include <mutex>
+ #include <type_traits>
+ #include <unordered_map>
+@@ -90,7 +91,16 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+     // Punk Ray (PERFPLAN P1.3): closes set `id` without freeing it (later
+     // allocations go to the set below); FreeCaptured(id) frees it later.
+     void EndCapture(int id);
+-    void FreeCaptured(int id);
++    // recycle (PERFPLAN P9b follow-up: a full rebuild): the set's blocks go to a
++    // cache, cleared to zero, instead of back to the driver; an allocation of
++    // exactly a cached block's size takes it (the next world's queues and most
++    // of its buffers) until FreeRecycled frees the rest. Freeing and allocating
++    // managed memory again cost ~0.6 s per rebuild of a 3.5 GB world.
++    void FreeCaptured(int id, bool recycle = false);
++    void FreeRecycled();
++    // Debug checks (PUNKRAY_CHECK_GPU_POINTERS): the live tracked allocations
++    // and the arena's used part, as [start, end) ranges sorted by start.
++    std::vector<std::pair<uintptr_t, uintptr_t>> LiveRanges() const;
+     // Punk Ray (PERFPLAN P1.8): the last set id begun; FreeCapturesAfter(mark)
+     // frees every set begun after it (open or closed) with its allocations.
+     int CaptureMark();
+@@ -110,6 +120,7 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+     mutable std::mutex mutex;
+     std::atomic<size_t> bytesAllocated{};
+     std::unordered_map<void *, Allocation> allocations;
++    std::multimap<size_t, void *> recycled;  // FreeCaptured(id, true)
+     // L2 arena
+     int arenaState = -1;  // -1 undecided, 0 off, 1 on
+     bool hostMode = false;  // --gpu-memory host: pinned host memory (measurement)
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index 914284e..8dbcaf7 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include <pbrt/gpu/util.h>
+ 
++#include <cstdlib>
++
+ #include <pbrt/options.h>
+ #include <pbrt/util/check.h>
+ #include <pbrt/util/error.h>
+@@ -140,7 +142,17 @@ void GPUInit() {
+ #if defined(PBRT_GPU_HIP)
+     // Punk Ray (GPUPLAN H1): stack and cache limits are hints on AMD (some
+     // targets refuse them); HIP's printf doesn't use a FIFO limit.
+-    if (gpuDeviceSetLimit(gpuLimitStackSize, 8192) != gpuSuccess)
++    // Punk Ray: 12 KiB per lane. The trace kernels recurse through
++    // Primitive::Intersect, ~2-3 KiB per level; IntersectShadow's fixed part is
++    // 8736 bytes, and a hit inside an instance or a promoted shape (one level
++    // more) needs up to ~8.4 KiB: at 8192 the shadow kernels overflowed into
++    // other memory ("illegal memory access" after a shape's first move). On
++    // gfx1151 12288 costs no time; 13312 and up halve the occupancy (2x render
++    // time). PUNKRAY_GPU_STACK overrides it.
++    size_t punkrayStack = 12288;
++    if (const char *e = getenv("PUNKRAY_GPU_STACK"))
++        punkrayStack = size_t(atol(e));
++    if (gpuDeviceSetLimit(gpuLimitStackSize, punkrayStack) != gpuSuccess)
+         (void)gpuGetLastError();
+     size_t stackSize = 0;
+     if (gpuDeviceGetLimit(&stackSize, gpuLimitStackSize) != gpuSuccess)
+diff --git a/src/pbrt/gpu/util.h b/src/pbrt/gpu/util.h
+index 626db19..3747436 100644
+--- a/src/pbrt/gpu/util.h
++++ b/src/pbrt/gpu/util.h
+@@ -15,6 +15,7 @@
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/progressreporter.h>
+ 
++#include <cstdlib>
+ #include <map>
+ #include <typeindex>
+ #include <typeinfo>
+@@ -146,6 +147,14 @@ void GPUParallelFor(const char *description, int nItems, F func) {
+ #ifdef PBRT_DEBUG_BUILD
+     GPU_CHECK(gpuDeviceSynchronize());
+     LOG_VERBOSE("Post-sync %s", description);
++#else
++    // Punk Ray (debug): PUNKRAY_GPU_SYNC=1 waits for each kernel and names the
++    // one that failed.
++    static const bool punkraySync = getenv("PUNKRAY_GPU_SYNC") != nullptr;
++    if (punkraySync) {
++        LOG_VERBOSE("Launched %s", description);
++        GPU_CHECK(gpuDeviceSynchronize());
++    }
+ #endif
+ #ifdef NVTX
+     nvtxRangePop();
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index c74e230..c1f9b29 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -422,7 +422,8 @@ struct Scene::Impl {
+     pbrt::PunkRayCaptureResource worldMemory;
+     int gpuWorldSet = 0;
+     size_t arenaMark = 0;
+-    void FreeWorld();
++    // recycle: the GPU world's blocks are kept for the next one (FullBuild).
++    void FreeWorld(bool recycle = false);
+     // PERFPLAN P1.8: after a Commit threw (PunkRayFatalError): the world and
+     // the view are dropped, what the commit made is freed (as far as it is
+     // known), and the next Commit builds the world again.
+@@ -1036,12 +1037,14 @@ void Scene::Impl::AddInstances(World &w, const std::string &protoName, const Mat
+ 
+ // PERFPLAN P1.1: the containers first (their destructors read what they hold),
+ // then the caches that point into the world, then its memory.
+-void Scene::Impl::FreeWorld() {
++void Scene::Impl::FreeWorld(bool recycle) {
+     if (!world)
+         return;
++    auto lap = std::chrono::steady_clock::now();
+     if (world->cpu)
+         pbrt::PunkRayDeleteCPUWorld(world->cpu);
+     pbrt::PunkRayDeleteWavefront(world->wavefront);
++    pbrt::PunkRayLap("free world: integrator", &lap);
+     world->scene.reset();
+     world->transforms.reset();
+     std::vector<LightMemory> lightMem = std::move(world->lightMem);
+@@ -1057,18 +1060,23 @@ void Scene::Impl::FreeWorld() {
+         shapeMem[-1 - ord] = std::move(pr.mem);
+     lightMem.push_back(std::move(world->topMem));
+     world.reset();
++    pbrt::PunkRayLap("free world: scene and world objects", &lap);
+     pbrt::PunkRayClearWorldCaches();
++    pbrt::PunkRayLap("free world: world caches", &lap);
+     for (LightMemory &m : lightMem)
+         m.Free();
+     shapeMem.clear();
++    pbrt::PunkRayLap("free world: light, material, texture, shape memory", &lap);
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (gpuWorldSet) {
+-        pbrt::CUDATrackedMemoryResource::singleton.FreeCaptured(gpuWorldSet);
++        pbrt::CUDATrackedMemoryResource::singleton.FreeCaptured(gpuWorldSet, recycle);
+         pbrt::CUDATrackedMemoryResource::singleton.ArenaReset(arenaMark);
+         gpuWorldSet = 0;
+     }
+ #endif
++    pbrt::PunkRayLap("free world: GPU capture set", &lap);
+     worldMemory.FreeAll();
++    pbrt::PunkRayLap("free world: world memory", &lap);
+ }
+ 
+ void Scene::Impl::EnsureRenderOrigin() {
+@@ -2156,8 +2164,14 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+ }
+ 
+ void Scene::Impl::FullBuild(WorldDesc desc) {
++    auto lap = std::chrono::steady_clock::now();
+     EndView();
+-    FreeWorld();
++    pbrt::PunkRayLap("full build: end the view", &lap);
++    // The old GPU world's blocks serve the new one (PUNKRAY_GPU_RECYCLE=0: freed).
++    const char *recycleEnv = getenv("PUNKRAY_GPU_RECYCLE");
++    const bool recycle = !recycleEnv || std::string(recycleEnv) != "0";
++    FreeWorld(recycle);
++    pbrt::PunkRayLap("full build: free the old world", &lap);
+     Ordinals();
+     EnsureRenderOrigin();
+ 
+@@ -2283,6 +2297,7 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+     if (!uses.empty())
+         scene.AddInstanceUses(uses);
+     scene.Done();
++    pbrt::PunkRayLap("full build: scene entities", &lap);
+ 
+     // PERFPLAN P1.5: a root per shape (one BVH each under the top level, and
+     // on GPU runs HIPRT geometries each under HIPRT scenes), so a changed
+@@ -2297,11 +2312,19 @@ void Scene::Impl::FullBuild(WorldDesc desc) {
+         w.wavefront = pbrt::PunkRayCreateWavefront(scene);
+     else
+         w.cpu = pbrt::PunkRayBuildCPUWorld(scene);
++    pbrt::PunkRayLap("full build: world", &lap);
+     // SetOptions makes the film, camera and sampler in async jobs: done in
+     // worldMemory, not after it stops being the default.
+     scene.GetCamera();
+     scene.GetSampler();
+     pstd::pmr::set_default_resource(outside);
++    pbrt::PunkRayLap("full build: camera and sampler", &lap);
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (pbrt::Options->useGPU) {
++        pbrt::CUDATrackedMemoryResource::singleton.FreeRecycled();  // the old world's rest
++        pbrt::PunkRayLap("full build: free the old world's unused blocks", &lap);
++    }
++#endif
+ }
+ 
+ void Scene::Impl::BeginCapture() {
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index c1712e7..a56083e 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -10,6 +10,7 @@
+ #include <pbrt/cpu/aggregates.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/util.h>
++#include <pbrt/gpu/memory.h>
+ #endif
+ #include <pbrt/options.h>
+ #include <pbrt/lights.h>
+@@ -17,6 +18,7 @@
+ #include <pbrt/scene.h>
+ #include <pbrt/textures.h>
+ #include <pbrt/util/error.h>
++#include <pbrt/util/punkrayenv.h>
+ #include <pbrt/util/file.h>
+ #include <pbrt/util/log.h>
+ #include <pbrt/util/progressreporter.h>
+@@ -25,6 +27,9 @@
+ #include <pbrt/util/pstd.h>
+ #include <pbrt/util/stats.h>
+ #include <pbrt/wavefront/intersect.h>
++#include <algorithm>
++#include <set>
++#include <functional>
+ 
+ namespace pbrt {
+ 
+@@ -53,7 +58,128 @@ CPUAggregate::CPUAggregate(
+     PunkRayBuildHiprt();
+ }
+ 
++#ifdef PBRT_BUILD_GPU_RENDERER
++// Punk Ray (debug, PUNKRAY_CHECK_GPU_POINTERS=1): everything a GPU traversal
++// reaches from the top level (primitives, BVH arrays, transforms, shapes'
++// data, meshes) must be a known primitive type inside live tracked GPU
++// memory. Reports the first few that aren't, with the path to them.
++static void PunkRayCheckGPUPointers(Primitive top) {
++    if (!top || !Options->useGPU || !PunkRayGetenv("CHECK_GPU_POINTERS"))
++        return;
++    const std::vector<std::pair<uintptr_t, uintptr_t>> ranges =
++        CUDATrackedMemoryResource::singleton.LiveRanges();
++    auto prLive = [&](const void *p, size_t bytes) {
++        const uintptr_t a = uintptr_t(p);
++        auto it = std::upper_bound(ranges.begin(), ranges.end(),
++                                   std::make_pair(a, ~uintptr_t(0)));
++        if (it == ranges.begin())
++            return false;
++        --it;
++        return a >= it->first && a + bytes <= it->second;
++    };
++    int bad = 0, checked = 0;
++    auto prReport = [&](const std::string &path, const char *what, const void *p) {
++        if (++bad <= 20)
++            Warning("GPU pointer check: %s: %s %p not in live GPU memory", path, what, p);
++    };
++    auto prCheck = [&](const std::string &path, const char *what, const void *p,
++                        size_t bytes) {
++        ++checked;
++        if (p && !prLive(p, bytes))
++            prReport(path, what, p);
++    };
++    std::set<const void *> seen;
++    std::function<void(Primitive, const std::string &)> prWalk = [&](Primitive prim,
++                                                                   const std::string &path) {
++        if (!prim || bad > 20 || !seen.insert(prim.ptr()).second)
++            return;
++        if (prim.Tag() == 0 || prim.Tag() > Primitive::MaxTag()) {
++            prReport(path, "primitive with a bad type tag", prim.ptr());
++            return;
++        }
++        if (const BVHAggregate *b = prim.CastOrNullptr<BVHAggregate>()) {
++            prCheck(path, "BVHAggregate", b, sizeof(*b));
++            if (b->PunkRayNodeCount() > 0)  // (LinearBVHNode is opaque here)
++                prCheck(path, "BVH nodes", b->PunkRayNodes(), 1);
++            prCheck(path, "BVH prims", b->PunkRayPrims(),
++                     size_t(b->PunkRayPrimCount()) * sizeof(Primitive));
++            for (int i = 0; i < b->PunkRayPrimCount(); ++i)
++                prWalk(b->PunkRayPrims()[i], path + "/bvh[" + std::to_string(i) + "]");
++        } else if (const TransformedPrimitive *t = prim.CastOrNullptr<TransformedPrimitive>()) {
++            prCheck(path, "TransformedPrimitive", t, sizeof(*t));
++            prCheck(path, "its Transform", t->PunkRayRenderFromPrimitive(), sizeof(Transform));
++            prWalk(t->PunkRayPrimitive(), path + "/xform");
++        } else if (const AnimatedPrimitive *a = prim.CastOrNullptr<AnimatedPrimitive>()) {
++            prCheck(path, "AnimatedPrimitive", a, sizeof(*a));
++            prWalk(a->PunkRayPrimitive(), path + "/animated");
++        } else if (const MotionPrimitive *m = prim.CastOrNullptr<MotionPrimitive>()) {
++            prCheck(path, "MotionPrimitive", m, sizeof(*m));
++            prWalk(m->PunkRayPrimitive(), path + "/motion");
++        } else if (const GeometricPrimitive *g = prim.CastOrNullptr<GeometricPrimitive>()) {
++            prCheck(path, "GeometricPrimitive", g, sizeof(*g));
++            prCheck(path, "its PunkRayPrimitiveData", g->PunkRayData(),
++                     sizeof(PunkRayPrimitiveData));
++            if (const PunkRayPrimitiveData *d = g->PunkRayData()) {
++                if (d->material && d->material.Tag() > pbrt::Material::MaxTag())
++                    prReport(path, "material with a bad type tag", d->material.ptr());
++                else if (d->material)
++                    prCheck(path, "its material", d->material.ptr(), 1);
++                if (d->alpha)
++                    prCheck(path, "its alpha texture", d->alpha.ptr(), 1);
++                if (d->areaLight)
++                    prCheck(path, "its area light", d->areaLight.ptr(), 1);
++            }
++            Shape s = g->PunkRayShape();
++            if (s && s.Tag() > Shape::MaxTag())
++                prReport(path, "shape with a bad type tag", s.ptr());
++            else if (s)
++                prCheck(path, "its shape", s.ptr(), 1);
++            if (const Triangle *tri = s ? s.CastOrNullptr<Triangle>() : nullptr) {
++                const TriangleMesh *mesh = tri->PunkRayMesh();
++                if (!mesh)
++                    prReport(path, "triangle without a mesh", tri);
++                else if (seen.insert(mesh).second) {
++                    prCheck(path, "its mesh", mesh, sizeof(*mesh));
++                    prCheck(path, "mesh indices", mesh->vertexIndices,
++                             size_t(mesh->nTriangles) * 3 * sizeof(int));
++                    prCheck(path, "mesh points", mesh->p,
++                             size_t(mesh->nVertices) * sizeof(Point3f));
++                    prCheck(path, "mesh normals", mesh->n,
++                             size_t(mesh->nVertices) * sizeof(Normal3f));
++                    prCheck(path, "mesh uvs", mesh->uv,
++                             size_t(mesh->nVertices) * sizeof(Point2f));
++                    prCheck(path, "mesh tangents", mesh->s,
++                            size_t(mesh->nVertices) * sizeof(Vector3f));
++                    prCheck(path, "mesh face indices", mesh->faceIndices,
++                            size_t(mesh->nTriangles) * sizeof(int));
++                    prCheck(path, "mesh primvars", mesh->punkrayPrimvars,
++                            size_t(mesh->nPunkRayPrimvars) * sizeof(PunkRayMeshPrimvar));
++                    for (int k = 0; k < mesh->nPunkRayPrimvars; ++k)
++                        prCheck(path, "mesh primvar data", mesh->punkrayPrimvars[k].data, 1);
++                    if (mesh->nPoses > 1) {
++                        prCheck(path, "mesh poses", mesh->poseP,
++                                size_t(mesh->nPoses) * sizeof(void *));
++                        prCheck(path, "mesh pose times", mesh->poseTimes,
++                                size_t(mesh->nPoses) * sizeof(Float));
++                    }
++                }
++            }
++        } else if (const SimplePrimitive *sp = prim.CastOrNullptr<SimplePrimitive>()) {
++            prCheck(path, "SimplePrimitive", sp, sizeof(*sp));
++        } else
++            prCheck(path, "primitive", prim.ptr(), 1);
++    };
++    prWalk(top, "top");
++    LOG_VERBOSE("GPU pointer check: %d pointers, %d not in live GPU memory", checked, bad);
++    if (bad)
++        Warning("GPU pointer check: %d pointers not in live GPU memory", bad);
++}
++#endif
++
+ void CPUAggregate::PunkRayBuildHiprt(const std::vector<int> &refit) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    PunkRayCheckGPUPointers(aggregate);
++#endif
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+     // Punk Ray (GPUPLAN H3b): GPU runs traverse with HIPRT.
+     if (Options->useGPU && !Options->gpuHybrid) {
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index ee04958..8a42d56 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -355,7 +355,14 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+ #endif
+     PunkRayStaggeredResource staggered(memoryResource);  // PERFPLAN P8.5
+     Allocator queueAlloc = Options->useGPU ? alloc : Allocator(&staggered);
++    Timer punkrayQueueTimer;  // PERFPLAN P9b: where a full rebuild's time goes
++    auto punkrayQueueLap = [&](const char *what) {
++        LOG_VERBOSE("Punk Ray timing: integrator: %s %.4f s", what,
++                    punkrayQueueTimer.ElapsedSeconds());
++        punkrayQueueTimer = Timer();
++    };
+     pixelSampleState = SOA<PixelSampleState>(maxQueueSize, queueAlloc);
++    punkrayQueueLap("pixel state");
+     // Punk Ray (GPUPLAN L15.3): light-path AOVs.
+     if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsLpe())
+     {
+@@ -406,6 +413,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         ca->punkrayBounces = punkrayBounceSetCount > 1 ? punkrayBounces : nullptr;
+     }
+ 
++    punkrayQueueLap("Punk Ray per-sample state");
+     rayQueues[0] = queueAlloc.new_object<RayQueue>(maxQueueSize, queueAlloc);
+     rayQueues[1] = queueAlloc.new_object<RayQueue>(maxQueueSize, queueAlloc);
+ 
+@@ -445,6 +453,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     stats = queueAlloc.new_object<Stats>(maxDepth, queueAlloc);
+     if (recordPaths)
+         PunkRayRecordInit(scene, queueAlloc);
++    punkrayQueueLap("queues");
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     mutableScope.reset();
+ #endif
+-- 
+2.43.0
+
