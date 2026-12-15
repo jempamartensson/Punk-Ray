@@ -9,7 +9,10 @@ edit), the commit (world kept or rebuilt) and the 1-spp render; "first image"
 = commit + render.
 
   tests/perf/edit_timing.py <dir> [--modes cpu-wf,cpu,gpu] [--runs 3] [--only a,b]
-      [--warm <stream>] [--threads N] [--product-cache <dir>]
+      [--warm <stream>] [--threads N] [--product-cache <dir>] [--bvh-quality q]
+
+GPU runs use --bvh-quality fast, as the delegate does (before 2026-12-15 they
+used punkray's default, quality: 3-8x slower HIPRT builds).
 
 One process at a time (one HIP job at a time on this machine). Prints a
 Markdown table per scene: median over the runs.
@@ -25,6 +28,7 @@ ap.add_argument('--only', default='')
 ap.add_argument('--warm', default='')
 ap.add_argument('--threads', type=int, default=0)
 ap.add_argument('--product-cache', default='', help='as the delegate (on by default there)')
+ap.add_argument('--bvh-quality', default='fast', help="GPU BVH builder (the delegate's: fast)")
 ap.add_argument('--pbrt', default=f'{ROOT}/build/pbrt/punkray')
 ap.add_argument('--pbrt-hip', default=f'{ROOT}/build/pbrt-hip/punkray-hip')
 a = ap.parse_args()
@@ -36,7 +40,7 @@ lap_re = re.compile(r'Punk Ray timing: (.*) ([\d.]+) s$')
 def run(streams, mode):
     out = os.path.join(a.dir, 'edit_out_%s.exr')
     if mode == 'gpu':
-        cmd = [a.pbrt_hip, '--gpu']
+        cmd = [a.pbrt_hip, '--gpu', '--bvh-quality', a.bvh_quality]
     else:
         cmd = [a.pbrt] + (['--wavefront'] if mode == 'cpu-wf' else [])
     if a.threads:

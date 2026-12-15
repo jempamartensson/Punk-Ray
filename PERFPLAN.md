@@ -299,8 +299,29 @@ complete, tested step.
     No edit in the streams builds the world again now (only "open"). The slowest kept edit
     left is shaderballs' first rigid move (0.11 s CPU, 0.37 s GPU: the shape's first move
     promotes it to an instance of its own, and on the CPU it also leaves Embree's never-edited
-    group; where the GPU's time goes isn't measured yet), then rock's camera move (0.06 /
-    0.10 s, displacement diced again for the new camera).
+    group), then rock's camera move (0.06 / 0.10 s, displacement diced again for the new
+    camera).
+  - GPU numbers above were taken with punkray's default `--bvh-quality quality`; the delegate
+    runs `fast`. `edit_timing.py` uses `fast` now (`--bvh-quality` to change it). Again with
+    `fast` (2026-12-15, gpu_work/p9b/timing4_gpu.md, median of 3, product cache on): commits
+    the same or faster everywhere (opens 0.43 / 0.23 / 0.20 / 0.19 s for shaderballs / rock /
+    cubes / pyro, were 0.48 / 0.26 / 0.23 / 0.21); shaderballs' first rigid move 0.372 ->
+    0.202 s. Renders unchanged on rock, cubes and pyro; shaderballs 0.365 -> 0.39 s (fast's
+    trees, +7%).
+  - Where the GPU's first rigid move goes: the GPU world is one flat HIPRT geometry until the
+    first shape edit, which builds a geometry per shape: 54 on shaderballs (13 balls x 4
+    meshes of 11.5k-96k triangles), 0.17-0.30 s for the 2.9M triangles that took 0.13-0.24 s
+    as one geometry. Each costs 1-9 ms with `fast` (with `quality` 12-62 ms; the product
+    cache helps `quality` only: a 93k-triangle product loads in about the time `fast` builds
+    it; meshes under 16k triangles have no product). Two ways down, for Jens to pick:
+    (a) one `hiprtBuildGeometries` call for all of them (one temporary buffer, one sync, then
+    compaction; HIPRT still runs its builders one after another above 512 primitives, so
+    this saves only our per-geometry allocations and syncs); (b) the GPU twin of Embree's
+    never-edited group: keep the flat geometry, build only the moved shape, and drop its old
+    triangles from the flat one (collapse them and refit: `fast` builds have no spatial
+    splits, so the flat geometry could be built refittable, but then isn't compacted: about
+    40% more memory for it). (b) makes the first move cost about one shape's build plus a
+    refit of the flat geometry (not measured).
   - Tests: PunkRayAPI.ChunkEdits adds a ball, removes one at the end and one before others,
     and remakes two chunks, all in place now (against cold builds; volpath, CPU wavefront,
     GPU).
