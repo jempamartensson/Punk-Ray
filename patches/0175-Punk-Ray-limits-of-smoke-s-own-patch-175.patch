@@ -1,7 +1,7 @@
 From 6958a7adf69bba8df1e1e2207e336b947339013b Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 14 Dec 2026 19:09:21 +0100
-Subject: [PATCH 175/177] Punk Ray: limits of smoke's own (patch 175)
+Subject: [PATCH 175/178] Punk Ray: limits of smoke's own (patch 175)
 
 A camera path that scatters in a medium before it reaches a surface takes
 the medium's set of limits ("integer punkraylimitset"), as in Karma.

@@ -2767,8 +2767,20 @@ each possible rule has an exact value (relative to limit 0 everywhere):
   three modes, 74 identical; section 4 80/80; pbrt_test 506 (CPU) and 507 (GPU) passed; Typhoon materials 34/8/0,
   usdlux 326/328, linking 2/2/1, 0 failed, classes unchanged; limits, smoke-first, loss, path caches, light-path
   outputs all PASS.
-- **Open, found with that test:** standard_surface's and OpenPBR's thin-walled subsurface is written as a
-  reflecting diffuse (`material.cpp`); Karma transmits it. A leaf lit from behind stays dark.
+- **Thin-walled subsurface didn't let light through (found with that test). Fixed: patch 178 (2026-12-15).**
+  It was written as a reflecting diffuse; a leaf lit from behind stayed dark. MaterialX (and Karma):
+  standard_surface transmits all of it (translucent_bsdf), OpenPBR reflects (1 - anisotropy)/2 and transmits the
+  rest. `punkraylayered` has a diffuse transmission lobe now (`"diffusetransmittance"`), the delegate splits
+  `subsurface_color` (textures too) into it and the base colour. Test: `tests/thinwalls/run.sh`, 34 stages (both
+  shaders, weights, anisotropy, specular, coat, metal, transmission, an image texture; lit from the camera's side
+  and from behind): all within 2% of Karma on the CPU, the CPU wavefront and the GPU. Light through a sheet lands
+  in `C<TD>` as in Karma.
+- **Open, found on the way (not about subsurface):** (1) Karma spreads thin-walled transmission by the specular
+  roughness; Punk Ray passes it straight through (patch 27), so a rough sheet lit from behind at 30 degrees gives
+  Karma 0.045, Punk Ray 0. (2) OpenPBR coat darkening over saturated base colours: an orange (.8,.4,.2) diffuse
+  under a coat is 6% (red) and 16% (green) brighter than Karma; grey bases match. (3) MaterialX node graphs other
+  than images and primvars (a ramp) on surface inputs fall back to the input's value, without a warning.
+  (4) An 8-bit image texture's red came out 2% below Karma's (both shaders).
 - **Checks:** the table above within 0.5%; all objects with the scene's own limits = byte-identical to none;
   no limits = byte-identical to patch 173 on the 80 scenes; volpath = wavefront = GPU; GPU time within 1%.
 - **Results:** volpath, CPU wavefront and GPU give the series to 0.1% (`tests/bounces/objects.py`, 20

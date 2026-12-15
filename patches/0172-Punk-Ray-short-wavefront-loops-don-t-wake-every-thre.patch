@@ -1,7 +1,7 @@
 From f14bfe8a98f8ee47a5e36e0150c4b406bb6f598f Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 13 Dec 2026 15:58:11 +0100
-Subject: [PATCH 172/177] Punk Ray: short wavefront loops don't wake every
+Subject: [PATCH 172/178] Punk Ray: short wavefront loops don't wake every
  thread (patch 172)
 
 PERFPLAN P8.6. Queues of up to 16 paths run on the calling thread, longer ones wake as many threads as

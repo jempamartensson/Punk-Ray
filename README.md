@@ -180,7 +180,8 @@ occlude and shadow CG and show in its reflections; they don't receive CG light),
 basis curves (bspline, bezier, catmullRom, linear; tubes or ribbons), points (spheres; with
 an emissive material a light per point, with per-point colour or temperature and motion blur),
 point instancers, volumes (OpenVDB fields as a pbrt NanoVDB medium); UsdPreviewSurface and MaterialX standard_surface /
-open_pbr_surface (mapped to pbrt conductor, dielectric or coateddiffuse) with image textures
+open_pbr_surface (mapped to pbrt conductor, dielectric or coateddiffuse; thin-walled subsurface lets
+light through as MaterialX says, for leaves and paper) with image textures
 (exr, png, hdr, pfm, jpg, tga; UDIM sets as `<UDIM>`, `<UVTILE>` or `%(UDIM)d`, with the
 node's fallback where a tile is missing; in Houdini also `.tx`, TIFF and `.rat`, converted
 with Houdini's image library, and `op:` paths to COP nodes, updating live when the COP changes);

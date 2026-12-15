@@ -1870,6 +1870,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
             // anisotropy. A random walk in an interior medium for closed
             // (not thin-walled) surfaces; thin walls blend the albedo.
             float sssW = 0, sssAniso = 0;
+            float thinReflect = 0;  // thin walls: standard_surface transmits all of it
             GfVec3f sssColor(0.8f), sssRadius(1.f);
             bool sssWalk = false;
             // No specular lobe at all (specular weight or color 0, or ior 1,
@@ -2001,6 +2002,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                     sssRadius = GfVec3f(r * sc[0], r * sc[1], r * sc[2]);
                 }
                 sssAniso = _Float(*surf, "subsurface_scatter_anisotropy", 0);
+                thinReflect = std::min(std::max((1 - sssAniso) / 2, 0.f), 1.f);
                 specWeight = _Float(*surf, "specular_weight", 1);
                 specTint = _Color(*surf, "specular_color", GfVec3f(1));
                 transColor = _Color(*surf, "transmission_color", GfVec3f(1));
@@ -2065,8 +2067,11 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                         type.c_str(), GetId().GetText());
             }
 
-            if (sssW > 0) {
-                if (thinWalled || std::max({sssRadius[0], sssRadius[1], sssRadius[2]}) <= 0) {
+            // Thin walls: no walk, subsurface reflects (the share thinReflect) and
+            // transmits diffusely, as in MaterialX.
+            const bool thinSSS = sssW > 0 && thinWalled;
+            if (sssW > 0 && !thinSSS) {
+                if (std::max({sssRadius[0], sssRadius[1], sssRadius[2]}) <= 0) {
                     base = base * (1 - sssW) + sssColor * sssW;
                     if (sssW >= 0.5f)
                         baseIn = "subsurface_color";
@@ -2080,13 +2085,16 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                 }
             }
             // Coat darkening (OpenPBR): its weight, and the subsurface albedo
-            // the walk took out of the diffuse reflectance.
+            // the walk (or the thin wall) took out of the diffuse reflectance.
             // (The darkening weight itself: darkening() below.)
             std::string coatDarkParams;
             if (coatDarkK > 0) {
                 if (sssWalk)
                     coatDarkParams += " \"rgb coatdarkeningadd\" " +
                                       HdPunkRay_Rgb(_Clamp01(sssColor * sssW));
+                else if (thinSSS)
+                    coatDarkParams += " \"rgb coatdarkeningadd\" " +
+                                      HdPunkRay_Rgb(_Clamp01(sssColor * (sssW * (1 - thinReflect))));
             }
             bool fromPrimvar = false;
             std::string baseTex = baseIn ? b.Texture(*surf, baseIn, true, &fromPrimvar) : "";
@@ -2135,6 +2143,18 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
             if (vBase.Varies())
                 d.baseColorTexture = b.Mul(vBase, Val{"", GfVec3f(baseK)}, true, "refl").tex;
             d.baseColorFromPrimvar = fromPrimvar;
+            Val vThin;  // diffuse transmission
+            if (thinSSS) {
+                const Val color = b.In(*surf, "subsurface_color", true, _Clamp01(sssColor));
+                const Val refl = b.Mix(Val{vBase.tex, vBase.Varies() ? vBase.c : base},
+                                       b.Mul(color, Val{"", GfVec3f(thinReflect)}, true, "thinr"),
+                                       Val{"", GfVec3f(sssW)}, true, "thinrefl");
+                d.baseColor = refl.c;
+                d.baseColorTexture = refl.tex;
+                if (sssW >= 0.5f)
+                    d.baseColorFromPrimvar = false;
+                vThin = b.Mul(color, Val{"", GfVec3f(sssW * (1 - thinReflect))}, true, "thint");
+            }
             d.emission = emission;
             {
                 // Emission color x weight (luminance), varying when either is.
@@ -2320,7 +2340,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                     other << _Builder::Param("transmissiontint", vTransColor, true);
                 else if ((!medium || tintWithMedium) && transColor != GfVec3f(1.f))
                     other << " \"rgb transmissiontint\" " << HdPunkRay_Rgb(_Clamp01(transColor));
-            } else if (noSpecular && !sheenOn && !coatOn && !sssWalk &&
+            } else if (noSpecular && !sheenOn && !coatOn && !sssWalk && !thinSSS &&
                        !(thinWalled && transmission > 0)) {
                 d.type = "diffuse";
             } else {
@@ -2342,6 +2362,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                 // under the specular layer; the diffuse base takes the rest.
                 if (thinWalled && transmission > 0) {
                     const float t = std::min(transmission, 1.f);
+                    vThin = b.Mul(vThin, Val{"", GfVec3f(1 - t)}, true, "thint");
                     d.baseColor *= 1 - t;
                     if (!d.baseColorTexture.empty())
                         d.baseColorTexture =
@@ -2369,6 +2390,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                 other << _Builder::Param("roughness", vDiffRough, false);
             else if ((diffRough > 0 || vDiffRough.Varies()) && d.type == "punkraylayered")
                 other << _Builder::Param("diffuseroughness", vDiffRough, false);
+            if (thinSSS && d.type == "punkraylayered")
+                other << _Builder::Param("diffusetransmittance", vThin, true);
             if (sssWalk && d.type == "punkraylayered" && d.mediumName.empty()) {
                 other << " \"float subsurface\" " << sssW;
                 d.mediumName = pfx + "_sss";
@@ -2386,7 +2409,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                                          metalIn,     specWIn,      specColorIn, coatIn,
                                          coatColorIn, coatRoughIn,  sheenIn,     sheenColorIn,
                                          sheenRoughIn, diffRoughIn, transColorIn,
-                                         emitColorIn, emitWIn};
+                                         emitColorIn, emitWIn,
+                                         thinSSS ? "subsurface_color" : nullptr};
                 std::vector<std::string> fixed;
                 for (const auto &c : surf->inputConnections) {
                     bool ok = false;
