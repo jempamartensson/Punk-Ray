@@ -1,7 +1,7 @@
 From f33704f180a87eea6367db3acfab744573f07ce1 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 14 Dec 2026 16:59:50 +0100
-Subject: [PATCH 174/181] Punk Ray: limits per bounce type of an object's own
+Subject: [PATCH 174/182] Punk Ray: limits per bounce type of an object's own
  (patch 174)
 
 PERFPLAN P13.5. "float punkraylimitsets" on the integrator, "integer

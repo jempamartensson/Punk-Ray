@@ -1,7 +1,7 @@
 From 470d0e10a242bf524037e39b7624e68b48bbf4dd Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 14 Dec 2026 20:24:55 +0100
-Subject: [PATCH 176/181] Punk Ray: smoke with sharp edges keeps its depth
+Subject: [PATCH 176/182] Punk Ray: smoke with sharp edges keeps its depth
  (patch 176)
 
 NanoVDBMedium's bounds came from worldBBox, which starts at the centre of the
