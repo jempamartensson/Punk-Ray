@@ -281,6 +281,26 @@ complete, tested step.
     Final images pixel-identical to a full rebuild's on both. The CPU removal is Embree
     rebuilding its group of never-edited shapes (the removed one was in it; a shape's first
     edit costs that once).
+  - The four P9b streams recorded again with patch 181 (their own dome images), commit time,
+    median of 3, product cache on (gpu_work/p9b/timing3.md; before = timing2.md, patch 179):
+
+    | scene, edit | CPU wavefront | GPU | CPU volpath |
+    |---|---|---|---|
+    | shaderballs, prim added | 0.215 -> 0.008 s | 0.850 -> 0.023 s | 0.009 s |
+    | shaderballs, prim removed | 0.221 -> 0.094 s | 0.834 -> 0.017 s | 0.106 s |
+    | rock, prim added | 0.144 -> 0.007 s | 0.495 -> 0.018 s | 0.008 s |
+    | rock, prim removed | 0.133 -> 0.007 s | 0.507 -> 0.013 s | 0.008 s |
+    | rock, texture removed | 0.143 -> 0.006 s | 0.501 -> 0.015 s | 0.008 s |
+    | cubes (5000), prim added | 0.193 -> 0.030 s | 0.482 -> 0.044 s | 0.028 s |
+    | cubes (5000), prim removed | 0.196 -> 0.035 s | 0.498 -> 0.045 s | 0.034 s |
+    | pyro, prim added | 0.111 -> 0.008 s | 0.434 -> 0.014 s | 0.009 s |
+    | pyro, prim removed | 0.110 -> 0.007 s | 0.417 -> 0.014 s | 0.009 s |
+
+    No edit in the streams builds the world again now (only "open"). The slowest kept edit
+    left is shaderballs' first rigid move (0.11 s CPU, 0.37 s GPU: the shape's first move
+    promotes it to an instance of its own, and on the CPU it also leaves Embree's never-edited
+    group; where the GPU's time goes isn't measured yet), then rock's camera move (0.06 /
+    0.10 s, displacement diced again for the new camera).
   - Tests: PunkRayAPI.ChunkEdits adds a ball, removes one at the end and one before others,
     and remakes two chunks, all in place now (against cold builds; volpath, CPU wavefront,
     GPU).
