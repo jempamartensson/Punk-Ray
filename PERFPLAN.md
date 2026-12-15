@@ -2780,7 +2780,12 @@ each possible rule has an exact value (relative to limit 0 everywhere):
   Karma 0.045, Punk Ray 0. (2) OpenPBR coat darkening over saturated base colours: an orange (.8,.4,.2) diffuse
   under a coat is 6% (red) and 16% (green) brighter than Karma; grey bases match. (3) MaterialX node graphs other
   than images and primvars (a ramp) on surface inputs fall back to the input's value, without a warning.
-  (4) An 8-bit image texture's red came out 2% below Karma's (both shaders).
+  (4) An 8-bit image texture's red came out 2% below Karma's (both shaders). **Fixed: patch 179 (2026-12-15).**
+  Albedo and unbounded image textures were turned into spectra in the file's own colour space, so an sRGB
+  image in an ACEScg scene had its white moved spectrally; now every image texture goes to the working space
+  first (Bradford), as patch 79 did for emission (and now on the GPU too). `ss_tex` / `op_tex` within 0.4% of
+  Karma on CPU, CPU wavefront and GPU; of the 80 regression scenes only the four ACEScg scenes with an sRGB
+  texture change (means within 0.2%).
 - **Checks:** the table above within 0.5%; all objects with the scene's own limits = byte-identical to none;
   no limits = byte-identical to patch 173 on the 80 scenes; volpath = wavefront = GPU; GPU time within 1%.
 - **Results:** volpath, CPU wavefront and GPU give the series to 0.1% (`tests/bounces/objects.py`, 20
