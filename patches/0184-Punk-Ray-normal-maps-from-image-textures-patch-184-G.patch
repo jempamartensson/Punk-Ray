@@ -1,0 +1,1110 @@
+From 19ce5dfd9ecbf251fa498841101cc14cf9fc949c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 16 Dec 2026 07:45:50 +0100
+Subject: [PATCH 184/184] Punk Ray: normal maps from image textures (patch 184,
+ GPUPLAN L17)
+
+Every material takes "texture punkraynormalmap" (a float imagemap: UV scales,
+UDIMs, tile files, all image formats), "float punkraynormalscale" [3] and
+"float punkraynormalbias" [3]; the tangent-space normal is scale * rgb + bias,
+read at full resolution. The frame is MaterialX's: the bitangent follows v, so
+mirrored UVs keep their green axis; a black texel is no normal.
+
+Where a mapped normal faces away from the viewer, the BSDF takes the view as
+just above the shading horizon (PunkRayLocalWo): no black rims, as in Karma.
+Shadow rays through thin walls use the mapped normal on the wavefront too.
+
+Materials hold a PunkRayNormalMap in place of the Image; pbrt's own
+"normalmap" goes through it unchanged. Edits keep the world.
+Tests: PunkRayAPI.NormalMapEdits*.
+
+On the wavefront renderers, materials with a normal map texture go to the
+universal kernels, and the viewer's side is worked out once per hit: in every
+basic kernel the two made the GPU about 1% slower, mapped or not.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8WM3dJTgATcAo3G5nJ
+---
+ src/pbrt/base/material.h           |   3 +-
+ src/pbrt/bsdf.h                    |  41 ++++++--
+ src/pbrt/cpu/integrators.cpp       |   2 +-
+ src/pbrt/cpu/render.cpp            |   3 +-
+ src/pbrt/interaction.cpp           |   4 +-
+ src/pbrt/materials.cpp             |  56 +++++++---
+ src/pbrt/materials.h               | 163 +++++++++++++++++++++--------
+ src/pbrt/punkrayapi_test.cpp       | 110 +++++++++++++++++++
+ src/pbrt/textures.h                |   3 +-
+ src/pbrt/wavefront/intersect.h     |  17 ++-
+ src/pbrt/wavefront/surfscatter.cpp |  30 ++++--
+ src/pbrt/wavefront/workitems.h     |   1 +
+ 12 files changed, 350 insertions(+), 83 deletions(-)
+
+diff --git a/src/pbrt/base/material.h b/src/pbrt/base/material.h
+index b632d45..b6f5c10 100644
+--- a/src/pbrt/base/material.h
++++ b/src/pbrt/base/material.h
+@@ -19,6 +19,7 @@
+ namespace pbrt {
+ 
+ struct MaterialEvalContext;
++struct PunkRayNormalMap;  // (GPUPLAN L17)
+ 
+ // Material Declarations
+ class CoatedDiffuseMaterial;
+@@ -65,7 +66,7 @@ class Material
+     template <typename TextureEvaluator>
+     PBRT_CPU_GPU inline bool CanEvaluateTextures(TextureEvaluator texEval) const;
+ 
+-    PBRT_CPU_GPU inline const Image *GetNormalMap() const;
++    PBRT_CPU_GPU inline const PunkRayNormalMap *GetNormalMap() const;
+ 
+     PBRT_CPU_GPU inline FloatTexture GetDisplacement() const;
+ 
+diff --git a/src/pbrt/bsdf.h b/src/pbrt/bsdf.h
+index e0242cb..c9da2e4 100644
+--- a/src/pbrt/bsdf.h
++++ b/src/pbrt/bsdf.h
+@@ -39,10 +39,34 @@ class BSDF {
+     PBRT_CPU_GPU
+     Vector3f LocalToRender(Vector3f v) const { return shadingFrame.FromLocal(v); }
+ 
++    // Punk Ray (GPUPLAN L17): a normal map can turn the shading normal away from
++    // the viewer near silhouettes. The viewer still sees the surface's front
++    // (side 1) or back (-1), so wo then counts as just above the shading horizon
++    // on that side: no black rims, as in Karma, and glass isn't taken for its
++    // inside. 0: off.
++    PBRT_CPU_GPU
++    void PunkRaySetWoSide(Float side) { punkrayWoSide = side; }
++    PBRT_CPU_GPU
++    Vector3f PunkRayLocalWo(Vector3f woRender) const {
++        Vector3f wo = RenderToLocal(woRender);
++        if (punkrayWoSide != 0 && wo.z * punkrayWoSide < 0.01f)
++            wo = Normalize(Vector3f(wo.x, wo.y, punkrayWoSide * 0.01f));
++        return wo;
++    }
++    // The same direction for PunkRaySetWoSide(side), in rendering space: worked
++    // out once by the wavefront kernels, not in every call below.
++    PBRT_CPU_GPU
++    Vector3f PunkRayWoFromSide(Vector3f woRender, Float side) const {
++        Vector3f wo = RenderToLocal(woRender);
++        if (wo.z * side >= 0.01f)
++            return woRender;
++        return LocalToRender(Normalize(Vector3f(wo.x, wo.y, side * 0.01f)));
++    }
++
+     PBRT_CPU_GPU
+     SampledSpectrum f(Vector3f woRender, Vector3f wiRender,
+                       TransportMode mode = TransportMode::Radiance) const {
+-        Vector3f wi = RenderToLocal(wiRender), wo = RenderToLocal(woRender);
++        Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
+         if (wo.z == 0)
+             return {};
+         return bxdf.f(wo, wi, mode);
+@@ -52,7 +76,7 @@ class BSDF {
+     PBRT_CPU_GPU
+     SampledSpectrum PunkRayDiffuseF(Vector3f woRender, Vector3f wiRender,
+                                     TransportMode mode = TransportMode::Radiance) const {
+-        Vector3f wi = RenderToLocal(wiRender), wo = RenderToLocal(woRender);
++        Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
+         if (wo.z == 0)
+             return {};
+         return bxdf.PunkRayDiffuseF(wo, wi, mode);
+@@ -61,7 +85,7 @@ class BSDF {
+     template <typename BxDF>
+     PBRT_CPU_GPU SampledSpectrum f(Vector3f woRender, Vector3f wiRender,
+                                    TransportMode mode = TransportMode::Radiance) const {
+-        Vector3f wi = RenderToLocal(wiRender), wo = RenderToLocal(woRender);
++        Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
+         if (wo.z == 0)
+             return {};
+         const BxDF *specificBxDF = bxdf.CastOrNullptr<BxDF>();
+@@ -73,7 +97,7 @@ class BSDF {
+         Vector3f woRender, Float u, Point2f u2,
+         TransportMode mode = TransportMode::Radiance,
+         BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+-        Vector3f wo = RenderToLocal(woRender);
++        Vector3f wo = PunkRayLocalWo(woRender);
+         if (wo.z == 0 || !(bxdf.Flags() & sampleFlags))
+             return {};
+         // Sample _bxdf_ and return _BSDFSample_
+@@ -95,7 +119,7 @@ class BSDF {
+     Float PDF(Vector3f woRender, Vector3f wiRender,
+               TransportMode mode = TransportMode::Radiance,
+               BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+-        Vector3f wo = RenderToLocal(woRender), wi = RenderToLocal(wiRender);
++        Vector3f wo = PunkRayLocalWo(woRender), wi = RenderToLocal(wiRender);
+         if (wo.z == 0)
+             return 0;
+         return bxdf.PDF(wo, wi, mode, sampleFlags);
+@@ -106,7 +130,7 @@ class BSDF {
+         Vector3f woRender, Float u, Point2f u2,
+         TransportMode mode = TransportMode::Radiance,
+         BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+-        Vector3f wo = RenderToLocal(woRender);
++        Vector3f wo = PunkRayLocalWo(woRender);
+         if (wo.z == 0)
+             return {};
+ 
+@@ -136,7 +160,7 @@ class BSDF {
+     PDF(Vector3f woRender, Vector3f wiRender,
+         TransportMode mode = TransportMode::Radiance,
+         BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+-        Vector3f wo = RenderToLocal(woRender), wi = RenderToLocal(wiRender);
++        Vector3f wo = PunkRayLocalWo(woRender), wi = RenderToLocal(wiRender);
+         if (wo.z == 0)
+             return 0;
+         const BxDF *specificBxDF = bxdf.Cast<BxDF>();
+@@ -153,7 +177,7 @@ class BSDF {
+     PBRT_CPU_GPU
+     SampledSpectrum rho(Vector3f woRender, pstd::span<const Float> uc,
+                         pstd::span<const Point2f> u) const {
+-        Vector3f wo = RenderToLocal(woRender);
++        Vector3f wo = PunkRayLocalWo(woRender);
+         return bxdf.rho(wo, uc, u);
+     }
+ 
+@@ -164,6 +188,7 @@ class BSDF {
+     // BSDF Private Members
+     BxDF bxdf;
+     Frame shadingFrame;
++    Float punkrayWoSide = 0;
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 4a5af2e..c0ff06e 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1190,7 +1190,7 @@ STAT_COUNTER("Integrator/Surface interactions", surfaceInteractions);
+ static bool PunkRayPassThrough(const BSDF &bsdf, Vector3f d, SampledSpectrum *weight,
+                               Float *prob) {
+     const PunkRayLayeredBxDF *bxdf = bsdf.GetBxDF().CastOrNullptr<PunkRayLayeredBxDF>();
+-    return bxdf && bxdf->PassThrough(bsdf.RenderToLocal(-d), weight, prob);
++    return bxdf && bxdf->PassThrough(bsdf.PunkRayLocalWo(-d), weight, prob);
+ }
+ 
+ // The same for a shadow ray's hit (evaluates the material there).
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 8d08eb4..d9bda67 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -309,8 +309,9 @@ Material PunkRayMakeCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+     // As BasicScene::CreateMaterials (the normal map is the old one's: its
+     // file is part of what must be the same).
+     TextureParameterDictionary texDict(&params, &world->textures);
++    const PunkRayNormalMap *normal = old.GetNormalMap();
+     Material made = Material::Create(params.GetOneString("type", ""), texDict,
+-                                     const_cast<Image *>(old.GetNormalMap()),
++                                     normal ? const_cast<Image *>(normal->image) : nullptr,
+                                      world->namedMaterials, loc, alloc);
+     if (!made || made.Tag() != old.Tag())
+         return nullptr;
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index 98885c7..33f0476 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -176,7 +176,7 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+ 
+     // Evaluate normal or bump map, if present
+     FloatTexture displacement = material.GetDisplacement();
+-    const Image *normalMap = material.GetNormalMap();
++    const PunkRayNormalMap *normalMap = material.GetNormalMap();
+     if (displacement || normalMap) {
+         // Get shading $\dpdu$ and $\dpdv$ using normal or bump map
+         Vector3f dpdu, dpdv;
+@@ -192,6 +192,8 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+     // Return BSDF for surface interaction
+     BSDF bsdf =
+         material.GetBSDF(UniversalTextureEvaluator(), *this, lambda, scratchBuffer);
++    if (bsdf && normalMap && normalMap->texture)  // Punk Ray (GPUPLAN L17)
++        bsdf.PunkRaySetWoSide(Dot(wo, n) < 0 ? -1 : 1);
+     if (bsdf && GetOptions().forceDiffuse) {
+         // Override _bsdf_ with diffuse equivalent
+         SampledSpectrum r = bsdf.rho(wo, {sampler.Get1D()}, {sampler.Get2D()});
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 9e1cfca..fffa80c 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -53,7 +53,7 @@ std::string DielectricMaterial::ToString() const {
+ }
+ 
+ DielectricMaterial *DielectricMaterial::Create(
+-    const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
++    const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+     Spectrum eta;
+     if (!parameters.GetFloatArray("eta").empty())
+@@ -109,7 +109,7 @@ std::string ThinDielectricMaterial::ToString() const {
+ }
+ 
+ ThinDielectricMaterial *ThinDielectricMaterial::Create(
+-    const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
++    const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+     Spectrum eta;
+     if (!parameters.GetFloatArray("eta").empty())
+@@ -258,7 +258,7 @@ static SpectrumTexture PunkRayInfraredReflectance(SpectrumTexture reflectance,
+ }
+ 
+ DiffuseMaterial *DiffuseMaterial::Create(const TextureParameterDictionary &parameters,
+-                                         Image *normalMap, const FileLoc *loc,
++                                         const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                          Allocator alloc) {
+     SpectrumTexture reflectance = parameters.GetSpectrumTexture(
+         "reflectance", nullptr, SpectrumType::Albedo, alloc);
+@@ -288,7 +288,7 @@ std::string ConductorMaterial::ToString() const {
+ }
+ 
+ ConductorMaterial *ConductorMaterial::Create(const TextureParameterDictionary &parameters,
+-                                             Image *normalMap, const FileLoc *loc,
++                                             const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                              Allocator alloc) {
+     SpectrumTexture eta =
+         parameters.GetSpectrumTextureOrNull("eta", SpectrumType::Unbounded, alloc);
+@@ -372,7 +372,7 @@ std::string CoatedDiffuseMaterial::ToString() const {
+ }
+ 
+ CoatedDiffuseMaterial *CoatedDiffuseMaterial::Create(
+-    const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
++    const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+     SpectrumTexture reflectance = parameters.GetSpectrumTexture(
+         "reflectance", nullptr, SpectrumType::Albedo, alloc);
+@@ -485,7 +485,7 @@ std::string CoatedConductorMaterial::ToString() const {
+ }
+ 
+ CoatedConductorMaterial *CoatedConductorMaterial::Create(
+-    const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
++    const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+     // interface
+     FloatTexture interfaceURoughness =
+@@ -569,7 +569,7 @@ std::string SubsurfaceMaterial::ToString() const {
+ }
+ 
+ SubsurfaceMaterial *SubsurfaceMaterial::Create(
+-    const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
++    const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+     SpectrumTexture sigma_a, sigma_s, reflectance, mfp;
+ 
+@@ -647,7 +647,7 @@ std::string DiffuseTransmissionMaterial::ToString() const {
+ }
+ 
+ DiffuseTransmissionMaterial *DiffuseTransmissionMaterial::Create(
+-    const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
++    const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+     SpectrumTexture reflectance = parameters.GetSpectrumTexture(
+         "reflectance", nullptr, SpectrumType::Albedo, alloc);
+@@ -669,7 +669,7 @@ DiffuseTransmissionMaterial *DiffuseTransmissionMaterial::Create(
+ }
+ 
+ MeasuredMaterial::MeasuredMaterial(const std::string &filename, FloatTexture displacement,
+-                                   Image *normalMap, Allocator alloc)
++                                   const PunkRayNormalMap *normalMap, Allocator alloc)
+     : displacement(displacement), normalMap(normalMap) {
+     brdf = MeasuredBxDF::BRDFDataFromFile(filename, alloc);
+ }
+@@ -681,7 +681,7 @@ std::string MeasuredMaterial::ToString() const {
+ }
+ 
+ MeasuredMaterial *MeasuredMaterial::Create(const TextureParameterDictionary &parameters,
+-                                           Image *normalMap, const FileLoc *loc,
++                                           const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                            Allocator alloc) {
+     std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));
+     if (filename.empty()) {
+@@ -711,7 +711,7 @@ std::string PunkRayLayeredMaterial::ToString() const {
+ }
+ 
+ PunkRayLayeredMaterial *PunkRayLayeredMaterial::Create(
+-    const TextureParameterDictionary &parameters, Image *normalMap, const FileLoc *loc,
++    const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap, const FileLoc *loc,
+     Allocator alloc) {
+     PunkRayInitDielectricAlbedo();
+     SpectrumTexture reflectance = parameters.GetSpectrumTexture(
+@@ -809,13 +809,45 @@ PunkRayLayeredMaterial *PunkRayLayeredMaterial::Create(
+     return m;
+ }
+ 
++// PunkRayNormalMap Method Definitions
++const PunkRayNormalMap *PunkRayNormalMap::Create(const Image *image,
++                                                 const TextureParameterDictionary &parameters,
++                                                 const FileLoc *loc, Allocator alloc) {
++    FloatTexture tex = parameters.GetFloatTextureOrNull("punkraynormalmap", alloc);
++    const std::vector<Float> s = parameters.GetFloatArray("punkraynormalscale");
++    const std::vector<Float> b = parameters.GetFloatArray("punkraynormalbias");
++    const FloatImageTexture *texture = tex ? tex.CastOrNullptr<FloatImageTexture>() : nullptr;
++    if (tex && !texture)
++        Warning(loc, "punkraynormalmap: not an image texture; no normal map.");
++    if (!image && !texture)
++        return nullptr;
++    PunkRayNormalMap *map = alloc.new_object<PunkRayNormalMap>();
++    if (texture)
++        map->texture = texture;
++    else
++        map->image = image;
++    if (s.size() == 3)
++        map->scale = Vector3f(s[0], s[1], s[2]);
++    if (b.size() == 3)
++        map->bias = Vector3f(b[0], b[1], b[2]);
++    return map;
++}
++
++std::string PunkRayNormalMap::ToString() const {
++    return StringPrintf("[ PunkRayNormalMap image: %s texture: %s scale: %s bias: %s ]",
++                        image ? image->ToString() : std::string("(nullptr)"),
++                        texture ? texture->ToString() : std::string("(nullptr)"), scale, bias);
++}
++
+ STAT_COUNTER("Scene/Materials", nMaterialsCreated);
+ 
+ Material Material::Create(const std::string &name,
+-                          const TextureParameterDictionary &parameters, Image *normalMap,
++                          const TextureParameterDictionary &parameters, Image *normalMapImage,
+                           /*const */ std::map<std::string, Material> &namedMaterials,
+                           const FileLoc *loc, Allocator alloc) {
+     Material material;
++    const PunkRayNormalMap *normalMap =
++        PunkRayNormalMap::Create(normalMapImage, parameters, loc, alloc);
+     if (name.empty() || name == "none") {
+         Warning(loc, "Material \"%s\" is deprecated; use \"interface\" instead.",
+                 name.c_str());
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index 5b3cd75..df154c8 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -64,7 +64,8 @@ struct NormalBumpEvalContext {
+           dvdy(si.dvdy),
+           dpdx(si.dpdx),
+           dpdy(si.dpdy),
+-          faceIndex(si.faceIndex) {
++          faceIndex(si.faceIndex),
++          dpdv(si.dpdv) {
+         shading.n = si.shading.n;
+         shading.dpdu = si.shading.dpdu;
+         shading.dpdv = si.shading.dpdv;
+@@ -91,6 +92,23 @@ struct NormalBumpEvalContext {
+     Float dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
+     Vector3f dpdx, dpdy;
+     int faceIndex = 0;
++    // Punk Ray: the surface's own dpdv (shading.dpdv is always n x dpdu).
++    Vector3f dpdv;
++};
++
++// Punk Ray (GPUPLAN L17): a material's normal map, pbrt's own "normalmap" image
++// or a float image texture ("texture punkraynormalmap": UV transforms, UDIMs,
++// tile files, every image format) whose RGB gives the tangent-space normal
++// scale * rgb + bias ("float punkraynormalscale" / "punkraynormalbias" [3]).
++struct PunkRayNormalMap {
++    const Image *image = nullptr;
++    const FloatImageTexture *texture = nullptr;
++    Vector3f scale{2, 2, 2}, bias{-1, -1, -1};
++
++    static const PunkRayNormalMap *Create(const Image *image,
++                                          const TextureParameterDictionary &parameters,
++                                          const FileLoc *loc, Allocator alloc);
++    std::string ToString() const;
+ };
+ 
+ // Normal Mapping Function Definitions
+@@ -115,6 +133,50 @@ inline PBRT_CPU_GPU void NormalMap(const Image &normalMap,
+     *dpdv = Normalize(Cross(ns, *dpdu)) * vlen;
+ }
+ 
++// Punk Ray: as MaterialX's normalmap: the tangent follows u, the bitangent v
++// (pbrt's frame is always right-handed: mirrored UVs flip its green axis). The
++// image is read at full resolution: a MIP level's averaged normals would
++// smooth the surface at a distance.
++inline PBRT_CPU_GPU void NormalMap(const PunkRayNormalMap &map,
++                                   const NormalBumpEvalContext &ctx, Vector3f *dpdu,
++                                   Vector3f *dpdv) {
++    if (map.image) {
++        NormalMap(*map.image, ctx, dpdu, dpdv);
++        return;
++    }
++    *dpdu = ctx.shading.dpdu;
++    *dpdv = ctx.shading.dpdv;
++    const Vector3f n(ctx.shading.n);
++    TextureEvalContext tctx = ctx;
++    tctx.dudx = tctx.dudy = tctx.dvdx = tctx.dvdy = 0;
++    tctx.dpdx = tctx.dpdy = Vector3f(0, 0, 0);
++    const RGB c = map.texture->EvaluateRGB(tctx);
++    if (c.r == 0 && c.g == 0 && c.b == 0)  // (MaterialX: no normal here)
++        return;
++    const Vector3f m(map.scale.x * c.r + map.bias.x, map.scale.y * c.g + map.bias.y,
++                     map.scale.z * c.b + map.bias.z);
++    Vector3f t = GramSchmidt(ctx.shading.dpdu, n);
++    if (LengthSquared(t) == 0 || LengthSquared(m) == 0)
++        return;
++    t = Normalize(t);
++    Vector3f b = Cross(n, t);
++    if (Dot(b, ctx.dpdv) < 0)
++        b = -b;
++    Vector3f ns = m.x * t + m.y * b + m.z * n;
++    if (!(LengthSquared(ns) > 0))
++        return;
++    ns = Normalize(ns);
++
++    const Float ulen = Length(ctx.shading.dpdu), vlen = Length(ctx.shading.dpdv);
++    Vector3f tu = GramSchmidt(ctx.shading.dpdu, ns);
++    if (LengthSquared(tu) < 1e-12f * Sqr(ulen)) {
++        Vector3f tv;
++        CoordinateSystem(ns, &tu, &tv);
++    }
++    *dpdu = Normalize(tu) * ulen;
++    *dpdv = Normalize(Cross(ns, *dpdu)) * vlen;
++}
++
+ // Bump Mapping Function Definitions
+ template <typename TextureEvaluator>
+ PBRT_CPU_GPU void BumpMap(TextureEvaluator texEval, FloatTexture displacement,
+@@ -157,7 +219,7 @@ class DielectricMaterial {
+ 
+     // DielectricMaterial Public Methods
+     DielectricMaterial(FloatTexture uRoughness, FloatTexture vRoughness, Spectrum eta,
+-                       FloatTexture displacement, Image *normalMap, bool remapRoughness,
++                       FloatTexture displacement, const PunkRayNormalMap *normalMap, bool remapRoughness,
+                        SpectrumTexture tint = nullptr, Float topWeight = 0,
+                        bool multiScatter = false)
+         : tint(tint),
+@@ -188,10 +250,10 @@ class DielectricMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static DielectricMaterial *Create(const TextureParameterDictionary &parameters,
+-                                      Image *normalMap, const FileLoc *loc,
++                                      const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                       Allocator alloc);
+ 
+     std::string ToString() const;
+@@ -269,7 +331,7 @@ class DielectricMaterial {
+     bool multiScatter;     // Punk Ray: "punkraymultiscatter"
+     Float filmWeight = 0, filmThickness = 0, filmEta = 1.4f;
+     FloatTexture uReflRoughness = nullptr, vReflRoughness = nullptr;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     FloatTexture displacement;
+     FloatTexture uRoughness, vRoughness;
+     bool remapRoughness;
+@@ -304,7 +366,7 @@ class ThinDielectricMaterial {
+         return ThinDielectricBxDF(sampledEta);
+     }
+ 
+-    ThinDielectricMaterial(Spectrum eta, FloatTexture displacement, Image *normalMap)
++    ThinDielectricMaterial(Spectrum eta, FloatTexture displacement, const PunkRayNormalMap *normalMap)
+         : displacement(displacement), normalMap(normalMap), eta(eta) {}
+ 
+     static const char *Name() { return "ThinDielectricMaterial"; }
+@@ -312,10 +374,10 @@ class ThinDielectricMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static ThinDielectricMaterial *Create(const TextureParameterDictionary &parameters,
+-                                          Image *normalMap, const FileLoc *loc,
++                                          const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                           Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+@@ -329,7 +391,7 @@ class ThinDielectricMaterial {
+   private:
+     // ThinDielectricMaterial Private Data
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     Spectrum eta;
+ };
+ 
+@@ -372,7 +434,7 @@ class MixMaterial {
+     }
+ 
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const {
++    const PunkRayNormalMap *GetNormalMap() const {
+ #ifndef PBRT_IS_GPU_CODE
+         LOG_FATAL("Shouldn't be called");
+ #endif
+@@ -507,7 +569,7 @@ class HairMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return nullptr; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return nullptr; }
++    const PunkRayNormalMap *GetNormalMap() const { return nullptr; }
+ 
+     template <typename TextureEvaluator>
+     PBRT_CPU_GPU void GetBSSRDF(TextureEvaluator texEval, MaterialEvalContext ctx,
+@@ -539,10 +601,10 @@ class DiffuseMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static DiffuseMaterial *Create(const TextureParameterDictionary &parameters,
+-                                   Image *normalMap, const FileLoc *loc, Allocator alloc);
++                                   const PunkRayNormalMap *normalMap, const FileLoc *loc, Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+     PBRT_CPU_GPU void GetBSSRDF(TextureEvaluator texEval, MaterialEvalContext ctx,
+@@ -553,7 +615,7 @@ class DiffuseMaterial {
+     std::string ToString() const;
+ 
+     DiffuseMaterial(SpectrumTexture reflectance, FloatTexture displacement,
+-                    Image *normalMap, FloatTexture roughness = nullptr)
++                    const PunkRayNormalMap *normalMap, FloatTexture roughness = nullptr)
+         : normalMap(normalMap),
+           displacement(displacement),
+           reflectance(reflectance),
+@@ -576,7 +638,7 @@ class DiffuseMaterial {
+ 
+   private:
+     // DiffuseMaterial Private Members
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     FloatTexture displacement;
+     SpectrumTexture reflectance;
+     FloatTexture roughness;
+@@ -622,7 +684,7 @@ class ConductorMaterial {
+ 
+     ConductorMaterial(SpectrumTexture eta, SpectrumTexture k, SpectrumTexture reflectance,
+                       FloatTexture uRoughness, FloatTexture vRoughness,
+-                      FloatTexture displacement, Image *normalMap, bool remapRoughness)
++                      FloatTexture displacement, const PunkRayNormalMap *normalMap, bool remapRoughness)
+         : displacement(displacement),
+           normalMap(normalMap),
+           eta(eta),
+@@ -637,10 +699,10 @@ class ConductorMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static ConductorMaterial *Create(const TextureParameterDictionary &parameters,
+-                                     Image *normalMap, const FileLoc *loc,
++                                     const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                      Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+@@ -654,7 +716,7 @@ class ConductorMaterial {
+   private:
+     // ConductorMaterial Private Data
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     SpectrumTexture eta, k, reflectance;
+     FloatTexture uRoughness, vRoughness;
+     bool remapRoughness;
+@@ -669,7 +731,7 @@ class CoatedDiffuseMaterial {
+     CoatedDiffuseMaterial(SpectrumTexture reflectance, FloatTexture uRoughness,
+                           FloatTexture vRoughness, FloatTexture thickness,
+                           SpectrumTexture albedo, FloatTexture g, Spectrum eta,
+-                          FloatTexture displacement, Image *normalMap,
++                          FloatTexture displacement, const PunkRayNormalMap *normalMap,
+                           bool remapRoughness, int maxDepth, int nSamples)
+         : displacement(displacement),
+           normalMap(normalMap),
+@@ -700,10 +762,10 @@ class CoatedDiffuseMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static CoatedDiffuseMaterial *Create(const TextureParameterDictionary &parameters,
+-                                         Image *normalMap, const FileLoc *loc,
++                                         const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                          Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+@@ -717,7 +779,7 @@ class CoatedDiffuseMaterial {
+   private:
+     // CoatedDiffuseMaterial Private Members
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     SpectrumTexture reflectance, albedo;
+     FloatTexture uRoughness, vRoughness, thickness, g;
+     Spectrum eta;
+@@ -741,7 +803,7 @@ class PunkRayLayeredMaterial {
+                           FloatTexture coatWeight, FloatTexture coatRoughness, Float coatEta,
+                           SpectrumTexture coatTint, FloatTexture metalWeight, int metalMode,
+                           SpectrumTexture metalA, SpectrumTexture metalB, Float metalScale,
+-                          FloatTexture diffuseRoughness, FloatTexture displacement, Image *normalMap, bool remapRoughness)
++                          FloatTexture diffuseRoughness, FloatTexture displacement, const PunkRayNormalMap *normalMap, bool remapRoughness)
+         : displacement(displacement),
+           normalMap(normalMap),
+           reflectance(reflectance),
+@@ -889,10 +951,10 @@ class PunkRayLayeredMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static PunkRayLayeredMaterial *Create(const TextureParameterDictionary &parameters,
+-                                         Image *normalMap, const FileLoc *loc,
++                                         const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                          Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+@@ -905,7 +967,7 @@ class PunkRayLayeredMaterial {
+ 
+   private:
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     SpectrumTexture reflectance, transmittance, specTint, sheenColor;
+     bool punkrayThinWall = false;
+     FloatTexture specWeight, uRoughness, vRoughness, sheenWeight, sheenRoughness;
+@@ -939,7 +1001,7 @@ class CoatedConductorMaterial {
+                             FloatTexture conductorVRoughness,
+                             SpectrumTexture conductorEta, SpectrumTexture k,
+                             SpectrumTexture reflectance, FloatTexture displacement,
+-                            Image *normalMap, bool remapRoughness, int maxDepth,
++                            const PunkRayNormalMap *normalMap, bool remapRoughness, int maxDepth,
+                             int nSamples)
+         : displacement(displacement),
+           normalMap(normalMap),
+@@ -975,10 +1037,10 @@ class CoatedConductorMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static CoatedConductorMaterial *Create(const TextureParameterDictionary &parameters,
+-                                           Image *normalMap, const FileLoc *loc,
++                                           const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                            Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+@@ -992,7 +1054,7 @@ class CoatedConductorMaterial {
+   private:
+     // CoatedConductorMaterial Private Members
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     FloatTexture interfaceURoughness, interfaceVRoughness, thickness;
+     Spectrum interfaceEta;
+     FloatTexture g;
+@@ -1014,7 +1076,7 @@ class SubsurfaceMaterial {
+     SubsurfaceMaterial(Float scale, SpectrumTexture sigma_a, SpectrumTexture sigma_s,
+                        SpectrumTexture reflectance, SpectrumTexture mfp, Float g,
+                        Float eta, FloatTexture uRoughness, FloatTexture vRoughness,
+-                       FloatTexture displacement, Image *normalMap, bool remapRoughness,
++                       FloatTexture displacement, const PunkRayNormalMap *normalMap, bool remapRoughness,
+                        Allocator alloc)
+         : displacement(displacement),
+           normalMap(normalMap),
+@@ -1078,13 +1140,13 @@ class SubsurfaceMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     PBRT_CPU_GPU
+     static constexpr bool HasSubsurfaceScattering() { return true; }
+ 
+     static SubsurfaceMaterial *Create(const TextureParameterDictionary &parameters,
+-                                      Image *normalMap, const FileLoc *loc,
++                                      const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                       Allocator alloc);
+ 
+     std::string ToString() const;
+@@ -1092,7 +1154,7 @@ class SubsurfaceMaterial {
+   private:
+     // SubsurfaceMaterial Private Members
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     SpectrumTexture sigma_a, sigma_s, reflectance, mfp;
+     Float scale, eta;
+     FloatTexture uRoughness, vRoughness;
+@@ -1108,7 +1170,7 @@ class DiffuseTransmissionMaterial {
+     // DiffuseTransmissionMaterial Public Methods
+     DiffuseTransmissionMaterial(SpectrumTexture reflectance,
+                                 SpectrumTexture transmittance, FloatTexture displacement,
+-                                Image *normalMap, Float scale)
++                                const PunkRayNormalMap *normalMap, Float scale)
+         : displacement(displacement),
+           normalMap(normalMap),
+           reflectance(reflectance),
+@@ -1134,10 +1196,10 @@ class DiffuseTransmissionMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static DiffuseTransmissionMaterial *Create(
+-        const TextureParameterDictionary &parameters, Image *normalMap,
++        const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap,
+         const FileLoc *loc, Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+@@ -1151,7 +1213,7 @@ class DiffuseTransmissionMaterial {
+   private:
+     // DiffuseTransmissionMaterial Private Data
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     SpectrumTexture reflectance, transmittance;
+     Float scale;
+ };
+@@ -1169,7 +1231,7 @@ class MeasuredMaterial {
+     }
+ 
+     MeasuredMaterial(const std::string &filename, FloatTexture displacement,
+-                     Image *normalMap, Allocator alloc);
++                     const PunkRayNormalMap *normalMap, Allocator alloc);
+ 
+     static const char *Name() { return "MeasuredMaterial"; }
+ 
+@@ -1181,10 +1243,10 @@ class MeasuredMaterial {
+     PBRT_CPU_GPU
+     FloatTexture GetDisplacement() const { return displacement; }
+     PBRT_CPU_GPU
+-    const Image *GetNormalMap() const { return normalMap; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static MeasuredMaterial *Create(const TextureParameterDictionary &parameters,
+-                                    Image *normalMap, const FileLoc *loc,
++                                    const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                     Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+@@ -1198,7 +1260,7 @@ class MeasuredMaterial {
+   private:
+     // MeasuredMaterial Private Members
+     FloatTexture displacement;
+-    Image *normalMap;
++    const PunkRayNormalMap *normalMap;
+     const MeasuredBxDFData *brdf;
+ };
+ 
+@@ -1226,7 +1288,18 @@ inline BSDF Material::GetBSDF(TextureEvaluator texEval, MaterialEvalContext ctx,
+ 
+ template <typename TextureEvaluator>
+ PBRT_CPU_GPU inline bool Material::CanEvaluateTextures(TextureEvaluator texEval) const {
+-    auto eval = [&](auto ptr) { return ptr->CanEvaluateTextures(texEval); };
++    auto eval = [&](auto ptr) {
++        // Punk Ray (GPUPLAN L17): a normal map texture goes to the universal
++        // kernels: its lookup made every basic one slower, mapped or not.
++        using M = std::remove_cv_t<std::remove_reference_t<decltype(*ptr)>>;
++        if constexpr (std::is_same_v<TextureEvaluator, BasicTextureEvaluator> &&
++                      !std::is_same_v<M, MixMaterial>) {
++            const PunkRayNormalMap *normalMap = ptr->GetNormalMap();
++            if (normalMap && normalMap->texture)
++                return false;
++        }
++        return ptr->CanEvaluateTextures(texEval);
++    };
+     return Dispatch(eval);
+ }
+ 
+@@ -1258,7 +1331,7 @@ PBRT_CPU_GPU inline FloatTexture Material::GetDisplacement() const {
+     return Dispatch(disp);
+ }
+ 
+-PBRT_CPU_GPU inline const Image *Material::GetNormalMap() const {
++PBRT_CPU_GPU inline const PunkRayNormalMap *Material::GetNormalMap() const {
+     auto nmap = [&](auto ptr) { return ptr->GetNormalMap(); };
+     return Dispatch(nmap);
+ }
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 119bfc9..cd98895 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1975,6 +1975,116 @@ TEST(PunkRayAPI, LimitSetEditsWavefront) {
+     RunLimitSetEdits(true);
+ }
+ 
++// GPUPLAN L17 live edits: a normal map added, its strength, its image and its
++// removal keep the world, and each image equals a cold render. (Wavefront and
++// GPU: adding or removing one changes the material's kernels, Basic to
++// Universal and back, whose queues are made with the world: a new world.)
++static void RunNormalMapEdits(bool wavefront) {
++    Options->wavefront = wavefront;
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_normalmap_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    for (int k = 0; k < 2; ++k) {
++        Image map(PixelFormat::Float, {8, 8}, {"R", "G", "B"});
++        for (int y = 0; y < 8; ++y)
++            for (int x = 0; x < 8; ++x) {
++                const Vector3f n = Normalize(Vector3f(
++                    (x + y) % 2 ? 0.5f : -0.5f, k ? 0.6f : -0.2f, 1));
++                map.SetChannels({x, y}, {(n.x + 1) / 2, (n.y + 1) / 2, (n.z + 1) / 2});
++            }
++        ASSERT_TRUE(map.Write(dir + StringPrintf("/n%d.pfm", k)));
++    }
++    struct Step {
++        const char *name;
++        int map;  // the texture's image; the material uses it when strength > 0
++        Float strength;
++    };
++    const Step steps[] = {{"none", 0, 0},   {"map", 0, 1},    {"half", 0, .5f},
++                          {"other", 1, .5f}, {"full", 1, 1},   {"removed", 1, 0}};
++    auto sceneText = [&](const Step &s) {
++        std::string normal;
++        if (s.strength > 0)
++            normal = StringPrintf("\"texture punkraynormalmap\" \"nm\" \"float "
++                                  "punkraynormalscale\" [%f %f 2] \"float punkraynormalbias\" "
++                                  "[%f %f -1]",
++                                  2 * s.strength, 2 * s.strength, -s.strength, -s.strength);
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/e.pfm"
++Sampler "independent" "integer pixelsamples" 8
++Integrator "volpath" "integer maxdepth" 4
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  0 0 5 1]
++Camera "perspective" "float fov" 50
++WorldBegin
++LightSource "infinite" "rgb L" [0.3 0.3 0.3]
++LightSource "distant" "point3 from" [2 3 -4] "point3 to" [0 0 0] "rgb L" [2 2 2]
++Texture "nm" "float" "imagemap" "string filename" "%s/n%d.pfm" "string encoding" "linear"
++Material "conductor" "float roughness" 0.3 %s
++Shape "sphere" "float radius" 1 "integer punkrayprimid" 1
++Shape "bilinearmesh" "point3 P" [-4 -1 -4  4 -1 -4  -4 -1 4  4 -1 4] "integer punkrayprimid" 2
++)",
++                            dir.c_str(), dir.c_str(), s.map, normal.c_str());
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    const bool kernels = wavefront || Options->useGPU;
++    auto render = [&](api::Scene &scene, const std::string &file, bool kept) {
++        Options->imageFile = dir + "/" + file;
++        api::Scene::CommitReport report;
++        ASSERT_TRUE(scene.Commit(&report).ok);
++        if (kept && PunkRayCacheAcrossWorlds())
++            EXPECT_TRUE(!report.rebuilt.empty() && (report.rebuilt[0] == "materials" ||
++                                                    report.rebuilt[0] == "textures"))
++                << file << ": " << (report.rebuilt.empty() ? "nothing" : report.rebuilt[0]);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++    };
++    {
++        punkrayWorldFromRender.reset();
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        for (const Step &s : steps) {
++            api::Status up = &s == steps ? ts.Update(sceneText(s)) : ts.Replace(sceneText(s));
++            ASSERT_TRUE(up.ok) << s.name << ": " << up.message;
++            const bool mapped = s.strength > 0;
++            const bool same = &s != steps && mapped == ((&s)[-1].strength > 0);
++            render(*scene, std::string("warm_") + s.name + ".pfm",
++                   &s != steps && (same || !kernels));
++        }
++        punkrayWorldFromRender.reset();
++    }
++    std::string why;
++    for (const Step &s : steps) {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        ASSERT_TRUE(ts.Update(sceneText(s)).ok);
++        render(*scene, std::string("cold_") + s.name + ".pfm", false);
++        punkrayWorldFromRender.reset();
++        EXPECT_TRUE(SameImage(dir + "/warm_" + s.name + ".pfm",
++                              dir + "/cold_" + s.name + ".pfm", &why))
++            << s.name << ": " << why;
++    }
++    auto cold = [&](const char *n) { return dir + "/cold_" + n + ".pfm"; };
++    EXPECT_FALSE(SameImage(cold("none"), cold("map"), &why));
++    EXPECT_FALSE(SameImage(cold("map"), cold("half"), &why));
++    EXPECT_FALSE(SameImage(cold("half"), cold("other"), &why));
++    EXPECT_TRUE(SameImage(cold("none"), cold("removed"), &why)) << why;
++    Options->imageFile.clear();
++    Options->wavefront = false;
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, NormalMapEdits) {
++    RunNormalMapEdits(false);
++}
++
++TEST(PunkRayAPI, NormalMapEditsWavefront) {
++    RunNormalMapEdits(true);
++}
++
+ // PERFPLAN P12 products: cooked chunks become product files (object space).
+ // A second scene renders the same image from them without cooking; a moved
+ // procedural hits them too; a changed knob misses; a damaged file is a miss.
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index dc546ca..f40c937 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1039,7 +1039,8 @@ class FloatImageTexture : public ImageTextureBase {
+         return invert ? std::max<Float>(0, 1 - v) : v;
+     }
+ 
+-    // Punk Ray: the first three channels (vector displacement maps), CPU only.
++    // Punk Ray: the first three channels (vector displacement and normal maps).
++    PBRT_CPU_GPU
+     RGB EvaluateRGB(TextureEvalContext ctx) const {
+         TexCoord2D c = mapping.Map(ctx);
+         const MIPMap *m = PunkRayLookup(&c);
+diff --git a/src/pbrt/wavefront/intersect.h b/src/pbrt/wavefront/intersect.h
+index 5bab512..6504cc5 100644
+--- a/src/pbrt/wavefront/intersect.h
++++ b/src/pbrt/wavefront/intersect.h
+@@ -251,7 +251,8 @@ struct TransmittanceTraceResult {
+ 
+ // Punk Ray (patch 27, W17): whether a shadow ray along d passes the thin wall at
+ // `si` (PunkRayLayeredMaterial's straight transmission), as volpath's
+-// PunkRayShadowPassThrough; the material is evaluated here (no bump mapping).
++// PunkRayShadowPassThrough; the material is evaluated here, with
++// its normal map (GPUPLAN L17) but not pbrt's bump or "normalmap".
+ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si, Vector3f d,
+                                     SampledWavelengths lambda, SampledSpectrum *weight,
+                                     Float *prob) {
+@@ -262,9 +263,19 @@ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si,
+     const PunkRayLayeredMaterial *lm = m.CastOrNullptr<PunkRayLayeredMaterial>();
+     if (!lm || !lm->PunkRayThinWall())
+         return false;
++    const PunkRayNormalMap *normalMap = lm->GetNormalMap();
++    const bool mapped = normalMap && normalMap->texture;
++    if (mapped) {
++        Vector3f dpdu, dpdv;
++        NormalMap(*normalMap, NormalBumpEvalContext(si), &dpdu, &dpdv);
++        ctx.ns = FaceForward(Normal3f(Normalize(Cross(dpdu, dpdv))), si.n);
++        ctx.dpdus = dpdu;
++    }
+     PunkRayLayeredBxDF bxdf = lm->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
+-    const Frame frame = Frame::FromXZ(Normalize(ctx.dpdus), Vector3f(ctx.ns));
+-    return bxdf.PassThrough(frame.ToLocal(-d), weight, prob);
++    BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
++    if (mapped)
++        bsdf.PunkRaySetWoSide(Dot(-d, si.n) < 0 ? -1 : 1);
++    return bxdf.PassThrough(bsdf.PunkRayLocalWo(-d), weight, prob);
+ }
+ 
+ template <typename T, typename S>
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index d21a122..c2eff34 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -139,13 +139,18 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             Normal3f ns = w.ns;
+             Vector3f dpdus = w.dpdus;
+             FloatTexture displacement = w.material->GetDisplacement();
+-            const Image *normalMap = w.material->GetNormalMap();
++            const PunkRayNormalMap *normalMap = w.material->GetNormalMap();
+             if (normalMap) {
+                 // Call _NormalMap()_ to find shading geometry
+                 NormalBumpEvalContext bctx =
+                     w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                 Vector3f dpdvs;
+-                NormalMap(*normalMap, bctx, &dpdus, &dpdvs);
++                // Punk Ray (GPUPLAN L17): textures only come to the universal
++                // kernels (Material::CanEvaluateTextures).
++                if constexpr (std::is_same_v<TextureEvaluator, BasicTextureEvaluator>)
++                    NormalMap(*normalMap->image, bctx, &dpdus, &dpdvs);
++                else
++                    NormalMap(*normalMap, bctx, &dpdus, &dpdvs);
+                 ns = Normal3f(Normalize(Cross(dpdus, dpdvs)));
+                 ns = FaceForward(ns, w.n);
+ 
+@@ -168,6 +173,11 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             using ConcreteBxDF = typename ConcreteMaterial::BxDF;
+             ConcreteBxDF bxdf = w.material->GetBxDF(texEval, ctx, lambda);
+             BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
++            // Punk Ray (GPUPLAN L17): the viewer's direction for the BSDF.
++            Vector3f woBsdf = w.wo;
++            if constexpr (!std::is_same_v<TextureEvaluator, BasicTextureEvaluator>)
++                if (normalMap && normalMap->texture)
++                    woBsdf = bsdf.PunkRayWoFromSide(w.wo, Dot(w.wo, w.n) < 0 ? -1 : 1);
+             // Punk Ray (W17, patch 27): a thin wall's straight-through lobe.
+             bool canPass = false;
+             if constexpr (std::is_same_v<ConcreteBxDF, PunkRayLayeredBxDF>)
+@@ -213,7 +223,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     Point2f(0.756135, 0.731258), Point2f(0.516165, 0.152852),
+                     Point2f(0.180888, 0.214174), Point2f(0.898579, 0.503897)};
+ 
+-                SampledSpectrum albedo = bsdf.rho(isect.wo, ucRho, uRho);
++                SampledSpectrum albedo = bsdf.rho(woBsdf, ucRho, uRho);
+ 
+                 pixelSampleState.visibleSurface[w.pixelIndex] =
+                     VisibleSurface(isect, albedo, lambda);
+@@ -248,7 +258,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 punkrayPassedUc[w.pixelIndex] = -1;
+             }
+             pstd::optional<BSDFSample> bsdfSample = bsdf.Sample_f<ConcreteBxDF>(
+-                wo, raySamples.indirect.uc, raySamples.indirect.u);
++                woBsdf, raySamples.indirect.uc, raySamples.indirect.u);
+             // Punk Ray (W17, patch 27): straight through a thin wall: no bounce;
+             // light sampling from the last vertex passes the wall with
+             // certainty, BSDF sampling picked it with bsdfSample->pdf. Light
+@@ -291,8 +301,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 SampledSpectrum share(0.f);
+                 if (lpeFirst ? !bsdfSample->IsSpecular()
+                              : bounces && PunkRayBounceNeedsShare(*bsdfSample, bounces->state))
+-                    share = PunkRayLpeDiffuseShare(bsdf.PunkRayDiffuseF(wo, wi),
+-                                                   bsdf.f<ConcreteBxDF>(wo, wi));
++                    share = PunkRayLpeDiffuseShare(bsdf.PunkRayDiffuseF(woBsdf, wi),
++                                                   bsdf.f<ConcreteBxDF>(woBsdf, wi));
+                 if (lpeFirst) {
+                     lpeS->kind = bsdfSample->IsTransmission() ? PunkRayLpeKindTransmission
+                                                               : PunkRayLpeKindReflection;
+@@ -310,7 +320,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+ 
+                 // Update _r_u_ based on BSDF sample PDF
+                 if (bsdfSample->pdfIsProportional)
+-                    r_l = r_u / bsdf.PDF<ConcreteBxDF>(wo, bsdfSample->wi);
++                    r_l = r_u / bsdf.PDF<ConcreteBxDF>(woBsdf, bsdfSample->wi);
+                 else
+                     r_l = r_u / bsdfSample->pdf;
+ 
+@@ -442,7 +452,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 if (!ls || !ls->L || ls->pdf == 0)
+                     return;
+                 Vector3f wi = ls->wi;
+-                SampledSpectrum f = bsdf.f<ConcreteBxDF>(wo, wi);
++                SampledSpectrum f = bsdf.f<ConcreteBxDF>(woBsdf, wi);
+                 if (!f)
+                     return;
+ 
+@@ -462,7 +472,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 // This causes r_u to be zero for the shadow ray, so that
+                 // part of MIS just becomes a no-op.
+                 Float bsdfPDF =
+-                    IsDeltaLight(light.Type()) ? 0.f : bsdf.PDF<ConcreteBxDF>(wo, wi);
++                    IsDeltaLight(light.Type()) ? 0.f : bsdf.PDF<ConcreteBxDF>(woBsdf, wi);
+                 SampledSpectrum r_u = w.r_u * bsdfPDF;
+                 SampledSpectrum r_l = w.r_u * lightPDF;
+ 
+@@ -476,7 +486,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                                             ? PunkRayLpeKindTransmission
+                                             : PunkRayLpeKindReflection;
+                         lpeS->neeShare =
+-                            PunkRayLpeDiffuseShare(bsdf.PunkRayDiffuseF(wo, wi), f);
++                            PunkRayLpeDiffuseShare(bsdf.PunkRayDiffuseF(woBsdf, wi), f);
+                     } else {
+                         lpeS->neeKind = lpeS->kind;
+                         lpeS->neeShare = lpeS->share;
+diff --git a/src/pbrt/wavefront/workitems.h b/src/pbrt/wavefront/workitems.h
+index 5925ea0..cfcd21b 100644
+--- a/src/pbrt/wavefront/workitems.h
++++ b/src/pbrt/wavefront/workitems.h
+@@ -301,6 +301,7 @@ struct MaterialEvalWorkItem {
+         ctx.shading.dndu = dndus;
+         ctx.shading.dndv = dndvs;
+         ctx.faceIndex = faceIndex;
++        ctx.dpdv = dpdv;  // Punk Ray (GPUPLAN L17)
+         return ctx;
+     }
+ 
+-- 
+2.43.0
+

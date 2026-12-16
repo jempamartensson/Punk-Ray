@@ -252,6 +252,10 @@ against a raw photo (or the curves' prediction).
 Measured materials: a shader input `pbrt:reflectanceSpectrum` (a `wavelength_nm,reflectance` CSV),
 or a constant primvar of that name (`pbrt_reflectanceSpectrum` from SOPs/Blender) per object,
 replaces the base colour with that spectrum.
+Normal maps: an image through MaterialX's `normalmap` (with its scale) or into UsdPreviewSurface's
+`normal`, on the CPU and the GPU, read at full resolution. One map serves the whole material: a coat
+normal of its own is reported, and so are bump maps, node graphs into normals and object-space maps,
+which aren't supported yet.
 True displacement: a material's displacement (MaterialX `displacement` node or UsdPreviewSurface
 `displacement`, driven by an image with constant scale/offset) displaces meshes with uvs, diced
 in screen space (`docs/images/displacement.png`: Punk Ray left, Karma right). Vector displacement

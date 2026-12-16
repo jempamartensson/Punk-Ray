@@ -102,7 +102,7 @@ for want in ('texture file not found: ' + files['missing'],
              'texture file not found: ' + files['udim'],
              'input base_color is driven by ND_ramplr_color3',
              'thin_film_thickness (ND_constant_float)',
-             "normal and bump maps aren't supported yet (normal)"):
+             "a normal map without an image isn't supported"):
     if not any(want in pr for pr in problems):
         fails.append('missing problem: %s' % want)
 if s.get('problem_count', 0) < 6:

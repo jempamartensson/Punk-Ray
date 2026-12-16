@@ -775,6 +775,137 @@ struct _Builder {
         desc.textures += os.str();
         return name;
     }
+
+    // GPUPLAN L17: the pbrt parameters of the normal map on `input`: MaterialX's
+    // normalmap over an image, or (UsdPreviewSurface) a UsdUVTexture whose scale
+    // and bias give the tangent-space normal. Empty: none. *why says what can't
+    // be translated (bump, graphs, object-space maps).
+    std::string NormalMap(const HdMaterialNode2 &node, const char *input, std::string *why) {
+        const HdMaterialNode2 *up = net.Upstream(node, TfToken(input));
+        for (int i = 0; up && i < 8 && TfStringStartsWith(up->nodeTypeId.GetString(), "ND_dot_");
+             ++i)
+            up = net.Upstream(*up, TfToken("in"));
+        if (!up)
+            return {};
+        const std::string type = up->nodeTypeId.GetString();
+        if (TfStringStartsWith(type, "ND_normal_"))  // the geometry's own normal
+            return {};
+        std::string tex;
+        GfVec3f scale(2.f), bias(-1.f);
+        if (type == "UsdUVTexture") {
+            tex = Texture(node, input, false);
+            auto vec4 = [&](const char *name, GfVec4f def) {
+                const VtValue v = _Param(*up, name);
+                return v.IsHolding<GfVec4f>() ? v.UncheckedGet<GfVec4f>() : def;
+            };
+            const GfVec4f s = vec4("scale", GfVec4f(1.f)), b = vec4("bias", GfVec4f(0.f));
+            // (Texture() puts the first channel's scale on the pbrt texture.)
+            const float first = std::fabs(s[0] - 1.f) > 1e-6f ? s[0] : 1.f;
+            if (first == 0)
+                return {};
+            for (int i = 0; i < 3; ++i) {
+                scale[i] = s[i] / first;
+                bias[i] = b[i];
+            }
+        } else if (TfStringStartsWith(type, "ND_normalmap")) {
+            for (const char *frame : {"normal", "tangent", "bitangent"})
+                if (const HdMaterialNode2 *f = net.Upstream(*up, TfToken(frame)))
+                    if (!TfStringStartsWith(f->nodeTypeId.GetString(),
+                                            std::string("ND_") + frame + "_"))
+                        *why = f->nodeTypeId.GetString() + " on the normal map's " + frame;
+            const HdMaterialNode2 *in = net.Upstream(*up, TfToken("in"));
+            if (!in) {
+                if (!_Param(*up, "in").IsEmpty())
+                    *why = "a normal map without an image";
+                return {};
+            }
+            if (net.Upstream(*up, TfToken("scale")))
+                *why = "a varying normal map scale";
+            tex = Texture(*up, "in", false);
+            GfVec2f k(1.f);
+            const VtValue v = _Param(*up, "scale");
+            if (v.IsHolding<GfVec2f>())
+                k = v.UncheckedGet<GfVec2f>();
+            else
+                k = GfVec2f(_Float(*up, "scale", 1.f));
+            scale = GfVec3f(2 * k[0], 2 * k[1], 2);
+            bias = GfVec3f(-k[0], -k[1], -1);
+        } else {
+            *why = type;
+            return {};
+        }
+        // (Texture() has said why when there's no image; point and volume
+        // lookups and primvars aren't image textures.)
+        if (tex.empty())
+            return {};
+        if (desc.textures.rfind("\"imagemap\"") == std::string::npos ||
+            desc.textures.rfind("\"imagemap\"") < desc.textures.rfind(HdPunkRay_Quote(tex))) {
+            *why = "a normal map that isn't an image";
+            return {};
+        }
+        std::ostringstream os;
+        os << " \"texture punkraynormalmap\" " << HdPunkRay_Quote(tex)
+           << " \"float punkraynormalscale\" [" << scale[0] << " " << scale[1] << " "
+           << scale[2] << "] \"float punkraynormalbias\" [" << bias[0] << " " << bias[1] << " "
+           << bias[2] << "]";
+        return os.str();
+    }
+
+    // The material's normal map. pbrt takes one for all lobes: the surface's
+    // own, else the coat's; BSDF graphs: their BSDF nodes' if they agree.
+    std::string MaterialNormalMap(const HdMaterialNode2 &surf, const std::string &id) {
+        std::string params, why;
+        bool differ = false;
+        auto upstream = [&](const HdMaterialNode2 &n, const char *input) {
+            SdfPath path;
+            const HdMaterialNode2 *up = net.Upstream(n, TfToken(input), nullptr, &path);
+            return up && !TfStringStartsWith(up->nodeTypeId.GetString(), "ND_normal_")
+                       ? path : SdfPath();
+        };
+        if (TfStringStartsWith(surf.nodeTypeId.GetString(), "ND_surface")) {
+            const HdMaterialNode2 *first = nullptr;
+            SdfPath map;
+            int plain = 0;
+            for (const auto &n : net.net.nodes) {
+                const std::string t = n.second.nodeTypeId.GetString();
+                if (t.find("_bsdf") == std::string::npos)
+                    continue;
+                const SdfPath up = upstream(n.second, "normal");
+                if (up.IsEmpty())
+                    ++plain;
+                else if (!first) {
+                    first = &n.second;
+                    map = up;
+                } else if (up != map)
+                    differ = true;
+            }
+            differ = differ || (first && plain);
+            if (first)
+                params = NormalMap(*first, "normal", &why);
+        } else {
+            const bool openpbr =
+                TfStringStartsWith(surf.nodeTypeId.GetString(), "ND_open_pbr_surface");
+            const char *base = openpbr ? "geometry_normal" : "normal",
+                       *coat = openpbr ? "geometry_coat_normal" : "coat_normal";
+            const SdfPath nb = upstream(surf, base), nc = upstream(surf, coat);
+            const VtValue w = _Param(surf, openpbr ? "coat_weight" : "coat");
+            const bool hasCoat = net.Upstream(surf, TfToken(openpbr ? "coat_weight" : "coat")) ||
+                                 (w.IsHolding<float>() && w.UncheckedGet<float>() > 0);
+            if (!nb.IsEmpty())
+                params = NormalMap(surf, base, &why);
+            else if (!nc.IsEmpty() && hasCoat)
+                params = NormalMap(surf, coat, &why);
+            differ = hasCoat && nb != nc;
+        }
+        if (!why.empty())
+            PUNKRAY_WARN("hdPunkRay: %s: normal maps: %s isn't supported; %s.", id.c_str(),
+                         why.c_str(),
+                         params.empty() ? "using the geometry's normals" : "ignored");
+        if (!params.empty() && differ)
+            PUNKRAY_WARN("hdPunkRay: %s: the material's layers have different normals; pbrt's "
+                         "material has one for all of them.", id.c_str());
+        return params;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1828,9 +1959,14 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
             const std::string type = surf->nodeTypeId.GetString();
             // MaterialX BSDF-node graphs (ND_surface) go through their own mapper.
             const bool mtlxGraph = _MtlxMapper{b}.MapSurface(*surf, b.desc);
-            if (mtlxGraph)
+            if (mtlxGraph) {
                 result = b.desc;
-            else {
+                const size_t had = b.desc.textures.size();
+                if (result.type != "interface") {
+                    result.otherParams += b.MaterialNormalMap(*surf, GetId().GetString());
+                    result.textures += b.desc.textures.substr(had);
+                }
+            } else {
 
             // Gather the generic inputs for the supported surface types.
             GfVec3f base(0.18f), emission(0.f);
@@ -2410,6 +2546,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
             if (filmW > 0 && filmNm > 0 && (d.type == "punkraylayered" || d.type == "dielectric"))
                 other << " \"float filmweight\" " << filmW << " \"float filmthickness\" " << filmNm
                       << " \"float filmeta\" " << filmIor;
+            if (d.type != "interface")
+                other << b.MaterialNormalMap(*surf, GetId().GetString());
             d.otherParams = other.str();
             // Inputs driven by images or primvars that pbrt takes as constants
             // here (IOR, thin film, subsurface, emission, transmission weight,
@@ -2421,7 +2559,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                                          sheenRoughIn, diffRoughIn, transColorIn,
                                          emitColorIn, emitWIn,
                                          thinSSS ? "subsurface_color" : nullptr};
-                std::vector<std::string> fixed, graphs, normals;
+                std::vector<std::string> fixed, graphs;
                 for (const auto &c : surf->inputConnections) {
                     bool ok = false;
                     for (const char *h : handled)
@@ -2429,13 +2567,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                     if (ok || c.second.empty())
                         continue;
                     const HdMaterialNode2 *up = b.net.Node(c.second[0].upstreamNode);
-                    // Normal and bump maps aren't translated; the geometry's own
-                    // normal (ND_normal_vector3) is what pbrt uses anyway.
-                    if (TfStringEndsWith(c.first.GetString(), "normal")) {
-                        if (up && !TfStringStartsWith(up->nodeTypeId.GetString(), "ND_normal_"))
-                            normals.push_back(c.first.GetString());
-                        continue;
-                    }
+                    if (TfStringEndsWith(c.first.GetString(), "normal"))
+                        continue;  // MaterialNormalMap
                     if (up && !_IsTextureNode(*up) && !_IsPrimvarNode(*up) &&
                         (TfStringStartsWith(up->nodeTypeId.GetString(), "ND_convert") ||
                          TfStringStartsWith(up->nodeTypeId.GetString(), "ND_dot")))
@@ -2446,10 +2579,6 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                         graphs.push_back(c.first.GetString() + " (" +
                                          up->nodeTypeId.GetString() + ")");
                 }
-                if (!normals.empty())
-                    PUNKRAY_WARN("hdPunkRay: %s: normal and bump maps aren't supported yet (%s); "
-                                 "using the geometry's normals.",
-                                 GetId().GetText(), TfStringJoin(normals, ", ").c_str());
                 if (!graphs.empty())
                     PUNKRAY_WARN("hdPunkRay: %s: node graphs on %s aren't supported; using the "
                                  "inputs' values.",
