@@ -308,6 +308,9 @@ struct _Builder {
     bool primvarTextures = true;
     // Float textures that already give GGX alpha (squared roughness primvars).
     std::set<std::string> alphaTextures;
+    // Say when a surface input's node graph can't be followed (displacement
+    // folds nodes itself and asks speculatively: off there).
+    bool warnDropped = false;
 
     // Follow `input` on `node`: returns a named pbrt texture if it's driven by an
     // image, sets *fromPrimvar if it reads displayColor-like primvars.
@@ -621,8 +624,14 @@ struct _Builder {
                 return {};
             return PrimvarTexture(pv, width, def, input, isColor, roughness);
         }
-        if (!_IsTextureNode(*up))
+        if (!_IsTextureNode(*up)) {
+            if (warnDropped)
+                PUNKRAY_WARN("hdPunkRay: %s: input %s is driven by %s; node graphs "
+                             "other than image textures and primvar readers aren't supported "
+                             "on surface inputs, using the input's value",
+                             prefix.c_str(), input, up->nodeTypeId.GetText());
             return {};
+        }
         std::string file = _AssetPath(_Param(*up, "file"));
         // Houdini op: images (COP nodes) are cooked into a float file; they
         // hold linear values, whatever the node's color space says.
@@ -1815,6 +1824,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
         } else if (surf) {
             std::string pfx = TfMakeValidIdentifier(GetId().GetString());
             _Builder b{_Net{net2}, pfx, HdPunkRayMaterialDesc{}, 0, _delegate};
+            b.warnDropped = true;
             const std::string type = surf->nodeTypeId.GetString();
             // MaterialX BSDF-node graphs (ND_surface) go through their own mapper.
             const bool mtlxGraph = _MtlxMapper{b}.MapSurface(*surf, b.desc);
@@ -2411,21 +2421,39 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                                          sheenRoughIn, diffRoughIn, transColorIn,
                                          emitColorIn, emitWIn,
                                          thinSSS ? "subsurface_color" : nullptr};
-                std::vector<std::string> fixed;
+                std::vector<std::string> fixed, graphs, normals;
                 for (const auto &c : surf->inputConnections) {
                     bool ok = false;
                     for (const char *h : handled)
                         ok = ok || (h && c.first == h);
-                    if (ok || c.first == "normal" || c.second.empty())
+                    if (ok || c.second.empty())
                         continue;
                     const HdMaterialNode2 *up = b.net.Node(c.second[0].upstreamNode);
+                    // Normal and bump maps aren't translated; the geometry's own
+                    // normal (ND_normal_vector3) is what pbrt uses anyway.
+                    if (TfStringEndsWith(c.first.GetString(), "normal")) {
+                        if (up && !TfStringStartsWith(up->nodeTypeId.GetString(), "ND_normal_"))
+                            normals.push_back(c.first.GetString());
+                        continue;
+                    }
                     if (up && !_IsTextureNode(*up) && !_IsPrimvarNode(*up) &&
                         (TfStringStartsWith(up->nodeTypeId.GetString(), "ND_convert") ||
                          TfStringStartsWith(up->nodeTypeId.GetString(), "ND_dot")))
                         up = b.net.Upstream(*up, TfToken("in"));
                     if (up && (_IsTextureNode(*up) || _IsPrimvarNode(*up)))
                         fixed.push_back(c.first.GetString());
+                    else if (up && TfStringStartsWith(up->nodeTypeId.GetString(), "ND_"))
+                        graphs.push_back(c.first.GetString() + " (" +
+                                         up->nodeTypeId.GetString() + ")");
                 }
+                if (!normals.empty())
+                    PUNKRAY_WARN("hdPunkRay: %s: normal and bump maps aren't supported yet (%s); "
+                                 "using the geometry's normals.",
+                                 GetId().GetText(), TfStringJoin(normals, ", ").c_str());
+                if (!graphs.empty())
+                    PUNKRAY_WARN("hdPunkRay: %s: node graphs on %s aren't supported; using the "
+                                 "inputs' values.",
+                                 GetId().GetText(), TfStringJoin(graphs, ", ").c_str());
                 if (!fixed.empty()) {
                     PUNKRAY_WARN("hdPunkRay: %s: %s vary (images or primvars) but are constant in "
                             "pbrt's material; using their constant values.",

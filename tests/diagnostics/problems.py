@@ -3,8 +3,10 @@
 #
 # GPUPLAN L11.3: problems are reported, not fatal. Three spheres whose
 # UsdPreviewSurface reads a missing texture, an unsupported format (.tif) and
-# a UDIM path must render to the end (before, the missing file stopped pbrt)
+# a UDIM path without tiles must render to the end (before, the missing file stopped pbrt)
 # and be listed in the render stats (problems, problem_count, the stage line).
+# A fourth has node graphs and a normal map on its inputs that the delegate
+# drops (warned).
 #
 #   hython tests/diagnostics/problems.py
 import os, sys, tempfile, time
@@ -36,6 +38,36 @@ for i, (name, path) in enumerate(files.items()):
         tex.ConnectableAPI(), 'rgb')
     mat.CreateSurfaceOutput().ConnectToSource(pbr.ConnectableAPI(), 'surface')
     UsdShade.MaterialBindingAPI.Apply(ball.GetPrim()).Bind(mat)
+# Node graphs on surface inputs that aren't images or primvars (a ramp on an
+# input the mapping reads, a constant node on one it takes as a constant)
+# fall back to the inputs' values and say so.
+ball = UsdGeom.Sphere.Define(st, '/World/graph')
+ball.AddTranslateOp().Set(Gf.Vec3d(0, 2.5, 0))
+mat = UsdShade.Material.Define(st, '/World/mat_graph')
+ss = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('ss'))
+ss.CreateIdAttr('ND_standard_surface_surfaceshader')
+ramp = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('ramp'))
+ramp.CreateIdAttr('ND_ramplr_color3')
+ramp.CreateInput('valuer', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1, 0, 0))
+ss.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).ConnectToSource(
+    ramp.CreateOutput('out', Sdf.ValueTypeNames.Color3f))
+const = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('film'))
+const.CreateIdAttr('ND_constant_float')
+const.CreateInput('value', Sdf.ValueTypeNames.Float).Set(500)
+ss.CreateInput('thin_film_thickness', Sdf.ValueTypeNames.Float).ConnectToSource(
+    const.CreateOutput('out', Sdf.ValueTypeNames.Float))
+nmap = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('nmap'))
+nmap.CreateIdAttr('ND_normalmap_float')
+nmap.CreateInput('in', Sdf.ValueTypeNames.Vector3f).Set(Gf.Vec3f(0.5, 0.5, 1))
+ss.CreateInput('normal', Sdf.ValueTypeNames.Vector3f).ConnectToSource(
+    nmap.CreateOutput('out', Sdf.ValueTypeNames.Vector3f))
+# The geometry's own normal isn't a normal map: no warning for coat_normal.
+geo = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('geo'))
+geo.CreateIdAttr('ND_normal_vector3')
+ss.CreateInput('coat_normal', Sdf.ValueTypeNames.Vector3f).ConnectToSource(
+    geo.CreateOutput('out', Sdf.ValueTypeNames.Vector3f))
+mat.CreateSurfaceOutput('mtlx').ConnectToSource(ss.CreateOutput('out', Sdf.ValueTypeNames.Token))
+UsdShade.MaterialBindingAPI.Apply(ball.GetPrim()).Bind(mat)
 cam = UsdGeom.Camera.Define(st, '/World/cam')
 cam.AddTranslateOp().Set(Gf.Vec3d(0, 0, 10))
 
@@ -67,10 +99,13 @@ if s.get('render_stage_label') != 'Done':
     fails.append('render didn\'t finish: %s' % s.get('render_stage_label'))
 for want in ('texture file not found: ' + files['missing'],
              files['tif'] + ': unsupported image format',
-             files['udim'] + ': UDIM'):
+             'texture file not found: ' + files['udim'],
+             'input base_color is driven by ND_ramplr_color3',
+             'thin_film_thickness (ND_constant_float)',
+             "normal and bump maps aren't supported yet (normal)"):
     if not any(want in pr for pr in problems):
         fails.append('missing problem: %s' % want)
-if s.get('problem_count', 0) < 3:
+if s.get('problem_count', 0) < 6:
     fails.append('problem_count %s' % s.get('problem_count'))
 if 'problems, see console' not in s.get('rendererStage', ''):
     fails.append('stage line %r' % s.get('rendererStage'))
