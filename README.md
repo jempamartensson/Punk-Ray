@@ -253,9 +253,9 @@ Measured materials: a shader input `pbrt:reflectanceSpectrum` (a `wavelength_nm,
 or a constant primvar of that name (`pbrt_reflectanceSpectrum` from SOPs/Blender) per object,
 replaces the base colour with that spectrum.
 Normal maps: an image through MaterialX's `normalmap` (with its scale) or into UsdPreviewSurface's
-`normal`, on the CPU and the GPU, read at full resolution. One map serves the whole material: a coat
-normal of its own is reported, and so are bump maps, node graphs into normals and object-space maps,
-which aren't supported yet.
+`normal`, on the CPU and the GPU, read at full resolution. Bump maps (`bump`, `heighttonormal`) and
+node graphs into normals work too; heights are in scene units along the normal, as in Karma. One
+normal serves the whole material: a coat normal of its own is reported.
 Node graphs: MaterialX graphs (ramps, noise, math, images, primvars and nodes built from them in the
 standard library) drive colour, roughness and the other inputs that can vary, on the CPU and the GPU.
 Images placed by `place2d` or `UsdTransform2d`, with clamp, mirror or constant wrap modes, work too.

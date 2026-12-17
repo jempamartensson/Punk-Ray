@@ -1,7 +1,7 @@
 From 74959e99e42650097290c4ca640d11a91fcb2ad1 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 17 Dec 2026 05:44:35 +0100
-Subject: [PATCH 185/185] Punk Ray: node graphs as textures, CPU and GPU
+Subject: [PATCH 185/186] Punk Ray: node graphs as textures, CPU and GPU
  (GPUPLAN L17 step 2)
 
 Float and spectrum textures "punkraygraph" evaluate a MaterialX graph

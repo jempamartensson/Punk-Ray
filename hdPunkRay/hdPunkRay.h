@@ -346,12 +346,17 @@ struct HdPunkRaySurfaceGraph {
         bool clamp = false;
     };
     std::string program;
+    std::vector<std::string> heights;  // a normal's bump maps, programs too
     std::vector<Image> images;
     std::vector<std::pair<std::string, int>> primvars;
     bool isConst = false;
     std::array<float, 4> value{0, 0, 0, 0};
     int width = 1;
 };
+// The node graph on a normal input as a world-space normal (GPUPLAN L17 step 3).
+bool HdPunkRay_CompileNormal(const HdMaterialNetwork2 &net, const HdMaterialNode2 &node,
+                             const char *input, HdPunkRayRenderDelegate *delegate,
+                             HdPunkRaySurfaceGraph *graph, std::string *error);
 bool HdPunkRay_CompileSurfaceInput(const HdMaterialNetwork2 &net, const HdMaterialNode2 &node,
                                    const char *input, bool square, bool foldOnly,
                                    HdPunkRayRenderDelegate *delegate, HdPunkRaySurfaceGraph *graph,

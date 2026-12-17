@@ -1,7 +1,7 @@
 From 19ce5dfd9ecbf251fa498841101cc14cf9fc949c Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Wed, 16 Dec 2026 07:45:50 +0100
-Subject: [PATCH 184/185] Punk Ray: normal maps from image textures (patch 184,
+Subject: [PATCH 184/186] Punk Ray: normal maps from image textures (patch 184,
  GPUPLAN L17)
 
 Every material takes "texture punkraynormalmap" (a float imagemap: UV scales,

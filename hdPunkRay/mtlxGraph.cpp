@@ -179,6 +179,21 @@ class Compiler {
              bool surface = false, bool foldOnly = false)
         : _net(net), _delegate(delegate), _surface(surface), _foldOnly(foldOnly) {}
 
+    // A normal (GPUPLAN L17 step 3): the hit's tangents are known, and bump
+    // maps' heights are programs of their own.
+    bool normal = false;
+    std::vector<std::string> heights;
+    int WorldFrame(const char *op) { return Emit(op, {1}, 3).reg; }
+    // x t + y b + z n, normalized.
+    Val FromTangentSpace(int v, int sx, int sy, int t, int b, int n)
+    {
+        const int x = Emit("mul", {Emit("ext", {v, 0}, 1).reg, sx}, 1).reg;
+        const int y = Emit("mul", {Emit("ext", {v, 1}, 1).reg, sy}, 1).reg;
+        const int z = Emit("ext", {v, 2}, 1).reg;
+        const int xy = Emit("add", {Emit("mul", {t, x}, 3).reg, Emit("mul", {b, y}, 3).reg}, 3).reg;
+        return Emit("norm", {Emit("add", {xy, Emit("mul", {n, z}, 3).reg}, 3).reg, 3}, 3);
+    }
+
     // Surface inputs (GPUPLAN L17): images with their color space.
     std::vector<HdPunkRaySurfaceGraph::Image> surfaceImages;
 
@@ -305,7 +320,9 @@ class Compiler {
                 return Emit("pv", {PrimvarSlot(HdPunkRay_ObjectPPrimvar, 3), ConstF(0).reg}, 3);
             if (o == "nrm" && object)
                 Fail("object-space normals aren't supported on surface inputs");
-            if (o == "tan3" || o == "btan")
+            if ((o == "tan3" || o == "btan") && normal && object)
+                Fail("object-space tangents aren't supported on surface inputs");
+            if ((o == "tan3" || o == "btan") && !normal)
                 Fail("tangents aren't supported on surface inputs");
             if (o == "ext" && _alphaRegs.count(*args.begin()) && *(args.begin() + 1) == 3)
                 Fail("an image's alpha isn't supported in node graphs");
@@ -778,6 +795,28 @@ class Compiler {
         }
         if (c == "texcoord")
             return Emit("uv", {}, W);
+        if (c == "normalmap" && _surface) {
+            // MaterialX 1.39's: (0, 0, 0) is no normal; scale: float or vector2.
+            const int v = I("in");
+            const int enc = Emit("sub", {Emit("mul", {v, ConstF(2).reg}, 3).reg, ConstF(1).reg}, 3).reg;
+            const int none = Emit("len", {v, 3}, 1).reg;
+            const int m = Emit("ifeq", {none, ConstF(0).reg, Const(V4{0, 0, 1, 0}, 3).reg, enc}, 3).reg;
+            const int s = I("scale");
+            const Port *p = def.Input("scale");
+            const bool two = p && Width(p->type) == 2;
+            return FromTangentSpace(m, two ? Emit("ext", {s, 0}, 1).reg : s,
+                                    two ? Emit("ext", {s, 1}, 1).reg : s, I("tangent"),
+                                    I("bitangent"), I("normal"));
+        }
+        if (c == "heighttonormal" && _surface) {
+            if (!normal)
+                Fail("heighttonormal is only supported into normals");
+            const Val h = Emit("mul", {I("in"), I("scale")}, 1);
+            if (h.isConst)
+                return Const(V4{.5f, .5f, 1, 0}, 3);
+            heights.push_back(code.str() + "out " + std::to_string(h.reg));
+            return Emit("hn", {int(heights.size()) - 1}, 3);
+        }
         if (c == "geompropvalue" || c == "geompropvalueuniform") {
             const std::string g = Str(in("geomprop"));
             if ((g == "st" || g == "uv" || g == "UV0") && W == 2)
@@ -948,6 +987,39 @@ bool HdPunkRay_CompileSurfaceInput(const HdMaterialNetwork2 &net, const HdMateri
         return false;
     }
     graph->program = comp.code.str();
+    graph->images = comp.surfaceImages;
+    graph->primvars = comp.primvars;
+    return true;
+}
+
+bool HdPunkRay_CompileNormal(const HdMaterialNetwork2 &net, const HdMaterialNode2 &node,
+                             const char *input, HdPunkRayRenderDelegate *delegate,
+                             HdPunkRaySurfaceGraph *graph, std::string *error)
+{
+    Compiler comp(net, delegate, true, false);
+    comp.normal = true;
+    try {
+        auto c = node.inputConnections.find(TfToken(input));
+        if (c == node.inputConnections.end() || c->second.empty())
+            Fail("not connected");
+        auto up = net.nodes.find(c->second.front().upstreamNode);
+        if (up == net.nodes.end())
+            Fail("missing upstream node");
+        Val v = comp.HydraOutput(up->second, c->second.front().upstreamOutputName.GetString());
+        int reg = comp.R(v, input);
+        if (node.nodeTypeId == TfToken("UsdPreviewSurface")) {  // in tangent space
+            const int one = comp.ConstF(1).reg;
+            reg = comp.FromTangentSpace(reg, one, one, comp.WorldFrame("tan3"),
+                                        comp.WorldFrame("btan"), comp.WorldFrame("nrm")).reg;
+        }
+        comp.code << "out " << reg;
+    } catch (const CompileError &e) {
+        if (error)
+            *error = e.what;
+        return false;
+    }
+    graph->program = comp.code.str();
+    graph->heights = comp.heights;
     graph->images = comp.surfaceImages;
     graph->primvars = comp.primvars;
     return true;

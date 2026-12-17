@@ -1,7 +1,7 @@
 From 13d7e675a4cf74885f4f783e8f3958776383d47b Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 15 Dec 2026 21:00:41 +0100
-Subject: [PATCH 183/185] Punk Ray: dicing refines in parallel (patch 183)
+Subject: [PATCH 183/186] Punk Ray: dicing refines in parallel (patch 183)
 
 PERFPLAN P1.11. TriQuadMesh::Displace refined a mesh's triangles on one
 thread. Each base triangle's refinement depends on its own corners alone:

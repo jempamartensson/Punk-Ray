@@ -446,7 +446,8 @@ struct _Builder {
     // Say when a surface input's node graph can't be followed (displacement
     // folds nodes itself and asks speculatively: off there).
     bool warnDropped = false;
-    bool graphs = true;  // off for normal maps, which only take images
+    bool graphs = true;  // off while a normal map is tried as a plain image
+    bool needsGraph = false;  // (it wasn't: NormalMap() then compiles a graph)
 
     // Follow `input` on `node`: returns a named pbrt texture if it's driven by an
     // image, sets *fromPrimvar if it reads displayColor-like primvars.
@@ -713,24 +714,9 @@ struct _Builder {
         return name;
     }
 
-    // GPUPLAN L17: the node graph on `input` as a pbrt "punkraygraph" texture;
-    // empty (*why) when it can't be one.
-    std::string GraphTexture(const HdMaterialNode2 &node, const char *input, bool isColor,
-                             bool roughness, std::string *why) {
-        // Opacity is evaluated in the ray tracing kernels, and emission needs
-        // the light's power (L17 step 4).
-        const std::string in = input;
-        if (!graphs) {
-            *why = "a normal map only takes an image";
-            return {};
-        }
-        if (in.find("opacity") != std::string::npos || in.find("emissi") != std::string::npos) {
-            *why = "node graphs aren't supported on opacity and emission";
-            return {};
-        }
-        HdPunkRaySurfaceGraph g;
-        if (!HdPunkRay_CompileSurfaceInput(net.net, node, input, roughness, false, delegate, &g, why))
-            return {};
+    // The pbrt textures of a compiled graph; the name of its own.
+    std::string WriteGraph(const HdPunkRaySurfaceGraph &g, const char *input, const char *type,
+                           bool normal = false) {
         const std::string name = prefix + "_" + input + std::to_string(texCount++);
         std::ostringstream os, uses, spaces, pvs;
         for (size_t i = 0; i < g.images.size(); ++i) {
@@ -748,14 +734,40 @@ struct _Builder {
                 desc.surfacePrimvars.end())
                 desc.surfacePrimvars.push_back(pv);
         }
-        os << "Texture " << HdPunkRay_Quote(name) << (isColor ? " \"spectrum\"" : " \"float\"")
+        os << "Texture " << HdPunkRay_Quote(name) << " \"" << type << "\""
            << " \"punkraygraph\" \"string punkraygraph\" " << HdPunkRay_Quote(g.program);
         if (!g.images.empty())
             os << " \"string punkraygraphspaces\" [" << spaces.str() << " ]" << uses.str();
         if (!g.primvars.empty())
             os << " \"string punkraygraphprimvars\" [" << pvs.str() << " ]";
+        if (normal)
+            os << " \"bool punkraygraphnormal\" true";
+        if (!g.heights.empty()) {
+            os << " \"string punkraygraphheights\" [";
+            for (const std::string &h : g.heights)
+                os << " " << HdPunkRay_Quote(h);
+            os << " ]";
+        }
         os << "\n";
         desc.textures += os.str();
+        return name;
+    }
+
+    // GPUPLAN L17: the node graph on `input` as a pbrt "punkraygraph" texture;
+    // empty (*why) when it can't be one.
+    std::string GraphTexture(const HdMaterialNode2 &node, const char *input, bool isColor,
+                             bool roughness, std::string *why) {
+        // Opacity is evaluated in the ray tracing kernels, and emission needs
+        // the light's power (L17 step 4).
+        const std::string in = input;
+        if (in.find("opacity") != std::string::npos || in.find("emissi") != std::string::npos) {
+            *why = "node graphs aren't supported on opacity and emission";
+            return {};
+        }
+        HdPunkRaySurfaceGraph g;
+        if (!HdPunkRay_CompileSurfaceInput(net.net, node, input, roughness, false, delegate, &g, why))
+            return {};
+        const std::string name = WriteGraph(g, input, isColor ? "spectrum" : "float");
         if (roughness)
             alphaTextures.insert(name);
         return name;
@@ -809,6 +821,10 @@ struct _Builder {
             return PrimvarTexture(pv, width, def, input, isColor, roughness);
         }
         if (!_IsTextureNode(*up)) {
+            if (!graphs) {
+                needsGraph = true;
+                return {};
+            }
             if (warnDropped) {
                 std::string why;
                 const std::string graph = GraphTexture(node, input, isColor, roughness, &why);
@@ -839,6 +855,10 @@ struct _Builder {
                     const GfVec4f v = k.UncheckedGet<GfVec4f>();
                     graph |= v[0] != v[1] || v[1] != v[2];
                 }
+            }
+            if (graph && !graphs) {
+                needsGraph = true;
+                return {};
             }
             if (graph) {
                 std::string why;
@@ -1009,12 +1029,23 @@ struct _Builder {
     // normalmap over an image, or (UsdPreviewSurface) a UsdUVTexture whose scale
     // and bias give the tangent-space normal. Empty: none. *why says what can't
     // be translated (bump, graphs, object-space maps).
+    // A normal input: an image as it is (filtered in pbrt's imagemap), anything
+    // else as a graph (bump maps, math on normals).
     std::string NormalMap(const HdMaterialNode2 &node, const char *input, std::string *why) {
-        struct ImagesOnly {
-            bool &flag;
-            ~ImagesOnly() { flag = true; }
-        } imagesOnly{graphs};
-        graphs = false;
+        std::string notImage;
+        graphs = needsGraph = false;
+        const std::string image = ImageNormalMap(node, input, &notImage);
+        graphs = true;
+        if (!image.empty() || (notImage.empty() && !needsGraph))
+            return image;
+        HdPunkRaySurfaceGraph g;
+        if (!HdPunkRay_CompileNormal(net.net, node, input, delegate, &g, why))
+            return {};
+        return " \"texture punkraynormalmap\" " +
+               HdPunkRay_Quote(WriteGraph(g, input, "float", true));
+    }
+
+    std::string ImageNormalMap(const HdMaterialNode2 &node, const char *input, std::string *why) {
         const HdMaterialNode2 *up = net.Upstream(node, TfToken(input));
         for (int i = 0; up && i < 8 && TfStringStartsWith(up->nodeTypeId.GetString(), "ND_dot_");
              ++i)
@@ -1048,6 +1079,8 @@ struct _Builder {
                                             std::string("ND_") + frame + "_"))
                         *why = f->nodeTypeId.GetString() + " on the normal map's " + frame;
             const HdMaterialNode2 *in = net.Upstream(*up, TfToken("in"));
+            if (!why->empty())
+                return {};
             if (!in) {
                 if (!_Param(*up, "in").IsEmpty())
                     *why = "a normal map without an image";
@@ -1055,6 +1088,8 @@ struct _Builder {
             }
             if (net.Upstream(*up, TfToken("scale")))
                 *why = "a varying normal map scale";
+            if (!why->empty())
+                return {};
             tex = Texture(*up, "in", false);
             GfVec2f k(1.f);
             const VtValue v = _Param(*up, "scale");
@@ -1132,7 +1167,7 @@ struct _Builder {
             differ = hasCoat && nb != nc;
         }
         if (!why.empty())
-            PUNKRAY_WARN("hdPunkRay: %s: normal maps: %s isn't supported; %s.", id.c_str(),
+            PUNKRAY_WARN("hdPunkRay: %s: normal maps: %s; %s.", id.c_str(),
                          why.c_str(),
                          params.empty() ? "using the geometry's normals" : "ignored");
         if (!params.empty() && differ)

@@ -67,7 +67,8 @@ nmap.CreateIdAttr('ND_normalmap_float')
 nmap.CreateInput('in', Sdf.ValueTypeNames.Vector3f).Set(Gf.Vec3f(0.5, 0.5, 1))
 ss.CreateInput('normal', Sdf.ValueTypeNames.Vector3f).ConnectToSource(
     nmap.CreateOutput('out', Sdf.ValueTypeNames.Vector3f))
-# The geometry's own normal isn't a normal map: no warning for coat_normal.
+# The geometry's own normal isn't a normal map, but another one than the base's.
+ss.CreateInput('coat', Sdf.ValueTypeNames.Float).Set(.5)
 geo = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('geo'))
 geo.CreateIdAttr('ND_normal_vector3')
 ss.CreateInput('coat_normal', Sdf.ValueTypeNames.Vector3f).ConnectToSource(
@@ -108,10 +109,10 @@ for want in ('texture file not found: ' + files['missing'],
              'texture file not found: ' + files['udim'],
              "the node graph on input opacity (ND_ramplr_color3) can't be used",
              'thin_film_IOR (ND_ramplr_float)',
-             "a normal map without an image isn't supported"):
+             "the material's layers have different normals"):
     if not any(want in pr for pr in problems):
         fails.append('missing problem: %s' % want)
-for unwanted in ('base_color', 'thin_film_thickness'):
+for unwanted in ('base_color', 'thin_film_thickness', 'normal maps:'):
     if any(unwanted in pr for pr in problems):
         fails.append('reported though it works: %s' % unwanted)
 if s.get('problem_count', 0) < 6:

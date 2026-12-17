@@ -1,7 +1,7 @@
 From 0d35b4608e22edf8d5ea3eb845236e2791632fb2 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sat, 12 Dec 2026 21:15:00 +0100
-Subject: [PATCH 166/185] Punk Ray: a new lobe choice after a thin wall on the
+Subject: [PATCH 166/186] Punk Ray: a new lobe choice after a thin wall on the
  wavefront and GPU (patch 166)
 
 The wavefront's samples go by depth, which a thin wall passed straight doesn't change. The surface

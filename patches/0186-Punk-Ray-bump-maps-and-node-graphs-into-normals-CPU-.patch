@@ -1,0 +1,571 @@
+From 46d5f2ef30b71209a63ac953e1f3006aaee80402 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 17 Dec 2026 07:57:08 +0100
+Subject: [PATCH 186/186] Punk Ray: bump maps and node graphs into normals, CPU
+ and GPU (GPUPLAN L17 step 3)
+
+"texture punkraynormalmap" also takes a "punkraygraph" whose program gives
+the normal ("bool punkraygraphnormal"): tangent frame operators, and heights
+(op hn, programs in "punkraygraphheights") evaluated around the hit for
+bump maps, in scene units along the normal as Karma does. Only the kernels
+of materials with node graphs hold the code.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8WM3dJTgATcAo3G5nJ
+---
+ src/pbrt/interaction.cpp           |  4 +-
+ src/pbrt/materials.cpp             | 10 ++--
+ src/pbrt/materials.h               | 49 ++++++++++++++-----
+ src/pbrt/scene.cpp                 |  3 +-
+ src/pbrt/shapes.cpp                |  3 +-
+ src/pbrt/textures.cpp              | 22 ++++++++-
+ src/pbrt/textures.h                | 77 +++++++++++++++++++++++++++++-
+ src/pbrt/util/mesh.cpp             |  6 ++-
+ src/pbrt/util/punkraygraph.cpp     |  4 ++
+ src/pbrt/util/punkraygraph.h       |  9 +++-
+ src/pbrt/util/punkrayprimvar.h     | 28 +++++++++++
+ src/pbrt/wavefront/aggregate.cpp   |  2 +-
+ src/pbrt/wavefront/intersect.h     |  4 +-
+ src/pbrt/wavefront/surfscatter.cpp | 11 ++++-
+ 14 files changed, 203 insertions(+), 29 deletions(-)
+
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index 2937e15..68c65df 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -183,7 +183,7 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+         // Get shading $\dpdu$ and $\dpdv$ using normal or bump map
+         Vector3f dpdu, dpdv;
+         if (normalMap)
+-            NormalMap(*normalMap, *this, &dpdu, &dpdv);
++            NormalMap<PunkRayGraphTextureEvaluator>(*normalMap, *this, &dpdu, &dpdv);
+         else
+             BumpMap(graphEval, displacement, *this, &dpdu, &dpdv);
+ 
+@@ -193,7 +193,7 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+ 
+     // Return BSDF for surface interaction
+     BSDF bsdf = material.GetBSDF(graphEval, *this, lambda, scratchBuffer);
+-    if (bsdf && normalMap && normalMap->texture)  // Punk Ray (GPUPLAN L17)
++    if (bsdf && normalMap && normalMap->PunkRay())  // Punk Ray (GPUPLAN L17)
+         bsdf.PunkRaySetWoSide(Dot(wo, n) < 0 ? -1 : 1);
+     if (bsdf && GetOptions().forceDiffuse) {
+         // Override _bsdf_ with diffuse equivalent
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 2bb2665..1d62cd7 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -823,13 +823,17 @@ const PunkRayNormalMap *PunkRayNormalMap::Create(const Image *image,
+     const std::vector<Float> s = parameters.GetFloatArray("punkraynormalscale");
+     const std::vector<Float> b = parameters.GetFloatArray("punkraynormalbias");
+     const FloatImageTexture *texture = tex ? tex.CastOrNullptr<FloatImageTexture>() : nullptr;
+-    if (tex && !texture)
+-        Warning(loc, "punkraynormalmap: not an image texture; no normal map.");
+-    if (!image && !texture)
++    const FloatPunkRayGraphTexture *graph =
++        tex ? tex.CastOrNullptr<FloatPunkRayGraphTexture>() : nullptr;
++    if (tex && !texture && !graph)
++        Warning(loc, "punkraynormalmap: not an image or graph texture; no normal map.");
++    if (!image && !texture && !graph)
+         return nullptr;
+     PunkRayNormalMap *map = alloc.new_object<PunkRayNormalMap>();
+     if (texture)
+         map->texture = texture;
++    else if (graph)
++        map->graph = &graph->Shader();
+     else
+         map->image = image;
+     if (s.size() == 3)
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index df154c8..1769bbf 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -65,7 +65,8 @@ struct NormalBumpEvalContext {
+           dpdx(si.dpdx),
+           dpdy(si.dpdy),
+           faceIndex(si.faceIndex),
+-          dpdv(si.dpdv) {
++          dpdv(si.dpdv),
++          punkrayPrimvars(si.punkrayPrimvars) {
+         shading.n = si.shading.n;
+         shading.dpdu = si.shading.dpdu;
+         shading.dpdv = si.shading.dpdv;
+@@ -76,8 +77,9 @@ struct NormalBumpEvalContext {
+ 
+     PBRT_CPU_GPU
+     operator TextureEvalContext() const {
+-        return TextureEvalContext(p, dpdx, dpdy, n, uv, dudx, dudy, dvdx, dvdy,
+-                                  faceIndex);
++        TextureEvalContext ctx(p, dpdx, dpdy, n, uv, dudx, dudy, dvdx, dvdy, faceIndex);
++        ctx.punkrayPrimvars = punkrayPrimvars;
++        return ctx;
+     }
+ 
+     // NormalBumpEvalContext Public Members
+@@ -94,6 +96,7 @@ struct NormalBumpEvalContext {
+     int faceIndex = 0;
+     // Punk Ray: the surface's own dpdv (shading.dpdv is always n x dpdu).
+     Vector3f dpdv;
++    PunkRayPrimvarHit punkrayPrimvars;
+ };
+ 
+ // Punk Ray (GPUPLAN L17): a material's normal map, pbrt's own "normalmap" image
+@@ -103,6 +106,10 @@ struct NormalBumpEvalContext {
+ struct PunkRayNormalMap {
+     const Image *image = nullptr;
+     const FloatImageTexture *texture = nullptr;
++    // Or a node graph (a float "punkraygraph" texture): the normal itself in
++    // world space, also from heights (bump maps).
++    const PunkRayGraphShader *graph = nullptr;
++    PBRT_CPU_GPU bool PunkRay() const { return texture || graph; }
+     Vector3f scale{2, 2, 2}, bias{-1, -1, -1};
+ 
+     static const PunkRayNormalMap *Create(const Image *image,
+@@ -136,7 +143,9 @@ inline PBRT_CPU_GPU void NormalMap(const Image &normalMap,
+ // Punk Ray: as MaterialX's normalmap: the tangent follows u, the bitangent v
+ // (pbrt's frame is always right-handed: mirrored UVs flip its green axis). The
+ // image is read at full resolution: a MIP level's averaged normals would
+-// smooth the surface at a distance.
++// smooth the surface at a distance. Only the kernels of materials with node
++// graphs hold the code for graphs (PunkRayGraphTextureEvaluator).
++template <typename TextureEvaluator>
+ inline PBRT_CPU_GPU void NormalMap(const PunkRayNormalMap &map,
+                                    const NormalBumpEvalContext &ctx, Vector3f *dpdu,
+                                    Vector3f *dpdv) {
+@@ -148,13 +157,16 @@ inline PBRT_CPU_GPU void NormalMap(const PunkRayNormalMap &map,
+     *dpdv = ctx.shading.dpdv;
+     const Vector3f n(ctx.shading.n);
+     TextureEvalContext tctx = ctx;
+-    tctx.dudx = tctx.dudy = tctx.dvdx = tctx.dvdy = 0;
+-    tctx.dpdx = tctx.dpdy = Vector3f(0, 0, 0);
+-    const RGB c = map.texture->EvaluateRGB(tctx);
+-    if (c.r == 0 && c.g == 0 && c.b == 0)  // (MaterialX: no normal here)
+-        return;
+-    const Vector3f m(map.scale.x * c.r + map.bias.x, map.scale.y * c.g + map.bias.y,
++    Vector3f m(0, 0, 1);
++    if (map.texture) {
++        tctx.dudx = tctx.dudy = tctx.dvdx = tctx.dvdy = 0;
++        tctx.dpdx = tctx.dpdy = Vector3f(0, 0, 0);
++        const RGB c = map.texture->EvaluateRGB(tctx);
++        if (c.r == 0 && c.g == 0 && c.b == 0)  // (MaterialX: no normal here)
++            return;
++        m = Vector3f(map.scale.x * c.r + map.bias.x, map.scale.y * c.g + map.bias.y,
+                      map.scale.z * c.b + map.bias.z);
++    }
+     Vector3f t = GramSchmidt(ctx.shading.dpdu, n);
+     if (LengthSquared(t) == 0 || LengthSquared(m) == 0)
+         return;
+@@ -163,6 +175,15 @@ inline PBRT_CPU_GPU void NormalMap(const PunkRayNormalMap &map,
+     if (Dot(b, ctx.dpdv) < 0)
+         b = -b;
+     Vector3f ns = m.x * t + m.y * b + m.z * n;
++    if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
++        if (map.graph) {
++            // The surface's own dpdu: shading.dpdu is it without its part along n.
++            const Float c = Dot(n, ctx.n);
++            Vector3f pu = ctx.shading.dpdu;
++            if (c != 0)
++                pu -= n * (Dot(pu, ctx.n) / c);
++            ns = map.graph->EvaluateNormal(tctx, t, b, n, pu, ctx.dpdv);
++        }
+     if (!(LengthSquared(ns) > 0))
+         return;
+     ns = Normalize(ns);
+@@ -1295,7 +1316,13 @@ PBRT_CPU_GPU inline bool Material::CanEvaluateTextures(TextureEvaluator texEval)
+         if constexpr (std::is_same_v<TextureEvaluator, BasicTextureEvaluator> &&
+                       !std::is_same_v<M, MixMaterial>) {
+             const PunkRayNormalMap *normalMap = ptr->GetNormalMap();
+-            if (normalMap && normalMap->texture)
++            if (normalMap && normalMap->PunkRay())
++                return false;
++        }
++        if constexpr (std::is_same_v<TextureEvaluator, PunkRayNoGraphTextureEvaluator> &&
++                      !std::is_same_v<M, MixMaterial>) {
++            const PunkRayNormalMap *normalMap = ptr->GetNormalMap();
++            if (normalMap && normalMap->graph)
+                 return false;
+         }
+         return ptr->CanEvaluateTextures(texEval);
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 1a9dd35..b254a1f 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -96,7 +96,7 @@ static PunkRayShapePrimvars PunkRayReadShapePrimvars(const ParameterDictionary &
+     if (names.size() < 2)
+         return r;
+     const size_t n = names.size() / 2;
+-    PunkRayMeshPrimvar *pv = alloc.allocate_object<PunkRayMeshPrimvar>(n);
++    PunkRayMeshPrimvar *pv = alloc.allocate_object<PunkRayMeshPrimvar>(n + 1);
+     size_t off = 0;
+     for (size_t i = 0; i < n; ++i) {
+         const int w = std::max(1, std::atoi(names[2 * i + 1].c_str()));
+@@ -113,6 +113,7 @@ static PunkRayShapePrimvars PunkRayReadShapePrimvars(const ParameterDictionary &
+         pv[r.n].data = d;
+         ++r.n;
+     }
++    pv[r.n] = PunkRayMeshPrimvar{};  // (the entry after the list)
+     r.pv = pv;
+     r.count = count;
+     return r;
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index c8ac40c..b23aba1 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -1797,7 +1797,7 @@ pstd::vector<Shape> PunkRayParticle::Create(const Transform *renderFromObject,
+ 
+     std::vector<std::string> pv = parameters.GetStringArray("punkrayprimvars");
+     if (pv.size() >= 3) {
+-        PunkRayMeshPrimvar *out = alloc.allocate_object<PunkRayMeshPrimvar>(pv.size() / 3);
++        PunkRayMeshPrimvar *out = alloc.allocate_object<PunkRayMeshPrimvar>(pv.size() / 3 + 1);
+         for (size_t i = 0; i + 2 < pv.size(); i += 3) {
+             const int w = std::max(1, std::atoi(pv[i + 1].c_str()));
+             const size_t need = n * w;
+@@ -1822,6 +1822,7 @@ pstd::vector<Shape> PunkRayParticle::Create(const Transform *renderFromObject,
+             out[c->nPrimvars].data = d;
+             ++c->nPrimvars;
+         }
++        out[c->nPrimvars] = PunkRayMeshPrimvar{};  // (the entry after the list)
+         c->primvars = out;
+     }
+ 
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index bbcdddb..ae7c858 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1819,7 +1819,27 @@ PunkRayGraphShader PunkRayGraphShader::Create(const Transform &renderFromTexture
+               g->RegisterCount(), PunkRayGraphCode::MaxTextureRegs);
+         g = PunkRayGraph::Assemble("", 0, {}, loc);
+     }
+-    if (g->UsesTangents() || g->UsesObject())
++    // A normal map's: it has tangents, and height graphs of its own.
++    const bool normal = parameters.GetOneBool("punkraygraphnormal", false);
++    const std::vector<std::string> heights = parameters.GetStringArray("punkraygraphheights");
++    if (!heights.empty()) {
++        PunkRayGraphCode *codes = alloc.allocate_object<PunkRayGraphCode>(MaxHeights);
++        if (heights.size() > MaxHeights)
++            Error(loc, "punkraygraph: %d height graphs (at most %d): the rest are flat.",
++                  int(heights.size()), int(MaxHeights));
++        for (size_t i = 0; i < heights.size() && i < MaxHeights; ++i) {
++            auto h = PunkRayGraph::Assemble(heights[i], spaces.size(), primvars, loc);
++            if (h->RegisterCount() > PunkRayGraphCode::MaxTextureRegs) {
++                Error(loc, "punkraygraph: a height graph needs %d values at once (at most %d): "
++                           "flat.", h->RegisterCount(), PunkRayGraphCode::MaxTextureRegs);
++                h = PunkRayGraph::Assemble("", 0, {}, loc);
++            }
++            alloc.construct(&codes[i], h->Copy(alloc));
++            r.nHeights = int(i) + 1;
++        }
++        r.heights = codes;
++    }
++    if ((g->UsesTangents() && !normal) || g->UsesObject())
+         Warning(loc, "punkraygraph: no tangents or object space at a hit; zero and world "
+                      "space used.");
+     r.graph = g->Copy(alloc);
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 59ad197..7ecedbc 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1091,6 +1091,17 @@ struct PunkRayGraphShader {
+     const GraphImage *images = nullptr;
+     const int *primvarIds = nullptr;
+     Transform textureFromRender;
++    // Bump maps (normal maps only): programs of their own for the heights
++    // that "hn" ops turn into normals.
++    static constexpr int MaxHeights = 4;
++    const PunkRayGraphCode *heights = nullptr;
++    int nHeights = 0;
++
++    // A normal map's hit: the frame (render space) and the heights' normals.
++    struct NormalFrame {
++        Vector3f t, b, n;
++        PunkRayGraphCode::V4 height[MaxHeights];
++    };
+ 
+     static PunkRayGraphShader Create(const Transform &renderFromTexture,
+                                      const TextureParameterDictionary &parameters,
+@@ -1099,15 +1110,76 @@ struct PunkRayGraphShader {
+     // ns: the smooth normal without a normal map (tc.n is the triangle's own).
+     PBRT_CPU_GPU PunkRayGraphCode::V4 Evaluate(const TextureEvalContext &tc,
+                                                const Normal3f &ns) const {
++        return Run(graph, tc, ns, nullptr);
++    }
++
++    // The graph as a normal (render space). The frame: unit tangent t and
++    // bitangent b around the smooth normal n; dpdu, dpdv: the surface's own.
++    // Heights move the surface along its normal in scene units, as Karma
++    // (MaterialX's GLSL takes slopes over uv instead, with a factor of 1/16).
++    PBRT_CPU_GPU Vector3f EvaluateNormal(const TextureEvalContext &tc, Vector3f t, Vector3f b,
++                                         Vector3f n, Vector3f dpdu, Vector3f dpdv) const {
++        NormalFrame f;
++        f.t = t;
++        f.b = b;
++        f.n = n;
++        const Vector3f ng(tc.n);
++        const Float area = Dot(ng, Cross(dpdu, dpdv));
++        Float du = .5f * (std::abs(tc.dudx) + std::abs(tc.dudy));
++        Float dv = .5f * (std::abs(tc.dvdx) + std::abs(tc.dvdy));
++        du = du > 0 ? du : Float(.0005);
++        dv = dv > 0 ? dv : Float(.0005);
++        for (int i = 0; i < nHeights; ++i) {
++            f.height[i] = PunkRayGraphCode::V4{.5f, .5f, 1, 0};
++            if (area == 0)
++                continue;
++            // (Centred: a step to one side alone shifts the bumps.)
++            Float h[4];
++            for (int k = 0; k < 4; ++k) {
++                TextureEvalContext at = tc;
++                const Float side = k & 1 ? .5f : -.5f;
++                const Float u = k < 2 ? side * du : 0, v = k < 2 ? 0 : side * dv;
++                at.p += u * dpdu + v * dpdv;
++                at.uv += Vector2f(u, v);
++                at.punkrayPrimvars.Shift(u, v);
++                h[k] = Run(heights[i], at, Normal3f(n), nullptr)[0];
++            }
++            const Vector3f slope = ((h[1] - h[0]) / du * Cross(dpdv, ng) +
++                                    (h[3] - h[2]) / dv * Cross(ng, dpdu)) / area;
++            const Vector3f tg = GramSchmidt(t, ng), bg = GramSchmidt(b, ng);
++            if (LengthSquared(tg) == 0 || LengthSquared(bg) == 0)
++                continue;
++            const Vector3f m = Normalize(
++                Vector3f(-Dot(slope, Normalize(tg)), -Dot(slope, Normalize(bg)), 1));
++            f.height[i] = PunkRayGraphCode::V4{m.x * .5f + .5f, m.y * .5f + .5f, m.z * .5f + .5f, 0};
++        }
++        const PunkRayGraphCode::V4 r = Run(graph, tc, Normal3f(n), &f);
++        return textureFromRender.ApplyInverse(Vector3f(r[0], r[1], r[2]));
++    }
++
++    PBRT_CPU_GPU PunkRayGraphCode::V4 Run(const PunkRayGraphCode &code,
++                                          const TextureEvalContext &tc,
++                                          const Normal3f &ns,
++                                          const NormalFrame *frame) const {
+         struct Context {
+             const PunkRayGraphShader &g;
+             const TextureEvalContext &tc;
+             const Normal3f &ns;
++            const NormalFrame *frame;
+             PBRT_CPU_GPU Vector3f P(bool) const { return Vector3f(g.textureFromRender(tc.p)); }
+             PBRT_CPU_GPU Vector3f N(bool) const {
+                 return Vector3f(g.textureFromRender(ns));
+             }
+-            PBRT_CPU_GPU Vector3f Tangent(bool, bool) const { return Vector3f(0, 0, 0); }
++            PBRT_CPU_GPU Vector3f Tangent(bool bitangent, bool) const {
++                return frame ? g.textureFromRender(bitangent ? frame->b : frame->t)
++                             : Vector3f(0, 0, 0);
++            }
++            PBRT_CPU_GPU bool HeightNormal(int i, PunkRayGraphCode::V4 *r) const {
++                if (!frame || i < 0 || i >= g.nHeights)
++                    return false;
++                *r = frame->height[i];
++                return true;
++            }
+             PBRT_CPU_GPU Point2f UV() const { return tc.uv; }
+             PBRT_CPU_GPU bool Primvar(int slot, Float v[4]) const {
+                 return tc.punkrayPrimvars.Lookup(g.primvarIds[slot], g.graph.pvWidths[slot], v);
+@@ -1144,7 +1216,7 @@ struct PunkRayGraphShader {
+             }
+         };
+         PunkRayGraphCode::V4 R[PunkRayGraphCode::MaxTextureRegs];
+-        return graph.Evaluate(Context{*this, tc, ns}, R);
++        return code.Evaluate(Context{*this, tc, ns, frame}, R);
+     }
+ };
+ 
+@@ -1167,6 +1239,7 @@ class FloatPunkRayGraphTexture {
+     Float PunkRayEvaluate(const TextureEvalContext &ctx, const Normal3f &ns) const {
+         return shader.Evaluate(ctx, ns)[component];
+     }
++    const PunkRayGraphShader &Shader() const { return shader; }
+     static FloatPunkRayGraphTexture *Create(const Transform &renderFromTexture,
+                                             const TextureParameterDictionary &parameters,
+                                             const FileLoc *loc, Allocator alloc);
+diff --git a/src/pbrt/util/mesh.cpp b/src/pbrt/util/mesh.cpp
+index 859ebd2..d1f89db 100644
+--- a/src/pbrt/util/mesh.cpp
++++ b/src/pbrt/util/mesh.cpp
+@@ -100,7 +100,7 @@ void TriangleMesh::SetPrimvars(const std::vector<std::string> &names,
+     const size_t n = std::min({names.size(), data.size(), widths.size()});
+     if (n == 0)
+         return;
+-    PunkRayMeshPrimvar *pv = alloc.allocate_object<PunkRayMeshPrimvar>(n);
++    PunkRayMeshPrimvar *pv = alloc.allocate_object<PunkRayMeshPrimvar>(n + 1);
+     int count = 0;
+     for (size_t i = 0; i < n; ++i) {
+         if (widths[i] <= 0 || data[i].size() != size_t(nVertices) * widths[i])
+@@ -112,6 +112,10 @@ void TriangleMesh::SetPrimvars(const std::vector<std::string> &names,
+         pv[count].data = d;
+         ++count;
+     }
++    // The entry after the list (PunkRayPrimvarHit::UVId), not counted.
++    pv[count].id = PunkRayPrimvarHit::UVId;
++    pv[count].width = 2;
++    pv[count].data = reinterpret_cast<const Float *>(uv);
+     punkrayPrimvars = pv;
+     nPunkRayPrimvars = count;
+ }
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index f767720..59ba6b6 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -46,11 +46,14 @@ const OpInfo kOps[] = {
+     {"fractal2", OpFractal2, 5}, {"fractal3", OpFractal3, 5}, {"cell2", OpCell2, 2},
+     {"cell3", OpCell3, 2},   {"worley2", OpWorley2, 4}, {"worley3", OpWorley3, 4},
+     {"img", OpImg, 6},       {"copy", OpCopy, 1},       {"pv", OpPv, 2},
++    {"hn", OpHeightNormal, 1},
+ };
+ 
+ // Whether operand k of `op` names a register (else it is a literal).
+ bool IsRegister(int op, int k) {
+     switch (op) {
++    case OpHeightNormal:
++        return false;
+     case OpDot:
+     case OpDist:
+         return k < 2;
+@@ -316,6 +319,7 @@ PunkRayGraph::V4 PunkRayGraph::Evaluate(const Vertex &vx) const {
+             return world ? g.worldFromObject(t) : t;
+         }
+         Point2f UV() const { return vx.uv; }
++        bool HeightNormal(int, V4 *) const { return false; }
+         bool Primvar(int slot, Float v[4]) const {
+             const int at = g.pvAttr[slot], w = g.pvWidths[slot];
+             if (at < 0 || !vx.attr || at >= int(vx.attr->size()))
+diff --git a/src/pbrt/util/punkraygraph.h b/src/pbrt/util/punkraygraph.h
+index 37f35c7..30be968 100644
+--- a/src/pbrt/util/punkraygraph.h
++++ b/src/pbrt/util/punkraygraph.h
+@@ -43,7 +43,7 @@ enum PunkRayGraphOp {
+     OpClamp, OpMix, OpSmooth, OpRemap, OpIfGt, OpIfGe, OpIfEq, OpSwitch, OpDot, OpLen,
+     OpNorm, OpDist, OpCross, OpExt, OpComb, OpCvt, OpRot2, OpRot3, OpPos, OpNrm, OpTan3,
+     OpBtan, OpUV, OpPerlin2, OpPerlin3, OpFractal2, OpFractal3, OpCell2, OpCell3,
+-    OpWorley2, OpWorley3, OpImg, OpCopy, OpPv
++    OpWorley2, OpWorley3, OpImg, OpCopy, OpPv, OpHeightNormal
+ };
+ 
+ // An assembled program: flat arrays the GPU can read. Each instruction is
+@@ -68,7 +68,8 @@ struct PunkRayGraphCode {
+     // `R` holds nRegs temporaries. `ctx` gives the point's values: P(world),
+     // N(world), Tangent(bitangent, world), UV(), Primvar(slot, Float[4]) and
+     // Image(index, st, width, uwrap, vwrap, V4 *); the last two return false
+-    // where there is none (the op then gives its default).
++    // where there is none (the op then gives its default). So does
++    // HeightNormal(i, V4 *): the normal of height graph i (bump maps).
+     template <typename Context>
+     PBRT_CPU_GPU V4 Evaluate(const Context &ctx, V4 *R) const;
+ };
+@@ -335,6 +336,10 @@ PBRT_CPU_GPU inline PunkRayGraphCode::V4 PunkRayGraphCode::Evaluate(const Contex
+         case OpCopy:
+             r = reg(a[0]);
+             break;
++        case OpHeightNormal:  // height graph
++            if (!ctx.HeightNormal(a[0], &r))
++                r = V4{.5f, .5f, 1, 0};
++            break;
+         case OpPv: {  // slot, default
+             Float v[4];
+             if (!ctx.Primvar(a[0], v)) {
+diff --git a/src/pbrt/util/punkrayprimvar.h b/src/pbrt/util/punkrayprimvar.h
+index f1f4f77..70b4d65 100644
+--- a/src/pbrt/util/punkrayprimvar.h
++++ b/src/pbrt/util/punkrayprimvar.h
+@@ -35,6 +35,34 @@ struct PunkRayPrimvarHit {
+     const PunkRayMeshPrimvar *inst = nullptr;
+     int instCount = 0;
+ 
++    // Every `primvars` list has one more entry after its `count` (lookups
++    // don't scan it, so it costs them nothing): a mesh's uvs under this id (no
++    // data: pbrt's default uvs), or id -1.
++    static constexpr int UVId = -2;
++
++    // Moves a mesh's hit by (du, dv) in its triangle's plane (GPUPLAN L17:
++    // bump maps compare heights next to each other).
++    PBRT_CPU_GPU
++    void Shift(Float du, Float dv) {
++        if (count == 0 || primvars[count].id != UVId)
++            return;
++        const Float *d = primvars[count].data;
++        Float uv[3][2] = {{0, 0}, {1, 0}, {1, 1}};
++        if (d)
++            for (int i = 0; i < 3; ++i)
++                for (int k = 0; k < 2; ++k)
++                    uv[i][k] = d[size_t(v[i]) * 2 + k];
++        const Float u0 = uv[0][0] - uv[2][0], v0 = uv[0][1] - uv[2][1],
++                    u1 = uv[1][0] - uv[2][0], v1 = uv[1][1] - uv[2][1];
++        const Float det = u0 * v1 - v0 * u1;
++        if (det == 0)
++            return;
++        const Float b0 = (du * v1 - dv * u1) / det, b1 = (dv * u0 - du * v0) / det;
++        b[0] += b0;
++        b[1] += b1;
++        b[2] -= b0 + b1;
++    }
++
+     // The interpolated value of primvar `id` (up to `width` components into
+     // `out`; missing ones keep their value). False when the mesh lacks it.
+     PBRT_CPU_GPU
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index e648d83..6d043e8 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -153,7 +153,7 @@ static void PunkRayCheckGPUPointers(Primitive top) {
+                     prCheck(path, "mesh face indices", mesh->faceIndices,
+                             size_t(mesh->nTriangles) * sizeof(int));
+                     prCheck(path, "mesh primvars", mesh->punkrayPrimvars,
+-                            size_t(mesh->nPunkRayPrimvars) * sizeof(PunkRayMeshPrimvar));
++                            size_t(mesh->nPunkRayPrimvars + 1) * sizeof(PunkRayMeshPrimvar));
+                     for (int k = 0; k < mesh->nPunkRayPrimvars; ++k)
+                         prCheck(path, "mesh primvar data", mesh->punkrayPrimvars[k].data, 1);
+                     if (mesh->nPoses > 1) {
+diff --git a/src/pbrt/wavefront/intersect.h b/src/pbrt/wavefront/intersect.h
+index 953caaa..689fec5 100644
+--- a/src/pbrt/wavefront/intersect.h
++++ b/src/pbrt/wavefront/intersect.h
+@@ -265,10 +265,10 @@ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si,
+     if (!lm || !lm->PunkRayThinWall())
+         return false;
+     const PunkRayNormalMap *normalMap = lm->GetNormalMap();
+-    const bool mapped = normalMap && normalMap->texture;
++    const bool mapped = normalMap && normalMap->PunkRay();
+     if (mapped) {
+         Vector3f dpdu, dpdv;
+-        NormalMap(*normalMap, NormalBumpEvalContext(si), &dpdu, &dpdv);
++        NormalMap<TextureEvaluator>(*normalMap, NormalBumpEvalContext(si), &dpdu, &dpdv);
+         ctx.ns = FaceForward(Normal3f(Normalize(Cross(dpdu, dpdv))), si.n);
+         ctx.dpdus = dpdu;
+     }
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index f4bc949..ffa8069 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -153,12 +153,19 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 NormalBumpEvalContext bctx =
+                     w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                 Vector3f dpdvs;
++                // Punk Ray (GPUPLAN L17): only node graphs read these two, and
++                // filling them in every kernel costs time on the GPU.
++                if constexpr (std::is_same_v<TextureEvaluator,
++                                             PunkRayGraphTextureEvaluator>) {
++                    bctx.n = w.n;
++                    bctx.punkrayPrimvars = w.pv;
++                }
+                 // Punk Ray (GPUPLAN L17): textures only come to the universal
+                 // kernels (Material::CanEvaluateTextures).
+                 if constexpr (std::is_same_v<TextureEvaluator, BasicTextureEvaluator>)
+                     NormalMap(*normalMap->image, bctx, &dpdus, &dpdvs);
+                 else
+-                    NormalMap(*normalMap, bctx, &dpdus, &dpdvs);
++                    NormalMap<TextureEvaluator>(*normalMap, bctx, &dpdus, &dpdvs);
+                 ns = Normal3f(Normalize(Cross(dpdus, dpdvs)));
+                 ns = FaceForward(ns, w.n);
+ 
+@@ -184,7 +191,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             // Punk Ray (GPUPLAN L17): the viewer's direction for the BSDF.
+             Vector3f woBsdf = w.wo;
+             if constexpr (!std::is_same_v<TextureEvaluator, BasicTextureEvaluator>)
+-                if (normalMap && normalMap->texture)
++                if (normalMap && normalMap->PunkRay())
+                     woBsdf = bsdf.PunkRayWoFromSide(w.wo, Dot(w.wo, w.n) < 0 ? -1 : 1);
+             // Punk Ray (W17, patch 27): a thin wall's straight-through lobe.
+             bool canPass = false;
+-- 
+2.43.0
+

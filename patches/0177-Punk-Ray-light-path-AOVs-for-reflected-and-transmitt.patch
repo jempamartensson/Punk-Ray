@@ -1,7 +1,7 @@
 From 5dd45911084908f75a18c98b3362ef525ca81fa8 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 14 Dec 2026 20:24:55 +0100
-Subject: [PATCH 177/185] Punk Ray: light-path AOVs for reflected and
+Subject: [PATCH 177/186] Punk Ray: light-path AOVs for reflected and
  transmitted light together (patch 177)
 
 punkray:anyDiffuse and punkray:anySpecular, with Direct and Indirect.

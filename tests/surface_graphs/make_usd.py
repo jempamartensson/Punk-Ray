@@ -3,7 +3,7 @@
 """Cards whose colour or roughness comes from a node graph (GPUPLAN L17 step 2), for karma.sh.
 
 hython make_usd.py <dir> <imgtool>: writes graphs.usda, img.exr and names.txt (one card per name)."""
-import os, struct, subprocess, sys
+import math, os, struct, subprocess, sys
 out, imgtool = sys.argv[1:3]
 N = 64
 with open(out + '/img.pfm', 'wb') as f:
@@ -13,6 +13,14 @@ with open(out + '/img.pfm', 'wb') as f:
             u, v = (x + .5) / N, (y + .5) / N
             f.write(struct.pack('<3f', .1 + .7 * u, .1 + .6 * v, .7 if (u < .5) == (v < .5) else .2))
 subprocess.check_call([imgtool, 'convert', '--outfile', out + '/img.exr', out + '/img.pfm'])
+with open(out + '/nrm.pfm', 'wb') as f:  # a normal map: tilts up to 40 degrees, its x and y different
+    f.write(b'PF\n%d %d\n-1\n' % (N, N))
+    for y in range(N):
+        for x in range(N):
+            u, v = (x + .5) / N, (y + .5) / N
+            a, b = .6 * math.sin(6.2832 * u), .35 * math.sin(12.566 * v + 1)
+            f.write(struct.pack('<3f', .5 + .5 * a, .5 + .5 * b, .5 + .5 * (1 - a * a - b * b) ** .5))
+subprocess.check_call([imgtool, 'convert', '--outfile', out + '/nrm.exr', out + '/nrm.pfm'])
 
 cards = []  # name, nodes, material kind, connections
 
@@ -39,6 +47,7 @@ def std(name, nodes, color=None, extra=()):
 V2, F, C3, V3 = 'float2 outputs:out', 'float outputs:out', 'color3f outputs:out', 'float3 outputs:out'
 UV = node('uv', 'ND_texcoord_vector2', (), V2)
 IMG = 'asset inputs:file = @./img.exr@'
+NRM = 'asset inputs:file = @./nrm.exr@'
 
 
 def image(tex=None, *more):
@@ -98,6 +107,25 @@ std('rough', node('r', 'ND_ramplr_float', ['float inputs:valuel = .1', 'float in
     METAL + ('float inputs:specular_roughness.connect = ' + to('r.outputs:out'),))
 
 
+# Bump maps and graphs into normals (step 3), on a fairly sharp metal and on diffuse.
+N3 = 'float3 outputs:out'
+BUMP = lambda h, scale: node('b', 'ND_bump_vector3', ['float inputs:height.connect = ' + to(h + '.outputs:out'), 'float inputs:scale = %g' % scale], N3)
+NOISE = node('p', 'ND_position_vector3', (), V3) + node('p2', 'ND_multiply_vector3FA', ['float3 inputs:in1.connect = ' +
+    to('p.outputs:out'), 'float inputs:in2 = 4'], V3) + node('n', 'ND_noise3d_float', ['float3 inputs:position.connect = ' +
+    to('p2.outputs:out'), 'float inputs:amplitude = .06'], F)
+TON = 'float3 inputs:normal.connect = ' + to('b.outputs:out')
+GREY = ('float inputs:base = 1', 'float inputs:specular = 0', 'color3f inputs:base_color = (.7, .6, .4)', TON)
+SHINY = METAL + ('float inputs:specular_roughness = .3', TON)
+std('bump_noise', NOISE + BUMP('n', 1), None, GREY)
+std('bump_metal', NOISE + BUMP('n', 1), None, SHINY)
+std('bump_half', NOISE + BUMP('n', .5), None, GREY)
+std('bump_image', node('i', 'ND_image_float', [IMG], F) + node('h', 'ND_multiply_float', ['float inputs:in1.connect = ' +
+    to('i.outputs:out'), 'float inputs:in2 = .3'], F) + BUMP('h', 1), None, GREY)
+std('normal_rotated', UV + node('pl', 'ND_place2d_vector2', P2 + ['float inputs:rotate = 30'], V2) +
+    node('i', 'ND_image_vector3', [NRM, 'float2 inputs:texcoord.connect = ' + to('pl.outputs:out')], N3) +
+    node('b', 'ND_normalmap_float', ['float3 inputs:in.connect = ' + to('i.outputs:out'), 'float inputs:scale = .7'], N3), None, GREY)
+
+
 def usd(name, nodes, ins):
     cards.append((name, nodes + node('surf', 'UsdPreviewSurface', ['float inputs:roughness = 1', 'int inputs:useSpecularWorkflow = 1',
                   'color3f inputs:specularColor = (0, 0, 0)'] + ins, 'token outputs:surface'), 'surface', 'surf.outputs:surface'))
@@ -130,13 +158,30 @@ def Xform "World" {
     }
     def DomeLight "dome" {
         color3f inputs:color = (1, 1, 1)
-        float inputs:intensity = 1
+        float inputs:intensity = .3
     }
     def DistantLight "sun" {
-        float inputs:intensity = 2
+        float inputs:intensity = 500
         float inputs:angle = 5
         float3 xformOp:rotateXYZ = (-20, 25, 0)
         uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+    # Black, behind the cards: they are open, and only Punk Ray lights a tilted normal from behind.
+    def Mesh "back" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+        rel material:binding = </World/black>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-60, -60, -1), (60, -60, -1), (60, 60, -1), (-60, 60, -1)]
+        uniform token subdivisionScheme = "none"
+    }
+    def Material "black" {
+        token outputs:mtlx:surface.connect = </World/black/surf.outputs:out>
+        def Shader "surf" {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 0
+            float inputs:specular = 0
+            token outputs:out
+        }
     }
 '''
 def dome(n=4):  # a coarse piece of a sphere of radius 1.6 with smooth normals
@@ -160,6 +205,9 @@ FLAT = '''            int[] faceVertexCounts = [4]
             uniform token subdivisionScheme = "none"
             texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (interpolation = "vertex")
 '''
+std('normal_plain', node('i', 'ND_image_vector3', [NRM], N3) +
+    node('b', 'ND_normalmap_float', ['float3 inputs:in.connect = ' + to('i.outputs:out'), 'float inputs:scale = .7'], N3), None, GREY)
+std('bump_flat', '', None, GREY[:3])  # what the bump cards are without bumps
 for i, (name, nodes, out_, conn) in enumerate(cards):
     mat = '/World/%s/mat' % name
     s += '''    def Xform "%s" {

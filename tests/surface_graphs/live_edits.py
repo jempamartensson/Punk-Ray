@@ -64,12 +64,20 @@ def e_move_graph_card(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/nois
 def e_move_again(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/noise_mix/card')).SetTranslate((-.1, .2, 1))
 def e_edit_after_move(): put('noise_mix', 'p2', 'in2', 4.0)
 def e_disconnect(): node('checker', 'surf').GetInput('base_color').DisconnectSource()
+def e_bump_scale(): put('bump_noise', 'b', 'scale', 2.0)
+def e_bump_noise(): put('bump_metal', 'p2', 'in2', 7.0)
+def e_bump_move(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/bump_metal/card')).SetTranslate((.2, .1, .5))
+def e_bump_move_again(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/bump_metal/card')).SetTranslate((-.1, .2, 1))
+def e_bump_after_move(): put('bump_metal', 'n', 'amplitude', .1)
+def e_bump_off(): node('bump_half', 'surf').GetInput('normal').DisconnectSource()
+def e_bump_on(): node('bump_half', 'surf').GetInput('normal').ConnectToSource(node('bump_half', 'b').GetOutput('out'))
 
 e = engine()
 last, _ = image(e)
 bad = 0
 for f in (e_ramp, e_noise_scale, e_tint, e_rotate, e_place, e_place_to_graph, e_wrap, e_constant, e_roughness,
-          e_node_type, e_move_graph_card, e_move_again, e_edit_after_move, e_disconnect):
+          e_node_type, e_move_graph_card, e_move_again, e_edit_after_move, e_disconnect,
+          e_bump_scale, e_bump_noise, e_bump_move, e_bump_move_again, e_bump_after_move, e_bump_off, e_bump_on):
     f()
     a, dt = image(e)
     change, rel = abs(a - last).sum() / last.sum(), 0
