@@ -256,6 +256,12 @@ Normal maps: an image through MaterialX's `normalmap` (with its scale) or into U
 `normal`, on the CPU and the GPU, read at full resolution. One map serves the whole material: a coat
 normal of its own is reported, and so are bump maps, node graphs into normals and object-space maps,
 which aren't supported yet.
+Node graphs: MaterialX graphs (ramps, noise, math, images, primvars and nodes built from them in the
+standard library) drive colour, roughness and the other inputs that can vary, on the CPU and the GPU.
+Images placed by `place2d` or `UsdTransform2d`, with clamp, mirror or constant wrap modes, work too.
+Images inside a graph are read unfiltered (more noise at a distance, the same average). A graph of
+constants also works on inputs that only take a constant, such as IOR. Reported instead: graphs on
+opacity and emission, and graphs that read object-space normals, tangents or an image's alpha.
 True displacement: a material's displacement (MaterialX `displacement` node or UsdPreviewSurface
 `displacement`, driven by an image with constant scale/offset) displaces meshes with uvs, diced
 in screen space (`docs/images/displacement.png`: Punk Ray left, Karma right). Vector displacement

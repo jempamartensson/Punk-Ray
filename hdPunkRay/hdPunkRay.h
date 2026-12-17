@@ -337,6 +337,27 @@ bool HdPunkRay_CompileDisplacementGraph(const HdMaterialNetwork2 &net, const HdM
                                      std::vector<std::string> *images,
                                      std::vector<std::pair<std::string, int>> *primvars,
                                      std::string *error);
+// Node graphs on surface inputs (GPUPLAN L17): the graph driving `input` of
+// `node` as a pbrt "punkraygraph" texture's program, or a constant. `square`:
+// a roughness, given as GGX alpha. `foldOnly`: only constants are wanted.
+struct HdPunkRaySurfaceGraph {
+    struct Image {
+        std::string file, encoding, space;
+        bool clamp = false;
+    };
+    std::string program;
+    std::vector<Image> images;
+    std::vector<std::pair<std::string, int>> primvars;
+    bool isConst = false;
+    std::array<float, 4> value{0, 0, 0, 0};
+    int width = 1;
+};
+bool HdPunkRay_CompileSurfaceInput(const HdMaterialNetwork2 &net, const HdMaterialNode2 &node,
+                                   const char *input, bool square, bool foldOnly,
+                                   HdPunkRayRenderDelegate *delegate, HdPunkRaySurfaceGraph *graph,
+                                   std::string *error);
+// An image format pbrt reads (material.cpp).
+bool HdPunkRay_SupportedImage(const std::string &path);
 bool HdPunkRay_PreviewContexts();
 
 // Karma pyro shader node -> HdPunkRayMaterialDesc volume fields (material.cpp).

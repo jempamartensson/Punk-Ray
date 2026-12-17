@@ -297,6 +297,141 @@ bool _SupportedImage(const std::string &path)
     return false;
 }
 
+}  // namespace
+
+bool HdPunkRay_SupportedImage(const std::string &path) { return _SupportedImage(path); }
+
+namespace {
+
+// GPUPLAN L17: how an image node's texture coordinates reach the mesh's uv:
+// (u, v) * scale + offset, or something else (a graph), and its wrap mode.
+struct _UvMap {
+    bool affine = true;
+    GfVec2f scale{1.f}, offset{0.f};
+    std::string wrap;  // pbrt's "wrap", empty: repeat
+};
+
+GfVec2f _Vec2(const HdMaterialNode2 &n, const char *name, GfVec2f def)
+{
+    VtValue v = _Param(n, name);
+    if (v.IsHolding<GfVec2f>()) return v.UncheckedGet<GfVec2f>();
+    if (v.IsHolding<GfVec2d>()) return GfVec2f(v.UncheckedGet<GfVec2d>());
+    if (v.IsHolding<float>()) return GfVec2f(v.UncheckedGet<float>());
+    return def;
+}
+
+_UvMap _ImageUvMap(const _Net &net, const HdMaterialNode2 &image)
+{
+    _UvMap m;
+    const std::string &type = image.nodeTypeId.GetString();
+    const bool usd = type == "UsdUVTexture";
+    auto connected = [](const HdMaterialNode2 &n, std::initializer_list<const char *> names) {
+        for (const char *i : names)
+            if (n.inputConnections.count(TfToken(i)))
+                return true;
+        return false;
+    };
+    auto isUv = [](const HdMaterialNode2 *n) {  // the mesh's st (or nothing: the default)
+        if (!n)
+            return true;
+        const std::string &t = n->nodeTypeId.GetString();
+        if (TfStringStartsWith(t, "ND_texcoord"))
+            return true;
+        if (!_IsPrimvarNode(*n))
+            return false;
+        std::string name;
+        int width;
+        GfVec4f def;
+        _PrimvarReader(*n, &name, &width, &def);
+        return width == 2 && (name == "st" || name == "uv" || name == "UV0");
+    };
+    const HdMaterialNode2 *st = net.Upstream(image, TfToken(usd ? "st" : "texcoord"));
+    if (st && st->nodeTypeId == TfToken("UsdTransform2d")) {
+        if (connected(*st, {"scale", "rotation", "translation"}) || _Float(*st, "rotation", 0) != 0 ||
+            !isUv(net.Upstream(*st, TfToken("in"))))
+            m.affine = false;
+        m.scale = _Vec2(*st, "scale", GfVec2f(1.f));
+        m.offset = _Vec2(*st, "translation", GfVec2f(0.f));
+    } else if (st && TfStringStartsWith(st->nodeTypeId.GetString(), "ND_place2d")) {
+        const GfVec2f scale = _Vec2(*st, "scale", GfVec2f(1.f)), pivot = _Vec2(*st, "pivot", GfVec2f(0.f)),
+                      offset = _Vec2(*st, "offset", GfVec2f(0.f));
+        if (connected(*st, {"scale", "rotate", "offset", "pivot"}) || _Float(*st, "rotate", 0) != 0 ||
+            _Float(*st, "operationorder", 0) != 0 || scale[0] == 0 || scale[1] == 0 ||
+            !isUv(net.Upstream(*st, TfToken("texcoord"))))
+            m.affine = false;
+        else
+            for (int k = 0; k < 2; ++k) {
+                m.scale[k] = 1 / scale[k];
+                m.offset[k] = pivot[k] - pivot[k] / scale[k] - offset[k];
+            }
+    } else if (!isUv(st))
+        m.affine = false;
+    if (TfStringStartsWith(type, "ND_tiledimage_")) {
+        // ((uv * uvtiling - uvoffset) / realworldimagesize) * realworldtilesize
+        // (uvtiling: in _Builder::Texture).
+        if (connected(image, {"uvoffset", "realworldimagesize", "realworldtilesize"}) ||
+            _Vec2(image, "uvoffset", GfVec2f(0.f)) != GfVec2f(0.f) ||
+            _Vec2(image, "realworldimagesize", GfVec2f(1.f)) !=
+                _Vec2(image, "realworldtilesize", GfVec2f(1.f)))
+            m.affine = false;
+    } else if (TfStringStartsWith(type, "ND_gltf_image")) {
+        if (connected(image, {"scale", "rotate", "offset", "pivot"}) ||
+            _Vec2(image, "scale", GfVec2f(1.f)) != GfVec2f(1.f) || _Float(image, "rotate", 0) != 0 ||
+            _Vec2(image, "offset", GfVec2f(0.f)) != GfVec2f(0.f))
+            m.affine = false;
+    }
+    // Wrap modes: pbrt has one for both axes, without mirror.
+    auto mode = [&](const char *name) {
+        VtValue v = _Param(image, name);
+        return v.IsHolding<TfToken>()         ? v.UncheckedGet<TfToken>().GetString()
+               : v.IsHolding<std::string>() ? v.UncheckedGet<std::string>()
+                                              : std::string();
+    };
+    auto known = [](const std::string &w) {
+        return w == "clamp" || w == "black" || w == "constant" || w == "mirror";
+    };
+    const std::string u = mode(usd ? "wrapS" : "uaddressmode"), v = mode(usd ? "wrapT" : "vaddressmode");
+    if (known(u) || known(v)) {
+        const GfVec3f def = usd ? GfVec3f(0.f) : _Color(image, "default", GfVec3f(0.f));
+        if (u != v || u == "mirror" || (u == "constant" && def != GfVec3f(0.f)))
+            m.affine = false;
+        else
+            m.wrap = u == "clamp" ? "clamp" : "black";
+    }
+    return m;
+}
+
+// GPUPLAN L17: surface inputs driven by a graph of constants become constants,
+// so that inputs pbrt takes only as constants (IOR, thin film) accept them.
+void _FoldConstants(HdMaterialNetwork2 *net, HdPunkRayRenderDelegate *delegate)
+{
+    for (auto &kv : net->nodes) {
+        HdMaterialNode2 &n = kv.second;
+        const std::string &t = n.nodeTypeId.GetString();
+        auto has = [&](const char *w) { return t.find(w) != std::string::npos; };
+        if (t != "UsdPreviewSurface" && !has("surface") && !has("bsdf") && !has("edf") && !has("vdf"))
+            continue;
+        std::vector<TfToken> done;
+        for (auto const &c : n.inputConnections) {
+            HdPunkRaySurfaceGraph g;
+            std::string why;
+            if (c.second.empty() ||
+                !HdPunkRay_CompileSurfaceInput(*net, n, c.first.GetText(), false, true, delegate, &g,
+                                               &why) ||
+                !g.isConst)
+                continue;
+            const auto &v = g.value;
+            n.parameters[c.first] = g.width == 1   ? VtValue(v[0])
+                                    : g.width == 2 ? VtValue(GfVec2f(v[0], v[1]))
+                                    : g.width == 3 ? VtValue(GfVec3f(v[0], v[1], v[2]))
+                                                   : VtValue(GfVec4f(v[0], v[1], v[2], v[3]));
+            done.push_back(c.first);
+        }
+        for (const TfToken &i : done)
+            n.inputConnections.erase(i);
+    }
+}
+
 struct _Builder {
     _Net net;
     std::string prefix;  // unique texture name prefix
@@ -311,6 +446,7 @@ struct _Builder {
     // Say when a surface input's node graph can't be followed (displacement
     // folds nodes itself and asks speculatively: off there).
     bool warnDropped = false;
+    bool graphs = true;  // off for normal maps, which only take images
 
     // Follow `input` on `node`: returns a named pbrt texture if it's driven by an
     // image, sets *fromPrimvar if it reads displayColor-like primvars.
@@ -577,6 +713,54 @@ struct _Builder {
         return name;
     }
 
+    // GPUPLAN L17: the node graph on `input` as a pbrt "punkraygraph" texture;
+    // empty (*why) when it can't be one.
+    std::string GraphTexture(const HdMaterialNode2 &node, const char *input, bool isColor,
+                             bool roughness, std::string *why) {
+        // Opacity is evaluated in the ray tracing kernels, and emission needs
+        // the light's power (L17 step 4).
+        const std::string in = input;
+        if (!graphs) {
+            *why = "a normal map only takes an image";
+            return {};
+        }
+        if (in.find("opacity") != std::string::npos || in.find("emissi") != std::string::npos) {
+            *why = "node graphs aren't supported on opacity and emission";
+            return {};
+        }
+        HdPunkRaySurfaceGraph g;
+        if (!HdPunkRay_CompileSurfaceInput(net.net, node, input, roughness, false, delegate, &g, why))
+            return {};
+        const std::string name = prefix + "_" + input + std::to_string(texCount++);
+        std::ostringstream os, uses, spaces, pvs;
+        for (size_t i = 0; i < g.images.size(); ++i) {
+            const auto &im = g.images[i];
+            const std::string image = name + "_image" + std::to_string(i);
+            os << "Texture " << HdPunkRay_Quote(image) << " \"float\" \"imagemap\" \"string filename\" "
+               << HdPunkRay_Quote(im.file) << " \"string encoding\" " << HdPunkRay_Quote(im.encoding)
+               << (im.clamp ? " \"string wrap\" \"clamp\"" : "") << "\n";
+            uses << " \"texture punkraygraphimage" << i << "\" " << HdPunkRay_Quote(image);
+            spaces << " " << HdPunkRay_Quote(im.space);
+        }
+        for (const auto &pv : g.primvars) {
+            pvs << " " << HdPunkRay_Quote(pv.first) << " \"" << pv.second << "\"";
+            if (std::find(desc.surfacePrimvars.begin(), desc.surfacePrimvars.end(), pv) ==
+                desc.surfacePrimvars.end())
+                desc.surfacePrimvars.push_back(pv);
+        }
+        os << "Texture " << HdPunkRay_Quote(name) << (isColor ? " \"spectrum\"" : " \"float\"")
+           << " \"punkraygraph\" \"string punkraygraph\" " << HdPunkRay_Quote(g.program);
+        if (!g.images.empty())
+            os << " \"string punkraygraphspaces\" [" << spaces.str() << " ]" << uses.str();
+        if (!g.primvars.empty())
+            os << " \"string punkraygraphprimvars\" [" << pvs.str() << " ]";
+        os << "\n";
+        desc.textures += os.str();
+        if (roughness)
+            alphaTextures.insert(name);
+        return name;
+    }
+
     std::string Texture(const HdMaterialNode2 &node, const char *input, bool isColor,
                         bool *fromPrimvar = nullptr, bool roughness = false) {
         TfToken output;
@@ -625,12 +809,49 @@ struct _Builder {
             return PrimvarTexture(pv, width, def, input, isColor, roughness);
         }
         if (!_IsTextureNode(*up)) {
-            if (warnDropped)
-                PUNKRAY_WARN("hdPunkRay: %s: input %s is driven by %s; node graphs "
-                             "other than image textures and primvar readers aren't supported "
-                             "on surface inputs, using the input's value",
-                             prefix.c_str(), input, up->nodeTypeId.GetText());
+            if (warnDropped) {
+                std::string why;
+                const std::string graph = GraphTexture(node, input, isColor, roughness, &why);
+                if (!graph.empty())
+                    return graph;
+                PUNKRAY_WARN("hdPunkRay: %s: the node graph on input %s (%s) can't be used: %s; "
+                             "using the input's value",
+                             prefix.c_str(), input, up->nodeTypeId.GetText(), why.c_str());
+            }
             return {};
+        }
+        // GPUPLAN L17: images whose coordinates, wrap modes, channel or bias
+        // pbrt's imagemap can't say are graphs (read unfiltered).
+        _UvMap uv;
+        if (warnDropped) {
+            uv = _ImageUvMap(net, *up);
+            const bool usd = up->nodeTypeId == TfToken("UsdUVTexture");
+            bool graph = !uv.affine;
+            if (usd) {
+                const std::string out = output.GetString();
+                graph |= graphs && !isColor && (out == "r" || out == "g" || out == "b");
+                const VtValue b = _Param(*up, "bias"), k = _Param(*up, "scale");
+                if (b.IsHolding<GfVec4f>()) {
+                    const GfVec4f v = b.UncheckedGet<GfVec4f>();
+                    graph |= v[0] != 0 || v[1] != 0 || v[2] != 0;
+                }
+                if (k.IsHolding<GfVec4f>()) {
+                    const GfVec4f v = k.UncheckedGet<GfVec4f>();
+                    graph |= v[0] != v[1] || v[1] != v[2];
+                }
+            }
+            if (graph) {
+                std::string why;
+                const std::string g = GraphTexture(node, input, isColor, roughness, &why);
+                if (!g.empty())
+                    return g;
+                if (!uv.affine) {
+                    PUNKRAY_WARN("hdPunkRay: %s: the image on input %s is read without its texture "
+                                 "coordinates' graph or wrap modes: %s",
+                                 prefix.c_str(), input, why.c_str());
+                    uv = _UvMap{};
+                }
+            }
         }
         std::string file = _AssetPath(_Param(*up, "file"));
         // Houdini op: images (COP nodes) are cooked into a float file; they
@@ -761,9 +982,17 @@ struct _Builder {
                         tiling = val.UncheckedGet<GfVec2f>();
                 }
             }
-            if (tiling != GfVec2f(1.f))
-                os << " \"float uscale\" " << tiling[0] << " \"float vscale\" " << tiling[1];
+            for (int k = 0; k < 2; ++k) {
+                uv.scale[k] *= tiling[k];
+                uv.offset[k] *= tiling[k];
+            }
         }
+        if (uv.scale != GfVec2f(1.f))
+            os << " \"float uscale\" " << uv.scale[0] << " \"float vscale\" " << uv.scale[1];
+        if (uv.offset != GfVec2f(0.f))
+            os << " \"float udelta\" " << uv.offset[0] << " \"float vdelta\" " << uv.offset[1];
+        if (!uv.wrap.empty() && !_TileToken(file))
+            os << " \"string wrap\" " << HdPunkRay_Quote(uv.wrap);
         VtValue scale = _Param(*up, "scale");
         if (scale.IsHolding<GfVec4f>()) {
             GfVec4f s = scale.UncheckedGet<GfVec4f>();
@@ -781,6 +1010,11 @@ struct _Builder {
     // and bias give the tangent-space normal. Empty: none. *why says what can't
     // be translated (bump, graphs, object-space maps).
     std::string NormalMap(const HdMaterialNode2 &node, const char *input, std::string *why) {
+        struct ImagesOnly {
+            bool &flag;
+            ~ImagesOnly() { flag = true; }
+        } imagesOnly{graphs};
+        graphs = false;
         const HdMaterialNode2 *up = net.Upstream(node, TfToken(input));
         for (int i = 0; up && i < 8 && TfStringStartsWith(up->nodeTypeId.GetString(), "ND_dot_");
              ++i)
@@ -914,15 +1148,6 @@ struct _Builder {
 // node becomes the closest pbrt material. Unauthored inputs take the pbrlib
 // nodedef defaults (Hydra passes authored values only). Roughness on BSDF
 // nodes is already GGX alpha.
-
-GfVec2f _Vec2(const HdMaterialNode2 &n, const char *name, GfVec2f def)
-{
-    VtValue v = _Param(n, name);
-    if (v.IsHolding<GfVec2f>()) return v.UncheckedGet<GfVec2f>();
-    if (v.IsHolding<GfVec2d>()) return GfVec2f(v.UncheckedGet<GfVec2d>());
-    if (v.IsHolding<float>()) return GfVec2f(v.UncheckedGet<float>());
-    return def;
-}
 
 std::string _String(const HdMaterialNode2 &n, const char *name, const char *def)
 {
@@ -1906,6 +2131,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                                 cn.upstreamNode.GetText(), cn.upstreamOutputName.GetText());
             }
         }
+        _FoldConstants(&net2, _delegate);
         auto term = net2.terminals.find(HdMaterialTerminalTokens->surface);
         const HdMaterialNode2 *surf = nullptr;
         if (term != net2.terminals.end()) {

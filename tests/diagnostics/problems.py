@@ -5,8 +5,8 @@
 # UsdPreviewSurface reads a missing texture, an unsupported format (.tif) and
 # a UDIM path without tiles must render to the end (before, the missing file stopped pbrt)
 # and be listed in the render stats (problems, problem_count, the stage line).
-# A fourth has node graphs and a normal map on its inputs that the delegate
-# drops (warned).
+# A fourth has node graphs and a normal map on its inputs, some of which the
+# delegate drops (warned).
 #
 #   hython tests/diagnostics/problems.py
 import os, sys, tempfile, time
@@ -38,9 +38,9 @@ for i, (name, path) in enumerate(files.items()):
         tex.ConnectableAPI(), 'rgb')
     mat.CreateSurfaceOutput().ConnectToSource(pbr.ConnectableAPI(), 'surface')
     UsdShade.MaterialBindingAPI.Apply(ball.GetPrim()).Bind(mat)
-# Node graphs on surface inputs that aren't images or primvars (a ramp on an
-# input the mapping reads, a constant node on one it takes as a constant)
-# fall back to the inputs' values and say so.
+# Node graphs on surface inputs: a ramp on the colour and a constant node on an
+# input taken as a constant work (GPUPLAN L17); the ramp on the opacity and one
+# on an input taken as a constant fall back to the inputs' values and say so.
 ball = UsdGeom.Sphere.Define(st, '/World/graph')
 ball.AddTranslateOp().Set(Gf.Vec3d(0, 2.5, 0))
 mat = UsdShade.Material.Define(st, '/World/mat_graph')
@@ -51,6 +51,12 @@ ramp.CreateIdAttr('ND_ramplr_color3')
 ramp.CreateInput('valuer', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1, 0, 0))
 ss.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).ConnectToSource(
     ramp.CreateOutput('out', Sdf.ValueTypeNames.Color3f))
+ss.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).ConnectToSource(
+    ramp.GetOutput('out'))
+framp = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('framp'))
+framp.CreateIdAttr('ND_ramplr_float')
+ss.CreateInput('thin_film_IOR', Sdf.ValueTypeNames.Float).ConnectToSource(
+    framp.CreateOutput('out', Sdf.ValueTypeNames.Float))
 const = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('film'))
 const.CreateIdAttr('ND_constant_float')
 const.CreateInput('value', Sdf.ValueTypeNames.Float).Set(500)
@@ -100,11 +106,14 @@ if s.get('render_stage_label') != 'Done':
 for want in ('texture file not found: ' + files['missing'],
              files['tif'] + ': unsupported image format',
              'texture file not found: ' + files['udim'],
-             'input base_color is driven by ND_ramplr_color3',
-             'thin_film_thickness (ND_constant_float)',
+             "the node graph on input opacity (ND_ramplr_color3) can't be used",
+             'thin_film_IOR (ND_ramplr_float)',
              "a normal map without an image isn't supported"):
     if not any(want in pr for pr in problems):
         fails.append('missing problem: %s' % want)
+for unwanted in ('base_color', 'thin_film_thickness'):
+    if any(unwanted in pr for pr in problems):
+        fails.append('reported though it works: %s' % unwanted)
 if s.get('problem_count', 0) < 6:
     fails.append('problem_count %s' % s.get('problem_count'))
 if 'problems, see console' not in s.get('rendererStage', ''):

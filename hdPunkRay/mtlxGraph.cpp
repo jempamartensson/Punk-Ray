@@ -13,14 +13,19 @@
 #include "pxr/base/gf/vec2f.h"
 #include "pxr/base/gf/vec3f.h"
 #include "pxr/base/gf/vec4f.h"
+#include "pxr/base/tf/pathUtils.h"
 #include "pxr/base/tf/stringUtils.h"
 
 #include <filesystem>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <optional>
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -170,8 +175,12 @@ V4 ParseValue(const std::string &s, const std::string &type)
 
 class Compiler {
   public:
-    Compiler(const HdMaterialNetwork2 &net, HdPunkRayRenderDelegate *delegate)
-        : _net(net), _delegate(delegate) {}
+    Compiler(const HdMaterialNetwork2 &net, HdPunkRayRenderDelegate *delegate,
+             bool surface = false, bool foldOnly = false)
+        : _net(net), _delegate(delegate), _surface(surface), _foldOnly(foldOnly) {}
+
+    // Surface inputs (GPUPLAN L17): images with their color space.
+    std::vector<HdPunkRaySurfaceGraph::Image> surfaceImages;
 
     std::ostringstream code;
     std::vector<std::string> images;
@@ -202,14 +211,105 @@ class Compiler {
         }
         r.reg = NewReg();
         _consts[v] = r.reg;
+        _constRegs[r.reg] = v;
         code << "c " << r.reg << " " << v[0] << " " << v[1] << " " << v[2] << " " << v[3]
              << ";";
         return r;
     }
     Val ConstF(float f) { return Const(V4{f, f, f, f}, 1); }
 
+    // Surface inputs: an operation on constants is done here (as pbrt's
+    // evaluator does it), so a constant graph is a constant.
+    std::optional<V4> Fold(const std::string &op, const std::vector<int> &a) const
+    {
+        if (!_surface)
+            return {};
+        static const std::map<std::string, int> regs = {
+            {"abs", 1},  {"sign", 1}, {"floor", 1}, {"ceil", 1}, {"round", 1}, {"fract", 1},
+            {"sqrt", 1}, {"sin", 1},  {"cos", 1},   {"exp", 1},  {"ln", 1},    {"add", 2},
+            {"sub", 2},  {"mul", 2},  {"div", 2},   {"pow", 2},  {"min", 2},   {"max", 2},
+            {"clamp", 3}, {"mix", 3}, {"ext", 1},   {"cvt", 1},  {"dot", 2},   {"ifgt", 4},
+            {"ifge", 4}, {"ifeq", 4}, {"comb", -1}};
+        auto it = regs.find(op);
+        if (it == regs.end())
+            return {};
+        const int n = it->second < 0 ? int(a.size()) : it->second;
+        std::vector<V4> x;
+        for (int i = 0; i < n; ++i) {
+            auto c = _constRegs.find(a[i]);
+            if (c == _constRegs.end())
+                return {};
+            x.push_back(c->second);
+        }
+        V4 r{0, 0, 0, 0};
+        auto each = [&](auto f) {
+            for (int k = 0; k < 4; ++k)
+                r[k] = f(k);
+        };
+        if (op == "abs") each([&](int k) { return std::fabs(x[0][k]); });
+        else if (op == "sign") each([&](int k) { return x[0][k] > 0 ? 1.f : x[0][k] < 0 ? -1.f : 0.f; });
+        else if (op == "floor") each([&](int k) { return std::floor(x[0][k]); });
+        else if (op == "ceil") each([&](int k) { return std::ceil(x[0][k]); });
+        else if (op == "round") each([&](int k) { return std::round(x[0][k]); });
+        else if (op == "fract") each([&](int k) { return x[0][k] - std::floor(x[0][k]); });
+        else if (op == "sqrt") each([&](int k) { return std::sqrt(x[0][k]); });
+        else if (op == "sin") each([&](int k) { return std::sin(x[0][k]); });
+        else if (op == "cos") each([&](int k) { return std::cos(x[0][k]); });
+        else if (op == "exp") each([&](int k) { return std::exp(x[0][k]); });
+        else if (op == "ln") each([&](int k) { return std::log(x[0][k]); });
+        else if (op == "add") each([&](int k) { return x[0][k] + x[1][k]; });
+        else if (op == "sub") each([&](int k) { return x[0][k] - x[1][k]; });
+        else if (op == "mul") each([&](int k) { return x[0][k] * x[1][k]; });
+        else if (op == "div") each([&](int k) { return x[0][k] / x[1][k]; });
+        else if (op == "pow") each([&](int k) { return std::pow(x[0][k], x[1][k]); });
+        else if (op == "min") each([&](int k) { return std::min(x[0][k], x[1][k]); });
+        else if (op == "max") each([&](int k) { return std::max(x[0][k], x[1][k]); });
+        else if (op == "clamp")
+            each([&](int k) { return std::min(std::max(x[0][k], x[1][k]), x[2][k]); });
+        else if (op == "mix")
+            each([&](int k) { return x[1][k] + (x[0][k] - x[1][k]) * x[2][k]; });
+        else if (op == "ext") each([&](int) { return x[0][std::clamp(a[1], 0, 3)]; });
+        else if (op == "cvt") {
+            if (a[1] == 1)
+                each([&](int) { return x[0][0]; });
+            else
+                each([&](int k) { return k < a[1] ? x[0][k] : (k == 3 && a[2] == 4) ? 1.f : 0.f; });
+        } else if (op == "dot") {
+            float d = 0;
+            for (int k = 0; k < std::clamp(a[2], 1, 4); ++k)
+                d += x[0][k] * x[1][k];
+            each([&](int) { return d; });
+        } else if (op == "comb") {
+            for (int k = 0; k < n && k < 4; ++k)
+                r[k] = x[k][0];
+        } else {
+            const float p = x[0][0], q = x[1][0];
+            r = x[(op == "ifgt" ? p > q : op == "ifge" ? p >= q : p == q) ? 2 : 3];
+        }
+        // (Lanes a value doesn't have may be 0 / 0.)
+        for (float &f : r)
+            if (!std::isfinite(f))
+                f = 0;
+        return r;
+    }
+
     Val Emit(const char *op, std::initializer_list<int> args, int width)
     {
+        if (std::optional<V4> f = Fold(op, args))
+            return Const(*f, width);
+        if (_surface) {
+            // What a hit doesn't have (PunkRayGraphShader in pbrt's textures.h).
+            const std::string o = op;
+            const bool object = args.size() == 1 && *args.begin() == 0;
+            if (o == "pos" && object)  // the points, as a primvar
+                return Emit("pv", {PrimvarSlot(HdPunkRay_ObjectPPrimvar, 3), ConstF(0).reg}, 3);
+            if (o == "nrm" && object)
+                Fail("object-space normals aren't supported on surface inputs");
+            if (o == "tan3" || o == "btan")
+                Fail("tangents aren't supported on surface inputs");
+            if (o == "ext" && _alphaRegs.count(*args.begin()) && *(args.begin() + 1) == 3)
+                Fail("an image's alpha isn't supported in node graphs");
+        }
         Val r;
         r.reg = NewReg();
         r.width = width;
@@ -231,6 +331,8 @@ class Compiler {
         if (it != _memo.end())
             return it->second;
         const std::string nodedef = node.nodeTypeId.GetString();
+        if (_surface && TfStringStartsWith(nodedef, "Usd"))
+            return _memo[key] = UsdNode(node, nodedef, output);
         auto d = Lib().defs.find(nodedef);
         if (d == Lib().defs.end())
             Fail("unknown node " + nodedef);
@@ -250,8 +352,112 @@ class Compiler {
             }
             return Default(*def, name);
         };
+        const HdMaterialNode2 *outer = _graphNode;
+        _graphNode = &node;
         Val v = CompileNode(d->second, in, output.empty() ? "out" : output, &node);
+        _graphNode = outer;
         _memo[key] = v;
+        return v;
+    }
+
+    // UsdPreviewSurface's own nodes (surface inputs).
+    Val UsdNode(const HdMaterialNode2 &node, const std::string &type, const std::string &output)
+    {
+        auto input = [&](const char *name, const Val &def) -> Val {
+            auto c = node.inputConnections.find(TfToken(name));
+            if (c != node.inputConnections.end() && !c->second.empty()) {
+                auto up = _net.nodes.find(c->second.front().upstreamNode);
+                if (up == _net.nodes.end())
+                    Fail("missing upstream node");
+                return HydraOutput(up->second, c->second.front().upstreamOutputName.GetString());
+            }
+            auto p = node.parameters.find(TfToken(name));
+            return p == node.parameters.end() ? def : FromVtValue(p->second, "float");
+        };
+        auto token = [&](const char *name) {
+            auto p = node.parameters.find(TfToken(name));
+            return p == node.parameters.end() ? std::string() : Str(FromVtValue(p->second, "string"));
+        };
+        if (TfStringStartsWith(type, "UsdPrimvarReader_")) {
+            const std::string name = token("varname"), t = type.substr(type.rfind('_') + 1);
+            const int w = t == "float2" ? 2 : t == "float4" ? 4 : (t == "float" || t == "int") ? 1 : 3;
+            if (name.empty() || t == "string" || t == "matrix")
+                Fail("unsupported " + type);
+            if (w == 2 && (name == "st" || name == "uv"))
+                return Emit("uv", {}, 2);
+            return Emit("pv", {PrimvarSlot(name, w), R(input("fallback", ConstF(0)), "fallback")}, w);
+        }
+        if (type == "UsdTransform2d") {  // scale, rotate (counterclockwise), translate
+            Val s = Emit("mul", {R(input("in", Emit("uv", {}, 2)), "in"),
+                                 R(input("scale", Const(V4{1, 1, 0, 0}, 2)), "scale")}, 2);
+            Val angle = Emit("mul", {R(input("rotation", ConstF(0)), "rotation"), ConstF(-1).reg}, 1);
+            Val t = Emit("rot2", {s.reg, angle.reg}, 2);
+            return Emit("add", {t.reg, R(input("translation", ConstF(0)), "translation")}, 2);
+        }
+        if (type != "UsdUVTexture")
+            Fail("unsupported node " + type);
+        const bool color = output == "rgb";
+        const int lane = output == "r" ? 0 : output == "g" ? 1 : output == "b" ? 2 : -1;
+        if (!color && lane < 0)
+            Fail("an image's alpha isn't supported in node graphs");
+        std::string space = token("sourceColorSpace");
+        if (space.empty())
+            space = token("colorSpace:file");
+        // (As _Builder::Texture: "auto" decodes 8-bit colours, not data.)
+        auto wrap = [&](const char *name) {
+            const std::string m = token(name);
+            return m == "clamp" ? 1 : m == "black" ? 2 : m == "mirror" ? 3 : 0;
+        };
+        Val img = ImageLookup(token("file"), color && space != "raw" ? "sRGB" : "linear",
+                              !color || space == "raw" ? "" : space == "sRGB" ? "srgb" : "file",
+                              R(input("st", Emit("uv", {}, 2)), "st"), Const(V4{0, 0, 0, 0}, 3).reg,
+                              3, wrap("wrapS"), wrap("wrapT"));
+        Val m = Emit("mul", {img.reg, R(input("scale", ConstF(1)), "scale")}, 3);
+        Val v = Emit("add", {m.reg, R(input("bias", ConstF(0)), "bias")}, 3);
+        return color ? v : Emit("ext", {v.reg, lane}, 1);
+    }
+
+    // Image `file` in a surface graph. `space` as pbrt's "punkraygraphspaces".
+    Val ImageLookup(std::string file, std::string encoding, std::string space, int st, int def,
+                    int W, int uwrap, int vwrap)
+    {
+        if (_foldOnly)
+            Fail("an image");
+        if (TfStringStartsWith(file, "op:")) {  // COPs hold linear working-space values
+            file = _delegate ? _delegate->GetHoudiniImage(file) : std::string();
+            encoding = "linear";
+            space = "";
+        } else if (!file.empty() && _delegate) {
+            const std::string ext = TfStringToLower(TfGetExtension(file));
+            if (ext == "tx" || ext == "tif" || ext == "tiff" || ext == "rat") {
+                const std::string c = _delegate->GetConvertedImage(file);
+                if (!c.empty())
+                    file = c;
+            }
+        }
+        if (file.empty())
+            Fail("an image without a file");
+        if (!HdPunkRay_SupportedImage(file))
+            Fail("unsupported image format: " + file);
+        const bool tiled = HdPunkRay_TileToken(file) != nullptr;
+        if (tiled ? HdPunkRay_ListTiles(file).empty() : !std::filesystem::exists(file))
+            Fail("image file not found: " + file);
+        if (tiled)
+            uwrap = vwrap = 0;
+        const bool clamp = uwrap != 0 && vwrap != 0;
+        int index = -1;
+        for (size_t i = 0; i < surfaceImages.size(); ++i) {
+            const auto &im = surfaceImages[i];
+            if (im.file == file && im.encoding == encoding && im.space == space && im.clamp == clamp)
+                index = int(i);
+        }
+        if (index < 0) {
+            index = int(surfaceImages.size());
+            surfaceImages.push_back({file, encoding, space, clamp});
+        }
+        Val v = Emit("img", {index, st, def, W, uwrap, vwrap}, W);
+        if (W == 4)
+            _alphaRegs.insert(v.reg);
         return v;
     }
 
@@ -549,6 +755,8 @@ class Compiler {
                     for (int k = 0; k < w; ++k)
                         lanes.push_back(Emit("ext", {R(v, p.name.c_str()), k}, 1).reg);
             }
+            if (std::optional<V4> f = Fold("comb", lanes))
+                return Const(*f, W);
             Val r;
             r.reg = NewReg();
             r.width = W;
@@ -625,6 +833,34 @@ class Compiler {
 
     Val Image(const NodeDef &def, const Resolver &in, int W, const HdMaterialNode2 *hd)
     {
+        if (_surface) {
+            // Color space names as in _Builder::Texture (material.cpp). Inside a
+            // nodegraph (tiledimage) it's on the node the graph stands for.
+            const HdMaterialNode2 *n = hd ? hd : _graphNode;
+            std::string cs;
+            if (n) {
+                auto p = n->parameters.find(TfToken("colorSpace:file"));
+                if (p != n->parameters.end())
+                    cs = TfStringToLower(Str(FromVtValue(p->second, "string")));
+            }
+            auto has = [&](const char *t) { return cs.find(t) != std::string::npos; };
+            const bool color = !def.outputs.empty() &&
+                               TfStringStartsWith(def.outputs.front().type, "color");
+            const std::string space =
+                !color || has("raw") || has("data") || has("non-color") ? ""
+                : has("acescg") || has("ap1")                           ? "acescg"
+                : has("2020")                                           ? "rec2020"
+                : has("srgb") || has("709")                             ? "srgb"
+                                                                        : "file";
+            auto mode = [&](const char *name) {
+                const std::string m = Str(in(name));
+                return m == "clamp" ? 1 : m == "constant" ? 2 : m == "mirror" ? 3 : 0;
+            };
+            return ImageLookup(Str(in("file")),
+                               color && has("srgb") && cs.find("lin") != 0 ? "sRGB" : "linear", space,
+                               I_("texcoord", in), I_("default", in), W, mode("uaddressmode"),
+                               mode("vaddressmode"));
+        }
         std::string file = Str(in("file"));
         if (TfStringStartsWith(file, "op:"))
             file = _delegate ? _delegate->GetHoudiniImage(file) : std::string();
@@ -674,9 +910,48 @@ class Compiler {
     HdPunkRayRenderDelegate *_delegate;
     std::map<std::pair<const void *, std::string>, Val> _memo;
     std::map<V4, int> _consts;
+    std::map<int, V4> _constRegs;  // the values of constant registers
+    bool _surface = false, _foldOnly = false;
+    const HdMaterialNode2 *_graphNode = nullptr;  // the Hydra node being compiled
+    std::set<int> _alphaRegs;                     // images with four channels
 };
 
 }  // namespace
+
+bool HdPunkRay_CompileSurfaceInput(const HdMaterialNetwork2 &net, const HdMaterialNode2 &node,
+                                   const char *input, bool square, bool foldOnly,
+                                   HdPunkRayRenderDelegate *delegate, HdPunkRaySurfaceGraph *graph,
+                                   std::string *error)
+{
+    Compiler comp(net, delegate, true, foldOnly);
+    try {
+        auto c = node.inputConnections.find(TfToken(input));
+        if (c == node.inputConnections.end() || c->second.empty())
+            Fail("not connected");
+        auto up = net.nodes.find(c->second.front().upstreamNode);
+        if (up == net.nodes.end())
+            Fail("missing upstream node");
+        Val v = comp.HydraOutput(up->second, c->second.front().upstreamOutputName.GetString());
+        int reg = comp.R(v, input);
+        if (square) {  // roughness r -> GGX alpha r^2
+            v = comp.Emit("clamp", {reg, comp.ConstF(0).reg, comp.ConstF(1).reg}, v.width);
+            v = comp.Emit("mul", {v.reg, v.reg}, v.width);
+            reg = v.reg;
+        }
+        comp.code << "out " << reg;
+        graph->isConst = v.isConst;
+        graph->value = v.constVal;
+        graph->width = v.width;
+    } catch (const CompileError &e) {
+        if (error)
+            *error = e.what;
+        return false;
+    }
+    graph->program = comp.code.str();
+    graph->images = comp.surfaceImages;
+    graph->primvars = comp.primvars;
+    return true;
+}
 
 bool HdPunkRay_CompileDisplacementGraph(const HdMaterialNetwork2 &net, const HdMaterialNode2 &disp,
                                      HdPunkRayRenderDelegate *delegate, std::string *program,

@@ -1,7 +1,7 @@
 From 22162bac4bff1269810029fb3308a94669c1d136 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Mon, 14 Dec 2026 15:04:52 +0100
-Subject: [PATCH 173/184] Punk Ray: adaptive sampling (patch 173)
+Subject: [PATCH 173/185] Punk Ray: adaptive sampling (patch 173)
 
 PERFPLAN P4, off by default. Film "bool punkrayadaptive", "integer punkrayadaptivemin" (32): after a
 uniform start, rounds of samples go to the pixels where they lower the error most. punkrayspptarget is
