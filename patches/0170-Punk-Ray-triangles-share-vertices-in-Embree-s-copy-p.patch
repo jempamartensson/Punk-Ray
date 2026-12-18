@@ -1,7 +1,7 @@
 From 00b30495f60d63abae44ca7cebf1a61fff418d85 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Sun, 13 Dec 2026 10:05:55 +0100
-Subject: [PATCH 170/186] Punk Ray: triangles share vertices in Embree's copy
+Subject: [PATCH 170/187] Punk Ray: triangles share vertices in Embree's copy
  (patch 170)
 
 PERFPLAN P8.3. Each triangle had three vertices of its own in Embree's buffers (48 bytes with its

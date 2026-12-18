@@ -39,8 +39,9 @@ for i, (name, path) in enumerate(files.items()):
     mat.CreateSurfaceOutput().ConnectToSource(pbr.ConnectableAPI(), 'surface')
     UsdShade.MaterialBindingAPI.Apply(ball.GetPrim()).Bind(mat)
 # Node graphs on surface inputs: a ramp on the colour and a constant node on an
-# input taken as a constant work (GPUPLAN L17); the ramp on the opacity and one
-# on an input taken as a constant fall back to the inputs' values and say so.
+# input taken as a constant work (GPUPLAN L17); the ramp on the opacity of this
+# emitting surface and one on an input taken as a constant fall back to the
+# inputs' values and say so.
 ball = UsdGeom.Sphere.Define(st, '/World/graph')
 ball.AddTranslateOp().Set(Gf.Vec3d(0, 2.5, 0))
 mat = UsdShade.Material.Define(st, '/World/mat_graph')
@@ -53,6 +54,7 @@ ss.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).ConnectToSource(
     ramp.CreateOutput('out', Sdf.ValueTypeNames.Color3f))
 ss.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).ConnectToSource(
     ramp.GetOutput('out'))
+ss.CreateInput('emission', Sdf.ValueTypeNames.Float).Set(.2)  # (opacity graphs don't go with emission)
 framp = UsdShade.Shader.Define(st, mat.GetPath().AppendChild('framp'))
 framp.CreateIdAttr('ND_ramplr_float')
 ss.CreateInput('thin_film_IOR', Sdf.ValueTypeNames.Float).ConnectToSource(
@@ -107,7 +109,7 @@ if s.get('render_stage_label') != 'Done':
 for want in ('texture file not found: ' + files['missing'],
              files['tif'] + ': unsupported image format',
              'texture file not found: ' + files['udim'],
-             "the node graph on input opacity (ND_ramplr_color3) can't be used",
+             "the node graph on input opacity can't be used on a surface that emits light",
              'thin_film_IOR (ND_ramplr_float)',
              "the material's layers have different normals"):
     if not any(want in pr for pr in problems):

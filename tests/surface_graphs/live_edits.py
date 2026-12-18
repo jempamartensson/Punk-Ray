@@ -64,6 +64,18 @@ def e_move_graph_card(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/nois
 def e_move_again(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/noise_mix/card')).SetTranslate((-.1, .2, 1))
 def e_edit_after_move(): put('noise_mix', 'p2', 'in2', 4.0)
 def e_disconnect(): node('checker', 'surf').GetInput('base_color').DisconnectSource()
+def e_emit_ramp(): put('emit', 'r', 'valuel', Gf.Vec3f(.2, 2, .2))
+def e_emit_noise(): put('emit', 'p2', 'in2', 9.0)
+def e_emit_move(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/emit/card')).SetTranslate((.3, -.2, .6))
+def e_emit_after_move(): put('emit', 'n', 'amplitude', .8)
+def e_emit_off(): node('emit', 'surf').GetInput('emission_color').DisconnectSource()
+def e_emit_on(): node('emit', 'surf').GetInput('emission_color').ConnectToSource(node('emit', 'r').GetOutput('out'))
+# (A graph on the emission of a card that had none.)
+def e_emit_new():
+    node('ramp', 'r').SetShaderId('ND_ramplr_color3')  # (e_node_type's top-bottom ramp has no colours: black)
+    surf = node('ramp', 'surf')
+    surf.CreateInput('emission', Sdf.ValueTypeNames.Float).Set(1.0)
+    surf.CreateInput('emission_color', Sdf.ValueTypeNames.Color3f).ConnectToSource(node('ramp', 'r').GetOutput('out'))
 def e_bump_scale(): put('bump_noise', 'b', 'scale', 2.0)
 def e_bump_noise(): put('bump_metal', 'p2', 'in2', 7.0)
 def e_bump_move(): UsdGeom.XformCommonAPI(stage.GetPrimAtPath('/World/bump_metal/card')).SetTranslate((.2, .1, .5))
@@ -77,7 +89,8 @@ last, _ = image(e)
 bad = 0
 for f in (e_ramp, e_noise_scale, e_tint, e_rotate, e_place, e_place_to_graph, e_wrap, e_constant, e_roughness,
           e_node_type, e_move_graph_card, e_move_again, e_edit_after_move, e_disconnect,
-          e_bump_scale, e_bump_noise, e_bump_move, e_bump_move_again, e_bump_after_move, e_bump_off, e_bump_on):
+          e_bump_scale, e_bump_noise, e_bump_move, e_bump_move_again, e_bump_after_move, e_bump_off, e_bump_on,
+          e_emit_ramp, e_emit_noise, e_emit_move, e_emit_after_move, e_emit_off, e_emit_on, e_emit_new):
     f()
     a, dt = image(e)
     change, rel = abs(a - last).sum() / last.sum(), 0

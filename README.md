@@ -260,8 +260,11 @@ Node graphs: MaterialX graphs (ramps, noise, math, images, primvars and nodes bu
 standard library) drive colour, roughness and the other inputs that can vary, on the CPU and the GPU.
 Images placed by `place2d` or `UsdTransform2d`, with clamp, mirror or constant wrap modes, work too.
 Images inside a graph are read unfiltered (more noise at a distance, the same average). A graph of
-constants also works on inputs that only take a constant, such as IOR. Reported instead: graphs on
-opacity and emission, and graphs that read object-space normals, tangents or an image's alpha.
+constants also works on inputs that only take a constant, such as IOR. Graphs also drive
+emission and opacity. An opacity graph on a surface that emits light, or on a material other than
+the layered one, is reported and the input's value used. On the GPU an opacity graph isn't seen by
+subsurface scattering or the occlusion AOV. Reported instead: graphs that read object-space
+normals, tangents or an image's alpha.
 True displacement: a material's displacement (MaterialX `displacement` node or UsdPreviewSurface
 `displacement`, driven by an image with constant scale/offset) displaces meshes with uvs, diced
 in screen space (`docs/images/displacement.png`: Punk Ray left, Karma right). Vector displacement

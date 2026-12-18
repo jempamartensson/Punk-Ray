@@ -208,6 +208,14 @@ FLAT = '''            int[] faceVertexCounts = [4]
 std('normal_plain', node('i', 'ND_image_vector3', [NRM], N3) +
     node('b', 'ND_normalmap_float', ['float3 inputs:in.connect = ' + to('i.outputs:out'), 'float inputs:scale = .7'], N3), None, GREY)
 std('bump_flat', '', None, GREY[:3])  # what the bump cards are without bumps
+# Emission from a graph (step 4): a ramp of colours times a noise, on a dark card.
+std('emit', node('r', 'ND_ramplr_color3', ['color3f inputs:valuel = (2, .3, .1)', 'color3f inputs:valuer = (.1, .6, 2)']) +
+    node('p', 'ND_position_vector3', (), V3) +
+    node('p2', 'ND_multiply_vector3FA', ['float3 inputs:in1.connect = ' + to('p.outputs:out'), 'float inputs:in2 = 4'], V3) +
+    node('n', 'ND_noise3d_float', ['float3 inputs:position.connect = ' + to('p2.outputs:out'), 'float inputs:pivot = .6',
+                                   'float inputs:amplitude = .4'], F), None,
+    ('float inputs:base = 1', 'color3f inputs:base_color = (.05, .05, .05)', 'float inputs:specular = 0',
+     'color3f inputs:emission_color.connect = ' + to('r.outputs:out'), 'float inputs:emission.connect = ' + to('n.outputs:out')))
 for i, (name, nodes, out_, conn) in enumerate(cards):
     mat = '/World/%s/mat' % name
     s += '''    def Xform "%s" {

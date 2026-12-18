@@ -106,6 +106,42 @@ PANE = 'AttributeBegin\nTranslate 0 0 .8\nScale .5 .5 1\n' \
        'AttributeEnd\n'
 case('thin_wall', IMAGE_GRAPH, SIMG % ('g', 'a.pfm', ''), 'Material "diffuse" "rgb reflectance" [.7 .7 .7]\n', shape=PANE)
 
+# Emission (GPUPLAN L17 step 4): a pane that lights the quad below with a graph, seen directly, through light
+# sampling and in the quad's glossy reflection; also as an instance, scaled, and inside a medium.
+GREY = 'Material "punkraylayered" "rgb reflectance" [.6 .6 .6] "float roughness" .25\n'
+LIT = 'AreaLightSource "diffuse" "string punkrayltexture" "g" "float scale" 4 "bool twosided" true\n' \
+      'Material "diffuse" "rgb reflectance" [0 0 0]\n' + QUAD
+EMIT = 'AttributeBegin\nTranslate 0 0 .8\nScale .5 .5 1\n' + LIT + 'AttributeEnd\n'
+case('emit_image', IMAGE_GRAPH, SIMG % ('g', 'a.pfm', ''), GREY, shape=EMIT)
+case('emit_primvar', graph('spectrum', 'c 0 0 0 0 0;pv 1 0 0;out 1', pv=('tint', 3)),
+     'Texture "g" "spectrum" "punkrayprimvar" "string primvar" "tint" "float default" [0 0 0]\n', GREY, shape=EMIT)
+case('emit_checker', graph('spectrum', CHECK),
+     'Texture "g" "spectrum" "checkerboard" "float uscale" 4 "float vscale" 4 "rgb tex1" [.8 .2 .1] "rgb tex2" [.1 .3 .7]\n',
+     GREY, shape=EMIT)
+case('emit_scaled', IMAGE_GRAPH.replace('"g"', '"n0"', 1) + 'Texture "g" "spectrum" "scale" "texture tex" "n0" "float scale" .5\n',
+     SIMG % ('n0', 'a.pfm', '') + 'Texture "g" "spectrum" "scale" "texture tex" "n0" "float scale" .5\n', GREY, shape=EMIT)
+case('emit_instance', IMAGE_GRAPH, SIMG % ('g', 'a.pfm', ''), GREY,
+     shape='ObjectBegin "pane"\n' + LIT + 'ObjectEnd\n' +
+     ''.join('AttributeBegin\nTranslate %s 0 .8\nScale .3 .3 1\nObjectInstance "pane"\nAttributeEnd\n' % x for x in (-.7, .7)))
+case('emit_fog', IMAGE_GRAPH, SIMG % ('g', 'a.pfm', ''), GREY, shape=EMIT,
+     head='MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [.02 .02 .02] "rgb sigma_s" [.25 .25 .25]\n'
+          'MediumInterface "" "fog"')
+
+# Opacity (step 4): a pane with holes over the quad, seen by camera rays and by the quad's shadow rays. The CPU
+# tests the shape's alpha; the GPU the material's "punkrayopacity" (graphs only). Holes of 0 and 1 give the same
+# pixels; a soft ramp the same means (the two draw different random numbers).
+CUT = CHECK.replace('c 11 .8 .2 .1 0;c 12 .1 .3 .7 0', 'c 11 1 1 1 1;c 12 0 0 0 0')
+OPANE = 'AttributeBegin\nTranslate 0 0 .8\nScale .5 .5 1\n' \
+        'Material "punkraylayered" "rgb reflectance" [.7 .2 .2] "float roughness" .3 "texture punkrayopacity" "g"\n' + \
+        QUAD + '  "texture alpha" "g"\nAttributeEnd\n'
+FCHECK = 'Texture "g" "float" "checkerboard" "float uscale" 4 "float vscale" 4 "float tex1" 1 "float tex2" 0\n'
+FOG = 'MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [.02 .02 .02] "rgb sigma_s" [.25 .25 .25]\n' \
+      'MediumInterface "fog" "fog"'  # (the pane is inside the fog, not its boundary)
+case('opacity_cut', graph('float', CUT), FCHECK, GREY, shape=OPANE)
+case('opacity_fog', graph('float', CUT), FCHECK, GREY, shape=OPANE, head=FOG)
+case('opacity_soft', graph('float', 'uv 0;ext 1 0 0;out 1'),
+     'Texture "g" "float" "bilerp" "float v00" 0 "float v10" 1 "float v01" 0 "float v11" 1\n', GREY, shape=OPANE)
+
 FRACT = 'pos 0 1;c 1 5 5 5 5;mul 2 0 1;c 3 8 8 8 8;c 4 2 2 2 2;c 5 .5 .5 .5 .5;fractal3 6 2 3 4 5 3;'
 for name, prog in (('heavy_uv', 'uv 0;out 0'), ('heavy_fractal', FRACT + 'mul 7 6 5;add 8 7 5;out 8'),
                    ('heavy_worley', FRACT + 'c 9 1 1 1 1;c 10 0 0 0 0;worley3 11 2 9 10 3;mul 12 11 6;abs 13 12;out 13')):

@@ -1,0 +1,731 @@
+From ed5b7803375131949714d50f645b4af7eb2652f7 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 18 Dec 2026 18:30:37 +0100
+Subject: [PATCH 187/187] Punk Ray: node graphs on emission and opacity, CPU
+ and GPU (GPUPLAN L17 step 4)
+
+Emission: on the GPU a light whose emission is a "punkraygraph" gives no
+radiance in the shared kernels; its light samples and emitter hits go to
+kernels of their own that evaluate the graph (PunkRayGraphEmission,
+PunkRayEmissiveHits<true>), made only when a scene has such a light.
+
+Opacity: "texture punkrayopacity" on punkraylayered. On the CPU a graph stays
+the shape's "alpha"; on the GPU, where the ray kernels hold no graph code, the
+shape drops it and the material's graph kernel and the graph shadow kernels
+test it: a ray that passes goes on at the same depth and keeps its medium,
+as past a traversal alpha. Shared kernels are unchanged.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/lights.cpp                | 44 +++++++++++++++++----
+ src/pbrt/lights.h                  | 36 ++++++++++++++++-
+ src/pbrt/materials.cpp             |  4 ++
+ src/pbrt/materials.h               | 14 ++++++-
+ src/pbrt/scene.cpp                 | 10 ++++-
+ src/pbrt/wavefront/aggregate.cpp   |  4 +-
+ src/pbrt/wavefront/aggregate.h     |  1 +
+ src/pbrt/wavefront/integrator.cpp  | 63 +++++++++++++++++++++++++++++-
+ src/pbrt/wavefront/integrator.h    |  8 ++++
+ src/pbrt/wavefront/intersect.h     | 24 +++++++++++-
+ src/pbrt/wavefront/media.cpp       | 18 ++++++---
+ src/pbrt/wavefront/subsurface.cpp  | 15 +++++--
+ src/pbrt/wavefront/surfscatter.cpp | 42 ++++++++++++++++++--
+ src/pbrt/wavefront/workitems.h     | 28 +++++++++++++
+ src/pbrt/wavefront/workitems.soa   | 13 ++++++
+ 15 files changed, 295 insertions(+), 29 deletions(-)
+
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 289e3e7..92c984f 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -37,11 +37,19 @@
+ #include <pbrt/util/stats.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <mutex>
+ #include <map>
+ 
+ namespace pbrt {
+ 
++// Punk Ray (GPUPLAN L17 step 4): set once an emission texture with a node graph
++// was made; the wavefront integrator then keeps a queue for their light samples.
++static std::atomic<bool> punkrayEmissionGraphs{false};
++bool PunkRayEmissionGraphsSeen() {
++    return punkrayEmissionGraphs.load();
++}
++
+ // Punk Ray (patch 79), defined below.
+ static void PunkRayEmissionToWorkingSpace(Image *image, const ImageChannelDesc &rgbDesc,
+                                           const RGBColorSpace **cs,
+@@ -887,6 +895,25 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+                                                          Point2f u,
+                                                          SampledWavelengths lambda,
+                                                          bool allowIncompletePDF) const {
++    return PunkRaySampleLi<UniversalTextureEvaluator>(false, ctx, u, lambda);
++}
++
++PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::PunkRaySampleLiGraph(
++    LightSampleContext ctx, Point2f u, SampledWavelengths lambda) const {
++    return PunkRaySampleLi<PunkRayGraphTextureEvaluator>(true, ctx, u, lambda);
++}
++
++// (GPUPLAN L17 step 4: `graph`: with the emission graph evaluated. Without, on
++// the GPU, a graph emitter's sample comes back with L = 0 for the kernel that
++// evaluates it; everywhere else a sample without light is no sample.)
++template <typename TextureEvaluator>
++PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::PunkRaySampleLi(
++    bool graph, LightSampleContext ctx, Point2f u, SampledWavelengths lambda) const {
++#ifdef PBRT_IS_GPU_CODE
++    const bool keepDark = !graph && PunkRayEmissionGraph();
++#else
++    const bool keepDark = false;
++#endif
+     if (punkrayMesh) {
+         // Punk Ray mesh mode: a triangle by the prototype's light BVH (or by
+         // power), a point on it by area (in prototype space; uniform after
+@@ -953,8 +980,9 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+         if (cosL == 0)
+             return {};
+         const Float pdf = pmf * areaPDF / s * d2 / cosL;
+-        SampledSpectrum Le = L(Point3f(pi), n, ss->intr.uv, -wi, lambda, &ss->punkrayPrimvars);
+-        if (!Le)
++        SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(n), Point3f(pi), n, ss->intr.uv, -wi,
++                                      lambda, &ss->punkrayPrimvars);
++        if (!Le && !keepDark)
+             return {};
+         Interaction intr(pi, n, ctx.time, ss->intr.uv);
+         intr.mediumInterface = &mediumInterface;
+@@ -994,9 +1022,10 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::SampleLi(LightSampl
+ 
+     // Return _LightLiSample_ for sampled point on shape
+     Vector3f wi = Normalize(ss->intr.p() - ctx.p());
+-    SampledSpectrum Le = L(ss->intr.p(), ss->intr.n, ss->intr.uv, -wi, lambda,
+-                           &ss->punkrayPrimvars);
+-    if (!Le)
++    SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(ss->intr.n),
++                                  ss->intr.p(), ss->intr.n,
++                                  ss->intr.uv, -wi, lambda, &ss->punkrayPrimvars);
++    if (!Le && !keepDark)
+         return {};
+     return LightLiSample(Le, wi, ss->pdf, ss->intr);
+ }
+@@ -1076,9 +1105,10 @@ PBRT_CPU_GPU Float DiffuseAreaLight::PunkRayMeshPDF(const LightSampleContext &ct
+ }
+ 
+ void DiffuseAreaLight::SetPunkRayTexture(SpectrumTexture tex, Allocator alloc) {
+-    if (Options->useGPU && PunkRayHasGraph(tex))  // (GPUPLAN L17 step 4)
+-        ErrorExit("Node graphs aren't supported on emission on the GPU.");
+     punkrayLTex = tex;
++    punkrayLGraph = PunkRayHasGraph(tex);  // (GPUPLAN L17 step 4)
++    if (punkrayLGraph)
++        punkrayEmissionGraphs.store(true);
+     punkrayLMax = punkrayLAvg = 0;
+     if (!tex)
+         return;
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 50b0193..d17b7a3 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -597,6 +597,8 @@ struct PunkRayMeshEmitter {
+     bool twoSided = false;
+ };
+ 
++bool PunkRayEmissionGraphsSeen();  // (GPUPLAN L17 step 4, lights.cpp)
++
+ // DiffuseAreaLight Definition
+ class DiffuseAreaLight : public LightBase {
+   public:
+@@ -640,9 +642,29 @@ class DiffuseAreaLight : public LightBase {
+     SampledSpectrum L(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                       const SampledWavelengths &lambda,
+                       const PunkRayPrimvarHit *pv = nullptr) const {
++        return PunkRayL(UniversalTextureEvaluator(), p, n, uv, w, lambda, pv);
++    }
++    // Punk Ray (GPUPLAN L17 step 4): L with an emission texture that holds a
++    // node graph. On the GPU L() gives 0 for those (the graph's code is kept
++    // out of the kernels every scene runs); kernels of their own call this.
++    PBRT_CPU_GPU
++    SampledSpectrum PunkRayLGraph(Point3f p, Normal3f n, Point2f uv, Vector3f w,
++                                  const SampledWavelengths &lambda,
++                                  const PunkRayPrimvarHit *pv = nullptr) const {
++        return PunkRayL(PunkRayGraphTextureEvaluator(n), p, n, uv, w, lambda, pv);
++    }
++    PBRT_CPU_GPU
++    bool PunkRayEmissionGraph() const {
++        return punkrayMesh ? punkrayMesh->lights[0]->punkrayLGraph : punkrayLGraph;
++    }
++    template <typename TextureEvaluator>
++    PBRT_CPU_GPU SampledSpectrum PunkRayL(TextureEvaluator texEval, Point3f p, Normal3f n,
++                                          Point2f uv, Vector3f w,
++                                          const SampledWavelengths &lambda,
++                                          const PunkRayPrimvarHit *pv) const {
+         // Punk Ray: mesh mode: every triangle has the same emission parameters.
+         if (punkrayMesh)
+-            return punkrayMesh->lights[0]->L(p, n, uv, w, lambda, pv);
++            return punkrayMesh->lights[0]->PunkRayL(texEval, p, n, uv, w, lambda, pv);
+         // Check for zero emitted radiance from point on area light
+         if (!twoSided && Dot(n, w) < 0)
+             return SampledSpectrum(0.f);
+@@ -658,7 +680,7 @@ class DiffuseAreaLight : public LightBase {
+             ctx.uv = uv;
+             if (pv)
+                 ctx.punkrayPrimvars = *pv;
+-            Le = scale * ClampZero(UniversalTextureEvaluator()(punkrayLTex, ctx, lambda));
++            Le = scale * ClampZero(texEval(punkrayLTex, ctx, lambda));
+         } else if (image) {
+             // Return _DiffuseAreaLight_ emission using image
+             RGB rgb;
+@@ -688,6 +710,7 @@ class DiffuseAreaLight : public LightBase {
+     // pbrt's Lemit->MaxValue()), punkrayLAvg of the average (Phi).
+     void SetPunkRayTexture(SpectrumTexture tex, Allocator alloc);
+     SpectrumTexture punkrayLTex;
++    bool punkrayLGraph = false;  // the texture holds a node graph (L17 step 4)
+     Float punkrayLMax = 0, punkrayLAvg = 0;
+     // Punk Ray (PERFPLAN P7): a textured triangle (emission texture or image)
+     // samples its points by a table of the emission's area means over its
+@@ -739,11 +762,20 @@ class DiffuseAreaLight : public LightBase {
+     pstd::optional<LightLiSample> SampleLi(LightSampleContext ctx, Point2f u,
+                                            SampledWavelengths lambda,
+                                            bool allowIncompletePDF) const;
++    // Punk Ray (GPUPLAN L17 step 4): the same sample with the emission graph
++    // evaluated. On the GPU SampleLi gives a graph emitter's sample with L = 0,
++    // which the wavefront kernels hand to one that calls this.
++    PBRT_CPU_GPU
++    pstd::optional<LightLiSample> PunkRaySampleLiGraph(LightSampleContext ctx, Point2f u,
++                                                       SampledWavelengths lambda) const;
+ 
+     PBRT_CPU_GPU
+     Float PDF_Li(LightSampleContext ctx, Vector3f wi, bool allowIncompletePDF) const;
+ 
+   private:
++    template <typename TextureEvaluator>
++    PBRT_CPU_GPU pstd::optional<LightLiSample> PunkRaySampleLi(
++        bool graph, LightSampleContext ctx, Point2f u, SampledWavelengths lambda) const;
+     // DiffuseAreaLight Private Members
+     Shape shape;
+     FloatTexture alpha;
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 1d62cd7..fd90aa5 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -801,6 +801,10 @@ PunkRayLayeredMaterial *PunkRayLayeredMaterial::Create(
+         remapRoughness);
+     m->SetPunkRayThinWall(bool(parameters.GetSpectrumTextureOrNull(
+         "transmittance", SpectrumType::Albedo, alloc)));
++    // (GPUPLAN L17 step 4: on the CPU the shape's "alpha" does it.)
++    if (FloatTexture o = parameters.GetFloatTextureOrNull("punkrayopacity", alloc);
++        Options->useGPU && PunkRayHasGraph(o))
++        m->SetPunkRayOpacity(o);
+     m->SetFilm(Clamp(parameters.GetOneFloat("filmweight", 0.f), 0, 1),
+                parameters.GetOneFloat("filmthickness", 0.f),
+                parameters.GetOneFloat("filmeta", 1.4f));
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index 1769bbf..c57d51a 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -856,7 +856,7 @@ class PunkRayLayeredMaterial {
+     PBRT_CPU_GPU bool CanEvaluateTextures(TextureEvaluator texEval) const {
+         return texEval.CanEvaluate({uRoughness, vRoughness, specWeight, sheenWeight,
+                                     sheenRoughness, coatWeight, coatRoughness, metalWeight,
+-                                    diffuseRoughness, coatDarkening, etaTex},
++                                    diffuseRoughness, coatDarkening, etaTex, punkrayOpacity},
+                                    {reflectance, transmittance, specTint, sheenColor,
+                                     coatTint, metalA, metalB, coatDarkeningAdd,
+                                     diffuseTransmittance});
+@@ -952,6 +952,17 @@ class PunkRayLayeredMaterial {
+     // whether shadow rays may need to pass it.
+     void SetPunkRayThinWall(bool b) { punkrayThinWall = b; }
+     PBRT_CPU_GPU bool PunkRayThinWall() const { return punkrayThinWall; }
++    // Punk Ray (GPUPLAN L17 step 4): the surface's opacity as a node graph
++    // ("texture punkrayopacity"), on the GPU only: there a graph can't be the
++    // shape's "alpha" (the traversal kernels don't hold graph code), so the
++    // kernels of materials with graphs test it: closest hits in the material
++    // kernel, shadow rays where they pass thin walls.
++    void SetPunkRayOpacity(FloatTexture t) { punkrayOpacity = t; }
++    PBRT_CPU_GPU FloatTexture PunkRayOpacity() const { return punkrayOpacity; }
++    // Whether shadow rays may pass the surface.
++    PBRT_CPU_GPU bool PunkRayShadowsMayPass() const {
++        return punkrayThinWall || punkrayOpacity;
++    }
+     // OpenPBR coat darkening ("coatdarkening" = coat weight * coat_darkening,
+     // "coatdarkeningadd": albedo the diffuse reflectance lacks, e.g. the
+     // subsurface share).
+@@ -991,6 +1002,7 @@ class PunkRayLayeredMaterial {
+     const PunkRayNormalMap *normalMap;
+     SpectrumTexture reflectance, transmittance, specTint, sheenColor;
+     bool punkrayThinWall = false;
++    FloatTexture punkrayOpacity;
+     FloatTexture specWeight, uRoughness, vRoughness, sheenWeight, sheenRoughness;
+     SpectrumTexture coatTint;
+     FloatTexture coatWeight, coatRoughness;
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index b254a1f..019dd0e 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -120,6 +120,13 @@ static PunkRayShapePrimvars PunkRayReadShapePrimvars(const ParameterDictionary &
+ }
+ 
+ 
++// Punk Ray (GPUPLAN L17 step 4): a shape's "alpha" for the traversal. On the GPU
++// a node graph isn't one (the ray kernels don't hold graph code): the shape's
++// material tests it ("texture punkrayopacity", PunkRayLayeredMaterial).
++static FloatTexture PunkRayTraversalAlpha(FloatTexture alpha) {
++    return alpha && Options->useGPU && PunkRayHasGraph(alpha) ? FloatTexture() : alpha;
++}
++
+ InternCache<std::string> SceneEntity::internedStrings(Allocator{});
+ 
+ template <typename T, typename U>
+@@ -1855,6 +1862,7 @@ static void PunkRayShapePrimitives(ShapeSceneEntity &sh, pstd::vector<pbrt::Shap
+                       alphaTexName);
+     } else if (Float alpha = sh.parameters.GetOneFloat("alpha", 1.f); alpha < 1.f)
+         alphaTex = alloc.new_object<FloatConstantTexture>(alpha);
++    alphaTex = PunkRayTraversalAlpha(alphaTex);
+     // Punk Ray: id reported for hits on this shape.
+     const int punkrayPrimId = sh.parameters.GetOneInt("punkrayprimid", -1);
+     // Punk Ray (PERFPLAN P13.5)
+@@ -2161,7 +2169,7 @@ Primitive BasicScene::CreateAggregate(
+         if (!alphaTexName.empty()) {
+             if (auto iter = textures.floatTextures.find(alphaTexName);
+                 iter != textures.floatTextures.end())
+-                return iter->second;
++                return PunkRayTraversalAlpha(iter->second);
+             else
+                 ErrorExit(loc, "%s: couldn't find float texture for \"alpha\" parameter.",
+                           alphaTexName);
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 6d043e8..806148b 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -48,7 +48,7 @@ CPUAggregate::CPUAggregate(
+     }
+     auto thin = [](const pbrt::Material &m) {
+         if (const PunkRayLayeredMaterial *l = m.CastOrNullptr<PunkRayLayeredMaterial>())
+-            return l->PunkRayThinWall();
++            return l->PunkRayShadowsMayPass();  // (thin walls, opacity graphs)
+         return bool(m.CastOrNullptr<MixMaterial>());
+     };
+     for (const pbrt::Material &m : materials)
+@@ -331,7 +331,7 @@ PBRT_CPU_GPU_LOCAL static void PunkRayTraceTransmittance(PunkRayTracer aggregate
+                                        si->intr.punkrayLinkMask};
+             if (r.material && thinWalls)
+                 r.pass = PunkRayShadowPassThrough<TextureEvaluator>(
+-                    si->intr, ray.d, w.lambda, &r.passWeight, &r.passProb);
++                    si->intr, ray.d, w.lambda, &r.passWeight, &r.passProb, &r.cut);
+             return r;
+         },
+         [&](Point3f p) -> Ray { return si->intr.SpawnRayTo(p); });
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index 5f1d6a3..30ad78d 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -64,6 +64,7 @@ class CPUAggregate : public WavefrontAggregate {
+     // Punk Ray (patch 27): the scene has thin walls (or a MixMaterial that may
+     // pick one): shadow rays then need the closest-hit walk, not IntersectP.
+     bool punkrayThinWalls = false;
++    void PunkRayShadowsMayPass() override { punkrayThinWalls = true; }
+     // Punk Ray (GPUPLAN L5): Gaussian splat hits add their radiance to the
+     // pixel and end the path in IntersectClosest (no queue): the integrator's
+     // pixel state, and whether the film records the first hit.
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 2c11eb5..ae10df8 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -544,6 +544,10 @@ bool WavefrontPathIntegrator::PunkRayMaterialFits(Material m) {
+         if ((basic[i] && !haveBasicEvalMaterial[i]) ||
+             (universal[i] && !haveUniversalEvalMaterial[i]))
+             return false;
++    // (Step 4: an opacity graph needs the shadow rays that pass surfaces.)
++    if (const PunkRayLayeredMaterial *l = m.CastOrNullptr<PunkRayLayeredMaterial>();
++        l && l->PunkRayOpacity())
++        aggregate->PunkRayShadowsMayPass();
+     // GPUPLAN L17: node graphs only choose the kernels.
+     for (size_t i = 0; i < graph.size(); ++i)
+         if (graph[i])
+@@ -620,6 +624,17 @@ Float WavefrontPathIntegrator::Render() {
+         gui = new GUI(film.GetFilename(), resolution, aggregate->Bounds());
+     }
+ 
++    // Punk Ray (GPUPLAN L17 step 4): the queue of light samples on emitters
++    // with node graphs, once there are any (on the GPU; the CPU's L() evaluates
++    // them).
++    if (Options->useGPU && !punkrayGraphEmitQueue && PunkRayEmissionGraphsSeen()) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++        CUDATrackedMemoryResource::ManagedScope mutableScope;  // as the other queues
++#endif
++        Allocator alloc(memoryResource);
++        punkrayGraphEmitQueue = alloc.new_object<PunkRayGraphEmitQueue>(maxQueueSize, alloc);
++    }
++
+     Timer timer;
+     // Prefetch allocations to GPU memory
+ #ifdef PBRT_BUILD_GPU_RENDERER
+@@ -1006,8 +1021,18 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
+ }
+ 
+ void WavefrontPathIntegrator::HandleEmissiveIntersection() {
++    PunkRayEmissiveHits<false>();
++    // (GPUPLAN L17 step 4: L() gave the first kernel 0 for emission graphs.)
++    if (punkrayGraphEmitQueue)
++        PunkRayEmissiveHits<true>();
++}
++
++template <bool Graph>
++void WavefrontPathIntegrator::PunkRayEmissiveHits() {
+     ForAllQueued(
+-        "Handle emitters hit by indirect rays", hitAreaLightQueue, maxQueueSize,
++        Graph ? "Handle emitters with node graphs hit by indirect rays"
++              : "Handle emitters hit by indirect rays",
++        hitAreaLightQueue, maxQueueSize,
+         PBRT_CPU_GPU_LAMBDA(const HitAreaLightWorkItem w) {
+             // Punk Ray (W4): emitters not linked to the previous vertex.
+             if (w.depth > 0 && !PunkRayLit(w.areaLight, w.prevIntrCtx.punkrayLinkMask))
+@@ -1019,7 +1044,14 @@ void WavefrontPathIntegrator::HandleEmissiveIntersection() {
+                     return;
+             }
+             // Find emitted radiance from surface that ray hit
+-            SampledSpectrum Le = w.areaLight.L(w.p, w.n, w.uv, w.wo, w.lambda, &w.pv);
++            SampledSpectrum Le;
++            if constexpr (Graph) {
++                const DiffuseAreaLight *gl = w.areaLight.CastOrNullptr<DiffuseAreaLight>();
++                if (!gl || !gl->PunkRayEmissionGraph())
++                    return;
++                Le = gl->PunkRayLGraph(w.p, w.n, w.uv, w.wo, w.lambda, &w.pv);
++            } else
++                Le = w.areaLight.L(w.p, w.n, w.uv, w.wo, w.lambda, &w.pv);
+             if (!Le)
+                 return;
+             PBRT_DBG("Got Le %f %f %f %f from hit area light at depth %d\n", Le[0], Le[1],
+@@ -1077,7 +1109,34 @@ void WavefrontPathIntegrator::PunkRayTraceOcclusion() {
+     HybridSync();
+ }
+ 
++// Punk Ray (GPUPLAN L17 step 4): the light samples on emitters with node
++// graphs, sampled again with the graph (the same point: the same inputs), become
++// shadow rays.
++void WavefrontPathIntegrator::PunkRayGraphEmission() {
++    if (!punkrayGraphEmitQueue)
++        return;
++    ForAllQueued(
++        "Emission graphs of sampled lights", punkrayGraphEmitQueue, maxQueueSize,
++        PBRT_CPU_GPU_LAMBDA(const PunkRayGraphEmitWorkItem w) {
++            const DiffuseAreaLight *gl = w.light.CastOrNullptr<DiffuseAreaLight>();
++            if (!gl)
++                return;
++            LightSampleContext ctx(w.pi, w.n, w.ns);
++            ctx.time = w.time;
++            pstd::optional<LightLiSample> ls = gl->PunkRaySampleLiGraph(ctx, w.u, w.lambda);
++            if (!ls || !ls->L)
++                return;
++            shadowRayQueue->Push(ShadowRayWorkItem{w.ray, 1 - ShadowEpsilon, w.lambda,
++                                                   w.beta * ls->L, w.r_u, w.r_l,
++                                                   w.pixelIndex, w.shadowLink});
++        });
++    Do(
++        "Reset punkrayGraphEmitQueue",
++        PBRT_CPU_GPU_LAMBDA() { punkrayGraphEmitQueue->Reset(); });
++}
++
+ void WavefrontPathIntegrator::TraceShadowRays(int wavefrontDepth) {
++    PunkRayGraphEmission();
+     HybridSync();
+     if (haveMedia)
+         aggregate->IntersectShadowTr(maxQueueSize, shadowRayQueue, &pixelSampleState);
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 2f9e4ef..99b8894 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -44,6 +44,8 @@ class WavefrontAggregate {
+     // Punk Ray (GPUPLAN L17): some material has node graphs; with thin walls
+     // shadow rays then take kernels that can evaluate them.
+     bool punkrayGraphs = false;
++    // (Step 4: a material came whose surfaces shadow rays may pass.)
++    virtual void PunkRayShadowsMayPass() {}
+ 
+     virtual Bounds3f Bounds() const = 0;
+ 
+@@ -109,6 +111,11 @@ class WavefrontPathIntegrator {
+ 
+     void HandleEscapedRays();
+     void HandleEmissiveIntersection();
++    // Punk Ray (GPUPLAN L17 step 4): emitters whose emission is a node graph,
++    // on the GPU (kernels of their own; see PunkRayGraphEmitWorkItem).
++    template <bool Graph>
++    void PunkRayEmissiveHits();
++    void PunkRayGraphEmission();
+ 
+     void EvaluateMaterialsAndBSDFs(int wavefrontDepth, Transform movingFromCamera);
+     template <typename ConcreteMaterial>
+@@ -325,6 +332,7 @@ class WavefrontPathIntegrator {
+     MaterialEvalQueue *universalEvalMaterialQueue = nullptr;
+ 
+     ShadowRayQueue *shadowRayQueue = nullptr;
++    PunkRayGraphEmitQueue *punkrayGraphEmitQueue = nullptr;  // (L17 step 4)
+ 
+     GetBSSRDFAndProbeRayQueue *bssrdfEvalQueue = nullptr;
+     SubsurfaceScatterQueue *subsurfaceScatterQueue = nullptr;
+diff --git a/src/pbrt/wavefront/intersect.h b/src/pbrt/wavefront/intersect.h
+index 689fec5..74600e5 100644
+--- a/src/pbrt/wavefront/intersect.h
++++ b/src/pbrt/wavefront/intersect.h
+@@ -247,6 +247,9 @@ struct TransmittanceTraceResult {
+     bool pass = false;
+     SampledSpectrum passWeight = SampledSpectrum(1.f);
+     Float passProb = 1;
++    // (GPUPLAN L17 step 4: passed where an opacity graph cuts the surface away:
++    // the ray keeps its medium, as past a traversal alpha.)
++    bool cut = false;
+ };
+ 
+ // Punk Ray (patch 27, W17): whether a shadow ray along d passes the thin wall at
+@@ -256,13 +259,27 @@ struct TransmittanceTraceResult {
+ template <typename TextureEvaluator>
+ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si, Vector3f d,
+                                     SampledWavelengths lambda, SampledSpectrum *weight,
+-                                    Float *prob) {
++                                    Float *prob, bool *cut) {
+     Material m = si.material;
+     MaterialEvalContext ctx(si);
+     while (const MixMaterial *mix = m.CastOrNullptr<MixMaterial>())
+         m = mix->ChooseMaterial(UniversalTextureEvaluator(), ctx);
+     const PunkRayLayeredMaterial *lm = m.CastOrNullptr<PunkRayLayeredMaterial>();
+-    if (!lm || !lm->PunkRayThinWall())
++    if (!lm)
++        return false;
++    // (GPUPLAN L17 step 4: an opacity graph, on the GPU; the stochastic test
++    // of GeometricPrimitive::Intersect, in the kernels that hold graph code.)
++    if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
++        if (FloatTexture opacity = lm->PunkRayOpacity()) {
++            const Float a = PunkRayGraphTextureEvaluator(si.shading.n)(opacity, ctx);
++            if (a < 1 && (a <= 0 || HashFloat(si.p(), d) > a)) {
++                *weight = SampledSpectrum(1.f);
++                *prob = 1;
++                *cut = true;
++                return true;
++            }
++        }
++    if (!lm->PunkRayThinWall())
+         return false;
+     const PunkRayNormalMap *normalMap = lm->GetNormalMap();
+     const bool mapped = normalMap && normalMap->PunkRay();
+@@ -369,7 +386,10 @@ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
+             // done
+             break;
+ 
++        const Medium medium = ray.medium;
+         ray = spawnTo(pLight);
++        if (result.cut)
++            ray.medium = medium;
+     }
+ 
+     PBRT_DBG("Final T_ray %.9g %.9g %.9g %.9g sr.r_u %.9g %.9g %.9g %.9g "
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 71ff912..34ac132 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -402,7 +402,10 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                 // And now sample a point on the light.
+                 pstd::optional<LightLiSample> ls =
+                     light.SampleLi(ctx, raySamples.direct.u, w.lambda, true);
+-                if (ls && ls->L && ls->pdf > 0) {
++                // (GPUPLAN L17 step 4: no radiance, but an emission graph.)
++                const bool graphL =
++                    ls && !ls->L && PunkRayDeferEmission(punkrayGraphEmitQueue, light);
++                if (ls && (ls->L || graphL) && ls->pdf > 0) {
+                     Vector3f wi = ls->wi;
+                     SampledSpectrum beta = betaIn * w.phase->p(wo, wi);
+ 
+@@ -420,10 +423,15 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                     Ray ray(w.p, ls->pLight.p() - w.p, w.time, w.medium);
+ 
+                     // Enqueue shadow ray
+-                    shadowRayQueue->Push(ShadowRayWorkItem{ray, 1 - ShadowEpsilon,
+-                                                           w.lambda, Ld, r_u, r_l,
+-                                                           w.pixelIndex,
+-                                                           PunkRayShadowLinkBit(light)});
++                    if (graphL)
++                        punkrayGraphEmitQueue->Push(PunkRayGraphEmitWorkItem{
++                            ray, w.lambda, beta, r_u, r_l, w.pixelIndex,
++                            PunkRayShadowLinkBit(light), light, ctx.pi, ctx.n, ctx.ns,
++                            ctx.time, raySamples.direct.u});
++                    else
++                        shadowRayQueue->Push(
++                            ShadowRayWorkItem{ray, 1 - ShadowEpsilon, w.lambda, Ld, r_u, r_l,
++                                              w.pixelIndex, PunkRayShadowLinkBit(light)});
+ 
+                     PBRT_DBG("Enqueued medium shadow ray depth %d "
+                              "Ld %f %f %f %f r_u %f %f %f %f "
+diff --git a/src/pbrt/wavefront/subsurface.cpp b/src/pbrt/wavefront/subsurface.cpp
+index 0183a37..dc5a03e 100644
+--- a/src/pbrt/wavefront/subsurface.cpp
++++ b/src/pbrt/wavefront/subsurface.cpp
+@@ -163,7 +163,11 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
+ 
+                 pstd::optional<LightLiSample> ls =
+                     light.SampleLi(ctx, raySamples.direct.u, lambda, true);
+-                if (!ls || !ls->L || ls->pdf == 0)
++                if (!ls || ls->pdf == 0)
++                    return;
++                // (GPUPLAN L17 step 4: no radiance, or an emission graph.)
++                const bool graphL = !ls->L;
++                if (graphL && !PunkRayDeferEmission(punkrayGraphEmitQueue, light))
+                     return;
+ 
+                 Vector3f wi = ls->wi;
+@@ -203,8 +207,13 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
+                     ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside
+                                                         : w.mediumInterface.inside;
+ 
+-                shadowRayQueue->Push(ShadowRayWorkItem{ray, 1 - ShadowEpsilon, lambda, Ld,
+-                                                       r_u, r_l, w.pixelIndex});
++                if (graphL)
++                    punkrayGraphEmitQueue->Push(PunkRayGraphEmitWorkItem{
++                        ray, lambda, beta, r_u, r_l, w.pixelIndex, -1, light, ctx.pi, ctx.n,
++                        ctx.ns, ctx.time, raySamples.direct.u});
++                else
++                    shadowRayQueue->Push(ShadowRayWorkItem{ray, 1 - ShadowEpsilon, lambda,
++                                                           Ld, r_u, r_l, w.pixelIndex});
+             }
+         });
+ 
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index ffa8069..6211bae 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -87,6 +87,30 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+     ForAllQueued(
+         desc.c_str(), queue, maxQueueSize,
+         PBRT_CPU_GPU_LAMBDA(const MaterialEvalWorkItem<ConcreteMaterial> w) {
++            // Punk Ray (GPUPLAN L17 step 4): an opacity graph, on the GPU: the
++            // stochastic test the traversal makes for other alpha textures; a
++            // ray that passes goes on at the same depth, as through an interface.
++            if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator> &&
++                          std::is_same_v<ConcreteMaterial, PunkRayLayeredMaterial>) {
++                if (FloatTexture opacity = w.material->PunkRayOpacity()) {
++                    const MaterialEvalContext octx =
++                        w.GetMaterialEvalContext(0, 0, 0, 0, w.ns, w.dpdus);
++                    const Float a = PunkRayGraphTextureEvaluator(w.ns)(opacity, octx);
++                    if (a < 1 && (a <= 0 || HashFloat(Point3f(w.pi), w.wo) > a)) {
++                        Ray ray = SpawnRay(w.pi, w.n, w.time, -w.wo);
++                        // (The ray keeps its medium, as past a traversal alpha:
++                        // that of the side it came from, not the one it enters.)
++                        if (haveMedia)
++                            ray.medium = Dot(w.wo, w.n) > 0 ? w.mediumInterface.outside
++                                                            : w.mediumInterface.inside;
++                        nextRayQueue->PushIndirectRay(
++                            ray, w.depth, w.prevIntrCtx, w.beta, w.r_u, w.r_l, w.lambda,
++                            w.etaScale, w.specularBounce, w.anyNonSpecularBounces,
++                            w.pixelIndex);
++                        return;
++                    }
++                }
++            }
+             // Punk Ray (W18): a surface reached at the last depth only emits (its
+             // emission was added already); as in volpath, by the ray's depth.
+             // A thin wall may still let the path through (W17, below).
+@@ -464,7 +488,12 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 // Sample light source and evaluate BSDF for direct lighting
+                 pstd::optional<LightLiSample> ls =
+                     light.SampleLi(ctx, raySamples.direct.u, lambda, true);
+-                if (!ls || !ls->L || ls->pdf == 0)
++                if (!ls || ls->pdf == 0)
++                    return;
++                // Punk Ray (GPUPLAN L17 step 4): no radiance: nothing to do,
++                // or an emission graph that a kernel of its own evaluates.
++                const bool graphL = !ls->L;
++                if (graphL && !PunkRayDeferEmission(punkrayGraphEmitQueue, light))
+                     return;
+                 Vector3f wi = ls->wi;
+                 SampledSpectrum f = bsdf.f<ConcreteBxDF>(woBsdf, wi);
+@@ -520,9 +549,14 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     ray.medium = Dot(ray.d, w.n) > 0 ? w.mediumInterface.outside
+                                                      : w.mediumInterface.inside;
+ 
+-                shadowRayQueue->Push(ShadowRayWorkItem{ray, 1 - ShadowEpsilon, lambda, Ld,
+-                                                       r_u, r_l, w.pixelIndex,
+-                                                       PunkRayShadowLinkBit(light)});
++                if (graphL)
++                    punkrayGraphEmitQueue->Push(PunkRayGraphEmitWorkItem{
++                        ray, lambda, beta, r_u, r_l, w.pixelIndex, PunkRayShadowLinkBit(light),
++                        light, ctx.pi, ctx.n, ctx.ns, ctx.time, raySamples.direct.u});
++                else
++                    shadowRayQueue->Push(ShadowRayWorkItem{ray, 1 - ShadowEpsilon, lambda,
++                                                           Ld, r_u, r_l, w.pixelIndex,
++                                                           PunkRayShadowLinkBit(light)});
+ 
+                 PBRT_DBG("w.index %d spawned shadow ray depth %d Ld %f %f %f %f "
+                          "new beta %f %f %f %f beta/uni %f %f %f %f Ld/uni %f %f %f %f\n",
+diff --git a/src/pbrt/wavefront/workitems.h b/src/pbrt/wavefront/workitems.h
+index cfcd21b..cb5538d 100644
+--- a/src/pbrt/wavefront/workitems.h
++++ b/src/pbrt/wavefront/workitems.h
+@@ -179,6 +179,23 @@ struct ShadowRayWorkItem {
+     int shadowLink = -1;  // Punk Ray: the light's shadow-link bit, -1 = all block
+ };
+ 
++// Punk Ray (GPUPLAN L17 step 4): a light sample on an emitter whose emission
++// is a node graph, on the GPU: the shadow ray without the light's radiance
++// (`beta` in place of Ld) and what the sample was made from. A kernel of its
++// own samples again with the graph and queues the shadow ray.
++struct PunkRayGraphEmitWorkItem {
++    Ray ray;
++    SampledWavelengths lambda;
++    SampledSpectrum beta, r_u, r_l;
++    int pixelIndex;
++    int shadowLink;
++    Light light;
++    Point3fi pi;
++    Normal3f n, ns;
++    Float time;
++    Point2f u;
++};
++
+ // GetBSSRDFAndProbeRayWorkItem Definition
+ struct GetBSSRDFAndProbeRayWorkItem {
+     PBRT_CPU_GPU
+@@ -421,6 +438,17 @@ inline int RayQueue::PushIndirectRay(
+ 
+ // ShadowRayQueue Definition
+ using ShadowRayQueue = WorkQueue<ShadowRayWorkItem>;
++using PunkRayGraphEmitQueue = WorkQueue<PunkRayGraphEmitWorkItem>;
++
++// Whether a light sample without radiance is a graph emitter's, to be handed to
++// `queue` (null: no such emitters, or the CPU, where L() evaluates graphs).
++PBRT_CPU_GPU inline bool PunkRayDeferEmission(const PunkRayGraphEmitQueue *queue,
++                                              const Light &light) {
++    if (!queue)
++        return false;
++    const DiffuseAreaLight *dl = light.CastOrNullptr<DiffuseAreaLight>();
++    return dl && dl->PunkRayEmissionGraph();
++}
+ 
+ // EscapedRayQueue Definition
+ class EscapedRayQueue : public WorkQueue<EscapedRayWorkItem> {
+diff --git a/src/pbrt/wavefront/workitems.soa b/src/pbrt/wavefront/workitems.soa
+index 9f639d9..002d179 100644
+--- a/src/pbrt/wavefront/workitems.soa
++++ b/src/pbrt/wavefront/workitems.soa
+@@ -92,6 +92,19 @@ soa ShadowRayWorkItem {
+     int shadowLink;  // Punk Ray: the light's shadow-link bit, -1 = all block (patch 9)
+ };
+ 
++soa PunkRayGraphEmitWorkItem {
++    Ray ray;
++    SampledWavelengths lambda;
++    SampledSpectrum beta, r_u, r_l;
++    int pixelIndex;
++    int shadowLink;
++    Light light;
++    Point3fi pi;
++    Normal3f n, ns;
++    Float time;
++    Point2f u;
++};
++
+ soa GetBSSRDFAndProbeRayWorkItem {
+     Material material;
+     SampledWavelengths lambda;
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From 46d5f2ef30b71209a63ac953e1f3006aaee80402 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Thu, 17 Dec 2026 07:57:08 +0100
-Subject: [PATCH 186/186] Punk Ray: bump maps and node graphs into normals, CPU
+Subject: [PATCH 186/187] Punk Ray: bump maps and node graphs into normals, CPU
  and GPU (GPUPLAN L17 step 3)
 
 "texture punkraynormalmap" also takes a "punkraygraph" whose program gives

@@ -1,7 +1,7 @@
 From abb9019285cbfd799eba175fddb51194f4861d82 Mon Sep 17 00:00:00 2001
 From: jempa <jempamartensson@gmail.com>
 Date: Tue, 15 Dec 2026 19:57:52 +0100
-Subject: [PATCH 182/186] Punk Ray: the GPU's never-edited group (patch 182)
+Subject: [PATCH 182/187] Punk Ray: the GPU's never-edited group (patch 182)
 
 PERFPLAN P1.10. HiprtShapes' first build (the flat geometry, now
 refittable and compacted, its vertices kept on the device) stays as the

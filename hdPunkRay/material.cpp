@@ -443,6 +443,8 @@ struct _Builder {
     bool primvarTextures = true;
     // Float textures that already give GGX alpha (squared roughness primvars).
     std::set<std::string> alphaTextures;
+    // The "punkraygraph" textures made (GPUPLAN L17).
+    std::set<std::string> graphTextures;
     // Say when a surface input's node graph can't be followed (displacement
     // folds nodes itself and asks speculatively: off there).
     bool warnDropped = false;
@@ -757,19 +759,13 @@ struct _Builder {
     // empty (*why) when it can't be one.
     std::string GraphTexture(const HdMaterialNode2 &node, const char *input, bool isColor,
                              bool roughness, std::string *why) {
-        // Opacity is evaluated in the ray tracing kernels, and emission needs
-        // the light's power (L17 step 4).
-        const std::string in = input;
-        if (in.find("opacity") != std::string::npos || in.find("emissi") != std::string::npos) {
-            *why = "node graphs aren't supported on opacity and emission";
-            return {};
-        }
         HdPunkRaySurfaceGraph g;
         if (!HdPunkRay_CompileSurfaceInput(net.net, node, input, roughness, false, delegate, &g, why))
             return {};
         const std::string name = WriteGraph(g, input, isColor ? "spectrum" : "float");
         if (roughness)
             alphaTextures.insert(name);
+        graphTextures.insert(name);
         return name;
     }
 
@@ -2809,6 +2805,24 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                       << " \"float filmeta\" " << filmIor;
             if (d.type != "interface")
                 other << b.MaterialNormalMap(*surf, GetId().GetString());
+            // GPUPLAN L17 step 4: a node graph on the opacity. The shape's
+            // "alpha" on the CPU; the GPU's traversal can't run graphs, so
+            // there the material tests it ("punkrayopacity", punkraylayered
+            // only, and not together with emission, which is added before
+            // the test). The same on both, so the images agree.
+            if (b.graphTextures.count(d.opacityTexture)) {
+                const bool emits = d.emission[0] > 0 || d.emission[1] > 0 || d.emission[2] > 0 ||
+                                   !d.emissionTexture.empty();
+                if (d.type == "punkraylayered" && !emits)
+                    other << " \"texture punkrayopacity\" " << HdPunkRay_Quote(d.opacityTexture);
+                else {
+                    PUNKRAY_WARN("hdPunkRay: %s: the node graph on input %s can't be used %s; "
+                                 "using the input's value",
+                                 GetId().GetText(), opacityIn,
+                                 emits ? "on a surface that emits light" : "with this kind of material");
+                    d.opacityTexture.clear();
+                }
+            }
             d.otherParams = other.str();
             // Inputs driven by images or primvars that pbrt takes as constants
             // here (IOR, thin film, subsurface, emission, transmission weight,
