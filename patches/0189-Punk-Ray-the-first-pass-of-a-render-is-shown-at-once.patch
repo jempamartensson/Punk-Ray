@@ -1,0 +1,103 @@
+From dc6f12bbb4cf2ce9cf7ec0d96afd7738734ce794 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 10:25:23 +0100
+Subject: [PATCH] Punk Ray: the first pass of a render is shown at once
+
+The display thread slept 250 ms before its first send; a first pass that
+finishes sooner now wakes it (PunkRayDisplayNudge). On the GPU the first
+pass is waited for before the send.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp      |  2 ++
+ src/pbrt/util/display.cpp         | 14 +++++++++++++-
+ src/pbrt/util/display.h           |  2 ++
+ src/pbrt/wavefront/integrator.cpp |  6 +++++-
+ 4 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index c0ff06e..e4326f6 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -326,6 +326,8 @@ void ImageTileIntegrator::Render() {
+             break;
+         PunkRayWaveDone(waveStart, waveEnd);  // Punk Ray (PERFPLAN P5)
+         limiter.WaveDone(waveEnd);  // Punk Ray (L16)
++        if (waveStart == limiter.Start() && !Options->displayServer.empty())
++            PunkRayDisplayNudge();  // Punk Ray: the first pass is shown at once
+ 
+         // Update start and end wave
+         waveStart = waveEnd;
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index 93faab3..bc83202 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -507,13 +507,25 @@ static IPCChannel *channel;
+ // its sleep (up to 250 ms at the end of every render).
+ static std::mutex exitMutex;
+ static std::condition_variable exitCondition;
++// Punk Ray: PunkRayDisplayNudge sends the images now (the first pass of a render:
++// the first pixels don't wait out the sleep).
++static std::atomic<bool> nudged{false};
++
++void PunkRayDisplayNudge() {
++    {
++        std::lock_guard<std::mutex> lock(exitMutex);
++        nudged = true;
++    }
++    exitCondition.notify_all();
++}
+ 
+ static void updateDynamicItems() {
+     while (!exitThread) {
+         {
+             std::unique_lock<std::mutex> lock(exitMutex);
+             exitCondition.wait_for(lock, std::chrono::milliseconds(250),
+-                                   []() { return exitThread.load(); });
++                                   []() { return exitThread.load() || nudged.load(); });
++            nudged = false;
+         }
+         if (exitThread)
+             break;
+diff --git a/src/pbrt/util/display.h b/src/pbrt/util/display.h
+index 8fb8aa2..3700baa 100644
+--- a/src/pbrt/util/display.h
++++ b/src/pbrt/util/display.h
+@@ -34,6 +34,8 @@ void PunkRayDisplayStage(const std::string &stage);
+ // GPUPLAN L11.3: a warning or error for the delegate's problem list ("problems":
+ // unique "<kind>: <message>" lines, newline-separated, at most 20).
+ void PunkRayDisplayProblem(const char *kind, const std::string &message);
++// Sends the images to the display server now instead of at the next 250 ms tick.
++void PunkRayDisplayNudge();
+ // Called by DisconnectFromDisplayServer before the connection closes (its
+ // stats are still sent), e.g. to add the render's statistics.
+ void PunkRaySetDisplayDisconnectHook(void (*hook)());
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index ae10df8..f53cd39 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -696,6 +696,7 @@ Float WavefrontPathIntegrator::Render() {
+ 
+     ProgressReporter progress(lastSampleIndex - firstSampleIndex, "Rendering",
+                               Options->quiet || Options->interactive, Options->useGPU);
++    bool punkrayFirstPass = true;
+     for (int sampleIndex = firstSampleIndex; sampleIndex < lastSampleIndex || gui;
+          ++sampleIndex) {
+         // Attempt to work around issue #145.
+@@ -884,9 +885,12 @@ Float WavefrontPathIntegrator::Render() {
+                 progress.Update();
+             if (!PunkRayRenderCancelled()) {  // Punk Ray (L16)
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-                if (Options->useGPU && limiter.Timed())
++                if (Options->useGPU && (limiter.Timed() || punkrayFirstPass))
+                     GPUWait();  // time the pass, not its launch
+ #endif
++                if (punkrayFirstPass && !Options->displayServer.empty())
++                    PunkRayDisplayNudge();  // Punk Ray: the first pass is shown at once
++                punkrayFirstPass = false;
+                 punkrayReached = sampleIndex + 1;
+                 if (punkrayLog)
+                     PunkRayRecordCheckRoom(punkrayReached);
+-- 
+2.43.0
+
