@@ -404,6 +404,17 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
         // pbrt's environment frame is +Z up with phi = atan2(y, x); USD's dome
         // is +Y up with the lat-long image's center toward +Z and u growing
         // toward -X (OpenEXR convention). d_usd = (p.y, p.z, -p.x).
+        // A dome the camera doesn't see (visibleInPrimaryRay false, or Karma's
+        // Render Light Geometry off): it lights the scene, camera rays that
+        // leave the scene are black, and the image's alpha is the coverage.
+        bool domeVisible = _Get<bool>(sd, id, TfToken("visibleInPrimaryRay"), true);
+        {
+            const VtValue v = sd->GetLightParamValue(id, TfToken("karma:light:renderlightgeo"));
+            if ((v.IsHolding<bool>() && !v.UncheckedGet<bool>()) ||
+                (v.IsHolding<int>() && v.UncheckedGet<int>() == 0))
+                domeVisible = false;
+        }
+        const std::string hidden = domeVisible ? "" : " \"bool punkraycamera\" false";
         os << "AttributeBegin\n  Transform " << HdPunkRay_Matrix(xf) << "\n"
            << "  ConcatTransform [0 0 -1 0 1 0 0 0 0 1 0 0 0 0 0 1]\n";
         if (!eq.empty()) {
@@ -411,11 +422,11 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
             os << "  LightSource \"infinite\" \"string filename\" " << HdPunkRay_Quote(eq);
             if (TfStringStartsWith(tex, "op:"))  // COPs hold working-space values
                 os << " \"string colorspace\" " << HdPunkRay_Quote(ws.pbrtName);
-            os << " \"float scale\" " << scale * lum << links << "\n";
+            os << " \"float scale\" " << scale * lum << links << hidden << "\n";
         } else {
             if (!tex.empty())
                 PUNKRAY_WARN("hdPunkRay: could not use dome texture %s", tex.c_str());
-            os << "  LightSource \"infinite\"" << emit("L", L) << links << "\n";
+            os << "  LightSource \"infinite\"" << emit("L", L) << links << hidden << "\n";
         }
         os << "AttributeEnd\n";
     } else {

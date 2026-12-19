@@ -1655,7 +1655,8 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
             light->Write(one);
             if (one.str().find("Light") != std::string::npos) {  // skip invisible lights
                 ++numLights;
-                if (light->IsDome())
+                // (A dome hidden from the camera leaves escaped camera rays black.)
+                if (light->IsDome() && one.str().find("\"bool punkraycamera\" false") == std::string::npos)
                     hasEnvironment = true;
                 recordLights << " " << HdPunkRay_Quote(light->GetId().GetString());
                 recordLinks << " " << light->LightLink();
@@ -1711,7 +1712,10 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     }
     // A bake's coverage is its texels' share covered by the uv layout
     // (Karma's "Af"; the camera rays all hit the mesh), whatever the lights.
-    if (!hasEnvironment || !bakeCamera.empty())
+    // With a visible environment the colour isn't premultiplied by coverage, so
+    // its alpha stays 1; the coverage is still recorded when a host binds "Af".
+    _colorHasCoverage = !hasEnvironment || !bakeCamera.empty();
+    if (_colorHasCoverage || _wantCoverage)
         os << " \"bool punkrayalpha\" true";
     // PERFPLAN P14: a path recording writes its cache instead of an image (the
     // colour is black; the first-hit AOVs are there). Batch renders only.

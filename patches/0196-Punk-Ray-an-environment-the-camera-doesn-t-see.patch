@@ -1,0 +1,76 @@
+From f4b264e01441e25e199d755488de7543f2dee0c6 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 20:24:23 +0100
+Subject: [PATCH] Punk Ray: an environment the camera doesn't see
+
+"bool punkraycamera" false on an infinite light: it lights the scene, camera
+rays that leave the scene are black (volpath and wavefront).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp      | 5 +++--
+ src/pbrt/lights.h                 | 9 +++++++++
+ src/pbrt/wavefront/integrator.cpp | 3 ++-
+ 3 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index a338404..7793dd6 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1612,8 +1612,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             for (const auto &light : infiniteLights) {
+                 if (depth > 0 && !PunkRayLit(light, prevLinkMask))
+                     continue;
+-                // Punk Ray: camera rays don't see a distant light's disc.
+-                if (depth == 0 && light.Is<DistantLight>())
++                // Punk Ray: camera rays don't see a distant light's disc,
++                // nor an environment hidden from them.
++                if (depth == 0 && (light.Is<DistantLight>() || PunkRayCameraHidden(light)))
+                     continue;
+                 if (SampledSpectrum Le = light.Le(ray, lambda); Le) {
+                     SampledSpectrum c;
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 7db5a28..c05aed7 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -192,7 +192,12 @@ class LightBase {
+     // Punk Ray (PERFPLAN P11): the light's light group for the light-group
+     // AOVs, "string punkraylightgroup" interned (PunkRayLightGroupId); 0: none.
+     int punkrayGroup = 0;
++    // An environment camera rays don't see ("bool punkraycamera" false on an
++    // infinite light): it lights the scene, rays from the camera that leave
++    // the scene are black. (Area lights: DiffuseAreaLight::punkrayCameraVisible.)
++    bool punkrayCameraHidden = false;
+     void PunkRayReadLinks(const ParameterDictionary &parameters) {
++        punkrayCameraHidden = !parameters.GetOneBool("punkraycamera", true);
+         punkrayLightLink = parameters.GetOneInt("punkraylightlink", -1);
+         punkrayShadowLink = parameters.GetOneInt("punkrayshadowlink", -1);
+         punkrayGroup = PunkRayLightGroupId(parameters.GetOneString("punkraylightgroup", ""));
+@@ -1254,6 +1259,10 @@ PBRT_CPU_GPU inline int PunkRayLightGroup(const Light &light) {
+     auto get = [](auto ptr) { return ptr->punkrayGroup; };
+     return light ? light.Dispatch(get) : 0;
+ }
++PBRT_CPU_GPU inline bool PunkRayCameraHidden(const Light &light) {
++    auto get = [](auto ptr) { return ptr->punkrayCameraHidden; };
++    return light.Dispatch(get);
++}
+ PBRT_CPU_GPU inline bool PunkRayInLink(int link, uint64_t mask) {
+     return link < 0 || ((mask >> link) & 1);
+ }
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index dc5b8c3..351e4a1 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -979,7 +979,8 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
+             SampledSpectrum L(0.f);
+             for (const auto &light : *infiniteLights) {
+                 // Punk Ray (W5): camera rays don't see a distant light's disc.
+-                if (w.depth == 0 && light.Is<DistantLight>())
++                // (Nor an environment hidden from them.)
++                if (w.depth == 0 && (light.Is<DistantLight>() || PunkRayCameraHidden(light)))
+                     continue;
+                 // Punk Ray (W4): lights not linked to the previous vertex.
+                 if (w.depth > 0 && !PunkRayLit(light, w.prevIntrCtx.punkrayLinkMask))
+-- 
+2.43.0
+

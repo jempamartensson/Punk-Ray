@@ -209,6 +209,9 @@ The render var `punkray:limitLoss` (raw) is the light that the limits per bounce
 and so on) removed: the beauty plus it is the render without limits. Asking for it costs what that
 render costs, so it is for checking a setup, not for production. Not in path caches.
 Without a dome light the background is transparent, so the host's viewport background shows.
+A dome with `visibleInPrimaryRay` off (or Karma's Render Light Geometry off, `karma:light:renderlightgeo`) lights
+the scene but the camera doesn't see it: the background is transparent then too, and the colour's alpha is the
+coverage. The coverage AOV (`Af`) is the geometry's coverage whatever the lights are.
 The working color space is ACEScg: material and light colors are read as ACEScg and the image
 is ACEScg, so use an ACEScg OCIO config in Houdini (Houdini 22's default config is linear
 Rec.709; `$HFS/packages/ocio/cg-config-*.ocio` is ACEScg) and set Blender files' working space

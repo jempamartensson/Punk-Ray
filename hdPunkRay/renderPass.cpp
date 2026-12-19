@@ -337,6 +337,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
     };
     std::vector<AovOut> aovOuts;
     std::vector<std::string> aovNames;
+    bool wantCoverage = false;
     HdPunkRayRenderBuffer *primId = nullptr, *instanceId = nullptr;
     HdRenderPassAovBindingVector bindings = state->GetAovBindings();
     static const bool debug = HdPunkRay_HasEnv("DEBUG");
@@ -384,6 +385,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
             continue;
         }
         if (kind == _AovKind::Coverage) {
+            wantCoverage = true;
             aovOuts.push_back({pb, kind, 0.f, std::string(), 1, _BakeVarName(b)});
             continue;
         }
@@ -554,7 +556,8 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
                          proj != _proj || lens != _lens || shutterChanged ||
                          viewClose != _viewClose || exposureScale != _exposureScale ||
                          dw != _dataWindow ||
-                         renderTags != _renderTags || aovNames != _aovNames;
+                         renderTags != _renderTags || aovNames != _aovNames ||
+                         wantCoverage != _wantCoverage;
     if (changed) {
         _pending = true;
         _lastSceneVersion = sceneVersion;
@@ -568,6 +571,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
         _dataWindow = dw;
         _renderTags = renderTags;
         _aovNames = aovNames;
+        _wantCoverage = wantCoverage;
         _changeTime = _Now();
         ref->SetConverged(false);
     }
@@ -575,6 +579,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
     // more often than every 100 ms.
     if (_pending && (!_started || _Now() - _lastStart > 0.1)) {
         _pending = false;
+        _delegate->SetWantCoverage(_wantCoverage);
         _started = _delegate->StartRender(GetRenderIndex(), _viewOpen, _proj, w, h,
                                           _renderTags, _lens, &_viewClose, _exposureScale,
                                           _aovNames);
@@ -602,9 +607,12 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
             fprintf(stderr, "hdPunkRay snapshot %dx%d (want %dx%d) v%llu\n", iw, ih, w, h,
                     (unsigned long long)_imageVersion);
         if (iw == w && ih == h) {
-            // Coverage is only sent when the scene has no visible environment;
-            // pbrt's color is then already premultiplied (escaped rays are black).
+            // Coverage is sent when the scene has no environment the camera sees
+            // (pbrt's color is then already premultiplied: escaped rays are black),
+            // or when a coverage AOV is bound.
             const bool hasAlpha = _alpha.size() == size_t(iw) * ih;
+            // (With a visible environment the coverage is only for the "Af" AOV.)
+            const bool colorAlpha = hasAlpha && _delegate->ColorHasCoverage();
             const size_t np = size_t(iw) * ih;
             // GPUPLAN L15.1: render vars from pbrt's AOVs, and camera depth
             // (before the viewport's depth turns _depth into NDC). Gathered
@@ -661,7 +669,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
             }
             if (color)
                 color->WriteRGB(rgb.data(), iw, ih, dw.GetMinX(), dw.GetMinY(),
-                                hasAlpha ? _alpha.data() : nullptr);
+                                colorAlpha ? _alpha.data() : nullptr);
             for (size_t j = 0; j < aovOuts.size(); ++j) {
                 const AovOut &o = aovOuts[j];
                 int n = outN[j];

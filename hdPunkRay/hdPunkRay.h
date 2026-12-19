@@ -1047,6 +1047,7 @@ private:
     std::vector<float> _image, _depth, _primIds, _instanceIds, _alpha;
     // GPUPLAN L15.1: pbrt AOVs the render vars ask for, and their data.
     std::vector<std::string> _aovNames;
+    bool _wantCoverage = false;
     std::map<std::string, std::vector<float>> _aovData;
     std::vector<float> _aovScratch;
     static void _ToNdcDepth(std::vector<float> *zs, GfMatrix4d const &proj);
@@ -1154,6 +1155,12 @@ public:
     std::string GetVolumeQuantize() const;
 
     // Write the full pbrt scene to a file and start rendering it.
+    // A coverage AOV ("Af") is bound: record coverage whatever the lights are.
+    void SetWantCoverage(bool want) { _wantCoverage = want; }
+    // The last started render's colour is premultiplied by coverage (no
+    // environment the camera sees), so the coverage is the colour's alpha too.
+    bool ColorHasCoverage() const { return _colorHasCoverage; }
+    std::atomic<bool> _wantCoverage{false}, _colorHasCoverage{false};
     bool StartRender(HdRenderIndex *index, const GfMatrix4d &view,
                      const GfMatrix4d &proj, int width, int height,
                      TfTokenVector const &renderTags, HdPunkRayLens const &lens,
