@@ -1,0 +1,128 @@
+From 9ae988e5dd47db32de0ab812d71b744ade81e2af Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 12:02:33 +0100
+Subject: [PATCH] Punk Ray: HIPRT's warm-up on a thread of its own, for every
+ GPU run
+
+Creating the HIPRT context and loading its build kernels took 0.15-0.3 s
+before the scene was read (--serve) or in the middle of the world build
+(other runs). It now runs while the scene is read and the shapes are made;
+the first other use of HIPRT waits for it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/cmd/pbrt.cpp  |  7 ++++---
+ src/pbrt/gpu/hiprt.cpp | 37 +++++++++++++++++++++++++++++++++++++
+ src/pbrt/gpu/hiprt.h   |  3 ++-
+ 3 files changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/src/pbrt/cmd/pbrt.cpp b/src/pbrt/cmd/pbrt.cpp
+index 15cf587..5e06e3a 100644
+--- a/src/pbrt/cmd/pbrt.cpp
++++ b/src/pbrt/cmd/pbrt.cpp
+@@ -856,11 +856,12 @@ int main(int argc, char *argv[]) {
+         PunkRaySetDisplayDisconnectHook(PunkRaySendStatistics);
+     InitPBRT(options);
+ 
+-    if (serve) {
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+-        if (Options->useGPU)
+-            PunkRayHiprtWarmUp();
++    // (On a thread of its own, while the scene is read.)
++    if (Options->useGPU)
++        PunkRayHiprtWarmUp();
+ #endif
++    if (serve) {
+         fflush(stdout);
+         if (serveApi) {
+             // Punk Ray (SCENEAPI.md step 3): scene API records on stdin.
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 3b45e1a..42222ef 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -20,6 +20,7 @@
+ #include <pbrt/util/punkrayproducts.h>
+ #include <pbrt/punkraysnapshot.h>
+ #include <pbrt/gpu/memory.h>
++#include <pbrt/gpu/util.h>
+ #include <pbrt/cpu/aggregates.h>
+ #include <pbrt/shapes.h>
+ 
+@@ -30,6 +31,7 @@
+ #include <filesystem>
+ #include <memory>
+ #include <mutex>
++#include <thread>
+ #include <set>
+ #include <vector>
+ 
+@@ -76,7 +78,29 @@ namespace pbrt {
+ // HIPRT's kernel cache directory (empty: none).
+ static std::string hiprtCacheDir;
+ 
++// Punk Ray: the warm-up runs on a thread of its own while the scene is read;
++// any other thread's first use of HIPRT waits for it.
++static std::mutex warmMutex;
++static std::thread warmThread;
++static struct WarmJoin {
++    ~WarmJoin() {
++        if (warmThread.joinable())
++            warmThread.join();
++    }
++} warmJoin;
++
++static thread_local bool isWarmThread = false;
++
++static void WaitForWarmUp() {
++    if (isWarmThread)
++        return;
++    std::lock_guard<std::mutex> lock(warmMutex);
++    if (warmThread.joinable())
++        warmThread.join();
++}
++
+ static hiprtContext HiprtContext() {
++    WaitForWarmUp();
+     static hiprtContext context = nullptr;
+     static std::once_flag once;
+     std::call_once(once, [] {
+@@ -340,9 +364,22 @@ struct InHiprtCacheDir {
+     }
+ };
+ 
++static void HiprtWarmUpNow();
++
+ void PunkRayHiprtWarmUp() {
+     if (const char *e = PunkRayGetenv("HIPRT"); e && std::string(e) == "0")
+         return;
++    std::lock_guard<std::mutex> lock(warmMutex);
++    if (warmThread.joinable())
++        return;
++    warmThread = std::thread([] {
++        isWarmThread = true;
++        GPUThreadInit();
++        HiprtWarmUpNow();
++    });
++}
++
++static void HiprtWarmUpNow() {
+     hiprtContext context = HiprtContext();
+     InHiprtCacheDir inCacheDir;
+     hiprtFloat3 v[3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index f46720f..13a2114 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -287,7 +287,8 @@ HiprtShapes *NewWorldHiprtShapes();
+ 
+ // GPUPLAN L4 A (pbrt --serve): creates the HIPRT context and builds (then
+ // frees) a one-triangle and a one-box geometry, so the build kernels are
+-// loaded before a scene arrives.
++// loaded before a scene needs them. Returns at once: the work is on a thread
++// of its own, and the first other use of HIPRT waits for it.
+ void PunkRayHiprtWarmUp();
+ 
+ }  // namespace pbrt
+-- 
+2.43.0
+
