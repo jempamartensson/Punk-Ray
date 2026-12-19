@@ -2508,6 +2508,12 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
             bool fromPrimvar = false;
             std::string baseTex = baseIn ? b.Texture(*surf, baseIn, true, &fromPrimvar) : "";
             std::string roughTex = roughIn ? b.Texture(*surf, roughIn, false, nullptr, true) : "";
+            if (!roughTex.empty() && !b.alphaTextures.count(roughTex)) {
+                // An image's roughness r: GGX alpha = r^2, as for constants (the image times itself).
+                const _Builder::Val v{roughTex, GfVec3f(1)};
+                roughTex = b.Mul(v, v, false, "roughsq").tex;
+                b.alphaTextures.insert(roughTex);
+            }
             std::string opacityTex = opacityIn ? b.Texture(*surf, opacityIn, false) : "";
 
             // Varying inputs (constants where they don't vary).
@@ -2578,10 +2584,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
             d.opacityTexture = opacityTex;
             std::ostringstream other;
             auto roughParam = [&](const char *name) {
-                // USD/MaterialX roughness r means GGX alpha = r^2. pbrt's
-                // "remaproughness" uses alpha = sqrt(r), so pass alpha
-                // directly for constants. (Textured roughness keeps pbrt's
-                // remap, which is too rough for glossy values.)
+                // USD/MaterialX roughness r means GGX alpha = r^2; pbrt's
+                // "remaproughness" (alpha = sqrt(r)) is always off.
                 if (!roughTex.empty()) {
                     other << " \"texture " << name << "\" " << HdPunkRay_Quote(roughTex);
                     if (b.alphaTextures.count(roughTex))

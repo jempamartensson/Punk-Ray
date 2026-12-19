@@ -1,0 +1,145 @@
+From f029a3bdc1fc3550f8df542f1ac3311cd5a89452 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 18:24:59 +0100
+Subject: [PATCH] Punk Ray: rough metal keeps its energy (Turquin
+ multiple-scattering scale)
+
+The metal lobe of PunkRayLayeredBxDF was single-scattering GGX and lost up
+to 60% of the light at roughness 1. It is now scaled by 1 + F0 (1 - E) / E,
+E from a new build-time table of GGX reflection with a Fresnel term of 1.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/bxdfs.cpp                  | 10 ++++++++++
+ src/pbrt/bxdfs.h                    | 18 ++++++++++++++++-
+ src/pbrt/cmd/punkray_albedo_gen.cpp |  1 +
+ src/pbrt/punkrayalbedo.h            | 30 +++++++++++++++++++++++++++++
+ 4 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index bf8a230..f5ff7f2 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -1475,6 +1475,16 @@ PBRT_CPU_GPU Float PunkRayDielectricRTAlbedo(Float cosTheta, Float alpha, Float
+                 Lerp(tr, at(e0 + 1, r0), at(e0 + 1, r0 + 1)));
+ }
+ 
++PBRT_CPU_GPU Float PunkRayGgxAlbedo(Float cosTheta, Float alpha) {
++    const Float fr = Clamp(std::sqrt(std::max<Float>(alpha, 0)), 0, 1) * (kAlbedoRough - 1);
++    const Float fc = Clamp(cosTheta, 0, 1) * (kAlbedoCos - 1);
++    const int r0 = std::min(int(fr), kAlbedoRough - 2), c0 = std::min(int(fc), kAlbedoCos - 2);
++    const Float tr = fr - r0, tc = fc - c0;
++    const PunkRayAlbedoTables &t = PunkRayTables();
++    return Lerp(tr, Lerp(tc, Float(t.ggx[r0][c0]), Float(t.ggx[r0][c0 + 1])),
++                Lerp(tc, Float(t.ggx[r0 + 1][c0]), Float(t.ggx[r0 + 1][c0 + 1])));
++}
++
+ PBRT_CPU_GPU Float PunkRaySheenAlbedo(Float cosTheta, Float alpha) {
+     Float fa = Clamp(alpha, 0, 1) * (kSheenAlpha - 1);
+     Float fc = Clamp(cosTheta, 0, 1) * (kSheenCos - 1);
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index 2e13a28..473d44c 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -1344,6 +1344,8 @@ PBRT_CPU_GPU Float PunkRayDielectricAlbedoInside(Float cosTheta, Float alpha, Fl
+ // on wo's side (< 1 from inside, total internal reflection included).
+ PBRT_CPU_GPU Float PunkRayDielectricRTAlbedo(Float cosTheta, Float alpha, Float etaRel);
+ PBRT_CPU_GPU Float PunkRaySheenAlbedo(Float cosTheta, Float alpha);
++// Single-scattering albedo of GGX reflection with a Fresnel term of 1.
++PBRT_CPU_GPU Float PunkRayGgxAlbedo(Float cosTheta, Float alpha);
+ 
+ // (PunkRayCharlieD, PunkRayAshikhminV: punkrayalbedo.h.)
+ 
+@@ -1877,7 +1879,7 @@ class PunkRayLayeredBxDF {
+             result += specTint * k.under * (k.spec * spec.F(wo, wi, wm));
+         result += SampledSpectrum(k.coat * coat.F(wo, wi, wm));
+         if (HasMetal() && !spec.Smooth())
+-            result += MetalFresnel(AbsDot(wo, wm)) * k.under *
++            result += MetalFresnel(AbsDot(wo, wm)) * MetalMultiScatter(wo) * k.under *
+                       (k.metal * spec.distrib.D(wm) * spec.distrib.G(wo, wi) /
+                        (4 * AbsCosTheta(wi) * AbsCosTheta(wo)));
+         if (HasSheen()) {
+@@ -1920,6 +1922,20 @@ class PunkRayLayeredBxDF {
+                                                  metalA[i], metalB[i], metalMode != 1));
+         return F * metalScale;
+     }
++    // The light a rough metal's single scattering loses to bounces between
++    // its microfacets, put back (Turquin 2019): 1 + F0 (1 - E) / E, E the
++    // albedo of the lobe with a Fresnel term of 1 for wo, F0 the metal's
++    // colour at normal incidence.
++    PBRT_CPU_GPU
++    SampledSpectrum MetalMultiScatter(Vector3f wo) const {
++        const Float E = PunkRayGgxAlbedo(AbsCosTheta(wo), spec.distrib.MeanAlpha());
++        if (!(E > 0) || E >= 1)
++            return SampledSpectrum(1.f);
++        SampledSpectrum F0 = MetalFresnel(1);
++        if (metalScale != 0)
++            F0 /= metalScale;
++        return SampledSpectrum(1.f) + ClampZero(F0) * ((1 - E) / E);
++    }
+     PBRT_CPU_GPU
+     SampledSpectrum MetalFresnelNoFilm(Float mu) const {
+         if (metalMode == 1)
+diff --git a/src/pbrt/cmd/punkray_albedo_gen.cpp b/src/pbrt/cmd/punkray_albedo_gen.cpp
+index d1d1dfc..0cd5fef 100644
+--- a/src/pbrt/cmd/punkray_albedo_gen.cpp
++++ b/src/pbrt/cmd/punkray_albedo_gen.cpp
+@@ -46,6 +46,7 @@ int main(int argc, char *argv[]) {
+     auto t = std::make_unique<PunkRayAlbedoTables>();
+     InParallel(kAlbedoEta * kAlbedoRough, [&](int i) { PunkRayFillAlbedoEntry(t.get(), i); });
+     InParallel(kSheenAlpha, [&](int ia) { PunkRayFillSheenRow(t.get(), ia); });
++    InParallel(kAlbedoRough, [&](int ir) { PunkRayFillGgxRow(t.get(), ir); });
+ 
+     const std::string tmp = std::string(argv[1]) + ".tmp";
+     FILE *f = fopen(tmp.c_str(), "w");
+diff --git a/src/pbrt/punkrayalbedo.h b/src/pbrt/punkrayalbedo.h
+index 68b9e91..bfc7917 100644
+--- a/src/pbrt/punkrayalbedo.h
++++ b/src/pbrt/punkrayalbedo.h
+@@ -33,6 +33,8 @@ struct PunkRayAlbedoTables {
+     // [0]: etaRel >= 1 (outside), [1]: etaRel = 1 / eta (inside), same eta axis.
+     float rt[2][kAlbedoEta][kAlbedoRough][kAlbedoCos];
+     float sheen[kSheenAlpha][kSheenCos];
++    // GGX reflection with a Fresnel term of 1 (a white metal), single scattering.
++    float ggx[kAlbedoRough][kAlbedoCos];
+ };
+ 
+ // The tables (punkrayalbedo_tables.cpp, generated).
+@@ -139,6 +141,34 @@ inline void PunkRayFillSheenRow(PunkRayAlbedoTables *t, int ia) {
+     }
+ }
+ 
++// The white metal entries of roughness index ir (all cosines), VNDF sampled:
++// G2 / G1 per microfacet normal.
++inline void PunkRayFillGgxRow(PunkRayAlbedoTables *t, int ir) {
++    constexpr int n = 64;
++    const Float r = Float(ir) / (kAlbedoRough - 1);
++    const Float alpha = std::max<Float>(r * r, 1e-4f);
++    TrowbridgeReitzDistribution distrib(alpha, alpha);
++    for (int ic = 0; ic < kAlbedoCos; ++ic) {
++        const Float c = std::max<Float>(Float(ic) / (kAlbedoCos - 1), 1e-3f);
++        if (distrib.EffectivelySmooth()) {
++            t->ggx[ir][ic] = 1;
++            continue;
++        }
++        const Vector3f wo(SafeSqrt(1 - c * c), 0, c);
++        const Float g1 = distrib.G1(wo);
++        double sum = 0;
++        for (int a = 0; a < n; ++a)
++            for (int b = 0; b < n; ++b) {
++                const Vector3f wm =
++                    distrib.Sample_wm(wo, Point2f((a + 0.5f) / n, (b + 0.5f) / n));
++                const Vector3f wi = Reflect(wo, wm);
++                if (wi.z > 0)
++                    sum += distrib.G(wo, wi) / g1;
++            }
++        t->ggx[ir][ic] = float(std::min(sum / (n * n), 1.0));
++    }
++}
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_PUNKRAYALBEDO_H
+-- 
+2.43.0
+
