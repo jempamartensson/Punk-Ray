@@ -162,7 +162,9 @@ bool HdPunkRay_FetchPrimvar(HdSceneDelegate *sd, SdfPath const &id, std::string 
         return false;
     // GPUPLAN L12.2: object-space P for Point Read lookups is the points
     // primvar itself (HdPunkRay_ObjectPPrimvar).
-    TfToken token(name == HdPunkRay_ObjectPPrimvar ? HdTokens->points.GetString() : name);
+    TfToken token(name == HdPunkRay_ObjectPPrimvar   ? HdTokens->points.GetString()
+                  : name == HdPunkRay_ObjectNPrimvar ? HdTokens->normals.GetString()
+                                                     : name);
     *interp = HdInterpolationCount;
     for (int pass = 0; pass < 2 && *interp == HdInterpolationCount; ++pass) {
         for (int i = 0; i < HdInterpolationCount && *interp == HdInterpolationCount; ++i)

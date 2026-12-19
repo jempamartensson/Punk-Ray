@@ -1,0 +1,624 @@
+From 23b99282cdfb94e4da1c0c9e1f23d8028c14256d Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 02:52:02 +0100
+Subject: [PATCH 188/188] Punk Ray: graph operations for node parity with Karma
+ (GPUPLAN L17 step 5)
+
+punkraygraph ops hsv, rgb, view, hex, hexblend, flake and ramp; the graph
+evaluator carries the view direction and the shading dpdu (tangents on plain
+inputs); a light's L() on the CPU evaluates its graph with the direction.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/interaction.cpp           |   2 +-
+ src/pbrt/lights.cpp                |   4 +-
+ src/pbrt/lights.h                  |   7 +-
+ src/pbrt/textures.cpp              |   9 +-
+ src/pbrt/textures.h                |  58 +++++--
+ src/pbrt/util/punkraygraph.cpp     |  11 ++
+ src/pbrt/util/punkraygraph.h       | 239 ++++++++++++++++++++++++++++-
+ src/pbrt/util/punkraynoise.h       |  22 +++
+ src/pbrt/wavefront/intersect.h     |   4 +-
+ src/pbrt/wavefront/surfscatter.cpp |   4 +-
+ 10 files changed, 333 insertions(+), 27 deletions(-)
+
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index 68c65df..beb710f 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -178,7 +178,7 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+     FloatTexture displacement = material.GetDisplacement();
+     const PunkRayNormalMap *normalMap = material.GetNormalMap();
+     // Punk Ray (GPUPLAN L17): node graphs see the normal without a normal map.
+-    const PunkRayGraphTextureEvaluator graphEval(shading.n);
++    const PunkRayGraphTextureEvaluator graphEval(shading.n, wo, shading.dpdu);
+     if (displacement || normalMap) {
+         // Get shading $\dpdu$ and $\dpdv$ using normal or bump map
+         Vector3f dpdu, dpdv;
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 92c984f..35c8401 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -980,7 +980,7 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::PunkRaySampleLi(
+         if (cosL == 0)
+             return {};
+         const Float pdf = pmf * areaPDF / s * d2 / cosL;
+-        SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(n), Point3f(pi), n, ss->intr.uv, -wi,
++        SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(n, -wi), Point3f(pi), n, ss->intr.uv, -wi,
+                                       lambda, &ss->punkrayPrimvars);
+         if (!Le && !keepDark)
+             return {};
+@@ -1022,7 +1022,7 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::PunkRaySampleLi(
+ 
+     // Return _LightLiSample_ for sampled point on shape
+     Vector3f wi = Normalize(ss->intr.p() - ctx.p());
+-    SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(ss->intr.n),
++    SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(ss->intr.n, -wi),
+                                   ss->intr.p(), ss->intr.n,
+                                   ss->intr.uv, -wi, lambda, &ss->punkrayPrimvars);
+     if (!Le && !keepDark)
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index d17b7a3..7db5a28 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -642,7 +642,12 @@ class DiffuseAreaLight : public LightBase {
+     SampledSpectrum L(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                       const SampledWavelengths &lambda,
+                       const PunkRayPrimvarHit *pv = nullptr) const {
++#ifdef PBRT_IS_GPU_CODE
+         return PunkRayL(UniversalTextureEvaluator(), p, n, uv, w, lambda, pv);
++#else
++        // (On the CPU this runs graphs too: with the direction they are seen from.)
++        return PunkRayL(PunkRayGraphTextureEvaluator(n, w), p, n, uv, w, lambda, pv);
++#endif
+     }
+     // Punk Ray (GPUPLAN L17 step 4): L with an emission texture that holds a
+     // node graph. On the GPU L() gives 0 for those (the graph's code is kept
+@@ -651,7 +656,7 @@ class DiffuseAreaLight : public LightBase {
+     SampledSpectrum PunkRayLGraph(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                                   const SampledWavelengths &lambda,
+                                   const PunkRayPrimvarHit *pv = nullptr) const {
+-        return PunkRayL(PunkRayGraphTextureEvaluator(n), p, n, uv, w, lambda, pv);
++        return PunkRayL(PunkRayGraphTextureEvaluator(n, w), p, n, uv, w, lambda, pv);
+     }
+     PBRT_CPU_GPU
+     bool PunkRayEmissionGraph() const {
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index ae7c858..3555ab0 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1839,9 +1839,8 @@ PunkRayGraphShader PunkRayGraphShader::Create(const Transform &renderFromTexture
+         }
+         r.heights = codes;
+     }
+-    if ((g->UsesTangents() && !normal) || g->UsesObject())
+-        Warning(loc, "punkraygraph: no tangents or object space at a hit; zero and world "
+-                     "space used.");
++    if (g->UsesObject())
++        Warning(loc, "punkraygraph: no object space at a hit; world space used.");
+     r.graph = g->Copy(alloc);
+ 
+     const RGBColorSpace *working =
+@@ -2290,7 +2289,7 @@ PBRT_CPU_GPU SampledSpectrum UniversalTextureEvaluator::operator()(SpectrumTextu
+ PBRT_CPU_GPU Float PunkRayGraphTextureEvaluator::operator()(FloatTexture tex,
+                                                             TextureEvalContext ctx) const {
+     if (const FloatPunkRayGraphTexture *t = tex.CastOrNullptr<FloatPunkRayGraphTexture>())
+-        return t->PunkRayEvaluate(ctx, ns);
++        return t->PunkRayEvaluate(ctx, ns, wo, dpdu);
+     if (const FloatScaledTexture *t = tex.CastOrNullptr<FloatScaledTexture>())
+         return t->PunkRayEvaluate(*this, ctx);
+     if (const FloatMixTexture *t = tex.CastOrNullptr<FloatMixTexture>())
+@@ -2304,7 +2303,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRayGraphTextureEvaluator::operator()(
+     SpectrumTexture tex, TextureEvalContext ctx, SampledWavelengths lambda) const {
+     if (const SpectrumPunkRayGraphTexture *t =
+             tex.CastOrNullptr<SpectrumPunkRayGraphTexture>())
+-        return t->PunkRayEvaluate(ctx, ns, lambda);
++        return t->PunkRayEvaluate(ctx, ns, lambda, wo, dpdu);
+     if (const SpectrumScaledTexture *t = tex.CastOrNullptr<SpectrumScaledTexture>())
+         return t->PunkRayEvaluate(*this, ctx, lambda);
+     if (const SpectrumMixTexture *t = tex.CastOrNullptr<SpectrumMixTexture>())
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 7ecedbc..cd8c64c 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1108,9 +1108,13 @@ struct PunkRayGraphShader {
+                                      const FileLoc *loc, Allocator alloc);
+ 
+     // ns: the smooth normal without a normal map (tc.n is the triangle's own).
++    // wo: towards the viewer; dpdu: the shading tangent (both render space,
++    // (0, 0, 0) where there is none).
+     PBRT_CPU_GPU PunkRayGraphCode::V4 Evaluate(const TextureEvalContext &tc,
+-                                               const Normal3f &ns) const {
+-        return Run(graph, tc, ns, nullptr);
++                                               const Normal3f &ns,
++                                               const Vector3f &wo = Vector3f(0, 0, 0),
++                                               const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
++        return Run(graph, tc, ns, nullptr, wo, dpdu);
+     }
+ 
+     // The graph as a normal (render space). The frame: unit tangent t and
+@@ -1160,19 +1164,36 @@ struct PunkRayGraphShader {
+     PBRT_CPU_GPU PunkRayGraphCode::V4 Run(const PunkRayGraphCode &code,
+                                           const TextureEvalContext &tc,
+                                           const Normal3f &ns,
+-                                          const NormalFrame *frame) const {
++                                          const NormalFrame *frame,
++                                          const Vector3f &wo = Vector3f(0, 0, 0),
++                                          const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
+         struct Context {
+             const PunkRayGraphShader &g;
+             const TextureEvalContext &tc;
+             const Normal3f &ns;
+             const NormalFrame *frame;
++            const Vector3f &wo, &dpdu;
++            PBRT_CPU_GPU Vector3f View() const {
++                // (No viewer, as for a shadow ray's opacity: along the normal.)
++                const Vector3f v = LengthSquared(wo) > 0 ? -g.textureFromRender(wo)
++                                                         : -Vector3f(g.textureFromRender(ns));
++                return LengthSquared(v) > 0 ? Normalize(v) : v;
++            }
+             PBRT_CPU_GPU Vector3f P(bool) const { return Vector3f(g.textureFromRender(tc.p)); }
+             PBRT_CPU_GPU Vector3f N(bool) const {
+                 return Vector3f(g.textureFromRender(ns));
+             }
+             PBRT_CPU_GPU Vector3f Tangent(bool bitangent, bool) const {
+-                return frame ? g.textureFromRender(bitangent ? frame->b : frame->t)
+-                             : Vector3f(0, 0, 0);
++                if (frame)
++                    return g.textureFromRender(bitangent ? frame->b : frame->t);
++                // Other inputs (GPUPLAN L17 step 5): the shading tangent around
++                // the normal, as a normal map's frame.
++                const Vector3f n(ns);
++                Vector3f t = GramSchmidt(dpdu, n);
++                if (LengthSquared(t) == 0)
++                    return Vector3f(0, 0, 0);
++                t = Normalize(t);
++                return g.textureFromRender(bitangent ? Cross(n, t) : t);
+             }
+             PBRT_CPU_GPU bool HeightNormal(int i, PunkRayGraphCode::V4 *r) const {
+                 if (!frame || i < 0 || i >= g.nHeights)
+@@ -1216,7 +1237,7 @@ struct PunkRayGraphShader {
+             }
+         };
+         PunkRayGraphCode::V4 R[PunkRayGraphCode::MaxTextureRegs];
+-        return code.Evaluate(Context{*this, tc, ns, frame}, R);
++        return code.Evaluate(Context{*this, tc, ns, frame, wo, dpdu}, R);
+     }
+ };
+ 
+@@ -1236,8 +1257,10 @@ class FloatPunkRayGraphTexture {
+ #endif
+     }
+     PBRT_CPU_GPU
+-    Float PunkRayEvaluate(const TextureEvalContext &ctx, const Normal3f &ns) const {
+-        return shader.Evaluate(ctx, ns)[component];
++    Float PunkRayEvaluate(const TextureEvalContext &ctx, const Normal3f &ns,
++                          const Vector3f &wo = Vector3f(0, 0, 0),
++                          const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
++        return shader.Evaluate(ctx, ns, wo, dpdu)[component];
+     }
+     const PunkRayGraphShader &Shader() const { return shader; }
+     static FloatPunkRayGraphTexture *Create(const Transform &renderFromTexture,
+@@ -1265,8 +1288,10 @@ class SpectrumPunkRayGraphTexture {
+     }
+     PBRT_CPU_GPU
+     SampledSpectrum PunkRayEvaluate(const TextureEvalContext &ctx, const Normal3f &ns,
+-                                    const SampledWavelengths &lambda) const {
+-        const PunkRayGraphCode::V4 v = shader.Evaluate(ctx, ns);
++                                    const SampledWavelengths &lambda,
++                                    const Vector3f &wo = Vector3f(0, 0, 0),
++                                    const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
++        const PunkRayGraphCode::V4 v = shader.Evaluate(ctx, ns, wo, dpdu);
+         const RGB rgb = ClampZero(RGB(v[0], v[1], v[2]));
+         if (spectrumType == SpectrumType::Unbounded)
+             return RGBUnboundedSpectrum(*cs, rgb).Sample(lambda);
+@@ -2078,12 +2103,18 @@ class PunkRayNoGraphTextureEvaluator {
+ // smooth normal before the material's normal map.
+ class PunkRayGraphTextureEvaluator {
+   public:
+-    PBRT_CPU_GPU explicit PunkRayGraphTextureEvaluator(Normal3f ns) : ns(ns) {}
++    // wo: towards the viewer; dpdu: the shading tangent; for the graphs that
++    // ask (GPUPLAN L17 step 5).
++    PBRT_CPU_GPU explicit PunkRayGraphTextureEvaluator(Normal3f ns,
++                                                       Vector3f wo = Vector3f(0, 0, 0),
++                                                       Vector3f dpdu = Vector3f(0, 0, 0))
++        : ns(ns), wo(wo), dpdu(dpdu) {}
+     // The evaluator a material kernel takes as its template argument.
+     template <typename TextureEvaluator>
+-    PBRT_CPU_GPU static TextureEvaluator Make(Normal3f ns) {
++    PBRT_CPU_GPU static TextureEvaluator Make(Normal3f ns, Vector3f wo = Vector3f(0, 0, 0),
++                                              Vector3f dpdu = Vector3f(0, 0, 0)) {
+         if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
+-            return PunkRayGraphTextureEvaluator(ns);
++            return PunkRayGraphTextureEvaluator(ns, wo, dpdu);
+         else
+             return TextureEvaluator();
+     }
+@@ -2103,6 +2134,7 @@ class PunkRayGraphTextureEvaluator {
+ 
+   private:
+     Normal3f ns;
++    Vector3f wo, dpdu;
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index 59ba6b6..58608d2 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -47,13 +47,20 @@ const OpInfo kOps[] = {
+     {"cell3", OpCell3, 2},   {"worley2", OpWorley2, 4}, {"worley3", OpWorley3, 4},
+     {"img", OpImg, 6},       {"copy", OpCopy, 1},       {"pv", OpPv, 2},
+     {"hn", OpHeightNormal, 1},
++    {"hsv", OpHsv, 1},       {"rgb", OpRgb, 1},         {"view", OpView, 0},
++    {"hex", OpHex, 8},       {"hexblend", OpHexBlend, 3}, {"flake", OpFlake, 8},
++    {"ramp", OpRamp, 3},
+ };
+ 
+ // Whether operand k of `op` names a register (else it is a literal).
+ bool IsRegister(int op, int k) {
+     switch (op) {
+     case OpHeightNormal:
++    case OpView:
+         return false;
++    case OpHex:
++    case OpFlake:
++        return k < 7;
+     case OpDot:
+     case OpDist:
+         return k < 2;
+@@ -320,6 +327,10 @@ PunkRayGraph::V4 PunkRayGraph::Evaluate(const Vertex &vx) const {
+         }
+         Point2f UV() const { return vx.uv; }
+         bool HeightNormal(int, V4 *) const { return false; }
++        Vector3f View() const {  // displacement has no viewer: along the normal
++            const Vector3f n(g.worldFromObject(vx.n));
++            return LengthSquared(n) > 0 ? -Normalize(n) : n;
++        }
+         bool Primvar(int slot, Float v[4]) const {
+             const int at = g.pvAttr[slot], w = g.pvWidths[slot];
+             if (at < 0 || !vx.attr || at >= int(vx.attr->size()))
+diff --git a/src/pbrt/util/punkraygraph.h b/src/pbrt/util/punkraygraph.h
+index 30be968..669cb45 100644
+--- a/src/pbrt/util/punkraygraph.h
++++ b/src/pbrt/util/punkraygraph.h
+@@ -43,7 +43,9 @@ enum PunkRayGraphOp {
+     OpClamp, OpMix, OpSmooth, OpRemap, OpIfGt, OpIfGe, OpIfEq, OpSwitch, OpDot, OpLen,
+     OpNorm, OpDist, OpCross, OpExt, OpComb, OpCvt, OpRot2, OpRot3, OpPos, OpNrm, OpTan3,
+     OpBtan, OpUV, OpPerlin2, OpPerlin3, OpFractal2, OpFractal3, OpCell2, OpCell3,
+-    OpWorley2, OpWorley3, OpImg, OpCopy, OpPv, OpHeightNormal
++    OpWorley2, OpWorley3, OpImg, OpCopy, OpPv, OpHeightNormal,
++    // GPUPLAN L17 step 5
++    OpHsv, OpRgb, OpView, OpHex, OpHexBlend, OpFlake, OpRamp
+ };
+ 
+ // An assembled program: flat arrays the GPU can read. Each instruction is
+@@ -70,6 +72,7 @@ struct PunkRayGraphCode {
+     // Image(index, st, width, uwrap, vwrap, V4 *); the last two return false
+     // where there is none (the op then gives its default). So does
+     // HeightNormal(i, V4 *): the normal of height graph i (bump maps).
++    // View(): the unit direction the point is seen along (towards it, world).
+     template <typename Context>
+     PBRT_CPU_GPU V4 Evaluate(const Context &ctx, V4 *R) const;
+ };
+@@ -340,6 +343,240 @@ PBRT_CPU_GPU inline PunkRayGraphCode::V4 PunkRayGraphCode::Evaluate(const Contex
+             if (!ctx.HeightNormal(a[0], &r))
+                 r = V4{.5f, .5f, 1, 0};
+             break;
++        case OpHsv: {  // rgb -> hsv, as Karma's mx_rgbtohsv; the fourth lane passes
++            const V4 &x = reg(a[0]);
++            const Float mn = std::min(x[0], std::min(x[1], x[2]));
++            const Float mx = std::max(x[0], std::max(x[1], x[2]));
++            const Float delta = mx - mn, S = mx > 0 ? delta / mx : 0;
++            Float H = 0;
++            if (S > 0) {
++                if (x[0] >= mx)
++                    H = (x[1] - x[2]) / delta;
++                else if (x[1] >= mx)
++                    H = 2 + (x[2] - x[0]) / delta;
++                else
++                    H = 4 + (x[0] - x[1]) / delta;
++                H *= Float(1) / 6;
++                if (H < 0)
++                    H += 1;
++            }
++            r = V4{H, S, mx, x[3]};
++            break;
++        }
++        case OpRgb: {  // hsv -> rgb, as Karma's mx_hsvtorgb
++            const V4 &x = reg(a[0]);
++            const Float S = x[1], V = x[2];
++            if (S < Float(0.0001)) {
++                r = V4{V, V, V, x[3]};
++                break;
++            }
++            const Float H = 6 * (x[0] - std::floor(x[0]));
++            const int hi = int(std::floor(H));
++            const Float f = H - hi, p = V * (1 - S), q = V * (1 - S * f),
++                        t = V * (1 - S * (1 - f));
++            r = hi == 0 ? V4{V, t, p, x[3]} : hi == 1 ? V4{q, V, p, x[3]}
++              : hi == 2 ? V4{p, V, t, x[3]} : hi == 3 ? V4{p, q, V, x[3]}
++              : hi == 4 ? V4{t, p, V, x[3]} : V4{V, p, q, x[3]};
++            break;
++        }
++        case OpView:
++            r = put3(ctx.View());
++            break;
++        case OpHex: {
++            // Hex tiling (Karma's mx_hextile_coord; Mikkelsen 2022): coord,
++            // rotation, rotation range (degrees), scale, scale range, offset,
++            // offset range, tile 0..2 -> the tile's coord, weight, rotation.
++            const V4 &co = reg(a[0]), &rr = reg(a[2]), &sr = reg(a[4]), &orr = reg(a[6]);
++            const Float rotation = reg(a[1])[0], scale = reg(a[3])[0], offset = reg(a[5])[0];
++            const Float sqrt3_2 = Float(3.4641016151377544);
++            const Float sx = co[0] * sqrt3_2, sy = co[1] * sqrt3_2;
++            const Float kx = sx + sy * Float(-0.57735027), ky = sy * Float(1.15470054);
++            const Float bx = std::floor(kx), by = std::floor(ky);
++            const Float fx = kx - bx, fy = ky - by, fz = 1 - fx - fy;
++            const Float sf = -fz < 0 ? 0 : 1, s2 = 2 * sf - 1;
++            const int tile = std::min(std::max(a[7], 0), 2);
++            const Float w = tile == 0 ? -fz * s2 : tile == 1 ? sf - fy * s2 : sf - fx * s2;
++            const Float idx = tile == 2 ? bx + 1 - sf : bx + sf;
++            const Float idy = tile == 1 ? by + 1 - sf : by + sf;
++            const Float cx = (idx + idy * Float(.5)) / sqrt3_2,
++                        cy = (idy / Float(1.15470054)) / sqrt3_2;
++            // mx_hextile_hash
++            auto fm = [](Float v) { return v - std::trunc(v); };
++            Float h0 = fm((idx + Float(0.12345)) * Float(0.1031)),
++                  h1 = fm((idy + Float(0.12345)) * Float(0.1030)),
++                  h2 = fm((idx + Float(0.12345)) * Float(0.0973));
++            const Float d = h0 * (h1 + Float(33.33)) + h1 * (h2 + Float(33.33)) +
++                            h2 * (h0 + Float(33.33));
++            h0 += d;
++            h1 += d;
++            h2 += d;
++            const Float rx = fm((h0 + h1) * h2), ry = fm((h0 + h2) * h1);
++            auto lerp = [](Float x, Float y, Float t) { return x + (y - x) * t; };
++            const Float rot = lerp(Radians(rr[0]), Radians(rr[1]), rx * rotation);
++            const Float sc = lerp(1, lerp(sr[0], sr[1], ry), scale);
++            const Float ox = lerp(orr[0], orr[1], rx * offset),
++                        oy = lerp(orr[0], orr[1], ry * offset);
++            const Float dx = co[0] - cx, dy = co[1] - cy, cc = std::cos(rot),
++                        ss = std::sin(rot);
++            r = V4{(dx * cc - dy * ss) / sc + cx + ox, (dx * ss + dy * cc) / sc + cy + oy, w,
++                   rot};
++            break;
++        }
++        case OpHexBlend: {  // luminance weights, tile weights, falloff -> weights
++            const V4 &lw = reg(a[0]), &tw = reg(a[1]);
++            const Float falloff = reg(a[2])[0];
++            Float sum = 0;
++            for (int k = 0; k < 3; ++k) {
++                const Float t2 = tw[k] * tw[k], t4 = t2 * t2;
++                r[k] = lw[k] * t4 * t2 * tw[k];
++                sum += r[k];
++            }
++            for (int k = 0; k < 3; ++k)
++                r[k] = sum != 0 ? r[k] / sum : Float(1) / 3;
++            if (falloff != Float(.5)) {
++                const Float rr = std::min(std::max(falloff, Float(.001)), Float(.999));
++                sum = 0;
++                for (int k = 0; k < 3; ++k) {
++                    const Float x = r[k], g = (1 / rr - 2) * (1 - 2 * x);
++                    r[k] = x < Float(.5) ? x / (g + 1) : (g - x) / (g - 1);
++                    sum += r[k];
++                }
++                for (int k = 0; k < 3; ++k)
++                    r[k] = sum != 0 ? r[k] / sum : Float(1) / 3;
++            }
++            break;
++        }
++        case OpFlake: {
++            // Karma's mx_flake: size, roughness, coverage, position, N, tangent,
++            // bitangent, output (0 id, 1 rand, 2 presence, 3 the flake's normal).
++            const Float size = reg(a[0])[0], rough = reg(a[1])[0];
++            const Float cov = std::min(std::max(reg(a[2])[0], Float(0)), Float(1));
++            const Float c2 = cov * cov;
++            const Float prob = (Float(-26.19771808) * c2 + Float(26.39663835) * cov) /
++                               (Float(85.53857017) * c2 * cov + Float(-102.35069432) * c2 +
++                                Float(-101.42634862) * cov + Float(118.45082288));
++            const Float diam = Float(0.8660254037844386);
++            const Vector3f fP = vec3(a[3]) / size;
++            const int bx = int(std::floor(fP.x)), by = int(std::floor(fP.y)),
++                      bz = int(std::floor(fP.z));
++            Float priority = 0;
++            int cx = 0, cy = 0, cz = 0;
++            for (int i = -1; i < 2; ++i)
++                for (int j = -1; j < 2; ++j)
++                    for (int k = -1; k < 2; ++k) {
++                        const int X = bx + i, Y = by + j, Z = bz + k;
++                        const Vector3f PP = fP - Vector3f(X + Float(.5), Y + Float(.5), Z + Float(.5));
++                        if (Dot(PP, PP) >= diam * diam * 3)
++                            continue;
++                        if (punkraynoise::BitsTo01(punkraynoise::HashInt(X, Y, Z)) > prob)
++                            continue;
++                        const Float pr = punkraynoise::CellNoise4Ints(X, Y, Z, 3);
++                        if (pr < priority)
++                            continue;
++                        // "Fast Random Rotation Matrices", Arvo
++                        const Vector3f u = punkraynoise::CellNoise3Ints(X, Y, Z);
++                        const Float theta = 2 * Pi * u.x, phi = 2 * Pi * u.y, z = 2 * u.z;
++                        const Float rr = std::sqrt(z), vx = std::sin(phi) * rr,
++                                    vy = std::cos(phi) * rr, vz = std::sqrt(2 - z);
++                        const Float st = std::sin(theta), ct = std::cos(theta);
++                        const Float sx = vx * ct - vy * st, sy = vx * st + vy * ct;
++                        const Float qx = (vx * sx - ct) * PP.x + (vy * sx + st) * PP.y + vz * sx * PP.z;
++                        const Float qy = (vx * sy - st) * PP.x + (vy * sy - ct) * PP.y + vz * sy * PP.z;
++                        const Float qz = vx * vz * PP.x + vy * vz * PP.y + (1 - z) * PP.z;
++                        if (std::abs(qx) <= diam && std::abs(qy) <= diam && std::abs(qz) <= diam) {
++                            priority = pr;
++                            cx = X;
++                            cy = Y;
++                            cz = Z;
++                        }
++                    }
++            auto unit = [](Vector3f v) { return LengthSquared(v) > 0 ? Normalize(v) : v; };
++            const int which = a[7];
++            if (priority <= 0) {
++                r = which == 3 ? put3(unit(vec3(a[4]))) : V4{0, 0, 0, 0};
++                break;
++            }
++            const Vector3f fn = punkraynoise::CellNoise3Ints4(cx, cy, cz, 2);
++            if (which == 0)
++                r = Broadcast(Float(int(fn.z * Float(16777215))));
++            else if (which == 1)
++                r = Broadcast(fn.z);
++            else if (which == 2)
++                r = Broadcast(priority);
++            else {
++                const Float phi = 2 * Pi * fn.x;
++                const Float tanT = rough * rough * std::sqrt(fn.y) / std::sqrt(1 - fn.y);
++                const Float sinT = tanT / std::sqrt(1 + tanT * tanT);
++                const Float cosT = std::sqrt(std::max(Float(0), 1 - sinT * sinT));
++                r = put3(unit(unit(vec3(a[5])) * (std::cos(phi) * sinT) +
++                              unit(vec3(a[6])) * (std::sin(phi) * sinT) +
++                              unit(vec3(a[4])) * cosT));
++            }
++            break;
++        }
++        case OpRamp: {
++            // Houdini's ramp (Karma's kma_ramp_*): t, then for every key its
++            // value and (position, basis: 0 constant, 1 linear, 2 catmull-rom,
++            // 3 monotone cubic). Keys are in order; a key's basis is for the
++            // stretch to the next one.
++            const Float t = reg(a[0])[0];
++            const int n = (na - 1) / 2;
++            auto val = [&](int i) -> const V4 & { return reg(a[1 + 2 * i]); };
++            auto key = [&](int i) { return reg(a[2 + 2 * i])[0]; };
++            if (n <= 0)
++                break;
++            if (n == 1 || !(t > key(0))) {
++                r = val(0);
++                break;
++            }
++            if (t >= key(n - 1)) {
++                r = val(n - 1);
++                break;
++            }
++            int i = 0;
++            while (i + 2 < n && t >= key(i + 1))
++                ++i;
++            const int basis = int(reg(a[2 + 2 * i])[1]);
++            const Float h = key(i + 1) - key(i);
++            const Float s = h > 0 ? (t - key(i)) / h : 0;
++            const V4 &p1 = val(i), &p2 = val(i + 1);
++            if (basis == 0)
++                r = p1;
++            else if (basis == 2 || basis == 3) {
++                const Float s2 = s * s, s3 = s2 * s;
++                const Float h00 = 2 * s3 - 3 * s2 + 1, h10 = s3 - 2 * s2 + s,
++                            h01 = -2 * s3 + 3 * s2, h11 = s3 - s2;
++                for (int k = 0; k < 4; ++k) {
++                    Float m1, m2;
++                    if (basis == 2) {  // uniform Catmull-Rom, the ends repeated
++                        m1 = Float(.5) * (p2[k] - val(i > 0 ? i - 1 : 0)[k]);
++                        m2 = Float(.5) * (val(i + 2 < n ? i + 2 : n - 1)[k] - p1[k]);
++                    } else {
++                        // Flat at the ends and at extrema, else the weighted
++                        // harmonic mean of the slopes (Fritsch, Butland).
++                        auto slope = [&](int j) {
++                            if (j <= 0 || j >= n - 1)
++                                return Float(0);
++                            const Float h0 = key(j) - key(j - 1), h1 = key(j + 1) - key(j);
++                            if (!(h0 > 0) || !(h1 > 0))
++                                return Float(0);
++                            const Float d0 = (val(j)[k] - val(j - 1)[k]) / h0,
++                                        d1 = (val(j + 1)[k] - val(j)[k]) / h1;
++                            if (d0 * d1 <= 0)
++                                return Float(0);
++                            const Float w1 = 2 * h1 + h0, w2 = h1 + 2 * h0;
++                            return (w1 + w2) / (w1 / d0 + w2 / d1);
++                        };
++                        m1 = slope(i) * h;
++                        m2 = slope(i + 1) * h;
++                    }
++                    r[k] = h00 * p1[k] + h10 * m1 + h01 * p2[k] + h11 * m2;
++                }
++            } else
++                for (int k = 0; k < 4; ++k)
++                    r[k] = p1[k] + (p2[k] - p1[k]) * s;
++            break;
++        }
+         case OpPv: {  // slot, default
+             Float v[4];
+             if (!ctx.Primvar(a[0], v)) {
+diff --git a/src/pbrt/util/punkraynoise.h b/src/pbrt/util/punkraynoise.h
+index fc2e112..89fdab5 100644
+--- a/src/pbrt/util/punkraynoise.h
++++ b/src/pbrt/util/punkraynoise.h
+@@ -186,6 +186,28 @@ PBRT_CPU_GPU inline Vector3f CellNoise3Ints(int ix, int iy, int iz) {
+                     BitsTo01(BjFinal(a + 2u, b, c)));
+ }
+ 
++// MaterialX's cell noise of a cell and a fourth coordinate (mx_cell_noise_*(vec4)).
++PBRT_CPU_GPU inline Float CellNoise4Ints(int ix, int iy, int iz, int iw) {
++    uint32_t a, b, c;
++    a = b = c = 0xdeadbeefu + (4u << 2u) + 13u;
++    a += uint32_t(ix);
++    b += uint32_t(iy);
++    c += uint32_t(iz);
++    BjMix(a, b, c);
++    return BitsTo01(BjFinal(a + uint32_t(iw), b, c));
++}
++PBRT_CPU_GPU inline Vector3f CellNoise3Ints4(int ix, int iy, int iz, int iw) {
++    uint32_t a, b, c;
++    a = b = c = 0xdeadbeefu + (5u << 2u) + 13u;
++    a += uint32_t(ix);
++    b += uint32_t(iy);
++    c += uint32_t(iz);
++    BjMix(a, b, c);
++    a += uint32_t(iw);
++    return Vector3f(BitsTo01(BjFinal(a, b, c)), BitsTo01(BjFinal(a, b + 1u, c)),
++                    BitsTo01(BjFinal(a, b + 2u, c)));
++}
++
+ PBRT_CPU_GPU inline Float MxPerlin(Point2f p) {
+     return Perlin2(p, -1);
+ }
+diff --git a/src/pbrt/wavefront/intersect.h b/src/pbrt/wavefront/intersect.h
+index 74600e5..fb5ce63 100644
+--- a/src/pbrt/wavefront/intersect.h
++++ b/src/pbrt/wavefront/intersect.h
+@@ -271,7 +271,7 @@ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si,
+     // of GeometricPrimitive::Intersect, in the kernels that hold graph code.)
+     if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
+         if (FloatTexture opacity = lm->PunkRayOpacity()) {
+-            const Float a = PunkRayGraphTextureEvaluator(si.shading.n)(opacity, ctx);
++            const Float a = PunkRayGraphTextureEvaluator(si.shading.n, -d, si.shading.dpdu)(opacity, ctx);
+             if (a < 1 && (a <= 0 || HashFloat(si.p(), d) > a)) {
+                 *weight = SampledSpectrum(1.f);
+                 *prob = 1;
+@@ -290,7 +290,7 @@ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si,
+         ctx.dpdus = dpdu;
+     }
+     PunkRayLayeredBxDF bxdf = lm->GetBxDF(
+-        PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(si.shading.n), ctx, lambda);
++        PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(si.shading.n, -d, si.shading.dpdu), ctx, lambda);
+     BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
+     if (mapped)
+         bsdf.PunkRaySetWoSide(Dot(-d, si.n) < 0 ? -1 : 1);
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 6211bae..56f9a85 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -95,7 +95,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 if (FloatTexture opacity = w.material->PunkRayOpacity()) {
+                     const MaterialEvalContext octx =
+                         w.GetMaterialEvalContext(0, 0, 0, 0, w.ns, w.dpdus);
+-                    const Float a = PunkRayGraphTextureEvaluator(w.ns)(opacity, octx);
++                    const Float a = PunkRayGraphTextureEvaluator(w.ns, w.wo, w.dpdus)(opacity, octx);
+                     if (a < 1 && (a <= 0 || HashFloat(Point3f(w.pi), w.wo) > a)) {
+                         Ray ray = SpawnRay(w.pi, w.n, w.time, -w.wo);
+                         // (The ray keeps its medium, as past a traversal alpha:
+@@ -134,7 +134,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 return;
+             // Evaluate material and BSDF for ray intersection
+             TextureEvaluator texEval =
+-                PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(w.ns);
++                PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(w.ns, w.wo, w.dpdus);
+             // Compute differentials for position and $(u,v)$ at intersection point
+             Vector3f dpdx, dpdy;
+             Float dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
+-- 
+2.43.0
+

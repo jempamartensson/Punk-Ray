@@ -198,6 +198,8 @@ void HdPunkRay_Problem(const std::string &message)
             _problems.push_back(message);
     }
     TF_WARN("%s", message.c_str());
+    if (HdPunkRay_HasEnv("DEBUG"))  // (hython drops Tf warnings, and only 200 are kept)
+        fprintf(stderr, "hdPunkRay problem: %s\n", message.c_str());
 }
 
 std::vector<std::string> HdPunkRay_Problems(size_t *total)

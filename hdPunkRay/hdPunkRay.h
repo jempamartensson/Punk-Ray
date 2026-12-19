@@ -432,6 +432,8 @@ HdPunkRayPrimvar HdPunkRay_FindPrimvar(HdSceneDelegate *sd, SdfPath const &id,
 GfVec3f HdPunkRay_AverageColor(VtValue const &v, bool *ok);
 // A primvar name materials ask for to read object-space P (the points).
 constexpr const char *HdPunkRay_ObjectPPrimvar = "__punkrayPobject";
+// GPUPLAN L17 step 5: object-space normals for node graphs: the normals primvar.
+constexpr const char *HdPunkRay_ObjectNPrimvar = "__punkrayNobject";
 // A primvar value as `width` floats per element (fewer components broadcast
 // from one, else padded with zeros). False for types that aren't numbers.
 bool HdPunkRay_FlattenPrimvar(const VtValue &v, int width, std::vector<float> *out);

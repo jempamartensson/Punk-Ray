@@ -142,6 +142,20 @@ case('opacity_fog', graph('float', CUT), FCHECK, GREY, shape=OPANE, head=FOG)
 case('opacity_soft', graph('float', 'uv 0;ext 1 0 0;out 1'),
      'Texture "g" "float" "bilerp" "float v00" 0 "float v10" 1 "float v01" 0 "float v11" 1\n', GREY, shape=OPANE)
 
+# Step 5's operations: colours to hsv and back, a two-key ramp as a mix, the view direction from the camera's
+# position, the tangents of a plain input.
+case('hsv', graph('spectrum', 'uv 0;c 1 .1 .2 .5 0;add 2 0 1;hsv 3 2;rgb 4 3;out 4'),
+     graph('spectrum', 'uv 0;c 1 .1 .2 .5 0;add 2 0 1;out 2'))
+case('ramp', graph('spectrum', 'uv 0;ext 1 0 0;c 2 .8 .2 .1 0;c 3 0 1 0 0;c 4 .1 .3 .7 0;c 5 1 1 0 0;ramp 6 1 2 3 4 5;out 6'),
+     graph('spectrum', 'uv 0;ext 1 0 0;c 2 .8 .2 .1 0;c 4 .1 .3 .7 0;mix 6 4 2 1;out 6'))
+case('ramp_steps', graph('spectrum', 'uv 0;ext 1 0 0;c 2 .8 .2 .1 0;c 3 0 0 0 0;c 4 .1 .3 .7 0;c 5 .5 0 0 0;ramp 6 1 2 3 4 5;out 6'),
+     graph('spectrum', 'uv 0;ext 1 0 0;c 2 .8 .2 .1 0;c 4 .1 .3 .7 0;c 5 .5 .5 .5 .5;ifge 6 1 5 4 2;out 6'))
+HALF = 'c 8 .5 .5 .5 .5;mul 9 %d 8;add 10 9 8;out 10'
+case('view', graph('spectrum', 'view 0;' + HALF % 0),
+     graph('spectrum', 'pos 0 1;c 1 0 -3 3.2 0;sub 2 0 1;norm 3 2 3;' + HALF % 3))
+case('tangent', graph('spectrum', 'tan3 0 1;' + HALF % 0), CONST % '1 .5 .5')
+case('bitangent', graph('spectrum', 'btan 0 1;' + HALF % 0), CONST % '.5 1 .5')
+
 FRACT = 'pos 0 1;c 1 5 5 5 5;mul 2 0 1;c 3 8 8 8 8;c 4 2 2 2 2;c 5 .5 .5 .5 .5;fractal3 6 2 3 4 5 3;'
 for name, prog in (('heavy_uv', 'uv 0;out 0'), ('heavy_fractal', FRACT + 'mul 7 6 5;add 8 7 5;out 8'),
                    ('heavy_worley', FRACT + 'c 9 1 1 1 1;c 10 0 0 0 0;worley3 11 2 9 10 3;mul 12 11 6;abs 13 12;out 13')):

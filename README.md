@@ -263,8 +263,25 @@ Images inside a graph are read unfiltered (more noise at a distance, the same av
 constants also works on inputs that only take a constant, such as IOR. Graphs also drive
 emission and opacity. An opacity graph on a surface that emits light, or on a material other than
 the layered one, is reported and the input's value used. On the GPU an opacity graph isn't seen by
-subsurface scattering or the occlusion AOV. Reported instead: graphs that read object-space
-normals, tangents or an image's alpha.
+subsurface scattering or the occlusion AOV. Reported instead: graphs that read an image's alpha.
+The nodes: of the 782 pattern nodes Karma offers in a material (MaterialX's libraries, Houdini's own
+`hmtlx*` nodes and Karma's `kma_*`), 739 work, and `tests/surface_graphs/values.sh` renders every one
+next to Karma: all that can be compared give Karma's values, on the CPU and the GPU. Among them:
+colour correction and colour-space nodes, blends and compositing, logic, hex-tiled images and normal
+maps, flakes, the view direction and facing ratio, tangents, Houdini's ramps, the frame and the
+time (as of the material's last change), and of Karma's own: Karma Ramp (linear, constant, Catmull-Rom and monotone cubic
+keys), Tangent Rotate, Melanin, the OCIO transform between linear Rec.709 and scene-linear, and
+the distances of the 3D Voronoi noise. Two give the same kind
+of pattern with other cells, because Karma's random numbers for them are built in: the 2D Voronoi
+noise and Karma Hex Tiling (colour; its seed does nothing). Where Karma leaves MaterialX, Punk Ray
+follows MaterialX: `dodge`, `max` of two color4 and `atan2` of vectors. Object-space normals are
+the mesh's `normals` (the world normal where it has none); emission can't read tangents. Not there
+yet, and reported when used: `blackbody` (it waits for a physically tested one), `curveadjust`, the `transform*` nodes between spaces, Bezier, B-spline
+and Hermite ramp keys, the Voronoi noise's other metrics and its point outputs, hex-tiled normal
+maps and triplanar hex tiling of Karma's own, room maps, other OCIO transforms, and the nodes that
+trace rays or ask for the ray's kind (`ambientocclusion`, `kma_ao`, `kma_curvature`,
+`kma_roundededge`, `kma_distance`, `kma_rayswitch_*`, `kma_rayimport_*`) or for derivatives
+(`kma_stderiv_*`, `kma_deriv_2d_*`).
 True displacement: a material's displacement (MaterialX `displacement` node or UsdPreviewSurface
 `displacement`, driven by an image with constant scale/offset) displaces meshes with uvs, diced
 in screen space (`docs/images/displacement.png`: Punk Ray left, Karma right). Vector displacement

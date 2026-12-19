@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 # Copyright 2026 Jens Mårtensson. Part of Punk Ray (HdPunkRay).
 # SPDX-License-Identifier: Apache-2.0
-"""Generate hdPunkRay/mtlxStdlib.inc from MaterialX's stdlib (stdlib_defs.mtlx,
-stdlib_ng.mtlx) for the procedural displacement graph compiler
+"""Generate hdPunkRay/mtlxStdlib.inc from MaterialX's libraries as Houdini ships them
+(stdlib, Houdini's own nodes, pbrlib, cmlib, nprlib, the legacy nodes) for the procedural displacement graph compiler
 (hdPunkRay/mtlxGraph.cpp): every nodedef's ports (node category, type, default
 value, defaultgeomprop; Hydra passes authored inputs only) and every
 nodegraph implementation (nodes, their inputs, outputs), so nodes the
 compiler doesn't implement directly are expanded.
 
-  tools/make_mtlx_defaults.py [<MaterialX libraries/stdlib dir>]
+  tools/make_mtlx_defaults.py [<MaterialX libraries dir>]
 """
 import os, sys
 import xml.etree.ElementTree as ET
 
-lib = sys.argv[1] if len(sys.argv) > 1 else '/opt/hfs22.0.508/houdini/materialx/libraries/stdlib'
+lib = sys.argv[1] if len(sys.argv) > 1 else '/opt/hfs22.0.508/houdini/materialx/libraries'
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.join(here, '..', 'hdPunkRay', 'mtlxStdlib.inc')
 
@@ -22,41 +22,67 @@ def q(s):
     return '"' + (s or '').replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-defs = ET.parse(os.path.join(lib, 'stdlib_defs.mtlx')).getroot()
-ports = []
-for nd in defs.iter('nodedef'):
-    for el in nd:
-        if el.tag in ('input', 'output'):
-            ports.append('    {%s, %s, %s, %s, %s, %s, %s},' % (
-                q(nd.get('name')), q(nd.get('node')), q(el.get('name')), q(el.get('type')),
-                q(el.get('value', el.get('default', ''))), q(el.get('defaultgeomprop')),
-                'true' if el.tag == 'output' else 'false'))
+# Every library file but the code generators' (stdlib first: a nodedef defined twice keeps its
+# first definition). Houdini's own nodes (hmtlx*, ramps) and the legacy ones are nodegraphs too.
+files = []
+for d, _, names in sorted(os.walk(lib), key=lambda w: (not w[0].endswith('/stdlib'), w[0])):
+    if '/gen' in d or d.endswith('/targets'):
+        continue
+    files += [os.path.join(d, n) for n in sorted(names) if n.endswith('.mtlx')]
+roots = []
+for f in files:
+    try:
+        roots.append(ET.parse(f).getroot())
+    except ET.ParseError as e:
+        print('skipped', f, e)
 
-ngs = ET.parse(os.path.join(lib, 'stdlib_ng.mtlx')).getroot()
-graph = []
-for ng in ngs.iter('nodegraph'):
-    nd = ng.get('nodedef')
-    for node in ng:
-        if node.tag == 'output':
-            # graph output: node "" , input = output name
-            graph.append('    {%s, "", "", %s, %s, "", %s, %s, ""},' % (
-                q(nd), q(node.get('type')), q(node.get('name')),
-                q(node.get('nodename')), q(node.get('output'))))
+ports, seen = [], set()
+for root in roots:
+    for nd in root.iter('nodedef'):
+        if nd.get('name') in seen:
             continue
-        if node.tag in ('input', 'parameter') or not isinstance(node.tag, str):
+        seen.add(nd.get('name'))
+        for el in nd:
+            if el.tag in ('input', 'output'):
+                ports.append('    {%s, %s, %s, %s, %s, %s, %s},' % (
+                    q(nd.get('name')), q(nd.get('node')), q(el.get('name')), q(el.get('type')),
+                    q(el.get('value', el.get('default', ''))), q(el.get('defaultgeomprop')),
+                    'true' if el.tag == 'output' else 'false'))
+
+# A nodegraph names its nodedef itself, or an <implementation> names both.
+impl = {}
+for root in roots:
+    for im in root.iter('implementation'):
+        if im.get('nodegraph') and im.get('nodedef'):
+            impl.setdefault(im.get('nodegraph'), im.get('nodedef'))
+graph, seen = [], set()
+for root in roots:
+    for ng in root.iter('nodegraph'):
+        nd = ng.get('nodedef') or impl.get(ng.get('name'))
+        if not nd or nd in seen:
             continue
-        inputs = [i for i in node if i.tag == 'input']
-        # a node row (input "") then its inputs
-        graph.append('    {%s, %s, %s, %s, "", "", "", "", ""},' % (
-            q(nd), q(node.get('name')), q(node.tag), q(node.get('type'))))
-        for i in inputs:
-            graph.append('    {%s, %s, "", %s, %s, %s, %s, %s, %s},' % (
-                q(nd), q(node.get('name')), q(i.get('type')), q(i.get('name')),
-                q(i.get('value')), q(i.get('nodename')), q(i.get('output')),
-                q(i.get('interfacename'))))
+        seen.add(nd)
+        for node in ng:
+            if node.tag == 'output':
+                # graph output: node "" , input = output name
+                graph.append('    {%s, "", "", %s, %s, "", %s, %s, ""},' % (
+                    q(nd), q(node.get('type')), q(node.get('name')),
+                    q(node.get('nodename')), q(node.get('output'))))
+                continue
+            if node.tag in ('input', 'parameter') or not isinstance(node.tag, str):
+                continue
+            inputs = [i for i in node if i.tag == 'input']
+            # a node row (input "") then its inputs
+            graph.append('    {%s, %s, %s, %s, "", "", "", "", ""},' % (
+                q(nd), q(node.get('name')), q(node.tag), q(node.get('type'))))
+            for i in inputs:
+                graph.append('    {%s, %s, "", %s, %s, %s, %s, %s, %s},' % (
+                    q(nd), q(node.get('name')), q(i.get('type')), q(i.get('name')),
+                    q(i.get('value')), q(i.get('nodename')), q(i.get('output')),
+                    q(i.get('interfacename'))))
 
 with open(out, 'w') as f:
-    f.write('// Generated by tools/make_mtlx_defaults.py from MaterialX stdlib; do not edit.\n')
+    f.write('// Generated by tools/make_mtlx_defaults.py from the MaterialX libraries; do not edit.\n')
     f.write('#ifdef HDPUNKRAY_MTLX_PORTS\n'
             '// {nodedef, node, port, type, value, defaultgeomprop, isOutput}\n')
     f.write('\n'.join(ports) + '\n#endif\n')
