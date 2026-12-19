@@ -1,0 +1,177 @@
+From 77a714c641f303f709a38b47f25d5d883851bcd3 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 11:51:08 +0100
+Subject: [PATCH] Punk Ray: GPU runs build no BVH of pbrt's own over kept
+ shapes
+
+HIPRT traverses; a ray along a shared edge, where pbrt's watertight test
+rejects the triangle HIPRT found, now takes the hit from HIPRT's
+barycentrics (as the Embree aggregate does) instead of falling back to
+pbrt's BVH, and a hardware hit blocks a shadow ray. 8M triangles: world
+build 1.22 -> 0.88 s and 368 MB less. HIPRT=0 keeps pbrt's BVH.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/primitive.cpp |  7 ++++++-
+ src/pbrt/cpu/primitive.h   | 12 +++++++-----
+ src/pbrt/gpu/hiprt.h       | 35 +++++++++++++++++++++++++----------
+ src/pbrt/scene.cpp         |  9 +++++++++
+ src/pbrt/shapes.h          |  4 ++--
+ 5 files changed, 49 insertions(+), 18 deletions(-)
+
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index 462615c..33b9392 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -120,7 +120,7 @@ PBRT_CPU_GPU pstd::optional<ShapeIntersection> GeometricPrimitive::Intersect(con
+     return si;
+ }
+ 
+-void GeometricPrimitive::PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const {
++PBRT_CPU_GPU void GeometricPrimitive::PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const {
+     if (data->nShapePv > 0 && intr.punkrayPrimvars.count == 0) {
+         PunkRayPrimvarHit &h = intr.punkrayPrimvars;
+         int k = 0;
+@@ -178,6 +178,11 @@ PBRT_CPU_GPU pstd::optional<ShapeIntersection> SimplePrimitive::Intersect(const
+     return si;
+ }
+ 
++PBRT_CPU_GPU void SimplePrimitive::PunkRayFinishOpaque(SurfaceInteraction &intr,
++                                                       const Ray &r) const {
++    intr.SetIntersectionProperties(material, nullptr, nullptr, r.medium);
++}
++
+ // Punk Ray (patch 47): a hit on a prototype's emitter becomes a hit on the
+ // instance's light for that emissive shape (or no emitter without one).
+ PBRT_CPU_GPU static void PunkRayInstanceEmitter(SurfaceInteraction &intr, const Light *lights) {
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index 1583029..b6f638c 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -88,13 +88,13 @@ class GeometricPrimitive {
+     // Punk Ray (PERFPLAN P8.2): data in the world's memory (PunkRayNewPrimitiveData).
+     GeometricPrimitive(Shape shape, const PunkRayPrimitiveData *data);
+     // Punk Ray (GPUPLAN H5): for hardware triangle traversal.
+-    Shape PunkRayShape() const { return shape; }
++    PBRT_CPU_GPU Shape PunkRayShape() const { return shape; }
+     bool PunkRayHasAlpha() const { return bool(data->alpha); }
+     const PunkRayPrimitiveData *PunkRayData() const { return data; }  // (checks)
+     // Punk Ray (PERFPLAN P3): what Intersect adds to an alpha-free shape hit
+-    // (host only; the Embree aggregate's fallback when pbrt's own triangle test
+-    // misses a triangle Embree hit).
+-    void PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const;
++    // (the Embree aggregate's and HIPRT's fallback when pbrt's own triangle test
++    // misses a triangle they hit).
++    PBRT_CPU_GPU void PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const;
+     Bounds3f Bounds() const;
+     PBRT_CPU_GPU
+     pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const;
+@@ -120,7 +120,9 @@ class SimplePrimitive {
+     PBRT_CPU_GPU
+     bool IntersectP(const Ray &r, Float tMax) const;
+     SimplePrimitive(Shape shape, Material material);
+-    Shape PunkRayShape() const { return shape; }  // Punk Ray (GPUPLAN H5)
++    PBRT_CPU_GPU Shape PunkRayShape() const { return shape; }  // Punk Ray (GPUPLAN H5)
++    // Punk Ray: what Intersect adds to a shape hit (HIPRT's fallback).
++    PBRT_CPU_GPU void PunkRayFinishOpaque(SurfaceInteraction &intr, const Ray &r) const;
+ 
+   private:
+     // SimplePrimitive Private Members
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index 9c4e0a9..f46720f 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -104,10 +104,29 @@ struct HiprtAccel {
+                 si = TriPrim(hit).Intersect(rl, tl);
+                 if (tp)
+                     tp->PunkRayFromLeaf(&si, tl);
+-                if (si)
+-                    tMax = si->tHit;
+-                else
+-                    return root.Intersect(ray, tMax);
++                if (!si) {
++                    // pbrt's watertight test missed it (a ray along an edge):
++                    // the hardware's barycentrics, as with Embree. (No BVH of
++                    // pbrt's own is kept for these.)
++                    const Primitive &p = TriPrim(hit);
++                    const GeometricPrimitive *g = p.CastOrNullptr<GeometricPrimitive>();
++                    const SimplePrimitive *s = g ? nullptr : p.Cast<SimplePrimitive>();
++                    const Triangle *tri =
++                        (g ? g->PunkRayShape() : s->PunkRayShape()).Cast<Triangle>();
++                    Float b1 = hit.uv.x, b2 = hit.uv.y;
++                    Float b0 = 1 - b1 - b2;
++                    TriangleIntersection ti{b0 > 0 ? b0 : 0, b1, b2, Float(hit.t)};
++                    SurfaceInteraction intr = Triangle::InteractionFromIntersection(
++                        tri->PunkRayMesh(), tri->PunkRayTriIndex(), ti, rl.time, -rl.d);
++                    if (g)
++                        g->PunkRayFinishOpaque(intr, rl);
++                    else
++                        s->PunkRayFinishOpaque(intr, rl);
++                    si = ShapeIntersection{intr, ti.t};
++                    if (tp)
++                        tp->PunkRayFromLeaf(&si, tl);
++                }
++                tMax = si->tHit;
+             }
+         }
+         if (customScene) {
+@@ -140,12 +159,8 @@ struct HiprtAccel {
+                 hiprtGeomTraversalAnyHit tr(triGeom, ToHiprt(ray, tMax));
+                 hit = tr.getNextHit();
+             }
+-            if (hit.hasHit()) {
+-                const TransformedPrimitive *tp = TriXform(hit);
+-                Float tl = tMax;
+-                const Ray rl = tp ? tp->PunkRayToLeaf(ray, &tl) : ray;
+-                return TriPrim(hit).IntersectP(rl, tl) || root.IntersectP(ray, tMax);
+-            }
++            if (hit.hasHit())
++                return true;
+         }
+         if (customScene) {
+             PunkRayHiprtPayload payload{nullptr, nullptr, &ray,           tMax,
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 019dd0e..8ccdab8 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -30,6 +30,7 @@
+ #include <pbrt/util/mesh.h>
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
++#include <pbrt/util/punkrayenv.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/string.h>
+ #include <pbrt/util/transform.h>
+@@ -2121,6 +2122,14 @@ Primitive PunkRayReplaceTopLevel(Primitive top, const std::vector<Primitive> &sh
+ }
+ 
+ bool BasicScene::PunkRayLeavesOnly() const {
++#if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
++    // On the GPU, HIPRT traverses; its hits need no nodes of pbrt's (HIPRT=0
++    // goes back to pbrt's BVH).
++    if (Options->useGPU && !Options->gpuHybrid) {
++        const char *e = PunkRayGetenv("HIPRT");
++        return !(e && std::string(e) == "0");
++    }
++#endif
+     return accelerator.name == "embree" && !Options->useGPU && PunkRayHasEmbree();
+ }
+ 
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 801103b..52e280f 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1307,8 +1307,8 @@ class Triangle {
+         return true;
+     }
+     // Punk Ray (PERFPLAN P1.6): its mesh (host only), for a deformation.
+-    const TriangleMesh *PunkRayMesh() const { return (*allMeshes)[meshIndex]; }
+-    int PunkRayTriIndex() const { return triIndex; }  // PERFPLAN P3 (Embree)
++    PBRT_CPU_GPU const TriangleMesh *PunkRayMesh() const { return GetMesh(); }
++    PBRT_CPU_GPU int PunkRayTriIndex() const { return triIndex; }  // PERFPLAN P3 (Embree)
+ 
+   private:
+     // Triangle Private Methods
+-- 
+2.43.0
+
