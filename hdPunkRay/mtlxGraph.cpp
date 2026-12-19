@@ -19,6 +19,10 @@
 #include "pxr/base/vt/types.h"
 #include "pxr/base/tf/pathUtils.h"
 #include "pxr/base/tf/stringUtils.h"
+#include "pxr/base/js/json.h"
+
+#include <deque>
+#include <fstream>
 
 #include <filesystem>
 #include <algorithm>
@@ -124,6 +128,135 @@ const Library &Lib()
     return lib;
 }
 
+// Karma's own node graphs and node tables, read from the Houdini install
+// ($HFS/houdini/karmaNodeGraphs.json, karmaShaderNodes.json): nodes Karma
+// builds from other nodes compile from Karma's graph.
+struct KarmaLib {
+    struct In {
+        std::string name, type, geomprop;
+        VtValue def;
+    };
+    struct Def {
+        std::vector<In> inputs;
+        std::vector<std::string> outputs;
+    };
+    struct Conn {
+        int input, node, index;  // node < 0: the graph's own input `index`
+    };
+    struct GNode {
+        std::string id;
+        std::vector<Conn> conns;
+        std::vector<std::pair<int, VtValue>> consts;
+    };
+    struct Graph {
+        std::vector<GNode> nodes;
+        std::vector<std::pair<int, int>> outputs;  // node, its output
+    };
+    std::unordered_map<std::string, Def> defs;
+    std::unordered_map<std::string, Graph> graphs;
+    // Every Karma node's input and output names, in order.
+    std::unordered_map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>> ports;
+};
+
+VtValue JsToVt(const JsValue &v)
+{
+    if (v.IsBool()) return VtValue(v.GetBool());
+    if (v.IsInt()) return VtValue(v.GetInt());
+    if (v.IsReal()) return VtValue(float(v.GetReal()));
+    if (v.IsString()) return VtValue(v.GetString());
+    if (v.IsArray()) {
+        const JsArray &a = v.GetJsArray();
+        float f[4] = {0, 0, 0, 0};
+        for (size_t i = 0; i < a.size() && i < 4; ++i)
+            f[i] = a[i].IsInt() ? float(a[i].GetInt()) : a[i].IsReal() ? float(a[i].GetReal()) : 0.f;
+        if (a.size() == 2) return VtValue(GfVec2f(f[0], f[1]));
+        if (a.size() == 3) return VtValue(GfVec3f(f[0], f[1], f[2]));
+        if (a.size() == 4) return VtValue(GfVec4f(f[0], f[1], f[2], f[3]));
+    }
+    return VtValue();
+}
+
+const KarmaLib &KLib()
+{
+    static const KarmaLib lib = [] {
+        KarmaLib l;
+        const char *hfs = getenv("HFS");
+        if (!hfs)
+            return l;
+        auto read = [&](const char *name) {
+            std::ifstream f(std::string(hfs) + "/houdini/" + name);
+            std::stringstream ss;
+            ss << f.rdbuf();
+            return JsParseString(ss.str());
+        };
+        const JsValue nodes = read("karmaShaderNodes.json");
+        if (nodes.IsArray())
+            for (const JsValue &n : nodes.GetJsArray()) {
+                if (!n.IsObject())
+                    continue;
+                const JsObject &o = n.GetJsObject();
+                auto name = o.find("name");
+                if (name == o.end() || !name->second.IsString())
+                    continue;
+                auto &p = l.ports[name->second.GetString()];
+                for (int side = 0; side < 2; ++side) {
+                    auto list = o.find(side ? "outputs" : "inputs");
+                    if (list == o.end() || !list->second.IsArray())
+                        continue;
+                    for (const JsValue &port : list->second.GetJsArray())
+                        if (port.IsObject()) {
+                            auto pn = port.GetJsObject().find("name");
+                            if (pn != port.GetJsObject().end() && pn->second.IsString())
+                                (side ? p.second : p.first).push_back(pn->second.GetString());
+                        }
+                }
+            }
+        const JsValue both = read("karmaNodeGraphs.json");
+        if (!both.IsArray() || both.GetJsArray().size() != 2)
+            return l;
+        for (const JsValue &d : both.GetJsArray()[0].GetJsArray()) {
+            const JsArray &a = d.GetJsArray();
+            if (a.size() < 3)
+                continue;
+            KarmaLib::Def &def = l.defs[a[0].GetString()];
+            for (const JsValue &in : a[1].GetJsArray()) {
+                const JsArray &i = in.GetJsArray();
+                if (i.size() >= 4)
+                    def.inputs.push_back({i[0].GetString(), i[1].GetString(),
+                                          i[3].IsString() ? i[3].GetString() : std::string(), JsToVt(i[2])});
+            }
+            for (const JsValue &out : a[2].GetJsArray())
+                def.outputs.push_back(out.GetJsArray()[0].GetString());
+        }
+        for (const JsValue &gv : both.GetJsArray()[1].GetJsArray()) {
+            const JsArray &a = gv.GetJsArray();
+            if (a.size() < 4)
+                continue;
+            KarmaLib::Graph &g = l.graphs[a[0].GetString()];
+            for (const JsValue &nv : a[2].GetJsArray()) {
+                const JsArray &n = nv.GetJsArray();
+                KarmaLib::GNode gn;
+                gn.id = n[0].GetString();
+                for (const JsValue &c : n[2].GetJsArray()) {
+                    const JsArray &t = c.GetJsArray();
+                    gn.conns.push_back({t[0].GetInt(), t[1].GetInt(), t[2].GetInt()});
+                }
+                for (const JsValue &c : n[3].GetJsArray()) {
+                    const JsArray &t = c.GetJsArray();
+                    gn.consts.push_back({t[0].GetInt(), JsToVt(t[1])});
+                }
+                g.nodes.push_back(std::move(gn));
+            }
+            for (const JsValue &ov : a[3].GetJsArray()) {
+                const JsArray &o = ov.GetJsArray();
+                g.outputs.push_back({o[1].GetInt(), o[2].GetInt()});
+            }
+        }
+        return l;
+    }();
+    return lib;
+}
+
 int Width(const std::string &type)
 {
     if (type == "vector2") return 2;
@@ -187,6 +320,9 @@ class Compiler {
     // maps' heights are programs of their own.
     bool normal = false;
     std::vector<std::string> heights;
+    // Derivatives (kma_stderiv): programs of their own too, by the register they give.
+    std::vector<std::string> derivs;
+    std::map<int, int> derivOf;
     int WorldFrame(const char *op) { return Emit(op, {1}, 3).reg; }
     // x t + y b + z n, normalized.
     Val FromTangentSpace(int v, int sx, int sy, int t, int b, int n)
@@ -196,6 +332,24 @@ class Compiler {
         const int z = Emit("ext", {v, 2}, 1).reg;
         const int xy = Emit("add", {Emit("mul", {t, x}, 3).reg, Emit("mul", {b, y}, 3).reg}, 3).reg;
         return Emit("norm", {Emit("add", {xy, Emit("mul", {n, z}, 3).reg}, 3).reg, 3}, 3);
+    }
+
+    // The change of v across the hit's footprint along direction k (0, 1): v's
+    // program so far runs on both sides of the hit (pbrt's "dv").
+    Val Deriv(const Val &v, int k)
+    {
+        if (v.isConst)
+            return Const(V4{0, 0, 0, 0}, v.width);
+        if (_foldOnly || !_surface)
+            Fail("a derivative");
+        auto it = derivOf.find(v.reg);
+        if (it == derivOf.end()) {
+            if (derivs.size() >= 6)
+                Fail("more than 6 derivatives in one graph");
+            derivs.push_back(code.str() + "out " + std::to_string(v.reg));
+            it = derivOf.emplace(v.reg, int(derivs.size()) - 1).first;
+        }
+        return Emit("dv", {it->second, k}, v.width);
     }
 
     // The direction a point is seen along (world), towards it.
@@ -332,8 +486,24 @@ class Compiler {
             // What a hit doesn't have (PunkRayGraphShader in pbrt's textures.h).
             const std::string o = op;
             const bool object = args.size() == 1 && *args.begin() == 0;
-            if (o == "pos" && object)  // the points, as a primvar
-                return Emit("pv", {PrimvarSlot(HdPunkRay_ObjectPPrimvar, 3), ConstF(0).reg}, 3);
+            if (o == "pos" && object) {
+                // The rest position or the points, as a primvar. A prim without
+                // points gives the rows of its object from world transform
+                // instead (identity where there are none: world space).
+                const int w = Emit("pos", {1}, 3).reg;
+                int lane[3];
+                for (int k = 0; k < 3; ++k) {
+                    V4 id{0, 0, 0, 0};
+                    id[k] = 1;
+                    const int row = Emit("pv", {PrimvarSlot(std::string(HdPunkRay_ObjectRowPrimvar) +
+                                                             char('0' + k), 4),
+                                                Const(id, 4).reg}, 4).reg;
+                    lane[k] = Emit("add", {Emit("dot", {row, w, 3}, 1).reg, Emit("ext", {row, 3}, 1).reg}, 1).reg;
+                }
+                const int def = NewReg();
+                code << "comb " << def << " " << lane[0] << " " << lane[1] << " " << lane[2] << ";";
+                return Emit("pv", {PrimvarSlot(HdPunkRay_ObjectPPrimvar, 3), def}, 3);
+            }
             if (o == "nrm" && object) {
                 // The mesh's own normals, as a primvar; the world's where it has none.
                 const int world = Emit("nrm", {1}, 3).reg;
@@ -401,24 +571,156 @@ class Compiler {
 
     // Karma's own nodes (GPUPLAN L17 step 5), each measured against Karma
     // (tests/surface_graphs/value_cases.py).
+    // A Karma node's inputs: of a Hydra node, or of a node inside one of Karma's graphs.
+    struct KIn {
+        std::function<bool(const std::string &)> connected;
+        std::function<const VtValue *(const std::string &)> param;
+        std::function<Val(const std::string &)> up;  // (a connected input's value)
+    };
+
     Val KarmaNode(const HdMaterialNode2 &node, const std::string &type, const std::string &output)
     {
-        auto connected = [&](const char *name) {
+        KIn k;
+        k.connected = [&](const std::string &name) {
             auto c = node.inputConnections.find(TfToken(name));
             return c != node.inputConnections.end() && !c->second.empty();
         };
-        auto param = [&](const std::string &name) -> const VtValue * {
+        k.param = [&](const std::string &name) -> const VtValue * {
             auto p = node.parameters.find(TfToken(name));
             return p == node.parameters.end() ? nullptr : &p->second;
         };
-        auto input = [&](const char *name, const Val &def) -> Val {
-            if (connected(name)) {
-                const HdMaterialConnection2 &c = node.inputConnections.find(TfToken(name))->second.front();
-                auto up = _net.nodes.find(c.upstreamNode);
-                if (up == _net.nodes.end())
-                    Fail("missing upstream node");
-                return HydraOutput(up->second, c.upstreamOutputName.GetString());
+        k.up = [&](const std::string &name) -> Val {
+            const HdMaterialConnection2 &c = node.inputConnections.find(TfToken(name))->second.front();
+            auto up = _net.nodes.find(c.upstreamNode);
+            if (up == _net.nodes.end())
+                Fail("missing upstream node");
+            return HydraOutput(up->second, c.upstreamOutputName.GetString());
+        };
+        return KarmaNodeIn(k, type, output);
+    }
+
+    // One of Karma's own graphs (KLib), its inputs from `outer`.
+    Val ExpandKarma(const std::string &type, const KIn &outer, const std::string &output)
+    {
+        const KarmaLib::Graph &g = KLib().graphs.at(type);
+        auto di = KLib().defs.find(type);
+        if (di == KLib().defs.end())
+            Fail("unsupported node " + type);
+        const KarmaLib::Def &d = di->second;
+        size_t out = 0;
+        for (size_t i = 0; i < d.outputs.size(); ++i)
+            if (d.outputs[i] == output)
+                out = i;
+        if (out >= g.outputs.size())
+            Fail(type + ": no output " + output);
+        auto ifaceIn = [&](int i) -> const KarmaLib::In & {
+            if (i < 0 || size_t(i) >= d.inputs.size())
+                Fail(type + ": Karma's graph names an input that isn't there");
+            return d.inputs[i];
+        };
+        auto ifaceConnected = [&](int i) {
+            const KarmaLib::In &in = ifaceIn(i);
+            return outer.connected(in.name) || (!outer.param(in.name) && !in.geomprop.empty());
+        };
+        auto ifaceParam = [&](int i) -> const VtValue * {
+            const KarmaLib::In &in = ifaceIn(i);
+            if (const VtValue *p = outer.param(in.name))
+                return p;
+            return in.def.IsEmpty() ? nullptr : &in.def;
+        };
+        auto ifaceVal = [&](int i) -> Val {
+            const KarmaLib::In &in = ifaceIn(i);
+            if (outer.connected(in.name))
+                return outer.up(in.name);
+            if (const VtValue *p = outer.param(in.name))
+                return FromVtValue(*p, in.type);
+            if (!in.geomprop.empty())
+                return GeomProp(in.geomprop, in.type);
+            if (in.def.IsEmpty())
+                return Const(V4{0, 0, 0, 0}, Width(in.type));
+            return FromVtValue(in.def, in.type);
+        };
+        std::map<std::pair<int, int>, Val> memo;
+        std::function<Val(int, int)> nodeOut = [&](int n, int o) -> Val {
+            auto it = memo.find({n, o});
+            if (it != memo.end())
+                return it->second;
+            if (n < 0 || size_t(n) >= g.nodes.size())
+                Fail(type + ": Karma's graph names a node that isn't there");
+            const KarmaLib::GNode &gn = g.nodes[n];
+            auto conn = [&gn](int input) -> const KarmaLib::Conn * {
+                for (const KarmaLib::Conn &c : gn.conns)
+                    if (c.input == input)
+                        return &c;
+                return nullptr;
+            };
+            auto constant = [&gn](int input) -> const VtValue * {
+                for (const auto &c : gn.consts)
+                    if (c.first == input)
+                        return &c.second;
+                return nullptr;
+            };
+            Val v;
+            if (TfStringStartsWith(gn.id, "kma_")) {
+                auto pi = KLib().ports.find(gn.id);
+                if (pi == KLib().ports.end())
+                    Fail("unsupported node " + gn.id);
+                const std::vector<std::string> &ins = pi->second.first, &outs = pi->second.second;
+                auto index = [&ins](const std::string &name) {
+                    for (size_t i = 0; i < ins.size(); ++i)
+                        if (ins[i] == name)
+                            return int(i);
+                    return -1;
+                };
+                KIn k;
+                k.connected = [&](const std::string &name) {
+                    const KarmaLib::Conn *c = conn(index(name));
+                    return c && (c->node >= 0 || ifaceConnected(c->index));
+                };
+                k.param = [&](const std::string &name) -> const VtValue * {
+                    const int i = index(name);
+                    if (const KarmaLib::Conn *c = conn(i))
+                        return c->node < 0 ? ifaceParam(c->index) : nullptr;
+                    return constant(i);
+                };
+                k.up = [&](const std::string &name) -> Val {
+                    const KarmaLib::Conn *c = conn(index(name));
+                    return c->node >= 0 ? nodeOut(c->node, c->index) : ifaceVal(c->index);
+                };
+                v = KarmaNodeIn(k, gn.id, size_t(o) < outs.size() ? outs[o] : std::string("out"));
+            } else {
+                auto nd = Lib().defs.find(gn.id);
+                if (nd == Lib().defs.end())
+                    Fail("unknown node " + gn.id);
+                const NodeDef &def = nd->second;
+                Resolver in = [&](const std::string &name) -> Val {
+                    int i = -1;
+                    for (size_t j = 0; j < def.inputs.size(); ++j)
+                        if (def.inputs[j].name == name)
+                            i = int(j);
+                    if (const KarmaLib::Conn *c = conn(i))
+                        return c->node >= 0 ? nodeOut(c->node, c->index) : ifaceVal(c->index);
+                    if (const VtValue *c = constant(i))
+                        return FromVtValue(*c, def.inputs[i].type);
+                    return Default(def, name);
+                };
+                if (size_t(o) >= def.outputs.size())
+                    Fail(type + ": Karma's graph names an output that isn't there");
+                v = CompileNode(def, in, def.outputs[o].name, nullptr);
             }
+            memo[{n, o}] = v;
+            return v;
+        };
+        return nodeOut(g.outputs[out].first, g.outputs[out].second);
+    }
+
+    Val KarmaNodeIn(const KIn &kin, const std::string &type, const std::string &output)
+    {
+        auto connected = [&](const char *name) { return kin.connected(name); };
+        auto param = [&](const std::string &name) -> const VtValue * { return kin.param(name); };
+        auto input = [&](const char *name, const Val &def) -> Val {
+            if (connected(name))
+                return kin.up(name);
             const VtValue *p = param(name);
             return p ? FromVtValue(*p, "float") : def;
         };
@@ -515,13 +817,14 @@ class Compiler {
                                        R(input("offset", Const(V4{0, 0, 0, 0}, w)), "offset")}, w).reg;
             return Emit(three ? "worley3" : "worley2", {p, R(input("jitter", ConstF(1)), "jitter"), ConstF(0).reg, W}, W);
         }
-        if (type == "kma_color_hextiling") {
+        if (type == "kma_color_hextiling" || type == "kma_normalmap_hextiling") {
+            const bool nmap = type == "kma_normalmap_hextiling";
             if (output != "out")
                 Fail(type + ": only the out output is supported");
             const VtValue *fv = param("file");
             const std::string file = fv ? Str(FromVtValue(*fv, "filename")) : std::string();
             if (file.empty())
-                return Const(V4{0, 0, 0, 0}, 4);
+                return nmap ? Emit("nrm", {1}, 3) : Const(V4{0, 0, 0, 0}, 4);
             auto f1 = [&](const char *name, float d) { return R(input(name, ConstF(d)), name); };
             auto comb = [&](std::vector<int> l) {
                 if (std::optional<V4> f = Fold("comb", l))
@@ -551,12 +854,44 @@ class Compiler {
             for (int k = 0; k < 3; ++k) {
                 tile[k] = Emit("hex", {coord, ConstF(1).reg, rrange, ConstF(1).reg, srange, ConstF(1).reg,
                                        Const(V4{0, 1, 0, 0}, 2).reg, k}, 4).reg;
-                col[k] = ImageLookup(file, "linear", "file", tile[k], Const(V4{0, 0, 0, 0}, 3).reg, 3, 0, 0).reg;
+                col[k] = ImageLookup(file, "linear", nmap ? "" : "file", tile[k],
+                                     Const(nmap ? V4{.5f, .5f, 1, 0} : V4{0, 0, 0, 0}, 3).reg, 3, 0, 0).reg;
             }
             auto comb3 = [&](int a, int b, int c3) { return comb({a, b, c3}); };
             const int tw = comb3(Emit("ext", {tile[0], 2}, 1).reg, Emit("ext", {tile[1], 2}, 1).reg,
                                  Emit("ext", {tile[2], 2}, 1).reg);
             const int luma = Const(V4{.299f, .587f, .114f, 0}, 3).reg, one = ConstF(1).reg;
+            if (nmap) {
+                // As Karma's viewport shader (houlib hextiling.func): each tile's
+                // normal turned with its tile, taken to world space, mixed from the
+                // surface normal by `height`, and the three blended.
+                const VtValue *sv = param("space");
+                const std::string space = sv ? Str(FromVtValue(*sv, "space")) : std::string();
+                if (!space.empty() && space != "tangent")
+                    Fail(type + ": only tangent space maps are supported");
+                auto frame = [&](const char *name, const char *op) {
+                    Val v = input(name, Val());
+                    return v.ok() ? R(v, name) : Emit(op, {1}, 3).reg;
+                };
+                const int N = frame("normal", "nrm"), T = frame("tangent", "tan3"), B = frame("bitangent", "btan");
+                const Val inv = input("invert", ConstF(0));
+                const int sy = inv.isConst && inv.constVal[0] != 0 ? ConstF(-1).reg : one;
+                const int height = f1("height", .1f), two = ConstF(2).reg;
+                const int w = Emit("hexblend", {Const(V4{1, 1, 1, 0}, 3).reg, tw, f1("contrast", .5f)}, 3).reg;
+                int sum = -1;
+                for (int k = 0; k < 3; ++k) {
+                    const int v = Emit("sub", {Emit("mul", {col[k], two}, 3).reg, one}, 3).reg;
+                    const int deg = Emit("mul", {Emit("ext", {tile[k], 3}, 1).reg,
+                                                 ConstF(_hexTurn * 57.29577951f).reg}, 1).reg;
+                    const int xy = Emit("rot2", {v, deg}, 2).reg;
+                    const int t = comb3(Emit("ext", {xy, 0}, 1).reg, Emit("ext", {xy, 1}, 1).reg,
+                                        Emit("ext", {v, 2}, 1).reg);
+                    const int n = Emit("mix", {FromTangentSpace(t, one, sy, T, B, N).reg, N, height}, 3).reg;
+                    const int wn = Emit("mul", {n, Emit("cvt", {Emit("ext", {w, k}, 1).reg, 1, 3}, 3).reg}, 3).reg;
+                    sum = sum < 0 ? wn : Emit("add", {sum, wn}, 3).reg;
+                }
+                return Emit("norm", {sum, 3}, 3);
+            }
             const int cf = f1("contrast_falloff", .6f);
             auto lw = [&](int k) { return Emit("mix", {Emit("dot", {col[k], luma, 3}, 1).reg, one, cf}, 1).reg; };
             const int w = Emit("hexblend", {comb3(lw(0), lw(1), lw(2)), tw, f1("contrast", .5f)}, 3).reg;
@@ -566,6 +901,100 @@ class Compiler {
                 sum = sum < 0 ? t : Emit("add", {sum, t}, 3).reg;
             }
             return Emit("cvt", {sum, 3, 4}, 4);
+        }
+        if (type == "kma_roommap" || type == "kma_room_multimap") {
+            // Karma's room map, after its viewport shader (pbrt's "roomp", "roomd" and "room"). The window: `position`,
+            // `tangent` and `bitangent`, by default a unit window in the XY plane at the origin. They are taken in
+            // world space (Karma: object space with `worldspace` on); slices aren't supported (images have no alpha
+            // in graphs).
+            const VtValue *fv = param("file");
+            std::string file = fv ? Str(FromVtValue(*fv, "filename"))
+                                  : std::string(type == "kma_roommap" ? "karma/roommap_debug.exr" : "");
+            if (!file.empty() && !TfStringStartsWith(file, "op:") && !std::filesystem::exists(file)) {
+                const char *hfs = getenv("HFS");  // (Karma's own pictures)
+                const std::string pic = std::string(hfs ? hfs : "") + "/houdini/pic/" + file;
+                if (hfs && std::filesystem::exists(pic))
+                    file = pic;
+            }
+            auto vec = [&](const char *name, V4 d, int w, bool zeroIsUnset) {
+                Val v = input(name, Const(d, w));
+                if (zeroIsUnset && v.isConst && v.constVal[0] == 0 && v.constVal[1] == 0 && v.constVal[2] == 0)
+                    v = Const(d, w);
+                return R(v, name);
+            };
+            const int T = vec("tangent", V4{1, 0, 0, 0}, 3, true), B = vec("bitangent", V4{0, 1, 0, 0}, 3, true);
+            if (output == "texcoord")  // (Karma: only with slices)
+                return Const(V4{0, 0, 0, 0}, 2);
+            if (output != "out" && output != "normal")
+                Fail(type + ": unknown output " + output);
+            const int fallback = vec("fallback", V4{0, 0, 0, 0}, 3, false);
+            if (file.empty() && output == "out")
+                return Emit("cvt", {fallback, 3, 3}, 3);
+            const int scale = Emit("mul", {vec("room_scale", V4{1, 1, 1, 0}, 3, false),
+                                           Emit("cvt", {R(input("room_uniform_scale", ConstF(1)), "room_uniform_scale"), 1, 3}, 3).reg}, 3).reg;
+            const int shift = vec("window_shift", V4{0, 0, 0, 0}, 2, false);
+            const int P = Emit("pos", {1}, 3).reg, I = View().reg;
+            const int lp = Emit("roomp", {P, vec("position", V4{0, 0, 0, 0}, 3, false), T, B}, 4).reg;
+            const int ld = Emit("roomd", {I, T, B}, 4).reg;
+            const Val off = input("room_offset", ConstF(0));
+            const int tile = off.isConst ? int(off.constVal[0]) : 0;
+            const int tileSt = Const(V4{float(tile % 10), float(tile / 10), 0, 0}, 2).reg;
+            const int zero3 = Const(V4{0, 0, 0, 0}, 3).reg;
+            const bool normalOut = output == "normal";
+            int axis[5] = {-1, -1, -1, -1, -1};
+            if (normalOut) {
+                const int u = Emit("norm", {T, 3}, 3).reg, v = Emit("norm", {B, 3}, 3).reg, minus = ConstF(-1).reg;
+                axis[0] = Emit("norm", {Emit("cross", {u, v}, 3).reg, 3}, 3).reg;
+                axis[1] = u;
+                axis[2] = Emit("mul", {u, Emit("cvt", {minus, 1, 3}, 3).reg}, 3).reg;
+                axis[3] = Emit("mul", {v, Emit("cvt", {minus, 1, 3}, 3).reg}, 3).reg;
+                axis[4] = v;
+            }
+            int sum = -1, state = -1;
+            for (int k = 0; k < 5; ++k) {
+                const int w = Emit("room", {lp, ld, scale, shift, k}, 4).reg;
+                if (k == 0)
+                    state = Emit("ext", {w, 3}, 1).reg;
+                int value;
+                if (normalOut)
+                    value = axis[k];
+                else {
+                    const int st = tile ? Emit("add", {w, tileSt}, 2).reg : w;
+                    value = ImageLookup(file, "linear", "file", st, zero3, 3, 0, 0).reg;
+                }
+                const int t = Emit("mul", {value, Emit("cvt", {Emit("ext", {w, 2}, 1).reg, 1, 3}, 3).reg}, 3).reg;
+                sum = sum < 0 ? t : Emit("add", {sum, t}, 3).reg;
+            }
+            if (normalOut) {
+                const int surf = vec("surf_normal", V4{0, 0, 0, 0}, 3, false);
+                const int amount = R(input("mix_normal", ConstF(0)), "mix_normal");
+                return Emit("mix", {surf, sum, Emit("cvt", {amount, 1, 3}, 3).reg}, 3);
+            }
+            return Emit("ifeq", {state, ConstF(1).reg, fallback, sum}, 3);
+        }
+        if (TfStringStartsWith(type, "kma_rayswitch_")) {
+            // The input of the kind of ray that got here (pbrt's "rtype").
+            const int W = TfStringEndsWith(type, "_color") ? 3 : 1;
+            if (_foldOnly || !_surface)
+                Fail("the ray type");
+            const int t = Emit("rtype", {}, 1).reg;
+            if (output == "raytype")
+                return Emit("copy", {t}, 1);
+            static const char *names[7] = {"camera", "diffuse", "glossy_reflection", "sss",
+                                           "glossy_transmission", "volume", "shadow"};
+            auto in = [&](int k) { return R(input(names[k], Const(V4{1, 1, 1, 1}, W)), names[k]); };
+            int r = in(6);
+            for (int k = 5; k >= 0; --k)
+                r = Emit("ifeq", {t, ConstF(float(k)).reg, in(k), r}, W).reg;
+            return Emit("cvt", {r, W, W}, W);
+        }
+        if (TfStringStartsWith(type, "kma_rayimport_")) {
+            // Karma: a value the ray carries, by name; `in` where it has none. Rays carry none here.
+            const std::string t = type.substr(strlen("kma_rayimport_"));
+            if (TfStringStartsWith(t, "mat"))
+                Fail(type + ": matrices aren't supported");
+            const int W = t == "vec2" ? 2 : t == "vec3" ? 3 : t == "vec4" ? 4 : 1;
+            return Emit("cvt", {R(input("in", Const(V4{0, 0, 0, 0}, W)), "in"), W, W}, W);
         }
         if (type == "kma_ocio_transform") {
             // Between linear Rec.709 and the scene's linear space (the working space), and a space to itself.
@@ -632,6 +1061,17 @@ class Compiler {
             }
             return Emit("cvt", {color, 3, 3}, 3);
         }
+        if (TfStringStartsWith(type, "kma_stderiv_")) {
+            // The change of the input across the hit's footprint, along its two
+            // directions (not per unit of s and t as Karma's: what is built on
+            // these, kma_deriv_2d, takes ratios).
+            const int W = TfStringEndsWith(type, "_vector2") ? 2 : TfStringEndsWith(type, "_vector") ? 3 : 1;
+            if (output == "derivScale")
+                return ConstF(1);
+            return Deriv(input("input", Const(V4{0, 0, 0, 0}, W)), output == "derivT" ? 1 : 0);
+        }
+        if (KLib().graphs.count(type))  // a node Karma builds from other nodes
+            return ExpandKarma(type, kin, output);
         Fail("unsupported node " + type);
     }
 
@@ -959,6 +1399,41 @@ class Compiler {
             return p ? Width(p->type) : 1;
         };
 
+        // Deprecated in MaterialX 1.39.2 with no implementation: its input, unchanged.
+        if (c == "curveadjust")
+            return Emit("cvt", {I("in"), W, W}, W);
+        // Between spaces. At a hit object, model and world are one space for now
+        // (as with the Pobject and Nobject inputs); tangent space is the hit's frame.
+        if (c == "transformpoint" || c == "transformvector" || c == "transformnormal") {
+            auto space = [&](const char *name) {
+                Val v = in(name);
+                const std::string sp = v.isString ? v.str : std::string();
+                if (!sp.empty() && sp != "object" && sp != "model" && sp != "world" && sp != "tangent")
+                    Fail(c + ": space " + sp + " isn't supported");
+                return sp == "tangent";
+            };
+            const bool fromT = space("fromspace"), toT = space("tospace");
+            const int v = I("in");
+            if (fromT == toT)
+                return Emit("cvt", {v, 3, 3}, 3);
+            const int T = Emit("tan3", {1}, 3).reg, B = Emit("btan", {1}, 3).reg, N = Emit("nrm", {1}, 3).reg;
+            if (fromT) {
+                auto lane = [&](int k, int axis) {
+                    return Emit("mul", {axis, Emit("ext", {v, k}, 1).reg}, 3).reg;
+                };
+                return Emit("add", {Emit("add", {lane(0, T), lane(1, B)}, 3).reg, lane(2, N)}, 3);
+            }
+            std::vector<int> l{Emit("dot", {v, T, 3}, 1).reg, Emit("dot", {v, B, 3}, 1).reg,
+                               Emit("dot", {v, N, 3}, 1).reg};
+            if (std::optional<V4> f = Fold("comb", l))
+                return Const(*f, 3);
+            Val r;
+            r.reg = NewReg();
+            r.width = 3;
+            code << "comb " << r.reg << " " << l[0] << " " << l[1] << " " << l[2] << ";";
+            return r;
+        }
+
         static const std::map<std::string, const char *> unary = {
             {"absval", "abs"}, {"sign", "sign"}, {"floor", "floor"}, {"ceil", "ceil"},
             {"round", "round"}, {"fract", "fract"}, {"sin", "sin"}, {"cos", "cos"},
@@ -1091,11 +1566,29 @@ class Compiler {
                                     I("bitangent"), I("normal"));
         }
         if (c == "heighttonormal" && _surface) {
-            if (!normal)
-                Fail("heighttonormal is only supported into normals");
             const Val h = Emit("mul", {I("in"), I("scale")}, 1);
             if (h.isConst)
                 return Const(V4{.5f, .5f, 1, 0}, 3);
+            if (!normal) {
+                // Into a colour: the height's slope from its change and the
+                // position's across the footprint, as a tangent-space normal.
+                const Val p = Emit("pos", {1}, 3);
+                const int px = Deriv(p, 0).reg, py = Deriv(p, 1).reg;
+                const int hx = Deriv(h, 0).reg, hy = Deriv(h, 1).reg;
+                const int n = Emit("nrm", {1}, 3).reg;
+                const int area = Emit("dot", {n, Emit("cross", {px, py}, 3).reg, 3}, 1).reg;
+                const int g = Emit("div", {Emit("add", {Emit("mul", {Emit("cross", {py, n}, 3).reg, hx}, 3).reg,
+                                                        Emit("mul", {Emit("cross", {n, px}, 3).reg, hy}, 3).reg}, 3).reg,
+                                           area}, 3).reg;
+                const int zero = ConstF(0).reg;
+                const int mx = Emit("sub", {zero, Emit("dot", {g, Emit("tan3", {1}, 3).reg, 3}, 1).reg}, 1).reg;
+                const int my = Emit("sub", {zero, Emit("dot", {g, Emit("btan", {1}, 3).reg, 3}, 1).reg}, 1).reg;
+                const int m = NewReg();
+                code << "comb " << m << " " << mx << " " << my << " " << ConstF(1).reg << ";";
+                const int half = ConstF(.5f).reg;
+                const int enc = Emit("add", {Emit("mul", {Emit("norm", {m, 3}, 3).reg, half}, 3).reg, half}, 3).reg;
+                return Emit("ifeq", {area, zero, Const(V4{.5f, .5f, 1, 0}, 3).reg, enc}, 3);
+            }
             heights.push_back(code.str() + "out " + std::to_string(h.reg));
             return Emit("hn", {int(heights.size()) - 1}, 3);
         }
@@ -1664,6 +2157,7 @@ bool HdPunkRay_CompileSurfaceInput(const HdMaterialNetwork2 &net, const HdMateri
         return false;
     }
     graph->program = comp.code.str();
+    graph->derivs = comp.derivs;
     graph->images = comp.surfaceImages;
     graph->primvars = comp.primvars;
     return true;
@@ -1697,6 +2191,7 @@ bool HdPunkRay_CompileNormal(const HdMaterialNetwork2 &net, const HdMaterialNode
     }
     graph->program = comp.code.str();
     graph->heights = comp.heights;
+    graph->derivs = comp.derivs;
     graph->images = comp.surfaceImages;
     graph->primvars = comp.primvars;
     return true;

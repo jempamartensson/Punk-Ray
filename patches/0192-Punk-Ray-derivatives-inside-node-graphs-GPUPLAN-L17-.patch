@@ -1,0 +1,232 @@
+From a7009e0758ea9f8799e0b75ac386231c4b9d2170 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 12:46:54 +0100
+Subject: [PATCH] Punk Ray: derivatives inside node graphs (GPUPLAN L17 step 5)
+
+"string punkraygraphderivs": programs run on both sides of a hit along
+the footprint's two directions; "dv i k" reads the difference. The
+wavefront path passes the footprint (dpdx, dpdy) to graph kernels.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/textures.cpp              | 18 +++++++++++
+ src/pbrt/textures.h                | 52 ++++++++++++++++++++++++++++--
+ src/pbrt/util/punkraygraph.cpp     |  4 ++-
+ src/pbrt/util/punkraygraph.h       |  9 +++++-
+ src/pbrt/wavefront/surfscatter.cpp |  8 +++++
+ 5 files changed, 86 insertions(+), 5 deletions(-)
+
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 3555ab0..9b08248 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1839,6 +1839,24 @@ PunkRayGraphShader PunkRayGraphShader::Create(const Transform &renderFromTexture
+         }
+         r.heights = codes;
+     }
++    const std::vector<std::string> derivs = parameters.GetStringArray("punkraygraphderivs");
++    if (!derivs.empty()) {
++        PunkRayGraphCode *codes = alloc.allocate_object<PunkRayGraphCode>(MaxDerivs);
++        if (derivs.size() > MaxDerivs)
++            Error(loc, "punkraygraph: %d derivative graphs (at most %d): the rest are zero.",
++                  int(derivs.size()), int(MaxDerivs));
++        for (size_t i = 0; i < derivs.size() && i < MaxDerivs; ++i) {
++            auto d = PunkRayGraph::Assemble(derivs[i], spaces.size(), primvars, loc);
++            if (d->RegisterCount() > PunkRayGraphCode::MaxTextureRegs) {
++                Error(loc, "punkraygraph: a derivative graph needs %d values at once (at most "
++                           "%d): zero.", d->RegisterCount(), PunkRayGraphCode::MaxTextureRegs);
++                d = PunkRayGraph::Assemble("", 0, {}, loc);
++            }
++            alloc.construct(&codes[i], d->Copy(alloc));
++            r.nDerivs = int(i) + 1;
++        }
++        r.derivs = codes;
++    }
+     if (g->UsesObject())
+         Warning(loc, "punkraygraph: no object space at a hit; world space used.");
+     r.graph = g->Copy(alloc);
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index cd8c64c..04737c6 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1096,6 +1096,15 @@ struct PunkRayGraphShader {
+     static constexpr int MaxHeights = 4;
+     const PunkRayGraphCode *heights = nullptr;
+     int nHeights = 0;
++    // Derivatives (GPUPLAN L17 step 5, Karma's kma_stderiv): programs of
++    // their own, run on both sides of the hit along the footprint's two
++    // directions (the ray differentials); "dv" ops read the differences.
++    static constexpr int MaxDerivs = 6;
++    const PunkRayGraphCode *derivs = nullptr;
++    int nDerivs = 0;
++    struct Derivs {
++        PunkRayGraphCode::V4 d[MaxDerivs][2];
++    };
+ 
+     // A normal map's hit: the frame (render space) and the heights' normals.
+     struct NormalFrame {
+@@ -1114,9 +1123,34 @@ struct PunkRayGraphShader {
+                                                const Normal3f &ns,
+                                                const Vector3f &wo = Vector3f(0, 0, 0),
+                                                const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
++        if (nDerivs > 0) {
++            Derivs D;
++            ComputeDerivs(tc, ns, &D);
++            return Run(graph, tc, ns, nullptr, wo, dpdu, &D);
++        }
+         return Run(graph, tc, ns, nullptr, wo, dpdu);
+     }
+ 
++    PBRT_CPU_GPU void ComputeDerivs(const TextureEvalContext &tc, const Normal3f &ns,
++                                    Derivs *D) const {
++        for (int i = 0; i < nDerivs; ++i)
++            for (int k = 0; k < 2; ++k) {
++                const Vector3f dp = k ? tc.dpdy : tc.dpdx;
++                const Float du = k ? tc.dudy : tc.dudx, dv = k ? tc.dvdy : tc.dvdx;
++                PunkRayGraphCode::V4 f[2];
++                for (int s = 0; s < 2; ++s) {
++                    TextureEvalContext at = tc;
++                    const Float side = s ? .5f : -.5f;
++                    at.p += side * dp;
++                    at.uv += Vector2f(side * du, side * dv);
++                    at.punkrayPrimvars.Shift(side * du, side * dv);
++                    f[s] = Run(derivs[i], at, ns, nullptr);
++                }
++                for (int c = 0; c < 4; ++c)
++                    D->d[i][k][c] = f[1][c] - f[0][c];
++            }
++    }
++
+     // The graph as a normal (render space). The frame: unit tangent t and
+     // bitangent b around the smooth normal n; dpdu, dpdv: the surface's own.
+     // Heights move the surface along its normal in scene units, as Karma
+@@ -1157,7 +1191,11 @@ struct PunkRayGraphShader {
+                 Vector3f(-Dot(slope, Normalize(tg)), -Dot(slope, Normalize(bg)), 1));
+             f.height[i] = PunkRayGraphCode::V4{m.x * .5f + .5f, m.y * .5f + .5f, m.z * .5f + .5f, 0};
+         }
+-        const PunkRayGraphCode::V4 r = Run(graph, tc, Normal3f(n), &f);
++        Derivs D;
++        if (nDerivs > 0)
++            ComputeDerivs(tc, Normal3f(n), &D);
++        const PunkRayGraphCode::V4 r = Run(graph, tc, Normal3f(n), &f, Vector3f(0, 0, 0),
++                                           Vector3f(0, 0, 0), nDerivs > 0 ? &D : nullptr);
+         return textureFromRender.ApplyInverse(Vector3f(r[0], r[1], r[2]));
+     }
+ 
+@@ -1166,13 +1204,21 @@ struct PunkRayGraphShader {
+                                           const Normal3f &ns,
+                                           const NormalFrame *frame,
+                                           const Vector3f &wo = Vector3f(0, 0, 0),
+-                                          const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
++                                          const Vector3f &dpdu = Vector3f(0, 0, 0),
++                                          const Derivs *D = nullptr) const {
+         struct Context {
+             const PunkRayGraphShader &g;
+             const TextureEvalContext &tc;
+             const Normal3f &ns;
+             const NormalFrame *frame;
+             const Vector3f &wo, &dpdu;
++            const Derivs *D;
++            PBRT_CPU_GPU bool Deriv(int i, int k, PunkRayGraphCode::V4 *r) const {
++                if (!D || i < 0 || i >= g.nDerivs || k < 0 || k > 1)
++                    return false;
++                *r = D->d[i][k];
++                return true;
++            }
+             PBRT_CPU_GPU Vector3f View() const {
+                 // (No viewer, as for a shadow ray's opacity: along the normal.)
+                 const Vector3f v = LengthSquared(wo) > 0 ? -g.textureFromRender(wo)
+@@ -1237,7 +1283,7 @@ struct PunkRayGraphShader {
+             }
+         };
+         PunkRayGraphCode::V4 R[PunkRayGraphCode::MaxTextureRegs];
+-        return code.Evaluate(Context{*this, tc, ns, frame, wo, dpdu}, R);
++        return code.Evaluate(Context{*this, tc, ns, frame, wo, dpdu, D}, R);
+     }
+ };
+ 
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index 58608d2..37951b4 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -49,7 +49,7 @@ const OpInfo kOps[] = {
+     {"hn", OpHeightNormal, 1},
+     {"hsv", OpHsv, 1},       {"rgb", OpRgb, 1},         {"view", OpView, 0},
+     {"hex", OpHex, 8},       {"hexblend", OpHexBlend, 3}, {"flake", OpFlake, 8},
+-    {"ramp", OpRamp, 3},
++    {"ramp", OpRamp, 3},     {"dv", OpDeriv, 2},
+ };
+ 
+ // Whether operand k of `op` names a register (else it is a literal).
+@@ -57,6 +57,7 @@ bool IsRegister(int op, int k) {
+     switch (op) {
+     case OpHeightNormal:
+     case OpView:
++    case OpDeriv:
+         return false;
+     case OpHex:
+     case OpFlake:
+@@ -327,6 +328,7 @@ PunkRayGraph::V4 PunkRayGraph::Evaluate(const Vertex &vx) const {
+         }
+         Point2f UV() const { return vx.uv; }
+         bool HeightNormal(int, V4 *) const { return false; }
++        bool Deriv(int, int, V4 *) const { return false; }
+         Vector3f View() const {  // displacement has no viewer: along the normal
+             const Vector3f n(g.worldFromObject(vx.n));
+             return LengthSquared(n) > 0 ? -Normalize(n) : n;
+diff --git a/src/pbrt/util/punkraygraph.h b/src/pbrt/util/punkraygraph.h
+index 669cb45..a971a72 100644
+--- a/src/pbrt/util/punkraygraph.h
++++ b/src/pbrt/util/punkraygraph.h
+@@ -45,7 +45,10 @@ enum PunkRayGraphOp {
+     OpBtan, OpUV, OpPerlin2, OpPerlin3, OpFractal2, OpFractal3, OpCell2, OpCell3,
+     OpWorley2, OpWorley3, OpImg, OpCopy, OpPv, OpHeightNormal,
+     // GPUPLAN L17 step 5
+-    OpHsv, OpRgb, OpView, OpHex, OpHexBlend, OpFlake, OpRamp
++    OpHsv, OpRgb, OpView, OpHex, OpHexBlend, OpFlake, OpRamp,
++    // dv i k: the change of derivative graph i across the hit's footprint,
++    // along k (0, 1: its two directions).
++    OpDeriv
+ };
+ 
+ // An assembled program: flat arrays the GPU can read. Each instruction is
+@@ -343,6 +346,10 @@ PBRT_CPU_GPU inline PunkRayGraphCode::V4 PunkRayGraphCode::Evaluate(const Contex
+             if (!ctx.HeightNormal(a[0], &r))
+                 r = V4{.5f, .5f, 1, 0};
+             break;
++        case OpDeriv:  // derivative graph, direction
++            if (!ctx.Deriv(a[0], a[1], &r))
++                r = V4{0, 0, 0, 0};
++            break;
+         case OpHsv: {  // rgb -> hsv, as Karma's mx_rgbtohsv; the fourth lane passes
+             const V4 &x = reg(a[0]);
+             const Float mn = std::min(x[0], std::min(x[1], x[2]));
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 56f9a85..965f796 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -183,6 +183,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                                              PunkRayGraphTextureEvaluator>) {
+                     bctx.n = w.n;
+                     bctx.punkrayPrimvars = w.pv;
++                    bctx.dpdx = dpdx;
++                    bctx.dpdy = dpdy;
+                 }
+                 // Punk Ray (GPUPLAN L17): textures only come to the universal
+                 // kernels (Material::CanEvaluateTextures).
+@@ -209,6 +211,12 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             SampledWavelengths lambda = w.lambda;
+             MaterialEvalContext ctx =
+                 w.GetMaterialEvalContext(dudx, dudy, dvdx, dvdy, ns, dpdus);
++            // Punk Ray (GPUPLAN L17 step 5): the footprint, for derivatives in
++            // node graphs (only they read it).
++            if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>) {
++                ctx.dpdx = dpdx;
++                ctx.dpdy = dpdy;
++            }
+             using ConcreteBxDF = typename ConcreteMaterial::BxDF;
+             ConcreteBxDF bxdf = w.material->GetBxDF(texEval, ctx, lambda);
+             BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
+-- 
+2.43.0
+

@@ -160,21 +160,29 @@ bool HdPunkRay_FetchPrimvar(HdSceneDelegate *sd, SdfPath const &id, std::string 
         *unsupported = false;
     if (!sd)
         return false;
-    // GPUPLAN L12.2: object-space P for Point Read lookups is the points
-    // primvar itself (HdPunkRay_ObjectPPrimvar).
-    TfToken token(name == HdPunkRay_ObjectPPrimvar   ? HdTokens->points.GetString()
-                  : name == HdPunkRay_ObjectNPrimvar ? HdTokens->normals.GetString()
-                                                     : name);
+    // Object-space P (HdPunkRay_ObjectPPrimvar) is the rest position where the
+    // prim has one ("rest", Houdini's, then "Pref"): it stays put when the
+    // points deform. Otherwise the points themselves (GPUPLAN L12.2).
+    std::vector<TfToken> tokens;
+    if (name == HdPunkRay_ObjectPPrimvar)
+        tokens = {TfToken("rest"), TfToken("Pref"), HdTokens->points};
+    else if (name == HdPunkRay_ObjectNPrimvar)
+        tokens = {HdTokens->normals};
+    else if (name == "Cd")
+        tokens = {TfToken(name), HdTokens->displayColor};
+    else
+        tokens = {TfToken(name)};
+    TfToken token = tokens.front();
     *interp = HdInterpolationCount;
-    for (int pass = 0; pass < 2 && *interp == HdInterpolationCount; ++pass) {
+    for (const TfToken &t : tokens) {
         for (int i = 0; i < HdInterpolationCount && *interp == HdInterpolationCount; ++i)
             for (const HdPrimvarDescriptor &d : sd->GetPrimvarDescriptors(id, HdInterpolation(i)))
-                if (d.name == token)
+                if (d.name == t)
                     *interp = HdInterpolation(i);
-        if (*interp == HdInterpolationCount && name == "Cd")
-            token = HdTokens->displayColor;
-        else
+        if (*interp != HdInterpolationCount) {
+            token = t;
             break;
+        }
     }
     if (*interp == HdInterpolationCount)
         return false;
@@ -215,6 +223,19 @@ std::vector<std::string> HdPunkRayGeom::_ConstantShapePrimvars(PrimvarList const
     for (const auto &pv : pvs) {
         HdInterpolation interp;
         std::vector<float> v;
+        // A prim without points (a sphere, a cylinder): the rows of its object
+        // from world transform, from which a graph makes the object position.
+        if (TfStringStartsWith(pv.first, HdPunkRay_ObjectRowPrimvar) && pv.second == 4 &&
+            _xform.count > 0) {
+            const int k = pv.first.back() - '0';
+            if (k < 0 || k > 2)
+                continue;
+            const GfMatrix4d inv = _xform.values[0].GetInverse();
+            names.push_back(pv);
+            values.push_back({float(inv[0][k]), float(inv[1][k]), float(inv[2][k]), float(inv[3][k])});
+            found->insert(pv.first);
+            continue;
+        }
         if (!HdPunkRay_FetchPrimvar(_sd, _Prim().GetId(), pv.first, pv.second, &interp, &v) ||
             v.size() < size_t(pv.second))
             continue;

@@ -1,0 +1,555 @@
+From 9937ec0c771307b5f19e2f854ffd0a05d1ad6c6f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 13:06:53 +0100
+Subject: [PATCH] Punk Ray: room maps and the ray type in node graphs (GPUPLAN
+ L17 step 5)
+
+"roomp", "roomd" and "room": Karma's room map after its viewport
+shader. "rtype": how the ray got to the hit (camera, diffuse,
+reflection, subsurface, transmission, volume, shadow), set by volpath
+and the wavefront integrator and passed to graph evaluation.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp       |   9 +-
+ src/pbrt/interaction.cpp           |   2 +-
+ src/pbrt/interaction.h             |   3 +
+ src/pbrt/textures.cpp              |   4 +-
+ src/pbrt/textures.h                |  33 ++++---
+ src/pbrt/util/punkraygraph.cpp     |   5 ++
+ src/pbrt/util/punkraygraph.h       | 139 ++++++++++++++++++++++++++++-
+ src/pbrt/wavefront/camera.cpp      |   1 +
+ src/pbrt/wavefront/integrator.cpp  |   1 +
+ src/pbrt/wavefront/integrator.h    |   3 +
+ src/pbrt/wavefront/intersect.h     |   4 +-
+ src/pbrt/wavefront/media.cpp       |   2 +
+ src/pbrt/wavefront/subsurface.cpp  |   1 +
+ src/pbrt/wavefront/surfscatter.cpp |  13 ++-
+ 14 files changed, 197 insertions(+), 23 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index e4326f6..0cf5d60 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1204,6 +1204,7 @@ static bool PunkRayShadowPassThrough(SurfaceInteraction &isect, const Ray &ray,
+         return false;
+     static thread_local ScratchBuffer buf(4096);
+     buf.Reset();
++    isect.punkrayRayType = 6;  // a shadow ray, for node graphs
+     BSDF bsdf = isect.GetBSDF(RayDifferential(ray), lambda, camera, buf, sampler);
+     return bsdf && PunkRayPassThrough(bsdf, ray.d, weight, prob);
+ }
+@@ -1309,6 +1310,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     SampledSpectrum L(0.f), beta(1.f), r_u(1.f), r_l(1.f);
+     bool specularBounce = false, anyNonSpecularBounces = false;
+     int depth = 0;
++    int punkrayRayType = 0;  // Punk Ray: how the ray got here (OpRayType), for node graphs
+     // Punk Ray (GPUPLAN L15.2): the path's scattering vertices for
+     // punkray:pathDepth, whichever way Li returns.
+     struct PathDepthOut {
+@@ -1546,8 +1548,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                 ray.d = ps->wi;
+                                 specularBounce = false;
+                                 anyNonSpecularBounces = true;
+-                                if (!mp.sss)  // Punk Ray (PERFPLAN P13)
++                                if (!mp.sss) {  // Punk Ray (PERFPLAN P13)
+                                     bounces.Bounce(PunkRayBounceVolume);
++                                    punkrayRayType = 5;
++                                }
+                             }
+                         }
+                         return false;
+@@ -1705,6 +1709,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         }
+ 
+         // Get BSDF and skip over medium boundaries
++        isect.punkrayRayType = punkrayRayType;
+         BSDF bsdf = isect.GetBSDF(ray, lambda, camera, scratchBuffer, sampler);
+         if (!bsdf) {
+             // Punk Ray: an emitter on an interface shape (a USD light) ends
+@@ -1910,6 +1915,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         if (bounceLimits.on)  // Punk Ray (PERFPLAN P13)
+             bounces.Bounce(PunkRaySurfaceBounce(isect, bsdf, *bs, mediumIn, ray, lambda, depth,
+                                                 bounces, &bounceScale));
++        punkrayRayType = bs->IsTransmission() ? (bs->IsDiffuse() ? 3 : 4) : bs->IsDiffuse() ? 1 : 2;
+         // Punk Ray: reflection terminator (see PunkRayTerminatorWeight).
+         if (bs->IsReflection()) {
+             const Float w = PunkRayTerminatorWeight(isect, isect.wo, bs->wi);
+@@ -1995,6 +2001,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             specularBounce = bs->IsSpecular();
+             ray = RayDifferential(pi.SpawnRay(bs->wi));
+             bounces.Bounce(PunkRayBounceSubsurface);  // Punk Ray (PERFPLAN P13)
++            punkrayRayType = 3;
+         }
+ 
+         // Possibly terminate volumetric path with Russian roulette
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index beb710f..be1a781 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -178,7 +178,7 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+     FloatTexture displacement = material.GetDisplacement();
+     const PunkRayNormalMap *normalMap = material.GetNormalMap();
+     // Punk Ray (GPUPLAN L17): node graphs see the normal without a normal map.
+-    const PunkRayGraphTextureEvaluator graphEval(shading.n, wo, shading.dpdu);
++    const PunkRayGraphTextureEvaluator graphEval(shading.n, wo, shading.dpdu, punkrayRayType);
+     if (displacement || normalMap) {
+         // Get shading $\dpdu$ and $\dpdv$ using normal or bump map
+         Vector3f dpdu, dpdv;
+diff --git a/src/pbrt/interaction.h b/src/pbrt/interaction.h
+index 2d7ffcb..e921792 100644
+--- a/src/pbrt/interaction.h
++++ b/src/pbrt/interaction.h
+@@ -283,6 +283,9 @@ class SurfaceInteraction : public Interaction {
+     int punkrayEmitterTri = -1;
+     // Punk Ray (PERFPLAN P13.5): the shape's limit set (PunkRayBounceTable; 0: the scene's).
+     int punkrayLimitSet = 0;
++    // Punk Ray (GPUPLAN L17 step 5): how the ray got here (util/punkraygraph.h's
++    // OpRayType), for node graphs; the integrator sets it before GetBSDF.
++    int punkrayRayType = 0;
+     // Punk Ray (GPUPLAN L5): a Gaussian splat hit: emission only (radiance in
+     // punkraySplatCS, the working space); integrators add it and end the path.
+     const RGBColorSpace *punkraySplatCS = nullptr;
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 9b08248..012e8a5 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -2307,7 +2307,7 @@ PBRT_CPU_GPU SampledSpectrum UniversalTextureEvaluator::operator()(SpectrumTextu
+ PBRT_CPU_GPU Float PunkRayGraphTextureEvaluator::operator()(FloatTexture tex,
+                                                             TextureEvalContext ctx) const {
+     if (const FloatPunkRayGraphTexture *t = tex.CastOrNullptr<FloatPunkRayGraphTexture>())
+-        return t->PunkRayEvaluate(ctx, ns, wo, dpdu);
++        return t->PunkRayEvaluate(ctx, ns, wo, dpdu, rayType);
+     if (const FloatScaledTexture *t = tex.CastOrNullptr<FloatScaledTexture>())
+         return t->PunkRayEvaluate(*this, ctx);
+     if (const FloatMixTexture *t = tex.CastOrNullptr<FloatMixTexture>())
+@@ -2321,7 +2321,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRayGraphTextureEvaluator::operator()(
+     SpectrumTexture tex, TextureEvalContext ctx, SampledWavelengths lambda) const {
+     if (const SpectrumPunkRayGraphTexture *t =
+             tex.CastOrNullptr<SpectrumPunkRayGraphTexture>())
+-        return t->PunkRayEvaluate(ctx, ns, lambda, wo, dpdu);
++        return t->PunkRayEvaluate(ctx, ns, lambda, wo, dpdu, rayType);
+     if (const SpectrumScaledTexture *t = tex.CastOrNullptr<SpectrumScaledTexture>())
+         return t->PunkRayEvaluate(*this, ctx, lambda);
+     if (const SpectrumMixTexture *t = tex.CastOrNullptr<SpectrumMixTexture>())
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 04737c6..3ff8e9f 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1122,13 +1122,14 @@ struct PunkRayGraphShader {
+     PBRT_CPU_GPU PunkRayGraphCode::V4 Evaluate(const TextureEvalContext &tc,
+                                                const Normal3f &ns,
+                                                const Vector3f &wo = Vector3f(0, 0, 0),
+-                                               const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
++                                               const Vector3f &dpdu = Vector3f(0, 0, 0),
++                                               int rayType = 0) const {
+         if (nDerivs > 0) {
+             Derivs D;
+             ComputeDerivs(tc, ns, &D);
+-            return Run(graph, tc, ns, nullptr, wo, dpdu, &D);
++            return Run(graph, tc, ns, nullptr, wo, dpdu, &D, rayType);
+         }
+-        return Run(graph, tc, ns, nullptr, wo, dpdu);
++        return Run(graph, tc, ns, nullptr, wo, dpdu, nullptr, rayType);
+     }
+ 
+     PBRT_CPU_GPU void ComputeDerivs(const TextureEvalContext &tc, const Normal3f &ns,
+@@ -1205,7 +1206,7 @@ struct PunkRayGraphShader {
+                                           const NormalFrame *frame,
+                                           const Vector3f &wo = Vector3f(0, 0, 0),
+                                           const Vector3f &dpdu = Vector3f(0, 0, 0),
+-                                          const Derivs *D = nullptr) const {
++                                          const Derivs *D = nullptr, int rayType = 0) const {
+         struct Context {
+             const PunkRayGraphShader &g;
+             const TextureEvalContext &tc;
+@@ -1213,6 +1214,8 @@ struct PunkRayGraphShader {
+             const NormalFrame *frame;
+             const Vector3f &wo, &dpdu;
+             const Derivs *D;
++            int rayType;
++            PBRT_CPU_GPU int RayType() const { return rayType; }
+             PBRT_CPU_GPU bool Deriv(int i, int k, PunkRayGraphCode::V4 *r) const {
+                 if (!D || i < 0 || i >= g.nDerivs || k < 0 || k > 1)
+                     return false;
+@@ -1283,7 +1286,7 @@ struct PunkRayGraphShader {
+             }
+         };
+         PunkRayGraphCode::V4 R[PunkRayGraphCode::MaxTextureRegs];
+-        return code.Evaluate(Context{*this, tc, ns, frame, wo, dpdu, D}, R);
++        return code.Evaluate(Context{*this, tc, ns, frame, wo, dpdu, D, rayType}, R);
+     }
+ };
+ 
+@@ -1305,8 +1308,8 @@ class FloatPunkRayGraphTexture {
+     PBRT_CPU_GPU
+     Float PunkRayEvaluate(const TextureEvalContext &ctx, const Normal3f &ns,
+                           const Vector3f &wo = Vector3f(0, 0, 0),
+-                          const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
+-        return shader.Evaluate(ctx, ns, wo, dpdu)[component];
++                          const Vector3f &dpdu = Vector3f(0, 0, 0), int rayType = 0) const {
++        return shader.Evaluate(ctx, ns, wo, dpdu, rayType)[component];
+     }
+     const PunkRayGraphShader &Shader() const { return shader; }
+     static FloatPunkRayGraphTexture *Create(const Transform &renderFromTexture,
+@@ -1336,8 +1339,9 @@ class SpectrumPunkRayGraphTexture {
+     SampledSpectrum PunkRayEvaluate(const TextureEvalContext &ctx, const Normal3f &ns,
+                                     const SampledWavelengths &lambda,
+                                     const Vector3f &wo = Vector3f(0, 0, 0),
+-                                    const Vector3f &dpdu = Vector3f(0, 0, 0)) const {
+-        const PunkRayGraphCode::V4 v = shader.Evaluate(ctx, ns, wo, dpdu);
++                                    const Vector3f &dpdu = Vector3f(0, 0, 0),
++                                    int rayType = 0) const {
++        const PunkRayGraphCode::V4 v = shader.Evaluate(ctx, ns, wo, dpdu, rayType);
+         const RGB rgb = ClampZero(RGB(v[0], v[1], v[2]));
+         if (spectrumType == SpectrumType::Unbounded)
+             return RGBUnboundedSpectrum(*cs, rgb).Sample(lambda);
+@@ -2153,14 +2157,16 @@ class PunkRayGraphTextureEvaluator {
+     // ask (GPUPLAN L17 step 5).
+     PBRT_CPU_GPU explicit PunkRayGraphTextureEvaluator(Normal3f ns,
+                                                        Vector3f wo = Vector3f(0, 0, 0),
+-                                                       Vector3f dpdu = Vector3f(0, 0, 0))
+-        : ns(ns), wo(wo), dpdu(dpdu) {}
++                                                       Vector3f dpdu = Vector3f(0, 0, 0),
++                                                       int rayType = 0)
++        : ns(ns), wo(wo), dpdu(dpdu), rayType(rayType) {}
+     // The evaluator a material kernel takes as its template argument.
+     template <typename TextureEvaluator>
+     PBRT_CPU_GPU static TextureEvaluator Make(Normal3f ns, Vector3f wo = Vector3f(0, 0, 0),
+-                                              Vector3f dpdu = Vector3f(0, 0, 0)) {
++                                              Vector3f dpdu = Vector3f(0, 0, 0),
++                                              int rayType = 0) {
+         if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
+-            return PunkRayGraphTextureEvaluator(ns, wo, dpdu);
++            return PunkRayGraphTextureEvaluator(ns, wo, dpdu, rayType);
+         else
+             return TextureEvaluator();
+     }
+@@ -2181,6 +2187,7 @@ class PunkRayGraphTextureEvaluator {
+   private:
+     Normal3f ns;
+     Vector3f wo, dpdu;
++    int rayType;  // see OpRayType
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index 37951b4..34f6e8d 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -50,6 +50,8 @@ const OpInfo kOps[] = {
+     {"hsv", OpHsv, 1},       {"rgb", OpRgb, 1},         {"view", OpView, 0},
+     {"hex", OpHex, 8},       {"hexblend", OpHexBlend, 3}, {"flake", OpFlake, 8},
+     {"ramp", OpRamp, 3},     {"dv", OpDeriv, 2},
++    {"roomp", OpRoomP, 4},   {"roomd", OpRoomD, 3},     {"room", OpRoom, 5},
++    {"rtype", OpRayType, 0},
+ };
+ 
+ // Whether operand k of `op` names a register (else it is a literal).
+@@ -62,6 +64,8 @@ bool IsRegister(int op, int k) {
+     case OpHex:
+     case OpFlake:
+         return k < 7;
++    case OpRoom:
++        return k < 4;
+     case OpDot:
+     case OpDist:
+         return k < 2;
+@@ -329,6 +333,7 @@ PunkRayGraph::V4 PunkRayGraph::Evaluate(const Vertex &vx) const {
+         Point2f UV() const { return vx.uv; }
+         bool HeightNormal(int, V4 *) const { return false; }
+         bool Deriv(int, int, V4 *) const { return false; }
++        int RayType() const { return 0; }
+         Vector3f View() const {  // displacement has no viewer: along the normal
+             const Vector3f n(g.worldFromObject(vx.n));
+             return LengthSquared(n) > 0 ? -Normalize(n) : n;
+diff --git a/src/pbrt/util/punkraygraph.h b/src/pbrt/util/punkraygraph.h
+index a971a72..7e2542c 100644
+--- a/src/pbrt/util/punkraygraph.h
++++ b/src/pbrt/util/punkraygraph.h
+@@ -48,7 +48,17 @@ enum PunkRayGraphOp {
+     OpHsv, OpRgb, OpView, OpHex, OpHexBlend, OpFlake, OpRamp,
+     // dv i k: the change of derivative graph i across the hit's footprint,
+     // along k (0, 1: its two directions).
+-    OpDeriv
++    OpDeriv,
++    // Karma's room map (kma_roommap). roomp P position tangent bitangent: the
++    // point in the window's frame (x, y) and the frame's sizes; roomd I
++    // tangent bitangent: the direction there, and whether the window faces
++    // the viewer; room <roomp> <roomd> scale shift wall: the lookup (u, v) of
++    // wall 0-4 (front, left, right, ceiling, floor) in the packed map, its
++    // mask, and 0 (window turned away), 1 (outside the room) or 2.
++    OpRoomP, OpRoomD, OpRoom,
++    // rtype: how the ray got here: 0 camera, 1 diffuse, 2 reflection, 3
++    // subsurface, 4 transmission, 5 volume, 6 shadow.
++    OpRayType
+ };
+ 
+ // An assembled program: flat arrays the GPU can read. Each instruction is
+@@ -80,6 +90,110 @@ struct PunkRayGraphCode {
+     PBRT_CPU_GPU V4 Evaluate(const Context &ctx, V4 *R) const;
+ };
+ 
++// The window's frame for a room map: unit u, v and w = u x v; `local` takes a
++// world vector into it. False where the frame is flat.
++PBRT_CPU_GPU inline bool PunkRayRoomLocal(Vector3f t, Vector3f b, Vector3f x, Vector3f *local,
++                                         Vector3f *w) {
++    if (LengthSquared(t) == 0 || LengthSquared(b) == 0)
++        return false;
++    const Vector3f u = Normalize(t), v = Normalize(b);
++    Vector3f n = Cross(u, v);
++    if (LengthSquared(n) == 0)
++        return false;
++    n = Normalize(n);
++    const Float det = Dot(u, Cross(v, n));
++    if (det == 0)
++        return false;
++    *local = Vector3f(Dot(Cross(v, n), x), Dot(Cross(n, u), x), Dot(Cross(u, v), x)) / det;
++    *w = n;
++    return true;
++}
++
++// Karma's room map, after its viewport shader (houdini/glsl/houlib/GL32/
++// roommap.func: room_scale_offset, box_ray, parallax, uv_packedmap). lp: the
++// point in the window (x, y) and the window's sizes; ld: the direction and
++// whether the window faces the viewer.
++PBRT_CPU_GPU inline PunkRayGraphCode::V4 PunkRayRoomWall(const PunkRayGraphCode::V4 &lp,
++                                                        const PunkRayGraphCode::V4 &ld,
++                                                        Vector3f scale, Float shiftX,
++                                                        Float shiftY, int wall) {
++    using V4 = PunkRayGraphCode::V4;
++    if (ld[3] <= 0)
++        return V4{0, 0, 0, 0};
++    const Float ulen = lp[2], vlen = lp[3], wlen = (ulen + vlen) * Float(.5);
++    // room_scale_offset
++    Vector3f S(std::max<Float>(1, scale.x), std::max<Float>(1, scale.y), scale.z * wlen);
++    Float O[2];
++    for (int k = 0; k < 2; ++k) {
++        const Float len = k ? vlen : ulen;
++        const Float bias = (Clamp(k ? shiftY : shiftX, -1, 1) + 1) * Float(.5);
++        Float &s = k ? S.y : S.x;
++        if (len < 1) {
++            s *= len;
++            const Float h = (s - 1) * Float(.5), e = std::abs(len - 1) * Float(.5);
++            O[k] = Lerp(bias, -h, h) + Lerp(bias, -e, e);
++        } else {
++            const Float h = (s - 1) * Float(.5) * len;
++            O[k] = Lerp(bias, -h, h);
++            s *= len;
++        }
++    }
++    if (S.x <= 0 || S.y <= 0 || S.z <= 0)
++        return V4{0, 0, 0, 1};
++    // box_ray
++    Vector3f dir(ld[0], ld[1], ld[2]);
++    for (int k = 0; k < 3; ++k)
++        if (dir[k] == 0)
++            dir[k] = Float(1e-8);
++    const Vector3f origin = Vector3f(lp[0], lp[1], 0) - dir * Float(.001) +
++                            Vector3f(S.x * Float(.5) + O[0], S.y * Float(.5) + O[1], S.z);
++    Vector3f corner(origin.x / S.x, origin.y / S.y, origin.z / S.z);
++    if (corner.x > 1 || corner.y > 1 || corner.x < 0 || corner.y < 0)
++        return V4{0, 0, 0, 1};
++    Vector3f ray;
++    for (int k = 0; k < 3; ++k) {
++        const Float box = (std::floor(corner[k]) + (dir[k] >= 0 ? 1 : 0) + (k == 2 ? -1 : 0)) * S[k];
++        ray[k] = (box - origin[k]) / dir[k];
++    }
++    // parallax
++    const Vector3f iXY = ray.z * dir + origin, iXZ = ray.y * dir + origin,
++                   iYZ = ray.x * dir + origin;
++    const Float m1 = ray.z >= ray.x ? 0 : 1, m2 = ray.z >= ray.y ? 0 : 1,
++                m3 = ray.y >= ray.x ? 1 : 0;
++    const Float floors = (1 - m2) * (1 - m3), sides = (1 - m1 * m2) * (1 - m1) * m3;
++    const Float cut = Float(.001), third = Float(1) / 3;
++    auto fit = [&](Float x, Float s) { return Clamp(x / s, cut, 1 - cut); };
++    Float u = 0, v = 0, mask = 0;
++    switch (wall) {
++    case 0:  // front
++        u = fit(iXY.x, S.x) * third + third;
++        v = fit(iXY.y, S.y) * third + third;
++        mask = m1 * m2;
++        break;
++    case 1:  // left
++        u = (1 - fit(iYZ.z, S.z)) * third;
++        v = fit(iYZ.y, S.y) * third + third;
++        mask = dir.x < 0 ? sides : 0;
++        break;
++    case 2:  // right
++        u = fit(iYZ.z, S.z) * third + 2 * third;
++        v = fit(iYZ.y, S.y) * third + third;
++        mask = dir.x > 0 ? sides : 0;
++        break;
++    case 3:  // ceiling
++        u = fit(iXZ.x, S.x) * third + third;
++        v = fit(iXZ.z, S.z) * third + 2 * third;
++        mask = dir.y > 0 ? floors : 0;
++        break;
++    default:  // floor
++        u = fit(iXZ.x, S.x) * third + third;
++        v = (1 - fit(iXZ.z, S.z)) * third;
++        mask = dir.y < 0 ? floors : 0;
++        break;
++    }
++    return V4{u, v, mask, 2};
++}
++
+ template <typename Context>
+ PBRT_CPU_GPU inline PunkRayGraphCode::V4 PunkRayGraphCode::Evaluate(const Context &ctx,
+                                                                     V4 *R) const {
+@@ -350,6 +464,29 @@ PBRT_CPU_GPU inline PunkRayGraphCode::V4 PunkRayGraphCode::Evaluate(const Contex
+             if (!ctx.Deriv(a[0], a[1], &r))
+                 r = V4{0, 0, 0, 0};
+             break;
++        case OpRoomP: {
++            Vector3f l, w;
++            r = V4{0, 0, 0, 0};
++            if (PunkRayRoomLocal(vec3(a[2]), vec3(a[3]), vec3(a[0]) - vec3(a[1]), &l, &w))
++                r = V4{l.x, l.y, Length(vec3(a[2])), Length(vec3(a[3]))};
++            break;
++        }
++        case OpRoomD: {
++            Vector3f l, w;
++            r = V4{0, 0, 0, 0};
++            const Vector3f d = vec3(a[0]);
++            if (LengthSquared(d) > 0 && PunkRayRoomLocal(vec3(a[1]), vec3(a[2]), d, &l, &w))
++                r = V4{l.x, l.y, l.z, Dot(-Normalize(d), w) > 0 ? Float(1) : Float(0)};
++            break;
++        }
++        case OpRoom: {
++            const V4 &sh = reg(a[3]);
++            r = PunkRayRoomWall(reg(a[0]), reg(a[1]), vec3(a[2]), sh[0], sh[1], a[4]);
++            break;
++        }
++        case OpRayType:
++            r = Broadcast(Float(ctx.RayType()));
++            break;
+         case OpHsv: {  // rgb -> hsv, as Karma's mx_rgbtohsv; the fourth lane passes
+             const V4 &x = reg(a[0]);
+             const Float mn = std::min(x[0], std::min(x[1], x[2]));
+diff --git a/src/pbrt/wavefront/camera.cpp b/src/pbrt/wavefront/camera.cpp
+index 63c39e0..02dc781 100644
+--- a/src/pbrt/wavefront/camera.cpp
++++ b/src/pbrt/wavefront/camera.cpp
+@@ -79,6 +79,7 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+                         g[j] = SampledSpectrum(0.f);
+             }
+             punkrayPassedUc[pixelIndex] = -1;
++            punkrayRayTypes[pixelIndex] = 0;
+             if (punkrayNest)  // Punk Ray (GPUPLAN L13)
+                 punkrayNest[pixelIndex].Reset();
+             if (punkrayOcclusion)  // Punk Ray (GPUPLAN L10.2)
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index f53cd39..1b666c5 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -394,6 +394,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         }
+     }
+     punkrayPassedUc = queueAlloc.allocate_object<Float>(maxQueueSize);  // (set by the camera rays)
++    punkrayRayTypes = queueAlloc.allocate_object<uint8_t>(maxQueueSize);  // (the same)
+     if (bounceTable.on) {  // PERFPLAN P13 (set by the camera rays)
+         punkrayBounces = queueAlloc.allocate_object<PunkRayBouncePath>(maxQueueSize);
+         punkrayBounceSetCount = int(bounceTable.sets.size());
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 99b8894..e4b2551 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -307,6 +307,9 @@ class WavefrontPathIntegrator {
+     // straight through a thin wall (else negative). Its samples go by depth,
+     // which a wall doesn't change, and the wall was passed because of "uc".
+     Float *punkrayPassedUc = nullptr;
++    // Punk Ray (GPUPLAN L17 step 5): per pixel sample, how its ray got to where
++    // it is (util/punkraygraph.h's OpRayType), for node graphs.
++    uint8_t *punkrayRayTypes = nullptr;
+     // Punk Ray (GPUPLAN L13): the nested dielectrics each path is inside,
+     // when the scene has nested shapes (else nullptr).
+     PunkRayNestStack *punkrayNest = nullptr;
+diff --git a/src/pbrt/wavefront/intersect.h b/src/pbrt/wavefront/intersect.h
+index fb5ce63..a69110a 100644
+--- a/src/pbrt/wavefront/intersect.h
++++ b/src/pbrt/wavefront/intersect.h
+@@ -271,7 +271,7 @@ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si,
+     // of GeometricPrimitive::Intersect, in the kernels that hold graph code.)
+     if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
+         if (FloatTexture opacity = lm->PunkRayOpacity()) {
+-            const Float a = PunkRayGraphTextureEvaluator(si.shading.n, -d, si.shading.dpdu)(opacity, ctx);
++            const Float a = PunkRayGraphTextureEvaluator(si.shading.n, -d, si.shading.dpdu, 6)(opacity, ctx);
+             if (a < 1 && (a <= 0 || HashFloat(si.p(), d) > a)) {
+                 *weight = SampledSpectrum(1.f);
+                 *prob = 1;
+@@ -290,7 +290,7 @@ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si,
+         ctx.dpdus = dpdu;
+     }
+     PunkRayLayeredBxDF bxdf = lm->GetBxDF(
+-        PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(si.shading.n, -d, si.shading.dpdu), ctx, lambda);
++        PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(si.shading.n, -d, si.shading.dpdu, 6), ctx, lambda);
+     BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
+     if (mapped)
+         bsdf.PunkRaySetWoSide(Dot(-d, si.n) < 0 ? -1 : 1);
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 34ac132..8c56518 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -344,6 +344,8 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                 return;
+             // Punk Ray (PERFPLAN P13): as volpath.
+             SampledSpectrum betaIn = w.beta;
++            if (!w.sss)
++                punkrayRayTypes[w.pixelIndex] = 5;  // (for node graphs: after a volume)
+             PunkRayBouncePath *bounces =
+                 punkrayBounces && !w.sss ? &punkrayBounces[w.pixelIndex] : nullptr;
+             if (bounces) {
+diff --git a/src/pbrt/wavefront/subsurface.cpp b/src/pbrt/wavefront/subsurface.cpp
+index dc5a03e..54aee56 100644
+--- a/src/pbrt/wavefront/subsurface.cpp
++++ b/src/pbrt/wavefront/subsurface.cpp
+@@ -130,6 +130,7 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
+                         LightSampleContext ctx(intr.pi, intr.n, intr.ns);
+                         if (punkrayBounces)  // Punk Ray (PERFPLAN P13)
+                             punkrayBounces[w.pixelIndex].state.Bounce(PunkRayBounceSubsurface);
++                        punkrayRayTypes[w.pixelIndex] = 3;
+                         nextRayQueue->PushIndirectRay(
+                             ray, w.depth + 1, ctx, beta, indir_r_u, r_l, lambda,
+                             etaScale, bsdfSample->IsSpecular(), anyNonSpecularBounces,
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 965f796..a8be9e2 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -95,7 +95,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 if (FloatTexture opacity = w.material->PunkRayOpacity()) {
+                     const MaterialEvalContext octx =
+                         w.GetMaterialEvalContext(0, 0, 0, 0, w.ns, w.dpdus);
+-                    const Float a = PunkRayGraphTextureEvaluator(w.ns, w.wo, w.dpdus)(opacity, octx);
++                    const Float a = PunkRayGraphTextureEvaluator(
++                        w.ns, w.wo, w.dpdus, punkrayRayTypes[w.pixelIndex])(opacity, octx);
+                     if (a < 1 && (a <= 0 || HashFloat(Point3f(w.pi), w.wo) > a)) {
+                         Ray ray = SpawnRay(w.pi, w.n, w.time, -w.wo);
+                         // (The ray keeps its medium, as past a traversal alpha:
+@@ -133,8 +134,11 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             if (atMaxDepth && !std::is_same_v<ConcreteMaterial, PunkRayLayeredMaterial>)
+                 return;
+             // Evaluate material and BSDF for ray intersection
+-            TextureEvaluator texEval =
+-                PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(w.ns, w.wo, w.dpdus);
++            int rayType = 0;
++            if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
++                rayType = punkrayRayTypes[w.pixelIndex];
++            TextureEvaluator texEval = PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(
++                w.ns, w.wo, w.dpdus, rayType);
+             // Compute differentials for position and $(u,v)$ at intersection point
+             Vector3f dpdx, dpdy;
+             Float dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
+@@ -430,6 +434,9 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                             }
+                         }
+ 
++                        punkrayRayTypes[w.pixelIndex] =
++                            bsdfSample->IsTransmission() ? (bsdfSample->IsDiffuse() ? 3 : 4)
++                                                         : bsdfSample->IsDiffuse() ? 1 : 2;
+                         // Punk Ray (PERFPLAN P13): as volpath.
+                         if (bounces) {
+                             bounces->scale = SampledSpectrum(1.f);
+-- 
+2.43.0
+

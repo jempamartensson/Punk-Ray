@@ -347,6 +347,7 @@ struct HdPunkRaySurfaceGraph {
     };
     std::string program;
     std::vector<std::string> heights;  // a normal's bump maps, programs too
+    std::vector<std::string> derivs;   // derivatives (kma_stderiv), programs too
     std::vector<Image> images;
     std::vector<std::pair<std::string, int>> primvars;
     bool isConst = false;
@@ -432,6 +433,8 @@ HdPunkRayPrimvar HdPunkRay_FindPrimvar(HdSceneDelegate *sd, SdfPath const &id,
 GfVec3f HdPunkRay_AverageColor(VtValue const &v, bool *ok);
 // A primvar name materials ask for to read object-space P (the points).
 constexpr const char *HdPunkRay_ObjectPPrimvar = "__punkrayPobject";
+// On prims without points: row k (0-2) of object from world, as "<this>k".
+constexpr const char *HdPunkRay_ObjectRowPrimvar = "__punkrayObjRow";
 // GPUPLAN L17 step 5: object-space normals for node graphs: the normals primvar.
 constexpr const char *HdPunkRay_ObjectNPrimvar = "__punkrayNobject";
 // A primvar value as `width` floats per element (fewer components broadcast

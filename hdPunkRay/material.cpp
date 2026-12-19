@@ -750,6 +750,12 @@ struct _Builder {
                 os << " " << HdPunkRay_Quote(h);
             os << " ]";
         }
+        if (!g.derivs.empty()) {
+            os << " \"string punkraygraphderivs\" [";
+            for (const std::string &d : g.derivs)
+                os << " " << HdPunkRay_Quote(d);
+            os << " ]";
+        }
         os << "\n";
         desc.textures += os.str();
         return name;
