@@ -37,17 +37,27 @@ for f in files:
         print('skipped', f, e)
 
 ports, seen = [], set()
+byname = {}
+for root in roots:
+    for nd in root.iter('nodedef'):
+        byname.setdefault(nd.get('name'), nd)
 for root in roots:
     for nd in root.iter('nodedef'):
         if nd.get('name') in seen:
             continue
         seen.add(nd.get('name'))
-        for el in nd:
-            if el.tag in ('input', 'output'):
-                ports.append('    {%s, %s, %s, %s, %s, %s, %s},' % (
-                    q(nd.get('name')), q(nd.get('node')), q(el.get('name')), q(el.get('type')),
-                    q(el.get('value', el.get('default', ''))), q(el.get('defaultgeomprop')),
-                    'true' if el.tag == 'output' else 'false'))
+        # Its own ports, then those of the nodedefs it inherits from (a version of a node
+        # may only list what differs).
+        have, at = set(), nd
+        while at is not None:
+            for el in at:
+                if el.tag in ('input', 'output') and (el.tag, el.get('name')) not in have:
+                    have.add((el.tag, el.get('name')))
+                    ports.append('    {%s, %s, %s, %s, %s, %s, %s},' % (
+                        q(nd.get('name')), q(nd.get('node')), q(el.get('name')), q(el.get('type')),
+                        q(el.get('value', el.get('default', ''))), q(el.get('defaultgeomprop')),
+                        'true' if el.tag == 'output' else 'false'))
+            at = byname.get(at.get('inherit')) if at.get('inherit') else None
 
 # A nodegraph names its nodedef itself, or an <implementation> names both.
 impl = {}

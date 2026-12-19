@@ -972,6 +972,65 @@ class Compiler {
             }
             return Emit("ifeq", {state, ConstF(1).reg, fallback, sum}, 3);
         }
+        if (type == "kma_ao" || type == "kma_distance" || type == "kma_curvature" || type == "kma_roundededge") {
+            // Rays from the shading point (pbrt's "rao", "rdist", "rcurv" and "redge"). `nN` unconnected: the
+            // shading normal. Trace sets and the rounded edge's scope aren't read: every surface counts.
+            if (_foldOnly || !_surface)
+                Fail("rays from the shader");
+            auto f = [&](const char *name, float d) { return R(input(name, ConstF(d)), name); };
+            auto op = [&](const char *o, int a, int b) { return Emit(o, {a, b}, 1).reg; };
+            const int zero = ConstF(0).reg, one = ConstF(1).reg;
+            const int n = connected("nN") ? R(input("nN", Const(V4{0, 0, 0, 0}, 3)), "nN")
+                                          : Const(V4{0, 0, 0, 0}, 3).reg;
+            if (type == "kma_ao") {
+                const int p = Emit("comb", {f("samples", 4), f("coneangle", 90), f("maxdistance", 1e38f),
+                                            f("frontface", 1)}, 4).reg;
+                return Emit("rao", {n, p}, 1);
+            }
+            if (type == "kma_distance") {
+                const int p = Emit("comb", {f("samples", 16), f("coneangle", 90), f("maxdistance", 1),
+                                            f("frontface", 1)}, 4).reg;
+                const int q = Emit("comb", {f("mode", 0), f("normalize", 1), zero, zero}, 4).reg;
+                const int r = Emit("rdist", {n, p, q}, 4).reg;
+                if (output == "dir")  // (world space; `objectspace` isn't read)
+                    return Emit("cvt", {r, 3, 3}, 3);
+                return Emit("ext", {r, 3}, 1);
+            }
+            if (type == "kma_curvature") {
+                const int p = Emit("comb", {f("samples", 16), f("maxdistance", 0.1f), zero, zero}, 4).reg;
+                const int r = Emit("rcurv", {n, p}, 4).reg;
+                // Scale, then the bias as a contrast (0.5: none): x / ((1 / b - 2) (1 - x) + 1).
+                auto shaped = [&](int lane, const char *scale, const char *bias) {
+                    const int x = Emit("clamp", {op("mul", Emit("ext", {r, lane}, 1).reg, f(scale, 1)), zero, one}, 1).reg;
+                    const int b = op("max", f(bias, 0.5f), ConstF(1e-4f).reg);
+                    const int k = op("sub", op("div", one, b), ConstF(2).reg);
+                    return op("div", x, op("add", op("mul", k, op("sub", one, x)), one));
+                };
+                if (output == "convex")
+                    return Emit("copy", {shaped(0, "convexscale", "convexbias")}, 1);
+                if (output == "concave")
+                    return Emit("copy", {shaped(1, "concavescale", "concavebias")}, 1);
+                const int d = op("sub", shaped(0, "convexscale", "convexbias"), shaped(1, "concavescale", "concavebias"));
+                // `space` 0: -1 to 1; else 0 to 1 with flat at 0.5.
+                const int half = ConstF(0.5f).reg;
+                return Emit("ifeq", {f("space", 0), zero, d, op("add", op("mul", d, half), half)}, 1);
+            }
+            int mode = f("mode", 0);
+            if (const VtValue *mv = param("mode")) {
+                std::string t;
+                if (mv->IsHolding<std::string>())
+                    t = mv->UncheckedGet<std::string>();
+                else if (mv->IsHolding<TfToken>())
+                    t = mv->UncheckedGet<TfToken>().GetString();
+                if (!t.empty())
+                    mode = ConstF(t == "concave" ? 1.f : t == "convex" ? 2.f : 0.f).reg;
+            }
+            const int p = Emit("comb", {f("samples", 4), f("radius", 0.01f), f("cuspangle", 30), mode}, 4).reg;
+            const int r = Emit("redge", {n, p}, 4).reg;
+            if (output == "roundMask")
+                return Emit("ext", {r, 3}, 1);
+            return Emit("cvt", {r, 3, 3}, 3);
+        }
         if (TfStringStartsWith(type, "kma_rayswitch_")) {
             // The input of the kind of ray that got here (pbrt's "rtype").
             const int W = TfStringEndsWith(type, "_color") ? 3 : 1;
@@ -1505,6 +1564,22 @@ class Compiler {
             return Emit("norm", {I("in"), W}, W);
         if (c == "crossproduct")
             return Emit("cross", {I("in1"), I("in2")}, 3);
+        if (c == "extract" && TfStringStartsWith(def.name, "ND_extract_matrix")) {
+            // A row of a constant matrix (graphs hold no matrix values).
+            if (in("in").reg >= 0)
+                Fail("extract: only a constant matrix is supported");
+            std::vector<float> m;
+            for (const std::string &t : TfStringSplit(Str(in("in")), ","))
+                m.push_back(float(std::atof(t.c_str())));
+            const int n = m.size() == 9 ? 3 : m.size() == 16 ? 4 : 0;
+            const int row = IntConst(in("index"), "index");
+            if (!n || row < 0 || row >= n)
+                Fail("extract: only a constant matrix is supported");
+            V4 v{0, 0, 0, 0};
+            for (int k = 0; k < n; ++k)
+                v[k] = m[row * n + k];
+            return Const(v, n);
+        }
         if (c == "extract")
             return Emit("ext", {I("in"), IntConst(in("index"), "index")}, 1);
         if (c == "separate2" || c == "separate3" || c == "separate4") {
@@ -1891,6 +1966,12 @@ class Compiler {
         }
         if (c == "rgbtohsv" || c == "hsvtorgb")
             return Emit(c == "rgbtohsv" ? "hsv" : "rgb", {I("in")}, W);
+        if (c == "ambientocclusion") {  // (rays from the shading point, as kma_ao; 16 of them)
+            if (_foldOnly || !_surface)
+                Fail("rays from the shader");
+            const int p = Emit("comb", {ConstF(16).reg, I("coneangle"), I("maxdistance"), ConstF(1).reg}, 4).reg;
+            return Emit("rao", {Const(V4{0, 0, 0, 0}, 3).reg, p}, 1);
+        }
         if (c == "viewdirection") {
             if (Str(in("space")) != "world" && !Str(in("space")).empty())
                 Fail("viewdirection: only world space is supported");

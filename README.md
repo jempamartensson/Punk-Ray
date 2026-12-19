@@ -265,7 +265,7 @@ emission and opacity. An opacity graph on a surface that emits light, or on a ma
 the layered one, is reported and the input's value used. On the GPU an opacity graph isn't seen by
 subsurface scattering or the occlusion AOV. Reported instead: graphs that read an image's alpha.
 The nodes: of the 782 pattern nodes Karma offers in a material (MaterialX's libraries, Houdini's own
-`hmtlx*` nodes and Karma's `kma_*`), 770 work, on the CPU and the GPU. Among them:
+`hmtlx*` nodes and Karma's `kma_*`), 778 work, on the CPU and the GPU. Among them:
 colour correction and colour-space nodes, blends and compositing, logic, hex-tiled images and normal
 maps (also Karma's own and its triplanar hex tiling), flakes, the view direction and facing ratio,
 tangents, Houdini's ramps, the frame and the time (as of the material's last change), the
@@ -274,7 +274,10 @@ into a colour), and of Karma's own: Karma Ramp (linear, constant, Catmull-Rom an
 keys), Tangent Rotate, Melanin, the OCIO transform between linear Rec.709 and scene-linear, the
 distances of the 3D Voronoi noise, room maps (`kma_roommap`, `kma_room_multimap`), the ray switch
 (`kma_rayswitch_*`) and ray import (`kma_rayimport_*`, which gives its `in` value: rays carry
-nothing). Nodes Karma builds from other nodes are compiled from Karma's own graphs
+nothing). Nodes that send rays of their own from the shading point: `kma_ao` and MaterialX's
+`ambientocclusion`, `kma_distance`, `kma_curvature` and `kma_roundededge` (every surface counts:
+trace sets and the rounded edge's scope aren't read; the scene is traced at shutter open; a
+graph met by such a ray sends none itself). Nodes Karma builds from other nodes are compiled from Karma's own graphs
 (`$HFS/houdini/karmaNodeGraphs.json`). Two give the same kind
 of pattern with other cells, because Karma's random numbers for them are built in: the 2D Voronoi
 noise and Karma Hex Tiling (colour; its seed does nothing). Where Karma leaves MaterialX, Punk Ray
@@ -288,9 +291,8 @@ on the CPU path tracer a ray switch into opacity reads "camera"; the hex-tiled n
 in tangent space only. Not there
 yet, and reported when used: `blackbody` (it waits for a physically tested one), Bezier, B-spline
 and Hermite ramp keys, the Voronoi noise's other metrics and its point outputs, other OCIO
-transforms, matrix values (`extract` of a matrix, `kma_rayimport_mat*`), `kma_light_projection`,
-`kma_physicallens`, and the nodes that trace rays (`ambientocclusion`, `kma_ao`, `kma_curvature`,
-`kma_roundededge`, `kma_distance`).
+transforms, matrix values other than constants (`kma_rayimport_mat*`), `kma_light_projection`
+(a light filter's node) and `kma_physicallens` (a lens shader).
 True displacement: a material's displacement (MaterialX `displacement` node or UsdPreviewSurface
 `displacement`, driven by an image with constant scale/offset) displaces meshes with uvs, diced
 in screen space (`docs/images/displacement.png`: Punk Ray left, Karma right). Vector displacement

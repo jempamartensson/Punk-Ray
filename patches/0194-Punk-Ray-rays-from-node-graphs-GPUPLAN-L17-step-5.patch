@@ -1,0 +1,508 @@
+From 81e487c39386c05cd4f1e5c2548aaa9f924c2e7e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 19 Dec 2026 17:06:44 +0100
+Subject: [PATCH] Punk Ray: rays from node graphs (GPUPLAN L17 step 5)
+
+Graph ops rao, rdist, rcurv and redge (Karma's kma_ao, kma_distance,
+kma_curvature, kma_roundededge) trace from the shading point through
+PunkRayShadeTrace: pbrt's primitives on the CPU, HIPRT in the GPU's graph
+kernels. The integrators name their scene before they render.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp      |   1 +
+ src/pbrt/textures.h               |  41 ++++++
+ src/pbrt/util/punkraygraph.cpp    |   4 +
+ src/pbrt/util/punkraygraph.h      | 208 +++++++++++++++++++++++++++++-
+ src/pbrt/wavefront/aggregate.cpp  |  89 +++++++++++++
+ src/pbrt/wavefront/aggregate.h    |   4 +
+ src/pbrt/wavefront/integrator.cpp |   1 +
+ src/pbrt/wavefront/integrator.h   |   2 +
+ 8 files changed, 349 insertions(+), 1 deletion(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 0cf5d60..a338404 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -92,6 +92,7 @@ Integrator::~Integrator() {}
+ 
+ // ImageTileIntegrator Method Definitions
+ void ImageTileIntegrator::Render() {
++    PunkRaySetShadeAggregate(aggregate);  // Punk Ray: for the rays of node graphs
+     // Handle debugStart, if set
+     if (!Options->debugStart.empty()) {
+         std::vector<int> c = SplitStringToInts(Options->debugStart, ',');
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 3ff8e9f..8f856c8 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -42,6 +42,15 @@
+ 
+ namespace pbrt {
+ 
++// Punk Ray: the scene for rays that node graphs send while shading (kma_ao,
++// kma_roundededge, ...): the nearest surface with a material along the ray
++// (lights' own shapes are passed). Defined with the wavefront aggregate; the
++// integrators name the scene before they render. A graph evaluated for such a
++// ray finds nothing (no rays from rays).
++class Primitive;
++PBRT_CPU_GPU bool PunkRayShadeTrace(const Ray &ray, Float tMax, Float *t, Normal3f *n);
++void PunkRaySetShadeAggregate(Primitive aggregate);
++
+ // TextureEvalContext Definition
+ struct TextureEvalContext {
+     // TextureEvalContext Public Methods
+@@ -1216,6 +1225,38 @@ struct PunkRayGraphShader {
+             const Derivs *D;
+             int rayType;
+             PBRT_CPU_GPU int RayType() const { return rayType; }
++            // A ray for the graph's ray nodes (util/punkraygraph.h), given in
++            // the graph's world space. The scene is traced at time 0.
++            PBRT_CPU_GPU bool Trace(Vector3f o, Vector3f d, Float tMax, bool fromSurface,
++                                    Float *t, Vector3f *n) const {
++                Vector3f rd = g.textureFromRender.ApplyInverse(d);
++                const Float len = Length(rd);
++                if (len == 0)
++                    return false;
++                rd /= len;
++                Point3f ro = g.textureFromRender.ApplyInverse(Point3f(o));
++                if (fromSurface) {
++                    Vector3f ng(tc.n);
++                    if (LengthSquared(ng) == 0)
++                        ng = Vector3f(ns);
++                    if (LengthSquared(ng) > 0) {
++                        ng = Normalize(ng);
++                        if (Dot(ng, rd) < 0)
++                            ng = -ng;
++                    }
++                    const Float eps =
++                        Float(2e-5) * (1 + MaxComponentValue(Abs(Vector3f(tc.p))));
++                    ro = tc.p + eps * ng;
++                }
++                Float rt;
++                Normal3f rn;
++                if (!PunkRayShadeTrace(Ray(ro, rd), tMax * len, &rt, &rn))
++                    return false;
++                *t = rt / len;
++                const Vector3f tn = g.textureFromRender(Vector3f(rn));
++                *n = LengthSquared(tn) > 0 ? Normalize(tn) : tn;
++                return true;
++            }
+             PBRT_CPU_GPU bool Deriv(int i, int k, PunkRayGraphCode::V4 *r) const {
+                 if (!D || i < 0 || i >= g.nDerivs || k < 0 || k > 1)
+                     return false;
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index 34f6e8d..f2e4d31 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -52,6 +52,8 @@ const OpInfo kOps[] = {
+     {"ramp", OpRamp, 3},     {"dv", OpDeriv, 2},
+     {"roomp", OpRoomP, 4},   {"roomd", OpRoomD, 3},     {"room", OpRoom, 5},
+     {"rtype", OpRayType, 0},
++    {"rao", OpRayAo, 2},     {"rdist", OpRayDist, 3},   {"rcurv", OpRayCurv, 2},
++    {"redge", OpRayEdge, 2},
+ };
+ 
+ // Whether operand k of `op` names a register (else it is a literal).
+@@ -334,6 +336,8 @@ PunkRayGraph::V4 PunkRayGraph::Evaluate(const Vertex &vx) const {
+         bool HeightNormal(int, V4 *) const { return false; }
+         bool Deriv(int, int, V4 *) const { return false; }
+         int RayType() const { return 0; }
++        // (Displacement runs before there is a scene to trace.)
++        bool Trace(Vector3f, Vector3f, Float, bool, Float *, Vector3f *) const { return false; }
+         Vector3f View() const {  // displacement has no viewer: along the normal
+             const Vector3f n(g.worldFromObject(vx.n));
+             return LengthSquared(n) > 0 ? -Normalize(n) : n;
+diff --git a/src/pbrt/util/punkraygraph.h b/src/pbrt/util/punkraygraph.h
+index 7e2542c..52e8e6c 100644
+--- a/src/pbrt/util/punkraygraph.h
++++ b/src/pbrt/util/punkraygraph.h
+@@ -23,7 +23,9 @@
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/math.h>
+ #include <pbrt/util/pstd.h>
++#include <pbrt/util/hash.h>
+ #include <pbrt/util/punkraynoise.h>
++#include <pbrt/util/sampling.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/util/vecmath.h>
+ 
+@@ -58,9 +60,201 @@ enum PunkRayGraphOp {
+     OpRoomP, OpRoomD, OpRoom,
+     // rtype: how the ray got here: 0 camera, 1 diffuse, 2 reflection, 3
+     // subsurface, 4 transmission, 5 volume, 6 shadow.
+-    OpRayType
++    OpRayType,
++    // Rays from the shading point (Karma's kma_ao, kma_distance,
++    // kma_curvature, kma_roundededge); see the PunkRayRay* functions below.
++    //   rao n p: p = (samples, cone half-angle in degrees, max distance, face
++    //     forward) -> the unoccluded fraction.
++    //   rdist n p q: p as rao, q = (mode 0 nearest / 1 average, normalize) ->
++    //     (direction, distance).
++    //   rcurv n p: p = (samples, max distance) -> (convex, concave), each 0..1.
++    //   redge n p: p = (samples, radius, cusp angle in degrees, mode 0 both /
++    //     1 concave / 2 convex) -> (rounded normal, mask).
++    // n = (0, 0, 0): the shading normal.
++    OpRayAo, OpRayDist, OpRayCurv, OpRayEdge
+ };
+ 
++// Punk Ray: rays from the shading point for node graphs. ctx.Trace(o, d, tMax,
++// fromSurface, &t, &n) finds the nearest surface along the unit direction d
++// from o (fromSurface: o is the shading point, the ray starts just off it on
++// d's side), in the graph's world space; n is that surface's normal.
++// Directions are a Hammersley set turned per shading point by a hash of it, so
++// the samples of a pixel differ.
++struct PunkRayRaySet {
++    Vector3f P, n;
++    Float r0, r1;
++    int count;
++    PBRT_CPU_GPU Point2f Sample(int k) const {
++        Point2f u((k + r0) / count, Float(ReverseBits32(uint32_t(k))) * 0x1p-32f + r1);
++        if (u[0] >= 1)
++            u[0] -= 1;
++        if (u[1] >= 1)
++            u[1] -= 1;
++        return u;
++    }
++    // Cosine-weighted inside a cone of half-angle acos(cosMax) around z.
++    PBRT_CPU_GPU static Vector3f Cone(Point2f u, Float cosMax) {
++        const Float sin2 = u[0] * (1 - cosMax * cosMax);
++        const Float st = SafeSqrt(sin2), ct = SafeSqrt(1 - sin2), phi = 2 * Pi * u[1];
++        return Vector3f(st * std::cos(phi), st * std::sin(phi), ct);
++    }
++};
++
++template <typename Ctx>
++PBRT_CPU_GPU inline PunkRayRaySet PunkRayRaySetup(const Ctx &ctx, Vector3f n, Float samples,
++                                                 bool faceForward) {
++    PunkRayRaySet s;
++    s.P = ctx.P(true);
++    if (LengthSquared(n) == 0)
++        n = ctx.N(true);
++    s.n = LengthSquared(n) > 0 ? Normalize(n) : Vector3f(0, 0, 1);
++    if (faceForward && Dot(s.n, ctx.View()) > 0)
++        s.n = -s.n;
++    s.count = samples < 1 ? 1 : samples > 64 ? 64 : int(samples);
++    const uint64_t h = Hash(s.P.x, s.P.y, s.P.z);
++    s.r0 = Float(h & 0xffffffu) * 0x1p-24f;
++    s.r1 = Float((h >> 24) & 0xffffffu) * 0x1p-24f;
++    return s;
++}
++
++PBRT_CPU_GPU inline Float PunkRayRayCosMax(Float degrees) {
++    const Float a = degrees < 0 ? 0 : degrees > 90 ? 90 : degrees;
++    return std::cos(Radians(a));
++}
++
++PBRT_CPU_GPU inline Float PunkRayRayMaxDist(Float d) {
++    return d >= Float(1e30) || d <= 0 ? Infinity : d;
++}
++
++template <typename Ctx>
++PBRT_CPU_GPU inline Float PunkRayRayAo(const Ctx &ctx, Vector3f n,
++                                       const pstd::array<Float, 4> &p) {
++    const PunkRayRaySet s = PunkRayRaySetup(ctx, n, p[0], p[3] != 0);
++    const Frame f = Frame::FromZ(s.n);
++    const Float cosMax = PunkRayRayCosMax(p[1]), maxDist = PunkRayRayMaxDist(p[2]);
++    int open = 0;
++    for (int k = 0; k < s.count; ++k) {
++        Float t;
++        Vector3f hn;
++        if (!ctx.Trace(s.P, f.FromLocal(PunkRayRaySet::Cone(s.Sample(k), cosMax)), maxDist, true,
++                       &t, &hn))
++            ++open;
++    }
++    return Float(open) / s.count;
++}
++
++template <typename Ctx>
++PBRT_CPU_GPU inline pstd::array<Float, 4> PunkRayRayDist(const Ctx &ctx, Vector3f n,
++                                                         const pstd::array<Float, 4> &p,
++                                                         const pstd::array<Float, 4> &q) {
++    const PunkRayRaySet s = PunkRayRaySetup(ctx, n, p[0], p[3] != 0);
++    const Frame f = Frame::FromZ(s.n);
++    const Float cosMax = PunkRayRayCosMax(p[1]), maxDist = PunkRayRayMaxDist(p[2]);
++    const bool average = q[0] != 0;
++    Float best = Infinity, sum = 0;
++    Vector3f dir(0, 0, 0);
++    int hits = 0;
++    for (int k = 0; k < s.count; ++k) {
++        const Vector3f w = f.FromLocal(PunkRayRaySet::Cone(s.Sample(k), cosMax));
++        Float t;
++        Vector3f hn;
++        if (!ctx.Trace(s.P, w, maxDist, true, &t, &hn))
++            continue;
++        ++hits;
++        sum += t;
++        if (average)
++            dir += w;
++        else if (t < best) {
++            best = t;
++            dir = w;
++        }
++    }
++    // No surface within reach: the maximum distance, along the normal.
++    Float d = maxDist;
++    if (hits > 0)
++        d = average ? (sum + (maxDist == Infinity ? 0 : (s.count - hits) * maxDist)) / s.count
++                    : best;
++    if (hits == 0 || LengthSquared(dir) == 0)
++        dir = s.n;
++    else
++        dir = Normalize(dir);
++    if (q[1] != 0)
++        d = maxDist == Infinity ? (hits > 0 ? Float(0) : Float(1)) : d / maxDist;
++    else if (d == Infinity)
++        d = Float(1e38);
++    return {dir.x, dir.y, dir.z, d};
++}
++
++// Convex: how near the surface comes back to rays sent into the object
++// (edges and corners sticking out); concave: the same for rays sent out
++// (creases and corners going in). Each hit counts 1 - distance / maximum.
++template <typename Ctx>
++PBRT_CPU_GPU inline pstd::array<Float, 4> PunkRayRayCurv(const Ctx &ctx, Vector3f n,
++                                                         const pstd::array<Float, 4> &p) {
++    const PunkRayRaySet s = PunkRayRaySetup(ctx, n, p[0], true);
++    const Frame f = Frame::FromZ(s.n);
++    const Float maxDist = p[1] > 0 ? p[1] : Float(.1);
++    Float sum[2] = {0, 0};
++    for (int side = 0; side < 2; ++side)
++        for (int k = 0; k < s.count; ++k) {
++            Vector3f w = f.FromLocal(SampleCosineHemisphere(s.Sample(k)));
++            if (side == 0)
++                w = -w;
++            Float t;
++            Vector3f hn;
++            if (ctx.Trace(s.P, w, maxDist, true, &t, &hn))
++                sum[side] += 1 - t / maxDist;
++        }
++    return {sum[0] / s.count, sum[1] / s.count, 0, 0};
++}
++
++// Probes of the surfaces within the radius, along the normal and the two
++// tangents (as a bevel node does): where a face at more than the cusp angle
++// is found, the normal turns towards it, half way at the edge itself.
++template <typename Ctx>
++PBRT_CPU_GPU inline pstd::array<Float, 4> PunkRayRayEdge(const Ctx &ctx, Vector3f n,
++                                                         const pstd::array<Float, 4> &p) {
++    const PunkRayRaySet s = PunkRayRaySetup(ctx, n, p[0], false);
++    const Float radius = p[1];
++    if (!(radius > 0))
++        return {s.n.x, s.n.y, s.n.z, 0};
++    const Frame f = Frame::FromZ(s.n);
++    const Float cosCusp = std::cos(Radians(p[2] < 0 ? 0 : p[2] > 180 ? 180 : p[2]));
++    const int mode = int(p[3]);
++    Vector3f sum(0, 0, 0);
++    Float nearest = radius;
++    bool found = false;
++    for (int k = 0; k < s.count; ++k) {
++        const Point2f d = radius * SampleUniformDiskConcentric(s.Sample(k));
++        const int axis = (k & 3) < 2 ? 2 : (k & 3) == 2 ? 0 : 1;
++        const Vector3f a = axis == 2 ? f.z : axis == 0 ? f.x : f.y;
++        const Vector3f b = axis == 2 ? f.x : axis == 0 ? f.y : f.z;
++        const Vector3f c = axis == 2 ? f.y : axis == 0 ? f.z : f.x;
++        const Vector3f o = s.P + radius * a + d[0] * b + d[1] * c;
++        Float t;
++        Vector3f hn;
++        if (!ctx.Trace(o, -a, 2 * radius, false, &t, &hn))
++            continue;
++        const Vector3f toP = s.P - (o - t * a);
++        const Float dist = Length(toP);
++        if (dist >= radius || Dot(hn, s.n) > cosCusp)
++            continue;
++        // The other face's plane passes above the point: a crease going in.
++        const bool concave = Dot(hn, toP) > 0;
++        if ((mode == 1 && !concave) || (mode == 2 && concave))
++            continue;
++        found = true;
++        sum += (1 - dist / radius) * hn;
++        nearest = std::min(nearest, dist);
++    }
++    if (!found || LengthSquared(sum) == 0)
++        return {s.n.x, s.n.y, s.n.z, 0};
++    const Float x = 1 - nearest / radius;
++    Vector3f r = Lerp(Float(.5) * x * x * (3 - 2 * x), s.n, Normalize(sum));
++    r = LengthSquared(r) > 0 ? Normalize(r) : s.n;
++    return {r.x, r.y, r.z, 1};
++}
++
+ // An assembled program: flat arrays the GPU can read. Each instruction is
+ // op | operand count << 8, destination, operands. A register operand is >= 0
+ // for a temporary, ~i for constant i; the rest are literals. Temporaries are
+@@ -487,6 +681,18 @@ PBRT_CPU_GPU inline PunkRayGraphCode::V4 PunkRayGraphCode::Evaluate(const Contex
+         case OpRayType:
+             r = Broadcast(Float(ctx.RayType()));
+             break;
++        case OpRayAo:
++            r = Broadcast(PunkRayRayAo(ctx, vec3(a[0]), reg(a[1])));
++            break;
++        case OpRayDist:
++            r = PunkRayRayDist(ctx, vec3(a[0]), reg(a[1]), reg(a[2]));
++            break;
++        case OpRayCurv:
++            r = PunkRayRayCurv(ctx, vec3(a[0]), reg(a[1]));
++            break;
++        case OpRayEdge:
++            r = PunkRayRayEdge(ctx, vec3(a[0]), reg(a[1]));
++            break;
+         case OpHsv: {  // rgb -> hsv, as Karma's mx_rgbtohsv; the fourth lane passes
+             const V4 &x = reg(a[0]);
+             const Float mn = std::min(x[0], std::min(x[1], x[2]));
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 806148b..d4dcb26 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -28,6 +28,7 @@
+ #include <pbrt/util/stats.h>
+ #include <pbrt/wavefront/intersect.h>
+ #include <algorithm>
++#include <mutex>
+ #include <set>
+ #include <functional>
+ 
+@@ -211,6 +212,94 @@ void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primiti
+     PunkRayBuildHiprt(refit);
+ }
+ 
++// Punk Ray: rays from node graphs (textures.h). One tracer for the process,
++// in memory kernels can read on GPU runs; the integrators copy their scene's
++// into it before they render.
++static PunkRayTracer *punkrayShadeTracer = nullptr;
++#ifdef PBRT_BUILD_GPU_RENDERER
++#if defined(PBRT_GPU_SYCL)
++PBRT_GPU_GLOBAL_DEF(const void *, punkrayShadeTracerGPU);
++#else
++PBRT_GPU const PunkRayTracer *punkrayShadeTracerGPU;
++#endif
++#endif
++
++void PunkRaySetShadeTracer(const PunkRayTracer &tracer) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++    if (!punkrayShadeTracer) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++        if (Options->useGPU) {
++            PunkRayTracer *t;
++            GPU_CHECK(gpuMallocManaged(&t, sizeof(PunkRayTracer)));
++            new (t) PunkRayTracer(tracer);
++#if defined(PBRT_GPU_SYCL)
++            const void *ct = t;
++#else
++            const PunkRayTracer *ct = t;
++#endif
++            GPU_CHECK(gpuMemcpyToSymbol(punkrayShadeTracerGPU, &ct, sizeof(ct)));
++            punkrayShadeTracer = t;
++        } else
++#endif
++            punkrayShadeTracer = new PunkRayTracer(tracer);
++    }
++    *punkrayShadeTracer = tracer;
++}
++
++void PunkRaySetShadeAggregate(Primitive aggregate) {
++    PunkRayTracer t;
++    t.aggregate = aggregate;
++    PunkRaySetShadeTracer(t);
++}
++
++void CPUAggregate::PunkRayBindShadeTracer() const {
++    PunkRaySetShadeTracer(Tracer());
++}
++
++PBRT_CPU_GPU bool PunkRayShadeTrace(const Ray &r, Float tMax, Float *t, Normal3f *n) {
++#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_GPU_SYCL)
++    const void *p = punkrayShadeTracerGPU;
++    const PunkRayTracer *tracer = static_cast<const PunkRayTracer *>(p);
++#else
++    const PunkRayTracer *tracer = punkrayShadeTracerGPU;
++#endif
++#else
++    const PunkRayTracer *tracer = punkrayShadeTracer;
++    // A graph met while tracing (a cut-out's opacity) sends no rays of its own.
++    thread_local int depth = 0;
++    if (depth > 0)
++        return false;
++    struct Scope {
++        int &d;
++        Scope(int &d) : d(d) { ++d; }
++        ~Scope() { --d; }
++    } scope(depth);
++#endif
++    if (!tracer || !*tracer)
++        return false;
++    Ray ray = r;
++    Float passed = 0;
++    for (int i = 0; i < 4; ++i) {
++        pstd::optional<ShapeIntersection> si = tracer->Intersect(ray, tMax - passed);
++        if (!si)
++            return false;
++        if (si->intr.material) {
++            *t = passed + si->tHit;
++            *n = si->intr.n;
++            return true;
++        }
++        // A light's own shape: on past it.
++        const Float step = si->tHit * (1 + Float(1e-4)) + Float(1e-6);
++        passed += step;
++        if (passed >= tMax)
++            return false;
++        ray = Ray(r(passed), r.d, r.time);
++    }
++    return false;
++}
++
+ PunkRayTracer CPUAggregate::Tracer() const {
+     PunkRayTracer t;
+     t.aggregate = aggregate;
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index 30ad78d..a507153 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -52,6 +52,8 @@ struct PunkRayTracer {
+     PBRT_CPU_GPU explicit operator bool() const { return bool(aggregate); }
+ };
+ 
++void PunkRaySetShadeTracer(const PunkRayTracer &tracer);
++
+ class CPUAggregate : public WavefrontAggregate {
+   public:
+     CPUAggregate(BasicScene &scene, NamedTextures &textures,
+@@ -110,6 +112,8 @@ class CPUAggregate : public WavefrontAggregate {
+                             SubsurfaceScatterQueue *subsurfaceScatterQueue) const;
+ 
+     PunkRayTracer Tracer() const;
++    // The scene node graphs trace their own rays in (PunkRayShadeTrace).
++    void PunkRayBindShadeTracer() const override;
+ 
+     // Punk Ray (PERFPLAN P1.5): with BasicScene::punkrayKeepShapes, the
+     // top-level roots (by shape index; then animated shapes and instances);
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 1b666c5..dc5b8c3 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -608,6 +608,7 @@ static int PunkRayQueueSize(RayQueue *q) {
+ }
+ 
+ Float WavefrontPathIntegrator::Render() {
++    aggregate->PunkRayBindShadeTracer();
+     Bounds2i pixelBounds = film.PixelBounds();
+     Vector2i resolution = pixelBounds.Diagonal();
+ 
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index e4b2551..91c9acf 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -69,6 +69,8 @@ class WavefrontAggregate {
+     // set == 1 (value, set = 2). Aggregates without it leave them unset.
+     virtual void PunkRayOcclusion(int maxItems, PunkRayOcclusionState *states,
+                                   PunkRayOcclusionParams params) const {}
++    // Names this aggregate's scene for the rays of node graphs.
++    virtual void PunkRayBindShadeTracer() const {}
+     // GPUPLAN L10.3: a high-to-low bake's camera rays moved onto the high
+     // surfaces (PunkRayBakeCamera::PunkRayRetarget); rays that find none get
+     // weight 0 and are sent off the scene. Aggregates without it leave them.
+-- 
+2.43.0
+
