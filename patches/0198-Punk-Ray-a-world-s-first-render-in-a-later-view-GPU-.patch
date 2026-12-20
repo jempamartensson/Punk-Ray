@@ -1,0 +1,236 @@
+From 3015c601e2bfbb6ea972bab3a7cbb964e8bdd7fc Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 20 Dec 2026 20:33:23 +0100
+Subject: [PATCH] Punk Ray: a world's first render in a later view (GPU crash)
+
+The wavefront integrator makes the emission graphs' queue at its first render
+and keeps it. GPU allocations belong to the innermost capture set, so when a
+world was committed without a render and a camera move came next, the queue
+belonged to that view and was freed at the next move: illegal memory access.
+It now goes to the set the integrator was made in (CaptureScope).
+
+Test: PunkRayAPI.FirstRenderInLaterView.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/gpu/memory.cpp           | 19 +++++++-
+ src/pbrt/gpu/memory.h             | 15 +++++++
+ src/pbrt/punkrayapi_test.cpp      | 72 +++++++++++++++++++++++++++++++
+ src/pbrt/wavefront/integrator.cpp |  7 +++
+ src/pbrt/wavefront/integrator.h   |  3 ++
+ 5 files changed, 114 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/gpu/memory.cpp b/src/pbrt/gpu/memory.cpp
+index 19e3dfc..ad4db96 100644
+--- a/src/pbrt/gpu/memory.cpp
++++ b/src/pbrt/gpu/memory.cpp
+@@ -156,6 +156,15 @@ void CUDATrackedMemoryResource::SyncToHost(const void *, size_t) {}
+ void *CUDATrackedMemoryResource::ArenaAllocate(size_t, size_t) { return nullptr; }
+ #endif
+ 
++// The set of an allocation made now on this thread (the mutex is held).
++int CUDATrackedMemoryResource::AllocationSet() const {
++    if (processDepth)
++        return 0;
++    if (captureOverride >= 0)
++        return captureOverride;
++    return captureSets.empty() ? 0 : captureSets.back();
++}
++
+ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+     if (size == 0)
+         return nullptr;
+@@ -170,7 +179,7 @@ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+             ptr = it->second;
+             recycled.erase(it);
+             allocations[ptr] =
+-                Allocation{size, captureSets.empty() || processDepth ? 0 : captureSets.back()};
++                Allocation{size, AllocationSet()};
+             bytesAllocated += size;
+             return ptr;
+         }
+@@ -185,12 +194,17 @@ void *CUDATrackedMemoryResource::do_allocate(size_t size, size_t alignment) {
+ 
+     std::lock_guard<std::mutex> lock(mutex);
+     allocations[ptr] =
+-        Allocation{size, captureSets.empty() || processDepth ? 0 : captureSets.back()};
++        Allocation{size, AllocationSet()};
+     bytesAllocated += size;
+ 
+     return ptr;
+ }
+ 
++int CUDATrackedMemoryResource::CurrentCapture() {
++    std::lock_guard<std::mutex> lock(mutex);
++    return AllocationSet();
++}
++
+ int CUDATrackedMemoryResource::BeginCapture() {
+     std::lock_guard<std::mutex> lock(mutex);
+     captureSets.push_back(++nextCaptureSet);
+@@ -362,6 +376,7 @@ void CUDATrackedMemoryResource::PrefetchToGPU() const {
+ CUDATrackedMemoryResource CUDATrackedMemoryResource::singleton;
+ thread_local int CUDATrackedMemoryResource::managedDepth = 0;
+ thread_local int CUDATrackedMemoryResource::processDepth = 0;
++thread_local int CUDATrackedMemoryResource::captureOverride = -1;
+ 
+ namespace {
+ class TrackedProcessResource : public pstd::pmr::memory_resource {
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index 4c8e483..168c862 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -101,6 +101,20 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+     // Debug checks (PUNKRAY_CHECK_GPU_POINTERS): the live tracked allocations
+     // and the arena's used part, as [start, end) ranges sorted by start.
+     std::vector<std::pair<uintptr_t, uintptr_t>> LiveRanges() const;
++    // Punk Ray: the set new allocations go to now (0 = none).
++    int CurrentCapture();
++    // Punk Ray: while a CaptureScope lives, this thread's allocations belong to
++    // set `set`, not to the innermost one: for what an object makes after it was
++    // built and keeps as long as it lives (a world's integrator during a later
++    // view's render). The set may be closed, not freed.
++    struct CaptureScope {
++        explicit CaptureScope(int set) : previous(captureOverride) { captureOverride = set; }
++        ~CaptureScope() { captureOverride = previous; }
++        CaptureScope(const CaptureScope &) = delete;
++        CaptureScope &operator=(const CaptureScope &) = delete;
++        int previous;
++    };
++    static thread_local int captureOverride;  // -1 = none
+     // Punk Ray (PERFPLAN P1.8): the last set id begun; FreeCapturesAfter(mark)
+     // frees every set begun after it (open or closed) with its allocations.
+     int CaptureMark();
+@@ -115,6 +129,7 @@ class CUDATrackedMemoryResource : public CUDAMemoryResource {
+         size_t size;
+         int set;  // capture set, 0: none
+     };
++    int AllocationSet() const;
+     std::vector<int> captureSets;  // open sets, innermost last
+     int nextCaptureSet = 0;
+     mutable std::mutex mutex;
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index cd98895..f2b1d8c 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1559,6 +1559,78 @@ Shape "trianglemesh" "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
+     std::filesystem::remove_all(dir);
+ }
+ 
++// A new world whose first render comes after a camera move: the delegate commits
++// and doesn't render when the next edit is already there (a drag on a heavy
++// scene). What the wavefront integrator makes at its first render belongs to the
++// world then too, not to the view: on the GPU the emission graphs' queue was freed
++// with that view and the next render wrote to it (illegal memory access).
++TEST(PunkRayAPI, FirstRenderInLaterView) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_first_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    auto sceneText = [&](int width, float camX) {
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" %d "integer yresolution" 32 "string filename" "%s/s.pfm"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" 3
++Transform [1 0 0 0  0 0.9 -0.44 0  0 0.44 0.9 0  %f -0.5 5 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++Texture "g" "spectrum" "punkraygraph" "string punkraygraph"
++  "uv 0;c 1 1 0 0 0;c 2 0 .2 .2 0;mul 3 0 1;add 4 3 2;out 4"
++AttributeBegin
++  AreaLightSource "diffuse" "string punkrayltexture" "g" "float scale" 4 "bool twosided" true
++  Shape "bilinearmesh" "point3 P" [-1 2 -1  1 2 -1  -1 2 1  1 2 1]
++AttributeEnd
++Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
++Shape "trianglemesh" "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
++  "integer indices" [0 1 2 0 2 3]
++)",
++                            width, dir.c_str(), camX);
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    opts.renderOrigin = api::Point3f{0, 0, 0};  // the same rounding in both scenes
++    api::Status st;
++    auto make = [&]() {
++        std::unique_ptr<api::Scene> s = api::Scene::Create(opts, &st);
++        EXPECT_TRUE(bool(s)) << st.message;
++        return s;
++    };
++    auto render = [&](api::Scene &scene, const std::string &name) {
++        Options->imageFile = dir + "/" + name;
++        ASSERT_TRUE(scene.Commit().ok);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        api::Status w = scene.Wait();
++        EXPECT_TRUE(w.ok) << w.message;
++    };
++    {
++        std::unique_ptr<api::Scene> cold = make();
++        api::TextScene ts(*cold, "srgb");
++        ASSERT_TRUE(ts.Replace(sceneText(48, 0.3f)).ok);
++        render(*cold, "cold.pfm");
++    }
++    punkrayWorldFromRender.reset();
++    std::unique_ptr<api::Scene> scene = make();
++    api::TextScene ts(*scene, "srgb");
++    // The larger image first, then another size: a new world, not rendered.
++    ASSERT_TRUE(ts.Update(sceneText(144, 0)).ok);
++    render(*scene, "large.pfm");
++    ASSERT_TRUE(ts.Update(sceneText(48, 0)).ok);
++    ASSERT_TRUE(scene->Commit().ok);
++    for (float x : {0.1f, 0.2f, 0.25f, 0.3f}) {
++        ASSERT_TRUE(ts.Update(sceneText(48, x)).ok);
++        render(*scene, "warm.pfm");
++    }
++    std::string why;
++    EXPECT_TRUE(SameImage(dir + "/cold.pfm", dir + "/warm.pfm", &why)) << why;
++    scene.reset();
++    punkrayWorldFromRender.reset();
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
+ #ifdef PBRT_HAS_PUNKGRAPH
+ // PERFPLAN P12: a deferred procedural's chunks are cooked during a render
+ // (CPU: the render's memory is the default resource then) and must outlive
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 351e4a1..0c4aeba 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -130,6 +130,10 @@ class PunkRayStaggeredResource : public pstd::pmr::memory_resource {
+ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     pstd::pmr::memory_resource *memoryResource, BasicScene &scene)
+     : memoryResource(memoryResource), exitCopyThread(new std::atomic<bool>(false)) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU)
++        punkrayCaptureSet = CUDATrackedMemoryResource::singleton.CurrentCapture();
++#endif
+     ThreadLocal<Allocator> threadAllocators(
+         [memoryResource]() { return Allocator(memoryResource); });
+ 
+@@ -632,6 +636,9 @@ Float WavefrontPathIntegrator::Render() {
+     if (Options->useGPU && !punkrayGraphEmitQueue && PunkRayEmissionGraphsSeen()) {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+         CUDATrackedMemoryResource::ManagedScope mutableScope;  // as the other queues
++        // Kept as long as this integrator. This may be its first render and come
++        // after a camera move, whose view's memory is freed at the next move.
++        CUDATrackedMemoryResource::CaptureScope worldScope(punkrayCaptureSet);
+ #endif
+         Allocator alloc(memoryResource);
+         punkrayGraphEmitQueue = alloc.new_object<PunkRayGraphEmitQueue>(maxQueueSize, alloc);
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 91c9acf..a7be575 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -338,6 +338,9 @@ class WavefrontPathIntegrator {
+ 
+     ShadowRayQueue *shadowRayQueue = nullptr;
+     PunkRayGraphEmitQueue *punkrayGraphEmitQueue = nullptr;  // (L17 step 4)
++    // The GPU memory's capture set this integrator was made in: what it makes
++    // later and keeps goes there too (CaptureScope).
++    int punkrayCaptureSet = 0;
+ 
+     GetBSSRDFAndProbeRayQueue *bssrdfEvalQueue = nullptr;
+     SubsurfaceScatterQueue *subsurfaceScatterQueue = nullptr;
+-- 
+2.43.0
+

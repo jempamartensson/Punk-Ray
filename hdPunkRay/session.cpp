@@ -651,7 +651,7 @@ void PbrtSession::_ResetImage(int width, int height, const std::string &outputPf
     _depth.assign(size_t(width) * height, std::numeric_limits<float>::infinity());
     _primIds.assign(size_t(width) * height, -1.f);
     _instanceIds.assign(size_t(width) * height, -1.f);
-    _alpha.assign(size_t(width) * height, 1.f);
+    _alpha.assign(size_t(width) * height, 0.f);  // nothing hit until pbrt says so
     _hasData = false;
     _hasDepth = false;
     _hasIds = false;

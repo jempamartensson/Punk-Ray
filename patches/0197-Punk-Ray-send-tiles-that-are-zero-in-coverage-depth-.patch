@@ -1,0 +1,36 @@
+From aa645155c7e751cbdff092c35ec464f1b9b3677e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 20 Dec 2026 20:33:23 +0100
+Subject: [PATCH] Punk Ray: send tiles that are zero in coverage, depth and the
+ ids
+
+The display left out tiles that were still all zero, which is the initial
+state of a viewer's colour. The delegate starts coverage, depth and the ids
+at other values, so an empty tile stayed opaque and a tile of instance 0 had
+id -1. Their tiles are now always sent once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/util/display.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index bc83202..c4fb843 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -318,6 +318,12 @@ DisplayItem::ImageChannelBuffer::ImageChannelBuffer(const std::string &channelNa
+     memset(buffer.data() + channelValuesOffset, 0, tileSize * tileSize * sizeof(float));
+     uint64_t zeroHash = HashBuffer(buffer.data() + channelValuesOffset,
+                                    tileSize * tileSize * sizeof(float));
++    // Punk Ray: coverage, depth and the ids don't start at zero on the delegate's
++    // side (nothing hit is depth infinity and id -1), so their tiles are always
++    // sent once, also when they are all zero.
++    if (channelName == "A" || channelName == "Z" || channelName == "primId" ||
++        channelName == "instanceId")
++        zeroHash = ~zeroHash;
+     tileHashes.assign(nTiles, zeroHash);
+ }
+ 
+-- 
+2.43.0
+
