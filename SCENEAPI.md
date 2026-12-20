@@ -1675,7 +1675,10 @@ motion-blurred, and that owns its mesh is refit in place:
   `TriangleMesh`, and refit the shape's BVH (`BVHAggregate::PunkRayRefit`: leaves from their
   primitives, interior nodes bottom-up, the top subtrees in parallel). A refit tree whose
   summed interior area is over `PUNKRAY_REFIT_GROWTH` (2) times the first refit's is
-  remade. The top level is rebuilt as for any shape edit.
+  remade. The top level is rebuilt as for any shape edit. GPU runs have no BVH of pbrt's over
+  a shape (patch 190), and HIPRT doesn't tell how loose its updated tree is: there the shape's
+  primitives in Morton order, from before its first deformation, stand for the tree
+  (`BVHAggregate::PunkRayMakeRefitOrder`, patch 200). Embree keeps its own trees good.
 - HIPRT keeps each geometry's partition on the host. A refit shape's geometry is updated with
   `hiprtBuildOperationUpdate` from the new vertices and boxes. HIPRT can't update BVHs with
   spatial splits (the `quality` builder), so its first refit builds the geometry with

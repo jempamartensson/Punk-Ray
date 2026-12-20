@@ -1,0 +1,260 @@
+From d3216b0877404d1337affd24d1d0cfdc9598b301 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 20 Dec 2026 21:16:47 +0100
+Subject: [PATCH] Punk Ray: HIPRT's hit on the surface a ray starts on is no
+ hit
+
+Patch 190 took HIPRT's hit for every candidate pbrt's triangle test rejects.
+That is right for a ray along an edge, not for a hit within rounding error of
+the ray's origin: a path crossing a medium's interface without a material hit
+the same interface again for ever, and the render never ended. Such
+candidates (and degenerate or edge-on triangles) are now skipped and the
+search goes on behind them, for shadow rays too. PunkRayAPI.MediumEdits hung
+on the GPU and passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/gpu/hiprt.h | 131 ++++++++++++++++++++++++++++---------------
+ src/pbrt/shapes.cpp  |  39 +++++++++++++
+ src/pbrt/shapes.h    |   3 +
+ 3 files changed, 127 insertions(+), 46 deletions(-)
+
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index 13a2114..7f78995 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -57,8 +57,7 @@ struct HiprtAccel {
+     const Primitive *customPrims = nullptr;
+     const int *customPrim = nullptr;  // custom leaf -> prims index
+     const int *triPrim = nullptr;     // triangle -> prims index
+-    // pbrt's own BVH over prims: exact fallback when pbrt's watertight test
+-    // rejects the hardware's candidate (a ray along a shared edge).
++    // pbrt's own BVH over prims (no nodes while HIPRT traces).
+     Primitive root;
+     // PERFPLAN P1.5 (HiprtShapes): instead of the two geometries (when there
+     // are more than one of a kind), a scene of per-shape triangle geometries
+@@ -85,49 +84,49 @@ struct HiprtAccel {
+                                                             Float tMax) const {
+ #ifdef PBRT_IS_GPU_CODE
+         pstd::optional<ShapeIntersection> si;
+-        if (triGeom || triScene) {
+-            hiprtHit hit;
+-            if (triScene) {
+-                hiprtSceneTraversalClosest tr(triScene, ToHiprt(ray, tMax));
+-                hit = tr.getNextHit();
+-            } else {
+-                hiprtGeomTraversalClosest tr(triGeom, ToHiprt(ray, tMax));
+-                hit = tr.getNextHit();
+-            }
+-            if (hit.hasHit()) {
+-                // pbrt's own test on the candidate (just past the hardware t).
+-                Float t = Float(hit.t) * Float(1.0001) + Float(1e-6);
+-                // A promoted shape's instance: pbrt's test in its space.
+-                const TransformedPrimitive *tp = TriXform(hit);
+-                Float tl = t < tMax ? t : tMax;
+-                const Ray rl = tp ? tp->PunkRayToLeaf(ray, &tl) : ray;
+-                si = TriPrim(hit).Intersect(rl, tl);
+-                if (tp)
+-                    tp->PunkRayFromLeaf(&si, tl);
+-                if (!si) {
+-                    // pbrt's watertight test missed it (a ray along an edge):
+-                    // the hardware's barycentrics, as with Embree. (No BVH of
+-                    // pbrt's own is kept for these.)
+-                    const Primitive &p = TriPrim(hit);
+-                    const GeometricPrimitive *g = p.CastOrNullptr<GeometricPrimitive>();
+-                    const SimplePrimitive *s = g ? nullptr : p.Cast<SimplePrimitive>();
+-                    const Triangle *tri =
+-                        (g ? g->PunkRayShape() : s->PunkRayShape()).Cast<Triangle>();
+-                    Float b1 = hit.uv.x, b2 = hit.uv.y;
+-                    Float b0 = 1 - b1 - b2;
+-                    TriangleIntersection ti{b0 > 0 ? b0 : 0, b1, b2, Float(hit.t)};
+-                    SurfaceInteraction intr = Triangle::InteractionFromIntersection(
+-                        tri->PunkRayMesh(), tri->PunkRayTriIndex(), ti, rl.time, -rl.d);
+-                    if (g)
+-                        g->PunkRayFinishOpaque(intr, rl);
+-                    else
+-                        s->PunkRayFinishOpaque(intr, rl);
+-                    si = ShapeIntersection{intr, ti.t};
+-                    if (tp)
+-                        tp->PunkRayFromLeaf(&si, tl);
++        // A candidate pbrt's test rejects for its distance or its plane (the
++        // surface this ray was spawned on, mostly) is no hit: the next one
++        // behind it is taken. (Without this, a ray through a medium's interface
++        // found the same interface again for ever.)
++        float minT = 0;
++        while (triGeom || triScene) {
++            hiprtHit hit = ClosestTriangle(ray, minT, tMax);
++            if (!hit.hasHit())
++                break;
++            // pbrt's own test on the candidate (just past the hardware t).
++            Float t = Float(hit.t) * Float(1.0001) + Float(1e-6);
++            // A promoted shape's instance: pbrt's test in its space.
++            const TransformedPrimitive *tp = TriXform(hit);
++            Float tl = t < tMax ? t : tMax;
++            const Ray rl = tp ? tp->PunkRayToLeaf(ray, &tl) : ray;
++            si = TriPrim(hit).Intersect(rl, tl);
++            if (!si) {
++                if (Rejected(hit, rl)) {
++                    minT = Behind(hit.t);
++                    continue;
+                 }
+-                tMax = si->tHit;
++                // pbrt's watertight test missed it (a ray along an edge):
++                // the hardware's barycentrics, as with Embree. (No BVH of
++                // pbrt's own is kept for these.)
++                const Primitive &p = TriPrim(hit);
++                const GeometricPrimitive *g = p.CastOrNullptr<GeometricPrimitive>();
++                const SimplePrimitive *s = g ? nullptr : p.Cast<SimplePrimitive>();
++                const Triangle *tri = LeafTriangle(p);
++                Float b1 = hit.uv.x, b2 = hit.uv.y;
++                Float b0 = 1 - b1 - b2;
++                TriangleIntersection ti{b0 > 0 ? b0 : 0, b1, b2, Float(hit.t)};
++                SurfaceInteraction intr = Triangle::InteractionFromIntersection(
++                    tri->PunkRayMesh(), tri->PunkRayTriIndex(), ti, rl.time, -rl.d);
++                if (g)
++                    g->PunkRayFinishOpaque(intr, rl);
++                else
++                    s->PunkRayFinishOpaque(intr, rl);
++                si = ShapeIntersection{intr, ti.t};
+             }
++            if (tp)
++                tp->PunkRayFromLeaf(&si, tl);
++            tMax = si->tHit;
++            break;
+         }
+         if (customScene) {
+             PunkRayHiprtPayload payload{nullptr,  nullptr, &ray,           tMax,
+@@ -150,7 +149,8 @@ struct HiprtAccel {
+     PBRT_CPU_GPU bool IntersectP(const Ray &ray, Float tMax) const {
+ #ifdef PBRT_IS_GPU_CODE
+         if (triGeom || triScene) {
+-            // Static, alpha-free triangles: a hardware hit blocks.
++            // Static, alpha-free triangles: a hardware hit blocks, unless it
++            // is the surface the ray starts on (see Intersect).
+             hiprtHit hit;
+             if (triScene) {
+                 hiprtSceneTraversalAnyHit tr(triScene, ToHiprt(ray, tMax));
+@@ -159,8 +159,19 @@ struct HiprtAccel {
+                 hiprtGeomTraversalAnyHit tr(triGeom, ToHiprt(ray, tMax));
+                 hit = tr.getNextHit();
+             }
+-            if (hit.hasHit())
+-                return true;
++            if (hit.hasHit()) {
++                if (!Rejected(hit, LeafRay(hit, ray, tMax)))
++                    return true;
++                // (Any hit: there may be nearer ones, so from the start.)
++                for (float minT = 0;;) {
++                    hit = ClosestTriangle(ray, minT, tMax);
++                    if (!hit.hasHit())
++                        break;
++                    if (!Rejected(hit, LeafRay(hit, ray, tMax)))
++                        return true;
++                    minT = Behind(hit.t);
++                }
++            }
+         }
+         if (customScene) {
+             PunkRayHiprtPayload payload{nullptr, nullptr, &ray,           tMax,
+@@ -190,6 +201,34 @@ struct HiprtAccel {
+             return triInstPrims[hit.instanceID][triInstIndex[hit.instanceID][hit.primID]];
+         return prims[triPrim[hit.primID]];
+     }
++    PBRT_GPU hiprtHit ClosestTriangle(const Ray &ray, float minT, Float tMax) const {
++        hiprtRay r = ToHiprt(ray, tMax);
++        r.minT = minT;
++        if (triScene) {
++            hiprtSceneTraversalClosest tr(triScene, r);
++            return tr.getNextHit();
++        }
++        hiprtGeomTraversalClosest tr(triGeom, r);
++        return tr.getNextHit();
++    }
++    PBRT_GPU static float Behind(float t) { return t > 1e-30f ? NextFloatUp(t) : 1e-30f; }
++    PBRT_GPU static const Triangle *LeafTriangle(const Primitive &p) {
++        const GeometricPrimitive *g = p.CastOrNullptr<GeometricPrimitive>();
++        return (g ? g->PunkRayShape() : p.Cast<SimplePrimitive>()->PunkRayShape())
++            .Cast<Triangle>();
++    }
++    PBRT_GPU Ray LeafRay(const hiprtHit &hit, const Ray &ray, Float tMax) const {
++        const TransformedPrimitive *tp = TriXform(hit);
++        return tp ? tp->PunkRayToLeaf(ray, &tMax) : ray;
++    }
++    // (leafRay: the ray in the hit triangle's space)
++    PBRT_GPU bool Rejected(const hiprtHit &hit, const Ray &leafRay) const {
++        const Triangle *tri = LeafTriangle(TriPrim(hit));
++        const TriangleMesh *mesh = tri->PunkRayMesh();
++        const int *v = &mesh->vertexIndices[3 * tri->PunkRayTriIndex()];
++        // (Static triangles: one pose.)
++        return PunkRayTriangleRejects(leafRay, mesh->p[v[0]], mesh->p[v[1]], mesh->p[v[2]]);
++    }
+     PBRT_GPU static hiprtRay ToHiprt(const Ray &r, Float tMax) {
+         hiprtRay h;
+         h.origin = {float(r.o.x), float(r.o.y), float(r.o.z)};
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index b23aba1..a1770aa 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -180,6 +180,45 @@ void Triangle::Init(Allocator alloc) {
+ 
+ STAT_MEMORY_COUNTER("Memory/Triangles", triangleBytes);
+ 
++// Punk Ray: whether IntersectTriangle misses a triangle that another tracer
++// (HIPRT) hit for another reason than its edges: the triangle is degenerate or
++// seen edge-on, or the hit is within rounding error of the ray's origin (the
++// surface a spawned ray just left). The same arithmetic, without the edge test.
++PBRT_CPU_GPU bool PunkRayTriangleRejects(const Ray &ray, Point3f p0, Point3f p1, Point3f p2) {
++    if (LengthSquared(Cross(p2 - p0, p1 - p0)) == 0)
++        return true;
++    int kz = MaxComponentIndex(Abs(ray.d));
++    int kx = kz == 2 ? 0 : kz + 1;
++    int ky = kx == 2 ? 0 : kx + 1;
++    Vector3f d = Permute(ray.d, {kx, ky, kz});
++    Point3f pt[3] = {p0, p1, p2};
++    Float maxX = 0, maxY = 0, maxZ = 0;
++    for (Point3f &p : pt) {
++        p = Permute(p - Vector3f(ray.o), {kx, ky, kz});
++        p.x -= d.x / d.z * p.z;
++        p.y -= d.y / d.z * p.z;
++        p.z *= 1 / d.z;
++        maxX = std::max(maxX, std::abs(p.x));
++        maxY = std::max(maxY, std::abs(p.y));
++        maxZ = std::max(maxZ, std::abs(p.z));
++    }
++    Float e0 = DifferenceOfProducts(pt[1].x, pt[2].y, pt[1].y, pt[2].x);
++    Float e1 = DifferenceOfProducts(pt[2].x, pt[0].y, pt[2].y, pt[0].x);
++    Float e2 = DifferenceOfProducts(pt[0].x, pt[1].y, pt[0].y, pt[1].x);
++    Float det = e0 + e1 + e2;
++    if (det == 0)
++        return true;
++    Float invDet = 1 / det;
++    Float t = (e0 * pt[0].z + e1 * pt[1].z + e2 * pt[2].z) * invDet;
++    // The error bound of t, as in IntersectTriangle.
++    Float deltaZ = gamma(3) * maxZ;
++    Float deltaX = gamma(5) * (maxX + maxZ), deltaY = gamma(5) * (maxY + maxZ);
++    Float deltaE = 2 * (gamma(2) * maxX * maxY + deltaY * maxX + deltaX * maxY);
++    Float maxE = std::max(std::abs(e0), std::max(std::abs(e1), std::abs(e2)));
++    Float deltaT = 3 * (gamma(3) * maxE * maxZ + deltaE * maxZ + deltaZ * maxE) * std::abs(invDet);
++    return !(t > deltaT);
++}
++
+ // Triangle Functions
+ PBRT_CPU_GPU pstd::optional<TriangleIntersection> IntersectTriangle(const Ray &ray, Float tMax,
+                                                        Point3f p0, Point3f p1,
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index 52e280f..f7ede8d 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -833,6 +833,9 @@ struct TriangleIntersection {
+ };
+ 
+ // Triangle Function Declarations
++// Punk Ray: IntersectTriangle misses for another reason than the edges (shapes.cpp).
++PBRT_CPU_GPU bool PunkRayTriangleRejects(const Ray &ray, Point3f p0, Point3f p1, Point3f p2);
++
+ PBRT_CPU_GPU
+ pstd::optional<TriangleIntersection> IntersectTriangle(const Ray &ray, Float tMax,
+                                                        Point3f p0, Point3f p1,
+-- 
+2.43.0
+

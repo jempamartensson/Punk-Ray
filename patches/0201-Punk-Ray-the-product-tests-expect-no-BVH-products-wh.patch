@@ -1,0 +1,92 @@
+From ad3ea00658968ecb1e0adb0726eed24df6bf2d05 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 20 Dec 2026 21:16:47 +0100
+Subject: [PATCH] Punk Ray: the product tests expect no BVH products while
+ HIPRT traces
+
+PunkRayAPI.Products and SnapshotEdits counted pbrt's BVH files, which GPU
+runs with HIPRT don't make since patch 190. They now expect none there, and
+SnapshotEdits expects HIPRT's. With HIPRT=0 and on the CPU as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/punkrayapi_test.cpp | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index f2b1d8c..5997537 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -4718,16 +4718,23 @@ void RunProducts() {
+     EXPECT_EQ(0, bake.counts.meshHits);
+     EXPECT_EQ(1, bake.counts.meshMisses);
+     EXPECT_EQ(1, bake.counts.meshWrites);
++    // (None of pbrt's own trees while HIPRT traces: patch 190.)
++    const bool hiprt = Options->useGPU && !(PunkRayGetenv("HIPRT") &&
++                                             std::string(PunkRayGetenv("HIPRT")) == "0");
++    auto expectTrees = [&](int64_t count) {
++        if (hiprt)
++            EXPECT_EQ(0, count);
++        else
++            EXPECT_GE(count, 1);
++    };
+     EXPECT_EQ(0, bake.counts.bvhHits);
+-    EXPECT_GE(bake.counts.bvhWrites, 1);
++    expectTrees(bake.counts.bvhWrites);
+     // PERFPLAN P10.4: the dome's prepared image.
+     EXPECT_EQ(0, bake.counts.domeHits);
+     EXPECT_GE(bake.counts.domeMisses, 1);
+     EXPECT_EQ(1, bake.counts.domeWrites);
+     // PERFPLAN P10.3: on the GPU the first commit's HIPRT geometry (the sheet
+     // and the diced grid in one) is a product too.
+-    const bool hiprt = Options->useGPU && !(PunkRayGetenv("HIPRT") &&
+-                                             std::string(PunkRayGetenv("HIPRT")) == "0");
+     EXPECT_EQ(0, live.counts.hiprtHits + live.counts.hiprtMisses);
+     if (hiprt) {
+         EXPECT_EQ(0, bake.counts.hiprtHits);
+@@ -4740,7 +4747,7 @@ void RunProducts() {
+     EXPECT_EQ(1, read.counts.meshHits);
+     EXPECT_EQ(0, read.counts.meshMisses);
+     EXPECT_EQ(0, read.counts.meshWrites);
+-    EXPECT_GE(read.counts.bvhHits, 1);
++    expectTrees(read.counts.bvhHits);
+     EXPECT_EQ(0, read.counts.bvhMisses);
+     EXPECT_EQ(0, read.counts.bvhWrites);
+     EXPECT_GE(read.counts.domeHits, 1);
+@@ -4774,7 +4781,7 @@ void RunProducts() {
+         ProductRun r = RenderProducts(opts, dir, cache, false, 3, 0, dir + "/oct.pfm");
+         EXPECT_EQ(1, r.counts.meshMisses);
+         EXPECT_EQ(0, r.counts.meshHits);
+-        EXPECT_GE(r.counts.bvhMisses, 1);
++        expectTrees(r.counts.bvhMisses);
+         EXPECT_FALSE(SameImage(live.image, r.image, &why));
+     }
+     {
+@@ -4794,7 +4801,7 @@ void RunProducts() {
+     {
+         ProductRun r = RenderProducts(opts, dir, cache, false, 6, 0.25f, dir + "/moved.pfm");
+         EXPECT_EQ(1, r.counts.meshMisses);
+-        EXPECT_GE(r.counts.bvhMisses, 1);
++        expectTrees(r.counts.bvhMisses);
+         if (hiprt)  // the moved grid is in the first commit's geometry
+             EXPECT_GE(r.counts.hiprtMisses, 1);
+     }
+@@ -4947,7 +4954,14 @@ void RunSnapshotEdits() {
+         if (step == 0) {
+             PunkRayProductCounts c = PunkRayProductCountsNow();
+             EXPECT_EQ(1, c.meshHits - before.meshHits);
+-            EXPECT_GE(c.bvhHits - before.bvhHits, 1);
++            // (On the GPU HIPRT's trees, not pbrt's: patch 190.)
++            const bool hiprt = Options->useGPU && !(PunkRayGetenv("HIPRT") &&
++                                                     std::string(PunkRayGetenv("HIPRT")) == "0");
++            if (hiprt) {
++                EXPECT_EQ(0, c.bvhHits - before.bvhHits);
++                EXPECT_GE(c.hiprtHits - before.hiprtHits, 1);
++            } else
++                EXPECT_GE(c.bvhHits - before.bvhHits, 1);
+             EXPECT_GE(c.domeHits - before.domeHits, 1);
+             EXPECT_EQ(0, c.meshMisses - before.meshMisses);
+         }
+-- 
+2.43.0
+

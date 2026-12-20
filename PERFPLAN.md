@@ -1727,6 +1727,11 @@ meshes) and the five above; times unchanged.
 shared edge). Without the nodes those rays went through: `cubes50k` 0.14% brighter, 8718 pixels
 changed. What it would save: 46 bytes per triangle and 0.3 s on bigmesh. To get that, the fallback
 would have to accept HIPRT's hit with its barycentrics, as the Embree one does. Not done.
+(Done in patch 190, with two faults. It took HIPRT's hit for every candidate pbrt's test rejects, also
+those rejected for their distance: the surface a ray was just spawned on. A path crossing a medium's
+interface without a material then hit the same interface again for ever. Patch 199: only a miss at an
+edge takes HIPRT's hit; otherwise the search goes on behind the candidate, for shadow rays too. And
+nothing limited how loose a refit shape's HIPRT tree got: patch 200, SCENEAPI.md.)
 
 Regression set for P8 (patch 170 against 167): section 4, the unit tests, the Typhoon comparisons and
 the husk tests pass; GPU time unchanged (volume -0.15% +- 0.13%). Section 4's images are

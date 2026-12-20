@@ -1,0 +1,277 @@
+From a8b7210ed1d0e51393cd8b951dc02b1877087558 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sun, 20 Dec 2026 21:16:47 +0100
+Subject: [PATCH] Punk Ray: a loose refit shape is made again on the GPU too
+
+Without a BVH of pbrt's own over a shape (patch 190) nothing told how loose
+HIPRT's updated tree got, so PUNKRAY_REFIT_GROWTH had no effect there. The
+shape's primitives in Morton order, taken before its first deformation, now
+stand for the tree. 200,000 quads that scatter: the fourth frame 32.7 -> 6.0 s,
+a deformation's commit 0.07 -> 0.18 s when the shape is made again.
+PunkRayAPI.DeformRefit failed on the GPU and passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/aggregates.cpp | 54 ++++++++++++++++++++++++++++++++++++-
+ src/pbrt/cpu/aggregates.h   | 15 +++++++++++
+ src/pbrt/cpu/render.cpp     |  4 +--
+ src/pbrt/cpu/render.h       |  3 ++-
+ src/pbrt/punkrayapi.cpp     | 18 +++++++------
+ src/pbrt/scene.cpp          | 12 +++++++--
+ src/pbrt/scene.h            |  5 +++-
+ 7 files changed, 96 insertions(+), 15 deletions(-)
+
+diff --git a/src/pbrt/cpu/aggregates.cpp b/src/pbrt/cpu/aggregates.cpp
+index 8485cb9..17f5e2a 100644
+--- a/src/pbrt/cpu/aggregates.cpp
++++ b/src/pbrt/cpu/aggregates.cpp
+@@ -708,8 +708,60 @@ double BVHAggregate::PunkRayInteriorArea() const {
+     return sum.load();
+ }
+ 
++double BVHAggregate::PunkRayOrderArea(const std::vector<int> &order) const {
++    std::atomic<double> sum{0};
++    std::function<Bounds3f(int64_t, int64_t, int, double *)> visit =
++        [&](int64_t b, int64_t e, int depth, double *area) -> Bounds3f {
++        Bounds3f r;
++        if (e - b <= 4) {
++            for (int64_t i = b; i < e; ++i)
++                r = Union(r, prims[order[i]].Bounds());
++            return r;
++        }
++        const int64_t mid = (b + e) / 2;
++        if (depth < 10) {
++            Bounds3f c[2];
++            ParallelFor(0, 2, [&](int64_t k) {
++                double a = 0;
++                c[k] = k ? visit(mid, e, depth + 1, &a) : visit(b, mid, depth + 1, &a);
++                for (double s = sum.load(); !sum.compare_exchange_weak(s, s + a);)
++                    ;
++            });
++            r = Union(c[0], c[1]);
++        } else
++            r = Union(visit(b, mid, depth + 1, area), visit(mid, e, depth + 1, area));
++        *area += r.SurfaceArea();
++        return r;
++    };
++    double top = 0;
++    visit(0, int64_t(order.size()), 0, &top);
++    return sum.load() + top;
++}
++
++void BVHAggregate::PunkRayMakeRefitOrder(PunkRayRefitOrder *o) const {
++    std::vector<MortonPrimitive> morton(primCount);
++    const Bounds3f all = Bounds();
++    ParallelFor(0, int64_t(primCount), [&](int64_t b, int64_t e) {
++        for (int64_t i = b; i < e; ++i) {
++            const Bounds3f pb = prims[i].Bounds();
++            const Vector3f v = all.Offset(.5f * pb.pMin + .5f * pb.pMax) * Float(1 << 10);
++            morton[i].primitiveIndex = int(i);
++            morton[i].mortonCode = EncodeMorton3(v.x, v.y, v.z);
++        }
++    });
++    RadixSort(&morton);
++    o->order.resize(primCount);
++    for (int i = 0; i < primCount; ++i)
++        o->order[i] = morton[i].primitiveIndex;
++    o->builtArea = PunkRayOrderArea(o->order);
++}
++
++bool BVHAggregate::PunkRayRefitLoose(const PunkRayRefitOrder &o, Float maxGrowth) const {
++    return PunkRayOrderArea(o.order) > maxGrowth * o.builtArea;
++}
++
+ bool BVHAggregate::PunkRayRefit(Float maxGrowth) {
+-    if (punkrayLeavesOnly) {  // no tree to get loose
++    if (punkrayLeavesOnly) {  // no tree of pbrt's (HIPRT's: PunkRayRefitLoose)
+         PunkRayBoundLeaves();
+         return true;
+     }
+diff --git a/src/pbrt/cpu/aggregates.h b/src/pbrt/cpu/aggregates.h
+index 5067715..3c4f8be 100644
+--- a/src/pbrt/cpu/aggregates.h
++++ b/src/pbrt/cpu/aggregates.h
+@@ -26,6 +26,12 @@ struct BVHPrimitive;
+ struct LinearBVHNode;
+ struct MortonPrimitive;
+ 
++// Punk Ray: see BVHAggregate::PunkRayMakeRefitOrder (kept with the world).
++struct PunkRayRefitOrder {
++    std::vector<int> order;
++    double builtArea = 0;
++};
++
+ // BVHAggregate Definition
+ class BVHAggregate {
+   public:
+@@ -100,6 +106,14 @@ class BVHAggregate {
+     // interior nodes over maxGrowth times what it was before the first refit
+     // (the caller builds a new one; the refit tree is still correct).
+     bool PunkRayRefit(Float maxGrowth);
++    // Punk Ray: how loose a tree over these primitives gets, for a root without
++    // nodes whose tracer (HIPRT) updates its own tree and can't tell. An order
++    // of the primitives along a Morton curve, made for the geometry they had
++    // before the first deformation, stands for a tree: halves of it are its
++    // nodes. Loose: their summed area is over maxGrowth times what it was then.
++    void PunkRayMakeRefitOrder(PunkRayRefitOrder *o) const;
++    bool PunkRayRefitLoose(const PunkRayRefitOrder &o, Float maxGrowth) const;
++    bool PunkRayHasNodes() const { return nodes != nullptr; }
+     SplitMethod splitMethod;
+     LinearBVHNode *nodes = nullptr;
+ 
+@@ -114,6 +128,7 @@ class BVHAggregate {
+     Bounds3f punkrayLeafBounds;
+     void PunkRayBoundLeaves();
+     double PunkRayInteriorArea() const;
++    double PunkRayOrderArea(const std::vector<int> &order) const;
+ };
+ 
+ struct KdTreeNode;
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 7ffa15d..5bb2dc6 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -498,8 +498,8 @@ Primitive PunkRayCPUShapeRoot(const PunkRayCPUWorld *world, int index) {
+ }
+ 
+ bool PunkRayDeformCPUShape(PunkRayCPUWorld *world, Primitive root, ShapeSceneEntity &shape,
+-                           Float maxGrowth) {
+-    return PunkRayDeformShapeRoot(root, shape, world->textures, maxGrowth);
++                           Float maxGrowth, PunkRayRefitOrder *order) {
++    return PunkRayDeformShapeRoot(root, shape, world->textures, maxGrowth, order);
+ }
+ 
+ std::vector<Light> &PunkRayCPULights(PunkRayCPUWorld *world) {
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index 40c71ad..78bdb2c 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -147,8 +147,9 @@ void PunkRayReplaceCPUShapes(PunkRayCPUWorld *world,
+ // PERFPLAN P1.6: the root of shape index, and PunkRayDeformShapeRoot with the
+ // world's textures (world: any world's lights, PunkRayWavefrontLights too).
+ Primitive PunkRayCPUShapeRoot(const PunkRayCPUWorld *world, int index);
++struct PunkRayRefitOrder;
+ bool PunkRayDeformCPUShape(PunkRayCPUWorld *world, Primitive root, ShapeSceneEntity &shape,
+-                           Float maxGrowth);
++                           Float maxGrowth, PunkRayRefitOrder *order = nullptr);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 42b0a36..45d94a6 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -17,6 +17,7 @@
+ #endif
+ 
+ #include <pbrt/cameras.h>
++#include <pbrt/cpu/aggregates.h>
+ #include <pbrt/cpu/render.h>
+ #include <pbrt/film.h>
+ #include <pbrt/lights.h>
+@@ -411,7 +412,8 @@ struct Scene::Impl {
+         // own their meshes (made again alone, not moved since): a
+         // deformation writes the new vertices into them and refits.
+         std::map<int64_t, std::vector<size_t>> shapeGeomAt;
+-        std::set<int64_t> ownMeshes;
++        // (And the order that judges HIPRT's tree, made at the first one.)
++        std::map<int64_t, pbrt::PunkRayRefitOrder> ownMeshes;
+         struct Promoted {
+             pbrt::Primitive proto;
+             std::shared_ptr<LightMemory> mem;
+@@ -1727,11 +1729,7 @@ bool Scene::Impl::MatchShapes(const WorldDesc &desc) {
+     rekey(w.shapeXformAt);
+     rekey(w.shapeGeomAt);
+     rekey(w.promoted);
+-    std::set<int64_t> own;
+-    for (int64_t o : w.ownMeshes)
+-        if (to[o] >= 0)
+-            own.insert(to[o]);
+-    w.ownMeshes = std::move(own);
++    rekey(w.ownMeshes);
+     for (size_t n = 0; n < kept.size(); ++n)
+         if (!kept[n]) {
+             shapesAdded.insert(n);
+@@ -2240,11 +2238,15 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+                                     : pbrt::PunkRayWavefrontShapeRoot(world->wavefront, index);
+             }
+             std::vector<char> ok(cand.size(), 0);
++            std::vector<pbrt::PunkRayRefitOrder *> orders;
++            for (int64_t c : cand)
++                orders.push_back(&world->ownMeshes.at(c));
+             pbrt::PunkRayCPUWorld *lw = world->Lights();
+             LightMemory dm;
+             dm.Begin();
+             pbrt::ParallelFor(0, int64_t(cand.size()), [&](int64_t i) {
+-                ok[i] = pbrt::PunkRayDeformCPUShape(lw, now[i], candEntities[i], maxGrowth);
++                ok[i] = pbrt::PunkRayDeformCPUShape(lw, now[i], candEntities[i], maxGrowth,
++                                                    orders[i]);
+             });
+             dm.End();
+             dm.Free();
+@@ -2357,7 +2359,7 @@ bool Scene::Impl::ShapesBuild(const WorldDesc &desc) {
+         world->shapeBytes[o] = desc.shapes.at(o);
+         world->shapeXformAt[o] = desc.shapeXformAt.at(o);
+         world->shapeGeomAt[o] = desc.shapeGeomAt.at(o);
+-        world->ownMeshes.insert(o);  // (PunkRayOwnMemory: arrays of its own)
++        world->ownMeshes[o] = {};  // (PunkRayOwnMemory: arrays of its own)
+     }
+     for (const auto &[o, sh] : moves) {
+         world->shapeMem[o] = m;
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 8ccdab8..9b27def 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -2043,7 +2043,8 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+ }
+ 
+ bool PunkRayDeformShapeRoot(Primitive root, ShapeSceneEntity &sh,
+-                            const NamedTextures &textures, Float maxGrowth) {
++                            const NamedTextures &textures, Float maxGrowth,
++                            PunkRayRefitOrder *order) {
+     BVHAggregate *bvh = root ? root.CastOrNullptr<BVHAggregate>() : nullptr;
+     if (!bvh || bvh->PunkRayPrimCount() < 2)
+         return false;
+@@ -2076,6 +2077,12 @@ bool PunkRayDeformShapeRoot(Primitive root, ShapeSceneEntity &sh,
+         made->nTriangles != old->nTriangles || made->nVertices != old->nVertices ||
+         bool(made->n) != bool(old->n) || bool(made->s) != bool(old->s))
+         return false;
++    // HIPRT updates its own tree, which gets loose as pbrt's would: judged by
++    // an order made from the geometry before its first deformation. (Embree
++    // keeps its trees good itself.)
++    const bool judge = Options->useGPU && order && !bvh->PunkRayHasNodes();
++    if (judge && order->order.empty())
++        bvh->PunkRayMakeRefitOrder(order);
+     // The same values a new mesh gets (its constructor's transforms).
+     TriangleMesh *mesh = const_cast<TriangleMesh *>(old);
+     ParallelFor(0, mesh->nVertices, [&](int64_t b, int64_t e) {
+@@ -2085,7 +2092,8 @@ bool PunkRayDeformShapeRoot(Primitive root, ShapeSceneEntity &sh,
+         if (made->s)
+             std::copy(made->s + b, made->s + e, const_cast<Vector3f *>(mesh->s) + b);
+     });
+-    return bvh->PunkRayRefit(maxGrowth);
++    return bvh->PunkRayRefit(maxGrowth) &&
++           !(judge && bvh->PunkRayRefitLoose(*order, maxGrowth));
+ }
+ 
+ Primitive PunkRayCreateTopLevel(const std::vector<Primitive> &shapeRoots,
+diff --git a/src/pbrt/scene.h b/src/pbrt/scene.h
+index 5a77475..d5d8a5c 100644
+--- a/src/pbrt/scene.h
++++ b/src/pbrt/scene.h
+@@ -332,8 +332,11 @@ Primitive PunkRayReplaceTopLevel(Primitive top, const std::vector<Primitive> &sh
+ // the caller frees after. False, with root unchanged, when sh doesn't fit
+ // root's mesh; false after writing when the refit tree got too loose
+ // (BVHAggregate::PunkRayRefit): either way the caller makes the shape again.
++// order: the shape's, empty at its first deformation (HIPRT runs; may be null).
++struct PunkRayRefitOrder;
+ bool PunkRayDeformShapeRoot(Primitive root, ShapeSceneEntity &sh,
+-                            const NamedTextures &textures, Float maxGrowth);
++                            const NamedTextures &textures, Float maxGrowth,
++                            PunkRayRefitOrder *order = nullptr);
+ 
+ class BasicScene {
+   public:
+-- 
+2.43.0
+
