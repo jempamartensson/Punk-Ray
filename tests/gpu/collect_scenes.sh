@@ -5,6 +5,7 @@
 # scenes of tests/instanced_lights.
 #
 #   OUT=<work dir> [SUITE=<typhoon-test-suite>] [PYRO_SCENE=<pyro_scene.usda>] \
+#   [MOORELANE=<shot.usda over Intel's Moore Lane>] \
 #   tests/gpu/collect_scenes.sh
 #
 # Writes $OUT/scenes/<name>/... and $OUT/scenes.txt ("name path" per line).
@@ -78,6 +79,28 @@ if [ -n "${SUITE:-}" ]; then
       collect "mat_${g}--$(basename "${usd%.usda}")" "$usd" rs
     done
   done
+fi
+
+# A production scene, not in this repository (13.7 M faces, about 230,000 instances, 52 lights; 860 MB
+# as .pbrt): the living room, small. Its instances and light count are what the small scenes don't have.
+if [ -n "${MOORELANE:-}" ]; then
+  mkdir -p "$gen"
+  cat > "$gen/moorelane_scene.usda" <<USDA
+#usda 1.0
+( subLayers = [@$MOORELANE@] )
+over "Render"
+{
+    over "rendersettings"
+    {
+        rel camera = </cameras/altCams/cam_livingRoomFireplace>
+        uniform int2 resolution = (480, 270)
+    }
+}
+USDA
+  collect moorelane "$gen/moorelane_scene.usda" rs
+  # Leaves cut out by an opacity texture (hashed from the ray, as feature_opacity): 111 first hits of 129,600 differ
+  # between the CPU integrators, all on or beside them.
+  sed -i 's|^\(moorelane .*\)$|\1 aovs=stat|' "$list"
 fi
 
 # pbrt-only scenes.
