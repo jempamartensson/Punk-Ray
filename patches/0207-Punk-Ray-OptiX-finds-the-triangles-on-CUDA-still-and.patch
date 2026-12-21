@@ -1,0 +1,1637 @@
+From 67442f0753d146161ddaa7476422af4915212ac0 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 21 Dec 2026 21:03:02 +0100
+Subject: [PATCH 207/207] Punk Ray: OptiX finds the triangles on CUDA, still
+ and moving
+
+A pass before each tracing kernel (gpu/punkrayoptix.*): a kernel writes the
+queue's rays, optixLaunch finds a candidate triangle for each, and pbrt's own
+Intersect makes the hit, as with HIPRT, so every Punk Ray hit feature is kept.
+OptiX has alpha-free triangles, still or deforming, and still or moving
+instances of prototypes made of them. Rotation keys are cut in 4 degree steps
+(OptiX interpolates quaternions linearly, pbrt with Slerp). Curves, splats,
+quadrics, opacity textures, uneven motion times and shear stay in a BVH of
+pbrt's. PUNKRAY_OPTIX=0 turns it off.
+
+CPUAggregate replaces upstream's OptiXAggregate, which had none of Punk Ray's
+hit features; its files (gpu/optix/aggregate.*, optix.*) are no longer built.
+The GPU stack is 24 KB on CUDA (motion_scene needs 16; more costs no time).
+
+Tesla T4: 33 of 33 scenes pass against CPU wavefront, ids and depth included;
+553 -> 200 s for the set, gen_primvar_motion 211 -> 2.9 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                           |  10 +-
+ src/pbrt/cpu/primitive.cpp               |  14 +-
+ src/pbrt/cpu/primitive.h                 |  12 +-
+ src/pbrt/gpu/optix/punkray_keys.h        |  95 ++++
+ src/pbrt/gpu/optix/punkray_keys_test.cpp |  79 ++++
+ src/pbrt/gpu/optix/punkray_optix.cu      |  44 ++
+ src/pbrt/gpu/optix/punkray_params.h      |  36 ++
+ src/pbrt/gpu/punkrayoptix.cpp            | 530 +++++++++++++++++++++++
+ src/pbrt/gpu/punkrayoptix.h              | 201 +++++++++
+ src/pbrt/gpu/util.cpp                    |  11 +-
+ src/pbrt/wavefront/aggregate.cpp         |  74 +++-
+ src/pbrt/wavefront/aggregate.h           |  31 ++
+ src/pbrt/wavefront/integrator.cpp        | 116 +----
+ src/pbrt/wavefront/integrator.h          |   4 -
+ 14 files changed, 1111 insertions(+), 146 deletions(-)
+ create mode 100644 src/pbrt/gpu/optix/punkray_keys.h
+ create mode 100644 src/pbrt/gpu/optix/punkray_keys_test.cpp
+ create mode 100644 src/pbrt/gpu/optix/punkray_optix.cu
+ create mode 100644 src/pbrt/gpu/optix/punkray_params.h
+ create mode 100644 src/pbrt/gpu/punkrayoptix.cpp
+ create mode 100644 src/pbrt/gpu/punkrayoptix.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ed14f07..80b45bc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -884,19 +884,20 @@ elseif (PBRT_CUDA_ENABLED)
+   )
+   if (PBRT_CUDA_OPTIX)
+     list (APPEND PBRT_GPU_SOURCE
+-      src/pbrt/gpu/optix/aggregate.cpp
++      src/pbrt/gpu/punkrayoptix.cpp
+       src/pbrt/gpu/optix/denoiser.cpp
+       src/pbrt/gpu/optix/scaler.cpp
+     )
+   endif ()
+   set (PBRT_GPU_SOURCE_HEADERS
+-    src/pbrt/gpu/optix/aggregate.h
++    src/pbrt/gpu/punkrayoptix.h
++    src/pbrt/gpu/optix/punkray_keys.h
++    src/pbrt/gpu/optix/punkray_params.h
+     src/pbrt/gpu/backend.h
+     src/pbrt/gpu/cudagl.h
+     src/pbrt/gpu/optix/denoiser.h
+     src/pbrt/gpu/optix/scaler.h
+     src/pbrt/gpu/memory.h
+-    src/pbrt/gpu/optix/optix.h
+     src/pbrt/gpu/util.h
+   )
+ endif ()
+@@ -971,7 +972,7 @@ if (PBRT_CUDA_ENABLED OR PBRT_HIP_ENABLED OR PBRT_SYCL_ENABLED)
+   else ()
+     set_source_files_properties (${PBRT_GPU_COMPILED_SOURCE} PROPERTIES LANGUAGE CUDA)
+     if (PBRT_CUDA_OPTIX)
+-      cuda_compile_and_embed (PBRT_EMBEDDED_PTX src/pbrt/gpu/optix/optix.cu optix.cu)
++      cuda_compile_and_embed (PBRT_EMBEDDED_PTX src/pbrt/gpu/optix/punkray_optix.cu punkray_optix.cu)
+     endif ()
+   endif ()
+ endif ()
+@@ -1426,6 +1427,7 @@ set_property (TARGET cyhair2pbrt PROPERTY FOLDER "cmd")
+ 
+ set (PBRT_TEST_SOURCE
+   src/pbrt/gpu/backend_test.cpp
++  src/pbrt/gpu/optix/punkray_keys_test.cpp
+   src/pbrt/bsdfs_test.cpp
+   src/pbrt/film_test.cpp
+   src/pbrt/filters_test.cpp
+diff --git a/src/pbrt/cpu/primitive.cpp b/src/pbrt/cpu/primitive.cpp
+index 33b9392..d1851fd 100644
+--- a/src/pbrt/cpu/primitive.cpp
++++ b/src/pbrt/cpu/primitive.cpp
+@@ -347,10 +347,10 @@ PBRT_CPU_GPU bool MotionPrimitive::IntersectP(const Ray &r, Float tMax) const {
+     return primitive.IntersectP(ray, tMax);
+ }
+ 
+-// Punk Ray (PERFPLAN P3.2): host-side pieces of the moving instances' Intersect
+-// for the Embree aggregate (cpu/punkrayembree.cpp).
++// Punk Ray (PERFPLAN P3.2, HWPLAN C): pieces of the moving instances' Intersect for
++// the Embree aggregate (cpu/punkrayembree.cpp) and OptiX (gpu/punkrayoptix.h).
+ template <typename P>
+-static void PunkRayMovingFromLeaf(const P &p, pstd::optional<ShapeIntersection> *si,
++PBRT_CPU_GPU static void PunkRayMovingFromLeaf(const P &p, pstd::optional<ShapeIntersection> *si,
+                                   const Transform &interp, int instanceId, uint64_t links,
+                                   const Light *lights, const PunkRayMeshPrimvar *pv,
+                                   int pvCount) {
+@@ -372,10 +372,10 @@ void AnimatedPrimitive::PunkRayKeys(std::vector<Transform> *xf, std::vector<Floa
+     *xf = {renderFromPrimitive.startTransform, renderFromPrimitive.endTransform};
+     *t = {renderFromPrimitive.startTime, renderFromPrimitive.endTime};
+ }
+-Transform AnimatedPrimitive::PunkRayAt(Float time) const {
++PBRT_CPU_GPU Transform AnimatedPrimitive::PunkRayAt(Float time) const {
+     return renderFromPrimitive.Interpolate(time);
+ }
+-void AnimatedPrimitive::PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++PBRT_CPU_GPU void AnimatedPrimitive::PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
+                                         const Transform &interp) const {
+     PunkRayMovingFromLeaf(*this, si, interp, punkrayInstanceId, punkrayInstanceLinks,
+                           punkrayLights, punkrayInstPv, punkrayInstPvCount);
+@@ -388,10 +388,10 @@ void MotionPrimitive::PunkRayKeys(std::vector<Transform> *xf, std::vector<Float>
+         xf->push_back(segs[k].startTransform);
+     xf->push_back(segs[nSegs - 1].endTransform);
+ }
+-Transform MotionPrimitive::PunkRayAt(Float time) const {
++PBRT_CPU_GPU Transform MotionPrimitive::PunkRayAt(Float time) const {
+     return Segment(time).Interpolate(time);
+ }
+-void MotionPrimitive::PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++PBRT_CPU_GPU void MotionPrimitive::PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
+                                       const Transform &interp) const {
+     PunkRayMovingFromLeaf(*this, si, interp, punkrayInstanceId, punkrayInstanceLinks,
+                           punkrayLights, punkrayInstPv, punkrayInstPvCount);
+diff --git a/src/pbrt/cpu/primitive.h b/src/pbrt/cpu/primitive.h
+index b6f638c..c4851ca 100644
+--- a/src/pbrt/cpu/primitive.h
++++ b/src/pbrt/cpu/primitive.h
+@@ -195,13 +195,13 @@ class AnimatedPrimitive {
+     pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const;
+     PBRT_CPU_GPU
+     bool IntersectP(const Ray &r, Float tMax) const;
+-    // Punk Ray (PERFPLAN P3.2, Embree): the inner primitive, the keys (render
++    // Punk Ray (PERFPLAN P3.2, Embree; OptiX): the inner primitive, the keys (render
+     // from primitive at each time), the transform at a ray's time (as
+     // Intersect makes it) and the second half of Intersect on a leaf's hit.
+     Primitive PunkRayPrimitive() const { return primitive; }
+     void PunkRayKeys(std::vector<Transform> *xf, std::vector<Float> *t) const;
+-    Transform PunkRayAt(Float time) const;
+-    void PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++    PBRT_CPU_GPU Transform PunkRayAt(Float time) const;
++    PBRT_CPU_GPU void PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
+                          const Transform &interp) const;
+     void SetPunkRayInstanceId(int id) { punkrayInstanceId = id; }
+     // Punk Ray: light-linking membership of this instance, added to the
+@@ -241,13 +241,13 @@ class MotionPrimitive {
+     pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const;
+     PBRT_CPU_GPU
+     bool IntersectP(const Ray &r, Float tMax) const;
+-    // Punk Ray (PERFPLAN P3.2, Embree): the inner primitive, the keys (render
++    // Punk Ray (PERFPLAN P3.2, Embree; OptiX): the inner primitive, the keys (render
+     // from primitive at each time), the transform at a ray's time (as
+     // Intersect makes it) and the second half of Intersect on a leaf's hit.
+     Primitive PunkRayPrimitive() const { return primitive; }
+     void PunkRayKeys(std::vector<Transform> *xf, std::vector<Float> *t) const;
+-    Transform PunkRayAt(Float time) const;
+-    void PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
++    PBRT_CPU_GPU Transform PunkRayAt(Float time) const;
++    PBRT_CPU_GPU void PunkRayFromLeaf(pstd::optional<ShapeIntersection> *si,
+                          const Transform &interp) const;
+     void SetPunkRayInstanceId(int id) { punkrayInstanceId = id; }
+     // Punk Ray: light-linking membership of this instance, added to the
+diff --git a/src/pbrt/gpu/optix/punkray_keys.h b/src/pbrt/gpu/optix/punkray_keys.h
+new file mode 100644
+index 0000000..0c10507
+--- /dev/null
++++ b/src/pbrt/gpu/optix/punkray_keys.h
+@@ -0,0 +1,95 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (HWPLAN C): pbrt's transform keys as OptiX's motion keys. No OptiX
++// headers here, so any build can test it (punkray_keys_test.cpp).
++
++#ifndef PBRT_GPU_OPTIX_PUNKRAY_KEYS_H
++#define PBRT_GPU_OPTIX_PUNKRAY_KEYS_H
++
++#include <pbrt/util/math.h>
++#include <pbrt/util/transform.h>
++#include <pbrt/util/vecmath.h>
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace pbrt {
++
++// OptixSRTData's layout: scale (upper triangular, with a pivot), quaternion,
++// translation.
++struct PunkRaySrt {
++    float sx, a, b, pvx, sy, c, pvy, sz, pvz, qx, qy, qz, qw, tx, ty, tz;
++};
++
++// OptiX's keys are evenly spaced (over a range of each object's own).
++inline bool PunkRayUniformKeys(const Float *t, int n) {
++    if (n < 2 || !(t[n - 1] > t[0]))
++        return false;
++    const Float eps = Float(1e-5) * (t[n - 1] - t[0]);
++    for (int k = 0; k < n; ++k)
++        if (std::abs(t[k] - (t[0] + (t[n - 1] - t[0]) * k / (n - 1))) > eps)
++            return false;
++    return true;
++}
++
++// Evenly spaced keys over t[0]..t.back() that move as AnimatedTransform does
++// between each pair of xf; none when OptiX can't (uneven times, shear).
++// AnimatedTransform turns at a constant rate (Slerp), OptiX interpolates
++// quaternions linearly and normalizes them: the same arc at another pace, off
++// by up to angle^3 / 125 between two keys that far apart. So each pair is cut in
++// steps of at most 4 degrees (.035 of quaternion angle: 3e-7).
++inline std::vector<PunkRaySrt> PunkRaySrtKeys(const std::vector<Transform> &xf,
++                                              const std::vector<Float> &t) {
++    const int n = int(xf.size());
++    if (n != int(t.size()) || !PunkRayUniformKeys(t.data(), n))
++        return {};
++    std::vector<Vector3f> T(n);
++    std::vector<Quaternion> q(n);
++    std::vector<Vector3f> scale(n);
++    Float turn = 0;
++    for (int k = 0; k < n; ++k) {
++        SquareMatrix<4> R, S;
++        xf[k].Decompose(&T[k], &R, &S);
++        scale[k] = Vector3f(S[0][0], S[1][1], S[2][2]);
++        const Float diag = MaxComponentValue(Abs(scale[k]));
++        q[k] = Quaternion(Transform(R));
++        if (k > 0 && Dot(q[k], q[k - 1]) < 0)
++            q[k] = -q[k];
++        const Float w = q[k].w, x = q[k].v.x, y = q[k].v.y, z = q[k].v.z;
++        const Float M[3][3] = {
++            {1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)},
++            {2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
++            {2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)}};
++        for (int i = 0; i < 3; ++i)
++            for (int j = 0; j < 3; ++j)
++                // (Written so that a NaN fails too.)
++                if (!(i == j || std::abs(S[i][j]) <= Float(1e-5) * diag) ||
++                    !(std::abs(M[i][j] - R[i][j]) <= Float(1e-4)))
++                    return {};
++        if (k > 0)
++            turn = std::max(turn, AngleBetween(q[k - 1], q[k]));
++    }
++    const int steps = std::max(1, int(std::ceil(turn / Float(.035))));
++    if (int64_t(n - 1) * steps + 1 > 4096)
++        return {};
++    std::vector<PunkRaySrt> keys;
++    keys.reserve(size_t(n - 1) * steps + 1);
++    for (int i = 0; i <= (n - 1) * steps; ++i) {
++        const int k = std::min(i / steps, n - 2);
++        const Float f = Float(i - k * steps) / steps;
++        const Vector3f s = Lerp(f, scale[k], scale[k + 1]), p = Lerp(f, T[k], T[k + 1]);
++        const Quaternion r = f == 0 ? q[k] : f == 1 ? q[k + 1] : Slerp(f, q[k], q[k + 1]);
++        PunkRaySrt d = {};
++        d.sx = s.x, d.sy = s.y, d.sz = s.z;
++        d.qx = r.v.x, d.qy = r.v.y, d.qz = r.v.z, d.qw = r.w;
++        d.tx = p.x, d.ty = p.y, d.tz = p.z;
++        keys.push_back(d);
++    }
++    return keys;
++}
++
++}  // namespace pbrt
++
++#endif  // PBRT_GPU_OPTIX_PUNKRAY_KEYS_H
+diff --git a/src/pbrt/gpu/optix/punkray_keys_test.cpp b/src/pbrt/gpu/optix/punkray_keys_test.cpp
+new file mode 100644
+index 0000000..20fa472
+--- /dev/null
++++ b/src/pbrt/gpu/optix/punkray_keys_test.cpp
+@@ -0,0 +1,79 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/gpu/optix/punkray_keys.h>
++
++#include <vector>
++
++using namespace pbrt;
++
++// The transform OptiX makes of the keys at a time (optix_device_impl_transformations.h:
++// every number interpolated linearly, the quaternion normalized, T R S).
++static SquareMatrix<4> OptixAt(const std::vector<PunkRaySrt> &keys, double t0, double t1,
++                               double time) {
++    const int n = int(keys.size());
++    const double at = std::min(std::max((time - t0) / (t1 - t0) * (n - 1), 0.), double(n - 1));
++    const int k = std::min(int(at), n - 2);
++    const double f = at - k;
++    double d[16];
++    for (int i = 0; i < 16; ++i)
++        d[i] = (1 - f) * (&keys[k].sx)[i] + f * (&keys[k + 1].sx)[i];
++    const double len = std::sqrt(d[9] * d[9] + d[10] * d[10] + d[11] * d[11] + d[12] * d[12]);
++    const double x = d[9] / len, y = d[10] / len, z = d[11] / len, w = d[12] / len;
++    const double R[3][3] = {{x * x - y * y - z * z + w * w, 2 * (x * y - z * w), 2 * (x * z + y * w)},
++                            {2 * (x * y + z * w), -x * x + y * y - z * z + w * w, 2 * (y * z - x * w)},
++                            {2 * (x * z - y * w), 2 * (y * z + x * w), -x * x - y * y + z * z + w * w}};
++    const double S[3] = {d[0], d[4], d[7]};
++    SquareMatrix<4> m;
++    for (int i = 0; i < 3; ++i) {
++        for (int j = 0; j < 3; ++j)
++            m[i][j] = Float(R[i][j] * S[j]);
++        m[i][3] = Float(d[13 + i]);
++    }
++    return m;
++}
++
++static void Compare(const std::vector<Transform> &xf, const std::vector<Float> &t, Float tol) {
++    const std::vector<PunkRaySrt> keys = PunkRaySrtKeys(xf, t);
++    ASSERT_GE(keys.size(), 2u);
++    for (size_t k = 0; k + 1 < xf.size(); ++k) {
++        const AnimatedTransform a(xf[k], t[k], xf[k + 1], t[k + 1]);
++        for (int i = 0; i <= 97; ++i) {
++            const Float time = Lerp(Float(i) / 97, t[k], t[k + 1]);
++            const SquareMatrix<4> want = a.Interpolate(time).GetMatrix();
++            const SquareMatrix<4> got = OptixAt(keys, t.front(), t.back(), time);
++            for (int r = 0; r < 3; ++r)
++                for (int c = 0; c < 4; ++c)
++                    EXPECT_NEAR(want[r][c], got[r][c], tol)
++                        << "segment " << k << " time " << time << " [" << r << "][" << c << "]";
++        }
++    }
++}
++
++TEST(PunkRayOptixKeys, MoveTurnAndScale) {
++    const Vector3f axis = Normalize(Vector3f(1, 2, -.5f));
++    // A wide turn, with a move and a scale.
++    Compare({Translate(Vector3f(1, 2, 3)) * Rotate(10, axis),
++             Translate(Vector3f(-2, 0, 1)) * Rotate(160, axis) * Scale(2, .5f, 1)},
++            {0, 1}, 3e-6f);
++    // More keys, times that don't start at 0.
++    Compare({Transform(), Rotate(100, axis), Rotate(200, axis), Rotate(290, axis)},
++            {-.25f, 0, .25f, .5f}, 3e-6f);
++    // Mirrored.
++    Compare({Scale(-1, 1, 1), Rotate(90, axis) * Scale(-1, 1, 1)}, {0, .5f}, 3e-6f);
++    // No turn: no more keys than given.
++    EXPECT_EQ(PunkRaySrtKeys({Transform(), Translate(Vector3f(1, 0, 0))}, {0, 1}).size(), 2u);
++}
++
++TEST(PunkRayOptixKeys, LeftToPbrt) {
++    // Uneven times, no time at all, shear.
++    const Transform x = Translate(Vector3f(1, 0, 0));
++    EXPECT_TRUE(PunkRaySrtKeys({Transform(), x, Transform()}, {0, .1f, 1}).empty());
++    EXPECT_TRUE(PunkRaySrtKeys({Transform(), x}, {1, 1}).empty());
++    EXPECT_TRUE(PunkRaySrtKeys({Transform(), Scale(3, 1, 1) * Rotate(30, Vector3f(0, 0, 1))},
++                               {0, 1}).empty());
++}
+diff --git a/src/pbrt/gpu/optix/punkray_optix.cu b/src/pbrt/gpu/optix/punkray_optix.cu
+new file mode 100644
+index 0000000..10c5a72
+--- /dev/null
++++ b/src/pbrt/gpu/optix/punkray_optix.cu
+@@ -0,0 +1,44 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (HWPLAN C): the OptiX pass before a tracing kernel: a triangle for
++// each ray (gpu/punkrayoptix.h has the rest of the design).
++
++#include <optix.h>
++
++#include <pbrt/gpu/optix/punkray_params.h>
++
++using namespace pbrt;
++
++extern "C" {
++__constant__ PunkRayOptixParams params;
++}
++
++extern "C" __global__ void __raygen__punkray() {
++    const unsigned int i = optixGetLaunchIndex().x;
++    const PunkRayOptixRay r = params.rays[i];
++    PunkRayOptixHit &h = params.hits[i];
++    if (!(r.tMax >= 0)) {
++        h.prim = PunkRayOptixHit::NotTraced;
++        return;
++    }
++    h.prim = PunkRayOptixHit::Miss;
++    const unsigned int flags =
++        OPTIX_RAY_FLAG_DISABLE_ANYHIT |
++        (r.any ? OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT : OPTIX_RAY_FLAG_NONE);
++    optixTrace(OptixTraversableHandle(params.handle), make_float3(r.o[0], r.o[1], r.o[2]),
++               make_float3(r.d[0], r.d[1], r.d[2]), 0.f, r.tMax, r.time,
++               OptixVisibilityMask(255), flags, 0, 1, 0);
++}
++
++extern "C" __global__ void __miss__punkray() {}
++
++extern "C" __global__ void __closesthit__punkray() {
++    PunkRayOptixHit &h = params.hits[optixGetLaunchIndex().x];
++    const float2 b = optixGetTriangleBarycentrics();
++    h.t = optixGetRayTmax();
++    h.u = b.x;
++    h.v = b.y;
++    h.inst = int(optixGetInstanceId());
++    h.prim = int(optixGetPrimitiveIndex());
++}
+diff --git a/src/pbrt/gpu/optix/punkray_params.h b/src/pbrt/gpu/optix/punkray_params.h
+new file mode 100644
+index 0000000..5e3a2cd
+--- /dev/null
++++ b/src/pbrt/gpu/optix/punkray_params.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (HWPLAN C): what the CUDA kernels and the OptiX programs
++// (punkray_optix.cu) exchange. No pbrt headers: the programs know nothing of pbrt.
++
++#ifndef PBRT_GPU_OPTIX_PUNKRAY_PARAMS_H
++#define PBRT_GPU_OPTIX_PUNKRAY_PARAMS_H
++
++namespace pbrt {
++
++struct PunkRayOptixRay {
++    float o[3];
++    float d[3];
++    float tMax;  // < 0: nothing to trace
++    int any;     // a shadow ray: the first triangle found, not the nearest
++    float time;
++};
++
++struct PunkRayOptixHit {
++    static constexpr int Miss = -1;
++    static constexpr int NotTraced = -2;
++    float t, u, v;
++    int inst;
++    int prim;  // triangle in the instance's geometry, Miss or NotTraced
++};
++
++struct PunkRayOptixParams {
++    unsigned long long handle;  // OptixTraversableHandle
++    const PunkRayOptixRay *rays;
++    PunkRayOptixHit *hits;
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_GPU_OPTIX_PUNKRAY_PARAMS_H
+diff --git a/src/pbrt/gpu/punkrayoptix.cpp b/src/pbrt/gpu/punkrayoptix.cpp
+new file mode 100644
+index 0000000..eb9ff77
+--- /dev/null
++++ b/src/pbrt/gpu/punkrayoptix.cpp
+@@ -0,0 +1,530 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/gpu/punkrayoptix.h>
++
++#include <pbrt/cpu/aggregates.h>
++#include <pbrt/gpu/memory.h>
++#include <pbrt/gpu/optix/punkray_keys.h>
++#include <pbrt/gpu/util.h>
++#include <pbrt/options.h>
++#include <pbrt/util/error.h>
++#include <pbrt/util/log.h>
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/progressreporter.h>
++#include <pbrt/util/punkrayenv.h>
++
++#include <cuda.h>
++#include <optix.h>
++#include <optix_function_table_definition.h>
++#include <optix_stubs.h>
++// (needs the stubs)
++#include <optix_stack_size.h>
++
++#include <algorithm>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <tuple>
++
++extern "C" {
++extern const unsigned char PBRT_EMBEDDED_PTX[];
++}
++
++namespace pbrt {
++
++#define PUNKRAY_OPTIX_CHECK(EXPR)                                                     \
++    do {                                                                              \
++        OptixResult res = EXPR;                                                       \
++        if (res != OPTIX_SUCCESS)                                                     \
++            LOG_FATAL("OptiX call " #EXPR " failed with code %d: \"%s\"", int(res),   \
++                      optixGetErrorName(res));                                        \
++    } while (false)
++
++static_assert(sizeof(PunkRaySrt) == sizeof(OptixSRTData));
++
++// One of each kind for the process. Worlds where something moves have a
++// pipeline of their own: motion costs every ray, also those that meet none.
++struct OptixState {
++    OptixPipeline pipeline = nullptr;
++    OptixShaderBindingTable sbt = {};
++};
++
++struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) SbtRecord {
++    char header[OPTIX_SBT_RECORD_HEADER_SIZE];
++};
++
++static void OptixLog(unsigned int level, const char *tag, const char *message, void *) {
++    if (level <= 2)
++        Warning("OptiX: %s: %s", tag, message);
++    else
++        LOG_VERBOSE("OptiX: %s: %s", tag, message);
++}
++
++// Null (after one warning) when the machine has no OptiX.
++static OptixDeviceContext MakeContext() {
++    const OptixResult init = optixInit();
++    if (init != OPTIX_SUCCESS) {
++        Warning("OptiX is not available (error %d; it comes with NVIDIA's driver): rays are "
++                "traced without the ray tracing cores.", int(init));
++        return nullptr;
++    }
++    OptixDeviceContext context;
++    OptixDeviceContextOptions options = {};
++    options.logCallbackFunction = OptixLog;
++    options.logCallbackLevel = 4;
++    PUNKRAY_OPTIX_CHECK(optixDeviceContextCreate(nullptr /* current */, &options, &context));
++    return context;
++}
++
++static OptixDeviceContext Context() {
++    static const OptixDeviceContext context = MakeContext();
++    return context;
++}
++
++static OptixState MakeState(bool moving) {
++    OptixState s;
++    OptixModuleCompileOptions moduleOptions = {};
++    moduleOptions.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
++    moduleOptions.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
++    moduleOptions.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
++    OptixPipelineCompileOptions pipelineOptions = {};
++    pipelineOptions.usesMotionBlur = moving;
++    // (moving: a motion transform between an instance and its triangles)
++    pipelineOptions.traversableGraphFlags =
++        moving ? OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY
++               : OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
++    pipelineOptions.numPayloadValues = 0;
++    pipelineOptions.numAttributeValues = 2;
++    pipelineOptions.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
++    pipelineOptions.pipelineLaunchParamsVariableName = "params";
++    pipelineOptions.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
++
++    char log[4096];
++    size_t logSize = sizeof(log);
++    const char *ptx = (const char *)PBRT_EMBEDDED_PTX;
++    OptixModule module = nullptr;
++    OptixResult res = optixModuleCreate(Context(), &moduleOptions, &pipelineOptions, ptx,
++                                        strlen(ptx), log, &logSize, &module);
++    if (res != OPTIX_SUCCESS)
++        LOG_FATAL("OptiX module: %s\n%s", optixGetErrorName(res), log);
++
++    OptixProgramGroupDesc desc[3] = {};
++    desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
++    desc[0].raygen.module = module;
++    desc[0].raygen.entryFunctionName = "__raygen__punkray";
++    desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
++    desc[1].miss.module = module;
++    desc[1].miss.entryFunctionName = "__miss__punkray";
++    desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
++    desc[2].hitgroup.moduleCH = module;
++    desc[2].hitgroup.entryFunctionNameCH = "__closesthit__punkray";
++    OptixProgramGroupOptions groupOptions = {};
++    OptixProgramGroup groups[3];
++    logSize = sizeof(log);
++    res = optixProgramGroupCreate(Context(), desc, 3, &groupOptions, log, &logSize, groups);
++    if (res != OPTIX_SUCCESS)
++        LOG_FATAL("OptiX program groups: %s\n%s", optixGetErrorName(res), log);
++
++    OptixPipelineLinkOptions linkOptions = {};
++    linkOptions.maxTraceDepth = 1;
++    logSize = sizeof(log);
++    res = optixPipelineCreate(Context(), &pipelineOptions, &linkOptions, groups, 3, log,
++                              &logSize, &s.pipeline);
++    if (res != OPTIX_SUCCESS)
++        LOG_FATAL("OptiX pipeline: %s\n%s", optixGetErrorName(res), log);
++    OptixStackSizes sizes = {};
++    for (OptixProgramGroup g : groups)
++        PUNKRAY_OPTIX_CHECK(optixUtilAccumulateStackSizes(g, &sizes, s.pipeline));
++    unsigned int fromTraversal, fromState, continuation;
++    PUNKRAY_OPTIX_CHECK(optixUtilComputeStackSizes(&sizes, 1, 0, 0, &fromTraversal,
++                                                   &fromState, &continuation));
++    PUNKRAY_OPTIX_CHECK(optixPipelineSetStackSize(s.pipeline, fromTraversal, fromState,
++                                                  continuation, moving ? 3 : 2));
++
++    SbtRecord records[3];
++    for (int i = 0; i < 3; ++i)
++        PUNKRAY_OPTIX_CHECK(optixSbtRecordPackHeader(groups[i], &records[i]));
++    void *d;
++    GPU_CHECK(gpuMalloc(&d, sizeof(records)));
++    GPU_CHECK(gpuMemcpy(d, records, sizeof(records), gpuMemcpyHostToDevice));
++    const CUdeviceptr r = CUdeviceptr(d);
++    s.sbt.raygenRecord = r;
++    s.sbt.missRecordBase = r + sizeof(SbtRecord);
++    s.sbt.missRecordStrideInBytes = sizeof(SbtRecord);
++    s.sbt.missRecordCount = 1;
++    s.sbt.hitgroupRecordBase = r + 2 * sizeof(SbtRecord);
++    s.sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
++    s.sbt.hitgroupRecordCount = 1;
++    return s;
++}
++
++static const OptixState &State(bool moving) {
++    if (moving) {
++        static const OptixState state = MakeState(true);
++        return state;
++    }
++    static const OptixState state = MakeState(false);
++    return state;
++}
++
++static void *DeviceCopy(const void *data, size_t bytes) {
++    void *d;
++    GPU_CHECK(gpuMalloc(&d, std::max<size_t>(bytes, 1)));
++    if (bytes)
++        GPU_CHECK(gpuMemcpy(d, data, bytes, gpuMemcpyHostToDevice));
++    return d;
++}
++
++// Builds and compacts; *buffer (device memory) holds the result.
++static OptixTraversableHandle BuildAccel(const OptixBuildInput &input,
++                                         const OptixMotionOptions &motion, void **buffer) {
++    OptixAccelBuildOptions options = {};
++    options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION |
++                         (Options->bvhQuality == "fast" ? OPTIX_BUILD_FLAG_PREFER_FAST_BUILD
++                                                        : OPTIX_BUILD_FLAG_PREFER_FAST_TRACE);
++    options.operation = OPTIX_BUILD_OPERATION_BUILD;
++    options.motionOptions = motion;
++    OptixAccelBufferSizes sizes;
++    PUNKRAY_OPTIX_CHECK(optixAccelComputeMemoryUsage(Context(), &options, &input, 1, &sizes));
++    void *temp, *out, *dCompacted;
++    GPU_CHECK(gpuMalloc(&temp, sizes.tempSizeInBytes));
++    GPU_CHECK(gpuMalloc(&out, sizes.outputSizeInBytes));
++    GPU_CHECK(gpuMalloc(&dCompacted, sizeof(uint64_t)));
++    OptixAccelEmitDesc emit = {};
++    emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
++    emit.result = CUdeviceptr(dCompacted);
++    OptixTraversableHandle handle;
++    PUNKRAY_OPTIX_CHECK(optixAccelBuild(Context(), nullptr, &options, &input, 1,
++                                        CUdeviceptr(temp), sizes.tempSizeInBytes,
++                                        CUdeviceptr(out), sizes.outputSizeInBytes, &handle,
++                                        &emit, 1));
++    GPU_CHECK(gpuDeviceSynchronize());
++    uint64_t compacted;
++    GPU_CHECK(gpuMemcpy(&compacted, dCompacted, sizeof(compacted), gpuMemcpyDeviceToHost));
++    GPU_CHECK(gpuFree(temp));
++    GPU_CHECK(gpuFree(dCompacted));
++    if (compacted < sizes.outputSizeInBytes) {
++        void *small;
++        GPU_CHECK(gpuMalloc(&small, compacted));
++        PUNKRAY_OPTIX_CHECK(optixAccelCompact(Context(), nullptr, handle, CUdeviceptr(small),
++                                              compacted, &handle));
++        GPU_CHECK(gpuDeviceSynchronize());
++        GPU_CHECK(gpuFree(out));
++        out = small;
++    }
++    *buffer = out;
++    return handle;
++}
++
++// Triangles that go in one geometry: still ones (one pose), or deforming ones with
++// the same evenly spaced pose times.
++struct Poses {
++    int n = 0;  // 0: not for OptiX
++    Float t0 = 0, t1 = 0;
++    bool operator<(const Poses &p) const {
++        return std::tie(n, t0, t1) < std::tie(p.n, p.t0, p.t1);
++    }
++};
++
++// An alpha-free triangle (still: as HardwareTriangle in gpu/hiprt.cpp).
++static Poses TrianglePoses(Primitive prim, const Triangle **tri = nullptr) {
++    Shape shape;
++    if (const GeometricPrimitive *g = prim.CastOrNullptr<GeometricPrimitive>()) {
++        if (g->PunkRayHasAlpha())
++            return {};
++        shape = g->PunkRayShape();
++    } else if (const SimplePrimitive *sp = prim.CastOrNullptr<SimplePrimitive>())
++        shape = sp->PunkRayShape();
++    else
++        return {};
++    const Triangle *t = shape.CastOrNullptr<Triangle>();
++    if (!t)
++        return {};
++    if (tri)
++        *tri = t;
++    const TriangleMesh *mesh = t->PunkRayMesh();
++    if (mesh->nPoses < 2)
++        return {1, 0, 0};
++    if (!PunkRayUniformKeys(mesh->poseTimes, mesh->nPoses))
++        return {};
++    return {mesh->nPoses, mesh->poseTimes[0], mesh->poseTimes[mesh->nPoses - 1]};
++}
++
++static OptixMotionOptions Motion(int n, Float t0, Float t1) {
++    OptixMotionOptions m = {};
++    m.numKeys = (unsigned short)n;
++    m.flags = OPTIX_MOTION_FLAG_NONE;  // (the end poses outside the times, as pbrt)
++    m.timeBegin = float(t0);
++    m.timeEnd = float(t1);
++    return m;
++}
++
++// The leaves under p, through nested BVHs (one per shape, PERFPLAN P1.5).
++static void Leaves(Primitive p, std::vector<Primitive> *out) {
++    if (!p)
++        return;
++    if (const BVHAggregate *bvh = p.CastOrNullptr<BVHAggregate>()) {
++        for (int i = 0; i < bvh->PunkRayPrimCount(); ++i)
++            Leaves(bvh->PunkRayPrims()[i], out);
++    } else
++        out->push_back(p);
++}
++
++PunkRayOptix::~PunkRayOptix() {
++    Free();
++    for (void *b : {(void *)rays, (void *)hits, (void *)params})
++        if (b)
++            GPU_CHECK(gpuFree(b));
++}
++
++void PunkRayOptix::Free() {
++    if (!buffers.empty())
++        GPU_CHECK(gpuDeviceSynchronize());
++    for (void *b : buffers)
++        GPU_CHECK(gpuFree(b));
++    buffers.clear();
++    handle = 0;
++    moving = false;
++    accel = {};
++}
++
++void PunkRayOptix::Build(Primitive top) {
++    Free();
++    const char *env = PunkRayGetenv("OPTIX");
++    if ((env && std::string(env) == "0") || !Context())
++        return;
++    Timer timer;
++    std::vector<Primitive> leaves;
++    Leaves(top, &leaves);
++    size_t nTriangles[2] = {0, 0};  // still, deforming (each prototype's once)
++
++    struct Geometry {
++        OptixTraversableHandle handle;
++        const Primitive *prims;  // its triangles', on the device
++    };
++    // prims' triangles, one geometry per kind of poses. The others go in *soft; with
++    // no soft, nothing is built when there are any.
++    auto geometries = [&](const std::vector<Primitive> &prims, std::vector<Primitive> *soft) {
++        std::vector<Poses> poses(prims.size());
++        ParallelFor(0, int64_t(prims.size()),
++                    [&](int64_t i) { poses[i] = TrianglePoses(prims[i]); });
++        std::map<Poses, std::vector<Primitive>> kinds;
++        std::vector<Geometry> made;
++        for (size_t i = 0; i < prims.size(); ++i) {
++            if (poses[i].n > 0)
++                kinds[poses[i]].push_back(prims[i]);
++            else if (soft)
++                soft->push_back(prims[i]);
++            else
++                return made;
++        }
++        for (const auto &[kind, tris] : kinds) {
++            std::vector<void *> dV(kind.n);
++            std::vector<CUdeviceptr> dVertices(kind.n);
++            std::vector<float> v(9 * tris.size());
++            for (int k = 0; k < kind.n; ++k) {
++                ParallelFor(0, int64_t(tris.size()), [&](int64_t i) {
++                    const Triangle *tri = nullptr;
++                    TrianglePoses(tris[i], &tri);
++                    const TriangleMesh *mesh = tri->PunkRayMesh();
++                    const int *vi = &mesh->vertexIndices[3 * tri->PunkRayTriIndex()];
++                    const Point3f *p = kind.n > 1 ? mesh->poseP[k] : mesh->p;
++                    for (int j = 0; j < 9; ++j)
++                        v[9 * i + j] = float(p[vi[j / 3]][j % 3]);
++                });
++                dV[k] = DeviceCopy(v.data(), v.size() * sizeof(float));
++                dVertices[k] = CUdeviceptr(dV[k]);
++            }
++            const unsigned int flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
++            OptixBuildInput input = {};
++            input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
++            input.triangleArray.vertexBuffers = dVertices.data();
++            input.triangleArray.numVertices = (unsigned int)(3 * tris.size());
++            input.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
++            input.triangleArray.vertexStrideInBytes = 3 * sizeof(float);
++            input.triangleArray.flags = &flags;
++            input.triangleArray.numSbtRecords = 1;
++            void *buffer;
++            Geometry g;
++            g.handle = BuildAccel(input, Motion(kind.n, kind.t0, kind.t1), &buffer);
++            for (void *d : dV)
++                GPU_CHECK(gpuFree(d));
++            buffers.push_back(buffer);
++            g.prims = (const Primitive *)DeviceCopy(tris.data(), tris.size() * sizeof(Primitive));
++            buffers.push_back((void *)g.prims);
++            made.push_back(g);
++            moving |= kind.n > 1;
++            nTriangles[kind.n > 1] += tris.size();
++        }
++        return made;
++    };
++
++    std::vector<OptixInstance> instances;
++    std::vector<const Primitive *> instPrims;
++    std::vector<Primitive> instPlace;
++    auto addInstance = [&](const Geometry &g, const Transform &xf, Primitive place) {
++        OptixInstance inst = {};
++        for (int i = 0; i < 12; ++i)
++            inst.transform[i] = float(xf.GetMatrix()[i / 4][i % 4]);
++        inst.instanceId = (unsigned int)instances.size();
++        inst.visibilityMask = 255;
++        inst.flags = OPTIX_INSTANCE_FLAG_NONE;
++        inst.traversableHandle = g.handle;
++        instances.push_back(inst);
++        instPrims.push_back(g.prims);
++        instPlace.push_back(place);
++    };
++
++    // Instances whose prototype and transform suit OptiX; then render-space
++    // triangles and the rest.
++    std::map<const void *, std::vector<Geometry>> protos;  // empty: not for OptiX
++    std::vector<Primitive> own, soft;
++    // Moving instances' transforms, in one buffer; each goes between its instance
++    // and the triangles once the buffer is on the device.
++    std::vector<char> transforms;
++    std::vector<std::pair<size_t, size_t>> pending;  // instance, offset in transforms
++    int nStill = 0, nMoving = 0;
++    for (const Primitive &p : leaves) {
++        Primitive inner;
++        std::vector<PunkRaySrt> keys;
++        std::vector<Transform> xf;
++        std::vector<Float> t;
++        const TransformedPrimitive *tp = p.CastOrNullptr<TransformedPrimitive>();
++        if (tp) {
++            const Float det = Determinant(tp->PunkRayRenderFromPrimitive()->GetMatrix());
++            if (det != 0 && IsFinite(det) && IsFinite(1 / det))  // (OptiX inverts it.)
++                inner = tp->PunkRayPrimitive();
++        } else {
++            if (const AnimatedPrimitive *a = p.CastOrNullptr<AnimatedPrimitive>()) {
++                a->PunkRayKeys(&xf, &t);
++                inner = a->PunkRayPrimitive();
++            } else if (const MotionPrimitive *m = p.CastOrNullptr<MotionPrimitive>()) {
++                m->PunkRayKeys(&xf, &t);
++                inner = m->PunkRayPrimitive();
++            } else {
++                own.push_back(p);
++                continue;
++            }
++            keys = PunkRaySrtKeys(xf, t);
++            if (keys.empty())
++                inner = nullptr;
++        }
++        if (!inner) {
++            soft.push_back(p);
++            continue;
++        }
++        auto [it, added] = protos.emplace(inner.ptr(), std::vector<Geometry>());
++        if (added) {
++            std::vector<Primitive> prims;
++            Leaves(inner, &prims);
++            it->second = geometries(prims, nullptr);
++        }
++        if (it->second.empty()) {
++            soft.push_back(p);
++            continue;
++        }
++        ++(tp ? nStill : nMoving);
++        for (const Geometry &g : it->second) {
++            addInstance(g, tp ? *tp->PunkRayRenderFromPrimitive() : Transform(), p);
++            if (tp)
++                continue;
++            OptixSRTMotionTransform m = {};
++            m.child = g.handle;
++            m.motionOptions = Motion(int(keys.size()), t.front(), t.back());
++            const size_t at = transforms.size(), head = offsetof(OptixSRTMotionTransform, srtData);
++            const size_t bytes = head + keys.size() * sizeof(PunkRaySrt);
++            const size_t align = OPTIX_TRANSFORM_BYTE_ALIGNMENT;
++            transforms.resize(at + (bytes + align - 1) / align * align);
++            memcpy(&transforms[at], &m, head);
++            memcpy(&transforms[at + head], keys.data(), keys.size() * sizeof(PunkRaySrt));
++            pending.push_back({instances.size() - 1, at});
++        }
++    }
++    if (!pending.empty()) {
++        moving = true;
++        void *d = DeviceCopy(transforms.data(), transforms.size());
++        buffers.push_back(d);
++        for (const auto &[inst, at] : pending)
++            PUNKRAY_OPTIX_CHECK(optixConvertPointerToTraversableHandle(
++                Context(), CUdeviceptr(d) + at, OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM,
++                &instances[inst].traversableHandle));
++    }
++    for (const Geometry &g : geometries(own, &soft))
++        addInstance(g, Transform(), nullptr);
++    LOG_VERBOSE("OptiX: %d still and %d deforming triangles, %d still and %d moving instances, "
++                "%d other primitives",
++                int(nTriangles[0]), int(nTriangles[1]), nStill, nMoving, int(soft.size()));
++    if (instances.empty())
++        return;  // nothing for OptiX: pbrt's BVH alone
++
++    void *dInstances = DeviceCopy(instances.data(), instances.size() * sizeof(OptixInstance));
++    OptixBuildInput input = {};
++    input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
++    input.instanceArray.instances = CUdeviceptr(dInstances);
++    input.instanceArray.numInstances = (unsigned int)instances.size();
++    void *buffer;
++    // (Its boxes hold what moves over all its times.)
++    handle = BuildAccel(input, Motion(1, 0, 0), &buffer);
++    GPU_CHECK(gpuFree(dInstances));
++    buffers.push_back(buffer);
++    accel.instPrims = (const Primitive *const *)DeviceCopy(
++        instPrims.data(), instPrims.size() * sizeof(instPrims[0]));
++    buffers.push_back((void *)accel.instPrims);
++    accel.instPlace =
++        (const Primitive *)DeviceCopy(instPlace.data(), instPlace.size() * sizeof(Primitive));
++    buffers.push_back((void *)accel.instPlace);
++    if (!soft.empty())
++        accel.soft = GPUVisibleNew<BVHAggregate>(std::move(soft));
++    capacity = 0;  // (The launch parameters hold the handle.)
++    LOG_VERBOSE("Punk Ray timing: OptiX build %.3f s", timer.ElapsedSeconds());
++}
++
++PunkRayOptixRay *PunkRayOptix::Rays(int n) {
++    if (n > capacity) {
++        GPU_CHECK(gpuDeviceSynchronize());
++        for (void *b : {(void *)rays, (void *)hits, (void *)params})
++            if (b)
++                GPU_CHECK(gpuFree(b));
++        GPU_CHECK(gpuMalloc((void **)&rays, size_t(n) * sizeof(PunkRayOptixRay)));
++        GPU_CHECK(gpuMalloc((void **)&hits, size_t(n) * sizeof(PunkRayOptixHit)));
++        const PunkRayOptixParams p{handle, rays, hits};
++        params = (PunkRayOptixParams *)DeviceCopy(&p, sizeof(p));
++        capacity = n;
++    }
++    return rays;
++}
++
++OptixAccel PunkRayOptix::Trace(const char *description, int n) {
++    CHECK_LE(n, capacity);
++    const OptixState &state = State(moving);
++    // Stream 0: in order with the kernels.
++    std::pair<gpuEvent_t, gpuEvent_t> events = GetProfilerEvents(description);
++    GPU_CHECK(gpuEventRecord(events.first));
++    PUNKRAY_OPTIX_CHECK(optixLaunch(state.pipeline, nullptr, CUdeviceptr(params),
++                                    sizeof(PunkRayOptixParams), &state.sbt, n, 1, 1));
++    GPU_CHECK(gpuEventRecord(events.second));
++    OptixAccel a = accel;
++    a.hits = hits;
++    return a;
++}
++
++static std::mutex worldOptixMutex;
++static std::vector<PunkRayOptix *> worldOptix;
++static const bool worldOptixRegistered = (PunkRayRegisterWorldCache([] {
++                                              std::lock_guard<std::mutex> lock(worldOptixMutex);
++                                              for (PunkRayOptix *o : worldOptix)
++                                                  delete o;
++                                              worldOptix.clear();
++                                          }),
++                                          true);
++
++PunkRayOptix *NewWorldPunkRayOptix() {
++    PunkRayOptix *o = new PunkRayOptix;
++    std::lock_guard<std::mutex> lock(worldOptixMutex);
++    worldOptix.push_back(o);
++    return o;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/gpu/punkrayoptix.h b/src/pbrt/gpu/punkrayoptix.h
+new file mode 100644
+index 0000000..1c6931d
+--- /dev/null
++++ b/src/pbrt/gpu/punkrayoptix.h
+@@ -0,0 +1,201 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (HWPLAN C): OptiX in front of pbrt's primitives. As with HIPRT
++// (gpu/hiprt.h) the hardware only finds a candidate triangle and pbrt's own
++// Intersect makes the hit, so every Punk Ray hit feature is pbrt's. OptiX can't be
++// called from a CUDA kernel, so it is a pass of its own: a kernel writes the queue's
++// rays, optixLaunch finds a triangle for each, and the tracing kernel starts from it.
++// Alpha-free triangles, still or deforming, and still or moving instances of
++// prototypes made of them alone are OptiX's; the other primitives have a BVH of
++// pbrt's (soft). Anything the pass can't
++// answer (a rejected candidate, a kernel's second ray) traverses pbrt's whole BVH.
++
++#ifndef PBRT_GPU_PUNKRAYOPTIX_H
++#define PBRT_GPU_PUNKRAYOPTIX_H
++
++#include <pbrt/pbrt.h>
++
++#if defined(PBRT_GPU_OPTIX)
++
++#include <pbrt/cpu/primitive.h>
++#include <pbrt/gpu/optix/punkray_params.h>
++#include <pbrt/interaction.h>
++#include <pbrt/ray.h>
++#include <pbrt/shapes.h>
++
++#include <vector>
++
++namespace pbrt {
++
++// Small, copied into kernels by value.
++struct OptixAccel {
++    const PunkRayOptixHit *hits = nullptr;  // by queue index; null: no OptiX
++    // By instance: its triangles' primitives, and the Transformed-, Animated- or
++    // MotionPrimitive that places them (null: render space).
++    const Primitive *const *instPrims = nullptr;
++    const Primitive *instPlace = nullptr;
++    Primitive soft;  // the primitives OptiX doesn't have (may be null)
++
++    PBRT_CPU_GPU explicit operator bool() const { return hits != nullptr; }
++
++    // all: pbrt's BVH over everything. The ray must be the one queue item
++    // index's pass traced, with its tMax.
++    PBRT_CPU_GPU pstd::optional<ShapeIntersection> Intersect(Primitive all, const Ray &ray,
++                                                            Float tMax, int index) const {
++        const PunkRayOptixHit h = hits[index];
++        if (h.prim == PunkRayOptixHit::NotTraced)
++            return all.Intersect(ray, tMax);
++        pstd::optional<ShapeIntersection> si;
++        if (h.prim >= 0) {
++            if (!Candidate(h, ray, tMax, &si))
++                return all.Intersect(ray, tMax);
++            tMax = si->tHit;
++        }
++        if (soft) {
++            pstd::optional<ShapeIntersection> s = soft.Intersect(ray, tMax);
++            if (s)
++                return s;
++        }
++        return si;
++    }
++
++    PBRT_CPU_GPU bool IntersectP(Primitive all, const Ray &ray, Float tMax, int index) const {
++        const PunkRayOptixHit h = hits[index];
++        if (h.prim == PunkRayOptixHit::NotTraced)
++            return all.IntersectP(ray, tMax);
++        if (h.prim >= 0) {
++            // (Others may block it then.)
++            if (Blocks(h, ray, tMax))
++                return true;
++            return all.IntersectP(ray, tMax);
++        }
++        return soft && soft.IntersectP(ray, tMax);
++    }
++
++  private:
++    // The hit pbrt makes of OptiX's triangle; false: pbrt rejects it for more than its
++    // edges. Not inlined: its frame would stay under the BVH traversals after it,
++    // which recurse (16 KB of stack overflowed on tests/motion_scene).
++    PBRT_CPU_GPU PBRT_NOINLINE bool Candidate(const PunkRayOptixHit &h, const Ray &ray, Float tMax,
++                                              pstd::optional<ShapeIntersection> *si) const {
++        const Primitive p = instPrims[h.inst][h.prim];
++        const Primitive place = instPlace[h.inst];
++        Transform at;
++        // pbrt's own test on the candidate (just past the hardware's t).
++        const Float t = Float(h.t) * Float(1.0001) + Float(1e-6);
++        Float tl = t < tMax ? t : tMax;
++        const Ray rl = ToLeaf(place, ray, &tl, &at);
++        *si = p.Intersect(rl, tl);
++        if (!*si) {
++            if (Rejects(p, rl))
++                return false;
++            // pbrt's watertight test missed it (a ray along an edge): the
++            // hardware's barycentrics, as with HIPRT and Embree.
++            const GeometricPrimitive *g = p.CastOrNullptr<GeometricPrimitive>();
++            const Triangle *tri = LeafTriangle(p);
++            const Float b0 = 1 - h.u - h.v;
++            TriangleIntersection ti{b0 > 0 ? b0 : 0, h.u, h.v, Float(h.t)};
++            SurfaceInteraction intr = Triangle::InteractionFromIntersection(
++                tri->PunkRayMesh(), tri->PunkRayTriIndex(), ti, rl.time, -rl.d);
++            if (g)
++                g->PunkRayFinishOpaque(intr, rl);
++            else
++                p.Cast<SimplePrimitive>()->PunkRayFinishOpaque(intr, rl);
++            *si = ShapeIntersection{intr, ti.t};
++        }
++        FromLeaf(place, si, tl, at);
++        return true;
++    }
++    // Whether OptiX's triangle blocks the ray (not the surface it starts on).
++    PBRT_CPU_GPU PBRT_NOINLINE bool Blocks(const PunkRayOptixHit &h, const Ray &ray,
++                                           Float tMax) const {
++        Transform at;
++        return !Rejects(instPrims[h.inst][h.prim], ToLeaf(instPlace[h.inst], ray, &tMax, &at));
++    }
++    // The ray in the space of place's prototype; *at: a moving one's transform
++    // at the ray's time.
++    PBRT_CPU_GPU static Ray ToLeaf(const Primitive &place, const Ray &ray, Float *tMax,
++                                   Transform *at) {
++        if (!place)
++            return ray;
++        if (const TransformedPrimitive *tp = place.CastOrNullptr<TransformedPrimitive>())
++            return tp->PunkRayToLeaf(ray, tMax);
++        if (const AnimatedPrimitive *a = place.CastOrNullptr<AnimatedPrimitive>())
++            *at = a->PunkRayAt(ray.time);
++        else
++            *at = place.Cast<MotionPrimitive>()->PunkRayAt(ray.time);
++        return at->ApplyInverse(ray, tMax);
++    }
++    PBRT_CPU_GPU static void FromLeaf(const Primitive &place,
++                                      pstd::optional<ShapeIntersection> *si, Float tMax,
++                                      const Transform &at) {
++        if (!place)
++            return;
++        if (const TransformedPrimitive *tp = place.CastOrNullptr<TransformedPrimitive>())
++            tp->PunkRayFromLeaf(si, tMax);
++        else if (const AnimatedPrimitive *a = place.CastOrNullptr<AnimatedPrimitive>())
++            a->PunkRayFromLeaf(si, at);
++        else
++            place.Cast<MotionPrimitive>()->PunkRayFromLeaf(si, at);
++    }
++    PBRT_CPU_GPU static const Triangle *LeafTriangle(const Primitive &p) {
++        const GeometricPrimitive *g = p.CastOrNullptr<GeometricPrimitive>();
++        return (g ? g->PunkRayShape() : p.Cast<SimplePrimitive>()->PunkRayShape())
++            .Cast<Triangle>();
++    }
++    // (leafRay: the ray in the triangle's space)
++    PBRT_CPU_GPU static bool Rejects(const Primitive &p, const Ray &leafRay) {
++        const Triangle *tri = LeafTriangle(p);
++        const TriangleMesh *mesh = tri->PunkRayMesh();
++        const int *v = &mesh->vertexIndices[3 * tri->PunkRayTriIndex()];
++        const TriangleMesh::MotionSegment m = mesh->MotionFactor(leafRay.time);
++        return PunkRayTriangleRejects(leafRay, mesh->P(v[0], m), mesh->P(v[1], m),
++                                      mesh->P(v[2], m));
++    }
++};
++
++// The ray as the pass takes it. Nothing for OptiX in it (no direction, a NaN):
++// not traced, and pbrt's BVH answers.
++PBRT_CPU_GPU inline PunkRayOptixRay PunkRayToOptix(const Ray &r, Float tMax, bool any) {
++    PunkRayOptixRay q{{float(r.o.x), float(r.o.y), float(r.o.z)},
++                      {float(r.d.x), float(r.d.y), float(r.d.z)},
++                      tMax < Float(1e30f) ? float(tMax) : 1e30f,
++                      any ? 1 : 0,
++                      float(r.time)};
++    if (r.d == Vector3f(0, 0, 0) || r.o.HasNaN() || r.d.HasNaN() || IsNaN(tMax))
++        q.tMax = -1;
++    return q;
++}
++
++// A world's OptiX geometry and the pass's buffers.
++class PunkRayOptix {
++  public:
++    ~PunkRayOptix();
++    // Over the primitives of top (pbrt's BVH over everything), instead of the last
++    // Build's. PUNKRAY_OPTIX=0: none.
++    void Build(Primitive top);
++    explicit operator bool() const { return handle != 0; }
++    // Room for a pass over n rays.
++    PunkRayOptixRay *Rays(int n);
++    // Traces the first n Rays() (after the kernels launched so far).
++    OptixAccel Trace(const char *description, int n);
++
++  private:
++    void Free();
++    unsigned long long handle = 0;
++    bool moving = false;  // something in it moves (another pipeline)
++    OptixAccel accel;
++    std::vector<void *> buffers;  // geometry and tables, on the device
++    PunkRayOptixRay *rays = nullptr;
++    PunkRayOptixHit *hits = nullptr;
++    PunkRayOptixParams *params = nullptr;
++    int capacity = 0;
++};
++PunkRayOptix *NewWorldPunkRayOptix();  // freed with the world
++
++}  // namespace pbrt
++
++#endif  // PBRT_GPU_OPTIX
++
++#endif  // PBRT_GPU_PUNKRAYOPTIX_H
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index 1885046..51a483c 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -159,14 +159,11 @@ void GPUInit() {
+         (void)gpuGetLastError();
+     LOG_VERBOSE("Stack size %d", stackSize);
+ #else
+-#if defined(PBRT_GPU_OPTIX)
+-    size_t punkrayStack = 8192;
+-#else
+-    // Punk Ray (HWPLAN C): without OptiX the trace kernels recurse through
++    // Punk Ray (HWPLAN C): the trace kernels (also after OptiX's pass) recurse through
+     // Primitive::Intersect as on HIP (see above), with nvcc's larger frames.
+-    // A T4 (40 SMs x 1024 threads) reserves 640 MB for it.
+-    size_t punkrayStack = 16384;
+-#endif
++    // tests/motion_scene needs 14 KB, and 18 KB with OptiX's candidate inlined; more
++    // costs no time, only memory (a T4, 40 SMs x 1024 threads: 960 MB).
++    size_t punkrayStack = 24576;
+     if (const char *e = getenv("PUNKRAY_GPU_STACK"))
+         punkrayStack = size_t(atol(e));
+     GPU_CHECK(gpuDeviceSetLimit(gpuLimitStackSize, punkrayStack));
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index d4dcb26..234f6e9 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -193,6 +193,14 @@ void CPUAggregate::PunkRayBuildHiprt(const std::vector<int> &refit) {
+             hiprt = BuildHiprtAccel(aggregate, bvh->PunkRayPrims(), bvh->PunkRayPrimCount());
+     }
+ #endif
++#if defined(PBRT_GPU_OPTIX)
++    // Punk Ray (HWPLAN C): made whole again after every edit, for now.
++    if (Options->useGPU && !Options->gpuHybrid) {
++        if (!punkrayOptix)
++            punkrayOptix = NewWorldPunkRayOptix();
++        punkrayOptix->Build(aggregate);
++    }
++#endif
+ }
+ 
+ void CPUAggregate::PunkRayReplaceShapes(const std::vector<std::pair<int, Primitive>> &roots,
+@@ -334,6 +342,25 @@ static void PunkRayForQueued(const char *description, int maxItems, Size size, F
+     });
+ }
+ 
++#if defined(PBRT_GPU_OPTIX)
++template <typename Size, typename F>
++PunkRayTracer CPUAggregate::PunkRayTracePass(const char *description, int maxRays, Size size,
++                                             F ray) const {
++    PunkRayTracer t = Tracer();
++    if (!Options->useGPU || Options->gpuHybrid || !punkrayOptix || !*punkrayOptix)
++        return t;
++    PunkRayOptixRay *rays = punkrayOptix->Rays(maxRays);
++    GPUParallelFor("OptiX: write rays", maxRays, PBRT_CPU_GPU_LAMBDA(int index) {
++        if (index < size())
++            rays[index] = ray(index);
++        else
++            rays[index].tMax = -1;
++    });
++    t.optix = punkrayOptix->Trace(description, maxRays);
++    return t;
++}
++#endif
++
+ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                                     EscapedRayQueue *escapedRayQueue,
+                                     HitAreaLightQueue *hitAreaLightQueue,
+@@ -342,7 +369,16 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                                     MediumSampleQueue *mediumSampleQueue,
+                                     RayQueue *nextRayQueue) const {
+     // _CPUAggregate::IntersectClosest()_ method implementation
++#if defined(PBRT_GPU_OPTIX)
++    const PunkRayTracer aggregate = PunkRayTracePass(
++        "OptiX: closest hits", maxRays, PBRT_CPU_GPU_LAMBDA() { return rayQueue->Size(); },
++        PBRT_CPU_GPU_LAMBDA(int index) {
++            const RayWorkItem r = (*rayQueue)[index];
++            return PunkRayToOptix(r.ray, Infinity, false);
++        });
++#else
+     const PunkRayTracer aggregate = Tracer();
++#endif
+     SOA<PixelSampleState> *splatPixels = punkrayPixelState;
+     const bool splatVisibleSurface = punkrayVisibleSurface;
+     PunkRayLpeState *splatLpe = punkrayLpe;
+@@ -360,7 +396,7 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                 EnqueueWorkAfterMiss(r, mediumSampleQueue, escapedRayQueue);
+                 return;
+             }
+-            pstd::optional<ShapeIntersection> si = aggregate.Intersect(r.ray, Infinity);
++            pstd::optional<ShapeIntersection> si = aggregate.IntersectQueued(r.ray, Infinity, index);
+             // Punk Ray (GPUPLAN L5): a Gaussian splat (outside media) is emission
+             // only, as in volpath: add it (never light-sampled: no MIS), end.
+             if (si && si->intr.punkraySplatCS && !r.ray.medium && splatPixels) {
+@@ -408,12 +444,16 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+ template <typename TextureEvaluator>
+ PBRT_CPU_GPU_LOCAL static void PunkRayTraceTransmittance(PunkRayTracer aggregate, bool thinWalls,
+                                                  const ShadowRayWorkItem &w,
+-                                                 SOA<PixelSampleState> *pixelSampleState) {
++                                                 SOA<PixelSampleState> *pixelSampleState,
++                                                 int index) {
+     pstd::optional<ShapeIntersection> si;
++    bool first = true;  // (the queue's own ray; the ones past a surface aren't)
+     TraceTransmittance(
+         w, pixelSampleState,
+         [&](Ray ray, Float tMax) -> TransmittanceTraceResult {
+-            si = aggregate.Intersect(ray, tMax);
++            si = first ? aggregate.IntersectQueued(ray, tMax, index)
++                       : aggregate.Intersect(ray, tMax);
++            first = false;
+             if (!si)
+                 return TransmittanceTraceResult{false, Point3f(), Material()};
+             TransmittanceTraceResult r{true, si->intr.p(), si->intr.material,
+@@ -430,8 +470,18 @@ template <typename TextureEvaluator>
+ void CPUAggregate::PunkRayIntersectShadow(int maxRays, ShadowRayQueue *shadowRayQueue,
+                                    SOA<PixelSampleState> *pixelSampleState) const {
+     // Intersect shadow rays from _shadowRayQueue_ in parallel
+-    const PunkRayTracer aggregate = Tracer();
+     const bool thinWalls = punkrayThinWalls;
++#if defined(PBRT_GPU_OPTIX)
++    const PunkRayTracer aggregate = PunkRayTracePass(
++        "OptiX: shadow rays", maxRays,
++        PBRT_CPU_GPU_LAMBDA() { return shadowRayQueue->Size(); },
++        PBRT_CPU_GPU_LAMBDA(int index) {
++            const ShadowRayWorkItem w = (*shadowRayQueue)[index];
++            return PunkRayToOptix(w.ray, w.tMax, w.shadowLink < 0 && !thinWalls);
++        });
++#else
++    const PunkRayTracer aggregate = Tracer();
++#endif
+     PunkRayForQueued(
+         "Trace shadow rays", maxRays,
+         PBRT_CPU_GPU_LAMBDA() { return shadowRayQueue->Size(); },
+@@ -439,10 +489,10 @@ void CPUAggregate::PunkRayIntersectShadow(int maxRays, ShadowRayQueue *shadowRay
+             const ShadowRayWorkItem w = (*shadowRayQueue)[index];
+             if (w.shadowLink >= 0 || thinWalls) {
+                 PunkRayTraceTransmittance<TextureEvaluator>(aggregate, thinWalls, w,
+-                                                            pixelSampleState);
++                                                            pixelSampleState, index);
+                 return;
+             }
+-            bool hit = aggregate && aggregate.IntersectP(w.ray, w.tMax);
++            bool hit = aggregate && aggregate.IntersectPQueued(w.ray, w.tMax, index);
+             RecordShadowRayResult(w, pixelSampleState, hit);
+         });
+ }
+@@ -460,7 +510,17 @@ void CPUAggregate::IntersectShadow(int maxRays, ShadowRayQueue *shadowRayQueue,
+ template <typename TextureEvaluator>
+ void CPUAggregate::PunkRayIntersectShadowTr(int maxRays, ShadowRayQueue *shadowRayQueue,
+                                      SOA<PixelSampleState> *pixelSampleState) const {
++#if defined(PBRT_GPU_OPTIX)
++    const PunkRayTracer aggregate = PunkRayTracePass(
++        "OptiX: shadow rays (transmittance)", maxRays,
++        PBRT_CPU_GPU_LAMBDA() { return shadowRayQueue->Size(); },
++        PBRT_CPU_GPU_LAMBDA(int index) {
++            const ShadowRayWorkItem w = (*shadowRayQueue)[index];
++            return PunkRayToOptix(w.ray, w.tMax, false);
++        });
++#else
+     const PunkRayTracer aggregate = Tracer();
++#endif
+     const bool thinWalls = punkrayThinWalls;
+     PunkRayForQueued(
+         "Trace shadow rays (transmittance)", maxRays,
+@@ -468,7 +528,7 @@ void CPUAggregate::PunkRayIntersectShadowTr(int maxRays, ShadowRayQueue *shadowR
+         PBRT_CPU_GPU_LAMBDA(int index) {
+             const ShadowRayWorkItem w = (*shadowRayQueue)[index];
+             PunkRayTraceTransmittance<TextureEvaluator>(aggregate, thinWalls, w,
+-                                                            pixelSampleState);
++                                                            pixelSampleState, index);
+         });
+ }
+ 
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index a507153..c2ec02e 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -22,6 +22,7 @@
+ 
+ #include <pbrt/cpu/primitive.h>
+ #include <pbrt/gpu/hiprt.h>
++#include <pbrt/gpu/punkrayoptix.h>
+ 
+ #include <map>
+ #include <string>
+@@ -34,6 +35,10 @@ struct PunkRayTracer {
+     Primitive aggregate;
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+     HiprtAccel hiprt;
++#endif
++#if defined(PBRT_GPU_OPTIX)
++    // HWPLAN C: what OptiX found for the queue's rays (CPUAggregate::PunkRayTracePass).
++    OptixAccel optix;
+ #endif
+     PBRT_CPU_GPU pstd::optional<ShapeIntersection> Intersect(const Ray &r, Float tMax) const {
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT) && defined(PBRT_IS_GPU_CODE)
+@@ -49,6 +54,22 @@ struct PunkRayTracer {
+ #endif
+         return aggregate.IntersectP(r, tMax);
+     }
++    // The same for queue item index's own ray: the one its OptiX pass traced.
++    PBRT_CPU_GPU pstd::optional<ShapeIntersection> IntersectQueued(const Ray &r, Float tMax,
++                                                                   int index) const {
++#if defined(PBRT_GPU_OPTIX) && defined(PBRT_IS_GPU_CODE)
++        if (optix)
++            return optix.Intersect(aggregate, r, tMax, index);
++#endif
++        return Intersect(r, tMax);
++    }
++    PBRT_CPU_GPU bool IntersectPQueued(const Ray &r, Float tMax, int index) const {
++#if defined(PBRT_GPU_OPTIX) && defined(PBRT_IS_GPU_CODE)
++        if (optix)
++            return optix.IntersectP(aggregate, r, tMax, index);
++#endif
++        return IntersectP(r, tMax);
++    }
+     PBRT_CPU_GPU explicit operator bool() const { return bool(aggregate); }
+ };
+ 
+@@ -134,6 +155,16 @@ class CPUAggregate : public WavefrontAggregate {
+     // PERFPLAN P1.5: with kept shapes, HIPRT per shape.
+     HiprtShapes *punkrayHiprtShapes = nullptr;
+ #endif
++#if defined(PBRT_GPU_OPTIX)
++    PunkRayOptix *punkrayOptix = nullptr;  // (the world's)
++
++  public:  // (it launches a kernel)
++    // Tracer(), after an OptiX pass over the queue's rays: ray(index) for the first
++    // size() of maxRays items.
++    template <typename Size, typename F>
++    PunkRayTracer PunkRayTracePass(const char *description, int maxRays, Size size,
++                                   F ray) const;
++#endif
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 8a71154..60cfe96 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -15,9 +15,6 @@
+ #include <pbrt/cameras.h>
+ #include <pbrt/film.h>
+ #include <pbrt/filters.h>
+-#ifdef PBRT_GPU_OPTIX
+-#include <pbrt/gpu/optix/aggregate.h>
+-#endif
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/memory.h>
+ #include <optional>
+@@ -129,7 +126,7 @@ class PunkRayStaggeredResource : public pstd::pmr::memory_resource {
+ 
+ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     pstd::pmr::memory_resource *memoryResource, BasicScene &scene)
+-    : memoryResource(memoryResource), exitCopyThread(new std::atomic<bool>(false)) {
++    : memoryResource(memoryResource) {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     if (Options->useGPU)
+         punkrayCaptureSet = CUDATrackedMemoryResource::singleton.CurrentCapture();
+@@ -201,13 +198,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+         allLights.push_back(l);
+     };
+     // Punk Ray (SCENEAPI step 24): the other lights (an image infinite
+-    // light's map) finish while the aggregate is built (not with OptiX, whose
+-    // build mustn't run alongside CPU writes to managed memory).
+-#if defined(PBRT_GPU_OPTIX)
+-    const bool nonAreaLater = false;
+-#else
++    // light's map) finish while the aggregate is built.
+     const bool nonAreaLater = true;
+-#endif
+     {
+         std::vector<Light> made =
+             scene.CreateLights(textures, &shapeIndexToAreaLights, nonAreaLater);
+@@ -243,16 +235,10 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     sampler = scene.GetSampler();
+ 
+     if (Options->useGPU && !Options->gpuHybrid) {
+-#if defined(PBRT_GPU_OPTIX)
+-        CUDATrackedMemoryResource *mr =
+-            dynamic_cast<CUDATrackedMemoryResource *>(memoryResource);
+-        CHECK(mr);
+-        aggregate = new OptiXAggregate(scene, mr, textures, shapeIndexToAreaLights, media,
+-                                       namedMaterials, materials);
+-#elif defined(PBRT_GPU_HIP) || defined(PBRT_GPU_CUDA)
+-        // Punk Ray (GPUPLAN H3a; CUDA without OptiX: HWPLAN C): pbrt's own BVH and primitives traversed in
++#if defined(PBRT_GPU_HIP) || defined(PBRT_GPU_CUDA)
++        // Punk Ray (GPUPLAN H3a): pbrt's own BVH and primitives traversed in
+         // kernels (CPUAggregate launches them on GPU runs); HIPRT replaces the
+-        // traversal in H3b.
++        // traversal in H3b, and OptiX finds triangles first on CUDA (HWPLAN C).
+         aggregate = new CPUAggregate(scene, textures, shapeIndexToAreaLights, media,
+                                      namedMaterials, materials);
+ #else
+@@ -898,14 +884,6 @@ Float WavefrontPathIntegrator::Render() {
+                 UpdateFilm(adaptive ? punkrayPassRuns : maxQueueSize);
+             }
+ 
+-            // Copy updated film pixels to buffer for the display server.
+-            // Punk Ray (GPUPLAN H4.4): CUDA only; HIP (APU, shared memory) reads
+-            // the film directly, with all channels (A, Z, ids).
+-#ifdef PBRT_GPU_OPTIX
+-            if (Options->useGPU && !Options->displayServer.empty())
+-                UpdateDisplayRGBFromFilm(pixelBounds);
+-#endif
+-
+             if (adaptive) {  // the loop's increment goes to the next round
+                 progress.Update(punkrayRoundEnd - sampleIndex);
+                 sampleIndex = punkrayRoundEnd - 1;
+@@ -1251,68 +1229,6 @@ void WavefrontPathIntegrator::StartDisplayThread() {
+     Bounds2i pixelBounds = film.PixelBounds();
+     Vector2i resolution = pixelBounds.Diagonal();
+ 
+-#ifdef PBRT_GPU_OPTIX
+-    if (Options->useGPU) {
+-        // Allocate staging memory on the GPU to store the current WIP
+-        // image.
+-        GPU_CHECK(gpuMalloc(&displayRGB, resolution.x * resolution.y * sizeof(RGB)));
+-        GPU_CHECK(gpuMemset(displayRGB, 0, resolution.x * resolution.y * sizeof(RGB)));
+-
+-        // Host-side memory for the WIP Image.  We'll just let this leak so
+-        // that the lambda passed to DisplayDynamic below doesn't access
+-        // freed memory after Render() returns...
+-        displayRGBHost = new RGB[resolution.x * resolution.y];
+-
+-        // Note that we can't just capture |this| for the member variables
+-        // below because with managed memory on Windows, the CPU and GPU
+-        // can't be accessing the same memory concurrently...
+-        copyThread = new std::thread([exitCopyThread = this->exitCopyThread,
+-                                      displayRGBHost = this->displayRGBHost,
+-                                      displayRGB = this->displayRGB, resolution]() {
+-            GPURegisterThread("DISPLAY_SERVER_COPY_THREAD");
+-
+-            // Copy back to the CPU using a separate stream so that we can
+-            // periodically but asynchronously pick up the latest results
+-            // from the GPU.
+-            gpuStream_t memcpyStream;
+-            GPU_CHECK(gpuStreamCreate(&memcpyStream));
+-            GPUNameStream(memcpyStream, "DISPLAY_SERVER_COPY_STREAM");
+-
+-            // Copy back to the host from the GPU buffer, without any
+-            // synthronization.
+-            while (!*exitCopyThread) {
+-                GPU_CHECK(gpuMemcpyAsync(displayRGBHost, displayRGB,
+-                                           resolution.x * resolution.y * sizeof(RGB),
+-                                           gpuMemcpyDeviceToHost, memcpyStream));
+-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+-
+-                GPU_CHECK(gpuStreamSynchronize(memcpyStream));
+-            }
+-
+-            // Copy one more time to get the final image before exiting.
+-            GPU_CHECK(gpuMemcpy(displayRGBHost, displayRGB,
+-                                  resolution.x * resolution.y * sizeof(RGB),
+-                                  gpuMemcpyDeviceToHost));
+-            GPU_CHECK(gpuDeviceSynchronize());
+-        });
+-
+-        // Now on the CPU side, give the display system a lambda that
+-        // copies values from |displayRGBHost| into its buffers used for
+-        // sending messages to the display program (i.e., tev).
+-        DisplayDynamic(
+-            film.GetFilename(), {resolution.x, resolution.y}, {"R", "G", "B"},
+-            [resolution, this](Bounds2i b, pstd::span<pstd::span<float>> displayValue) {
+-                int index = 0;
+-                for (Point2i p : b) {
+-                    RGB rgb = displayRGBHost[p.x + p.y * resolution.x];
+-                    displayValue[0][index] = rgb.r;
+-                    displayValue[1][index] = rgb.g;
+-                    displayValue[2][index] = rgb.b;
+-                    ++index;
+-                }
+-            });
+-    } else
+-#endif  // PBRT_GPU_OPTIX
+     {
+         // Punk Ray (W3): also stream coverage (A), depth (Z) and the ids when the
+         // film records them, as volpath does (ids as floats, exact to 2^24).
+@@ -1367,23 +1283,10 @@ void WavefrontPathIntegrator::StartDisplayThread() {
+     }
+ }
+ 
+-void WavefrontPathIntegrator::UpdateDisplayRGBFromFilm(Bounds2i pixelBounds) {
+-#if defined(PBRT_GPU_WAVEFRONT_KERNELS)
+-    Vector2i resolution = pixelBounds.Diagonal();
+-    GPUParallelFor(
+-        "Update Display RGB Buffer", resolution.x * resolution.y,
+-        PBRT_CPU_GPU_LAMBDA(int index) {
+-            Point2i p(index % resolution.x, index / resolution.x);
+-            displayRGB[index] = film.GetPixelRGB(p + pixelBounds.pMin);
+-        });
+-#endif  //  PBRT_BUILD_GPU_RENDERER
+-}
+-
+ WavefrontPathIntegrator::~WavefrontPathIntegrator() {
+     // HIPRT objects the aggregate made belong to the world caches (freed with
+     // the world), not to it.
+     delete aggregate;
+-    delete exitCopyThread;
+     delete punkrayRecorder;
+ }
+ 
+@@ -1392,15 +1295,6 @@ void WavefrontPathIntegrator::StopDisplayThread() {
+     if (Options->useGPU) {
+         // Wait until rendering is all done before we start to shut down the
+         // display stuff..
+-#ifdef PBRT_GPU_OPTIX
+-        if (!Options->displayServer.empty()) {
+-            *exitCopyThread = true;
+-            copyThread->join();
+-            delete copyThread;
+-            copyThread = nullptr;
+-        }
+-#endif
+-
+         // Another synchronization to make sure no kernels are running on the
+         // GPU so that we can safely access unified memory from the CPU.
+         GPUWait();
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index babb98c..43ea63f 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -204,7 +204,6 @@ class WavefrontPathIntegrator {
+ 
+     // --display-server methods
+     void StartDisplayThread();
+-    void UpdateDisplayRGBFromFilm(Bounds2i pixelBounds);
+     void StopDisplayThread();
+ 
+     // --interactive support
+@@ -351,9 +350,6 @@ class WavefrontPathIntegrator {
+     PunkRayPathLog *punkrayLog = nullptr;  // PERFPLAN P14
+     PunkRayWavefrontRecorder *punkrayRecorder = nullptr;
+ 
+-    RGB *displayRGB = nullptr, *displayRGBHost = nullptr;
+-    std::atomic<bool> *exitCopyThread;
+-    std::thread *copyThread;
+ };
+ 
+ }  // namespace pbrt
+-- 
+2.43.0
+
