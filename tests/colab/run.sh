@@ -41,7 +41,7 @@ if [ "${PROBE:-0}" != 1 ]; then
     vm cat /content/render.txt > "$out/render.new" && mv "$out/render.new" "$out/render.txt"
   done
   cat "$out/render.txt"
-  vm tar -czf /content/out.tar.gz -C /content/pr/out gpu &&
+  vm tar -czf /content/out.tar.gz -C /content/pr/out . &&
     vm cat /content/out.tar.gz > "$out/out.tar.gz" &&
     vm "echo '$(sha256sum < "$out/out.tar.gz" | cut -d' ' -f1)  /content/out.tar.gz' | sha256sum -c -" &&
     tar -xzf "$out/out.tar.gz" -C "$out"
