@@ -9,7 +9,16 @@ ap.add_argument('--seeds', default='2,0')  # compare_backends.py: 2 for the imag
 ap.add_argument('--filter')
 ap.add_argument('--timeout', type=int, default=600)
 ap.add_argument('--bvh', action='store_true', help="without OptiX, into out/bvh: pbrt's BVH alone")
+ap.add_argument('--both', action='store_true', help='then once more without OptiX (first seed), for the times')
+ap.add_argument('--part', action='store_true', help=argparse.SUPPRESS)
 a = ap.parse_args()
+if a.both:
+    import sys
+    args = [x for x in sys.argv if x != '--both']
+    bad = subprocess.call([sys.executable] + args + ['--part'])
+    bad |= subprocess.call([sys.executable] + args + ['--part', '--bvh', '--seeds', a.seeds.split(',')[0]])
+    print('%d failed' % bad)  # (run.sh waits for this line)
+    raise SystemExit(bad)
 out = os.path.join(here, 'out/bvh' if a.bvh else 'out/gpu')
 os.makedirs(out, exist_ok=True)
 env = dict(os.environ, PUNKRAY_DUMP_AOVS='1')
@@ -45,5 +54,5 @@ for line in open(os.path.join(here, 'scenes.txt')):
             bad += 1
             print('    ' + '\n    '.join(log.strip().splitlines()[-4:]), flush=True)
             break
-print('%d failed' % bad)
+print('%s%d failed' % ('part: ' if a.part else '', bad), flush=True)
 raise SystemExit(bad > 0)
