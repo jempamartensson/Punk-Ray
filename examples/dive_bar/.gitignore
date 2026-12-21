@@ -1,0 +1,6 @@
+# Written by render.sh and by Houdini
+*.usdc
+*.usd
+backup/
+galleries/
+usd/
