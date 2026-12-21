@@ -945,8 +945,9 @@ private:
     float _filmExposure = 0.f;
 };
 
-// GPUPLAN L7.5: pbrt Film parameters of a film stock (camera.cpp).
-std::string HdPunkRay_FilmSensorParams(std::string const &stock, const char *who);
+// GPUPLAN L7.5: pbrt Film parameters of a film stock (camera.cpp). uvCut: the
+// lens's UV edge in nm (pbrt:filmUvCut), 0 = none.
+std::string HdPunkRay_FilmSensorParams(std::string const &stock, float uvCut, const char *who);
 // GPUPLAN L8.1: one of pbrt's named camera sensors (canon_eos_5d_mkii, ...).
 bool HdPunkRay_IsNamedCameraSensor(std::string const &name);
 

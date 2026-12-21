@@ -83,7 +83,11 @@ void HdPunkRayCamera::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
                                 : sv.IsHolding<SdfAssetPath>()
                                     ? sv.UncheckedGet<SdfAssetPath>().GetResolvedPath()
                                     : std::string();
-            sensor = HdPunkRay_FilmSensorParams(stock, GetId().GetText());
+            VtValue uv = get("pbrt:filmUvCut");
+            const float uvCut = uv.IsHolding<float>()    ? uv.UncheckedGet<float>()
+                                : uv.IsHolding<double>() ? float(uv.UncheckedGet<double>())
+                                                         : 410.f;
+            sensor = HdPunkRay_FilmSensorParams(stock, uvCut, GetId().GetText());
         } else if (mode == "table" || HdPunkRay_IsNamedCameraSensor(mode)) {
             // GPUPLAN L8.1/L8.2: a real camera's curves: pbrt's named sensors, or a
             // CSV (wavelength_nm,r,g,b; "# exposure_k:" -> raw DN) such as the
@@ -157,7 +161,13 @@ float HdPunkRayCamera::GetFilmExposure() const
 // GPUPLAN L7.5: Film parameters of the punkrayfilm sensor from a stock JSON
 // (data/film schema): a path, or a name looked up in $PUNKRAY_FILM_DIR and in
 // data/film next to the plugin.
-std::string HdPunkRay_FilmSensorParams(std::string const &stock, const char *who)
+// uvCut: the camera's lens and UV filter, an edge at this wavelength (nm; half
+// the light, 8 nm wide, as in tools/filmsim). Film's blue layer sees violet
+// (380-410 nm) that the eye hardly does, and the smooth spectra pbrt makes of
+// saturated red RGBs rise there (ACEScg 0.4 0.02 0.02 reflects 0.44 at 400 nm): reds
+// turned magenta. pbrt scales each layer to the reference illuminant
+// afterwards, so neutrals stay.
+std::string HdPunkRay_FilmSensorParams(std::string const &stock, float uvCut, const char *who)
 {
     namespace fs = std::filesystem;
     std::vector<fs::path> cands;
@@ -224,9 +234,11 @@ std::string HdPunkRay_FilmSensorParams(std::string const &stock, const char *who
         os.imbue(std::locale::classic());
         os << " \"string sensor\" \"punkrayfilm\" \"float punkrayfilmilluminant\" " << cct
            << " \"float punkrayfilmsensitivity\" [";
-        for (size_t i = 0; i < wl.size(); ++i)
-            os << " " << wl[i] << " " << std::pow(10.0, r[i]) << " " << std::pow(10.0, g[i])
-               << " " << std::pow(10.0, b[i]);
+        for (size_t i = 0; i < wl.size(); ++i) {
+            const double lens = uvCut > 0 ? 0.5 + 0.5 * std::erf((wl[i] - uvCut) / 8.0) : 1.0;
+            os << " " << wl[i] << " " << lens * std::pow(10.0, r[i]) << " "
+               << lens * std::pow(10.0, g[i]) << " " << lens * std::pow(10.0, b[i]);
+        }
         os << " ]";
         return os.str();
     }

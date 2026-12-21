@@ -246,7 +246,9 @@ Film: `pbrt:sensor` film with `pbrt:filmStock` (a stock in `data/film`) and `pbr
 (stops) renders each emulsion layer's exposure from the scene spectrum (0.18 = mid grey).
 `tools/filmsim/filmsim.py` develops that (halation, MTF, characteristic curves, grain, dyes,
 printing, projection) into ACEScg; `tools/filmsim/make_ocio.py` writes `punkray-film.ocio` whose
-views show the look live in the viewport (no grain/halation/MTF there). Only synthetic stocks
+views show the look live in the viewport (no grain/halation/MTF there). The film sits behind a
+lens and UV filter that cuts at `pbrt:filmUvCut` nm (410; 0 = none): without it saturated reds
+turn magenta, as film sees violet the eye doesn't. Only synthetic stocks
 ship for now (`data/film/README.md`).
 Real cameras: `pbrt:sensor` can also be one of pbrt's published camera curves (`canon_eos_5d_mkii`,
 Nikon D850, Sony A7 III, ...) or `table` with `pbrt:sensorFile` (a `wavelength_nm,r,g,b` CSV such as
