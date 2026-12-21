@@ -204,6 +204,10 @@ CAMERA_SETTINGS = [
      'and finish it with tools/filmsim/filmsim.py.', ('pbrt:sensor', 'film')),
     ('pbrt:filmExposure', 'Film Exposure (stops)', 'float', 0.0, (-6, 6), 'Sensor',
      'Exposure trim of the film sensor, in stops.', ('pbrt:sensor', 'film')),
+    ('pbrt:filmUvCut', 'Film UV Cut (nm)', 'float', 410.0, (0, 450), 'Sensor',
+     'The lens and UV filter in front of the film: violet and ultraviolet below this wavelength '
+     'don\'t reach it. The eye hardly sees that light but film does, and saturated reds turn '
+     'magenta with it. 0: no filter.', ('pbrt:sensor', 'film')),
     ('pbrt:lensFile', 'Lens File', 'file', '', None, 'Lens',
      'A pbrt lens file (tools/lens/prescription2pbrt.py writes them): renders through the real '
      'lens (pbrt realistic camera) with the camera\'s f-stop and focus distance; the lens sets '

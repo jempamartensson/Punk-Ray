@@ -92,6 +92,17 @@ with tempfile.TemporaryDirectory() as td:
     dt = time.time() - t
     check('4K post pass in seconds', dt < 60, '%.1f s' % dt)
 
+# The camera's UV filter: a neutral reads the same with and without, and light
+# the eye hardly sees (380-405 nm) no longer exposes the blue layer.
+flat = F.illuminant(neg.ill, neg.wl)[None, :]
+flat = 0.18 * flat / (flat @ F.cie_cmf(neg.wl)[:, 1])
+g0, g1 = neg.layer_response(flat, 0)[0], neg.layer_response(flat)[0]
+check('UV filter keeps greys', np.abs(g1 - 0.18).max() < 1e-9 and np.abs(g0 - 0.18).max() < 1e-9,
+      '%s' % np.round(g1, 4))
+violet = flat * (neg.wl < 405)
+v0, v1 = neg.layer_response(violet, 0)[0, 2], neg.layer_response(violet)[0, 2]
+check('UV filter stops violet', v1 < 0.15 * v0, 'blue layer %.4f -> %.4f' % (v0, v1))
+
 # Real stocks, when converted locally (tools/filmsim/import_spektrafilm.py;
 # not shipped): Vision3 negatives printed on 2383, greys around mid grey.
 real = os.environ.get('PUNKRAY_FILM_DIR')

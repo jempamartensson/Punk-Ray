@@ -241,6 +241,33 @@
     }
 
     parm {
+        name    "xn__pbrtfilmUvCut_control_79a"
+        label   "Film UV Cut (nm)"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtfilmUvCut_6wa"
+        label   "Film UV Cut (nm)"
+        type    float
+        size    1
+        default { 410.0 }
+        range   { 0 450 }
+        help    "The lens and UV filter in front of the film: violet and ultraviolet below this wavelength don't reach it. The eye hardly sees that light but film does, and saturated reds turn magenta with it. 0: no filter."
+        parmtag { "spare_category" "Sensor" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtfilmUvCut_control_79a == block } { xn__pbrtfilmUvCut_control_79a == none }"
+        hidewhen "{ xn__pbrtsensor_bsa != "film" }"
+    }
+
+    parm {
         name    "xn__pbrtlensFile_control_l8a"
         label   "Lens File"
         type    string

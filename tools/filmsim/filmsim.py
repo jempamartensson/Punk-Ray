@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cie_data as C
 
 LOG2 = math.log10(2)
+LENS_UV_CUT = 410.0  # nm, the camera's lens and UV filter (pbrt:filmUvCut)
 
 
 # --- spectra -------------------------------------------------------------------
@@ -87,6 +88,13 @@ def illuminant(desc, wl, default=5500.0):
     return daylight(wl, T) if desc.get('type') == 'daylight' else blackbody(wl, T)
 
 
+def uv_edge(wl, cut, width):
+    """Transmission of a UV filter: half at cut (nm), 0 = no filter."""
+    if not cut > 0:
+        return np.ones_like(np.asarray(wl, float))
+    return 0.5 + 0.5 * np.vectorize(math.erf)((np.asarray(wl, float) - cut) / width)
+
+
 # ACEScg from XYZ (D60 white; AP1)
 XYZ_TO_ACESCG = np.array([[1.6410234, -0.3248033, -0.2364247],
                           [-0.6636629, 1.6153316, 0.0167563],
@@ -134,13 +142,15 @@ class Stock:
         od = D @ self.dyes.T + self.base[None, :]
         return 10.0 ** (-od)
 
-    def layer_response(self, spectrum):
+    def layer_response(self, spectrum, lens_uv_cut=LENS_UV_CUT):
         """Relative layer exposures of a spectrum (N, nwl), normalized as pbrt's
-        punkrayfilm sensor: the reference illuminant at 1 nit reads 1."""
+        punkrayfilm sensor: the reference illuminant at 1 nit reads 1. Through
+        the camera's lens and UV filter, as the delegate's pbrt:filmUvCut."""
+        sens = self.sens * uv_edge(self.wl, lens_uv_cut, 8.0)[:, None]
         ref = illuminant(self.ill, self.wl)
         y = cie_cmf(self.wl)[:, 1]
-        norm = (ref / (ref @ y)) @ self.sens  # (3,)
-        return (spectrum @ self.sens) / norm
+        norm = (ref / (ref @ y)) @ sens  # (3,)
+        return (spectrum @ sens) / norm
 
 
 # --- the LUT: densities -> ACEScg ------------------------------------------------
@@ -158,7 +168,7 @@ def build_density_lut(neg, prt, n, printer_lights, projector_T=6000.0, view=None
             sys.exit('a negative needs --print')
         lamp = illuminant(prt.ill, wl, 3200.0)  # the printer lamp the print is made for
         if uv_cut > 0:  # the printer's UV filter / glass (assumed: an edge, 10 nm wide)
-            lamp = lamp * (0.5 + 0.5 * np.vectorize(math.erf)((wl - uv_cut) / 10.0))
+            lamp = lamp * uv_edge(wl, uv_cut, 10.0)
     if neg.type == 'negative' and prt.d.get('enlarger'):
         # A colour enlarger (spektrafilm's model): the lamp through dichroic
         # C/M/Y filters, exposure normalized by the geometric mean of the
@@ -258,7 +268,7 @@ def write_pfm(p, a):
         a.tofile(f)
 
 
-def read_image(p, stock, spectral):
+def read_image(p, stock, spectral, lens_uv_cut=LENS_UV_CUT):
     if p.endswith('.pfm'):
         return read_pfm(p)
     import OpenEXR
@@ -273,6 +283,7 @@ def read_image(p, stock, spectral):
             # bucket; integrate over each bucket's width.
             cube = cube * (np.gradient(lam) / 106.856895)
             sens = np.stack([np.interp(lam, stock.wl, stock.sens[:, c]) for c in range(3)], 1)
+            sens = sens * uv_edge(lam, lens_uv_cut, 8.0)[:, None]
             ref = illuminant(stock.ill, lam)
             y = np.interp(lam, stock.wl, cie_cmf(stock.wl)[:, 1])
             norm = (ref / (ref @ y)) @ sens
@@ -353,6 +364,8 @@ def main():
     ap.add_argument('--printer-lights', type=float, nargs=3, default=(0, 0, 0))
     ap.add_argument('--printer-uv-cut', type=float, default=410.0,
                     help='nm, the printer\'s UV filter edge (0: none)')
+    ap.add_argument('--lens-uv-cut', type=float, default=LENS_UV_CUT,
+                    help='nm, with --spectral: the camera\'s UV filter edge (0: none)')
     ap.add_argument('--frame', type=int, default=1)
     ap.add_argument('--no-grain', action='store_true')
     ap.add_argument('--no-halation', action='store_true')
@@ -366,7 +379,7 @@ def main():
     t0 = time.time()
     neg = Stock(args.stock)
     prt = Stock(args.print_stock) if args.print_stock else None
-    E = np.maximum(read_image(args.input, neg, args.spectral), 0)
+    E = np.maximum(read_image(args.input, neg, args.spectral, args.lens_uv_cut), 0)
     h, w, _ = E.shape
     px_mm = args.film_width_mm / w
 
