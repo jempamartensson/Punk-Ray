@@ -982,6 +982,7 @@ static bool _RunTool(const std::vector<std::string> &args, const std::string &lo
     for (char **e = environ; e && *e; ++e)
         if (strncmp(*e, "LD_LIBRARY_PATH=", 16) && strncmp(*e, "LD_PRELOAD=", 11))
             envs.emplace_back(*e);
+    envs.push_back("PBRT_PARENT_PID=" + std::to_string(getpid()));  // ends with this process
     std::vector<char *> envp;
     for (auto &e : envs)
         envp.push_back(const_cast<char *>(e.c_str()));
@@ -1000,6 +1001,37 @@ static bool _RunTool(const std::vector<std::string> &args, const std::string &lo
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+// The folder of converted images ("" without one: PUNKRAY_CONVERTED_IMAGES,
+// GetConvertedImage).
+static const std::string &_ConvertedDir()
+{
+    static const std::string dir = [] {
+        std::string d = HdPunkRay_Getenv("CONVERTED_IMAGES");
+        if (d.empty()) {
+            const char *xdg = getenv("XDG_CACHE_HOME");
+            const char *home = getenv("HOME");
+            d = xdg && *xdg ? std::string(xdg) + "/punkray/converted"
+                : home && *home ? std::string(home) + "/.cache/punkray/converted"
+                                : std::string();
+        }
+        std::error_code ec;
+        if (!d.empty())
+            std::filesystem::create_directories(d, ec);
+        return d;
+    }();
+    return dir;
+}
+
+static std::string _PathHash(const std::string &path)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : path)
+        h = (h ^ c) * 1099511628211ull;
+    char hash[32];
+    snprintf(hash, sizeof(hash), "%016llx", (unsigned long long)h);
+    return hash;
+}
+
 std::string HdPunkRayRenderDelegate::GetEquiAreaTexture(const std::string &latlong)
 {
     struct stat st;
@@ -1013,9 +1045,38 @@ std::string HdPunkRayRenderDelegate::GetEquiAreaTexture(const std::string &latlo
     auto it = _equiAreaCache.find(key);
     if (it != _equiAreaCache.end())
         return it->second;
-    std::string out = NewTempPath("env", ".exr");
-    if (!_MakeEquiArea(latlong, out))
-        out.clear();
+    // Kept with the converted images: an 8k sky takes minutes of CPU time, and
+    // every new process needs it. The source's time is in the name, so an edited
+    // file gets another one (a kept world must see the change).
+    std::string out;
+    if (const std::string &dir = _ConvertedDir();
+        !dir.empty() && access(dir.c_str(), W_OK) == 0) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const std::string stem = _PathHash(fs::absolute(latlong, ec).lexically_normal().string());
+        char time[40];
+        snprintf(time, sizeof(time), "-%llx.%lx-%llx.equiarea.exr", (long long)st.st_mtim.tv_sec,
+                 (long)st.st_mtim.tv_nsec, (long long)st.st_size);
+        out = dir + "/" + stem + time;
+        if (access(out.c_str(), R_OK) != 0) {
+            // This file's older versions go (after a week: another process may
+            // still read one).
+            for (auto &e : fs::directory_iterator(dir, ec)) {
+                std::error_code ec2;
+                const auto t = fs::last_write_time(e.path(), ec2);
+                if (!ec2 && TfStringStartsWith(e.path().filename().string(), stem + "-") &&
+                    t < fs::file_time_type::clock::now() - std::chrono::hours(24 * 7))
+                    fs::remove(e.path(), ec2);
+            }
+            if (!_MakeEquiArea(latlong, out))
+                out.clear();
+        }
+    }
+    if (out.empty()) {
+        out = NewTempPath("env", ".exr");
+        if (!_MakeEquiArea(latlong, out))
+            out.clear();
+    }
     _equiAreaCache[key] = out;
     return out;
 }
@@ -1026,7 +1087,7 @@ bool HdPunkRayRenderDelegate::_MakeEquiArea(const std::string &latlong, const st
         _FindTool(std::filesystem::path(_PbrtExecutable()).parent_path(), "punkray-imgtool",
                   "imgtool");
     // Through a temporary file, so `out` is replaced in one step.
-    const std::string tmp = out + ".tmp.exr";
+    const std::string tmp = out + ".tmp" + std::to_string(getpid()) + ".exr";
     bool ok = _RunTool({imgtool, "makeequiarea", latlong, "--outfile", tmp},
                        NewTempPath("imgtool", ".log")) &&
               rename(tmp.c_str(), out.c_str()) == 0;
@@ -1196,29 +1257,12 @@ std::string HdPunkRayRenderDelegate::GetConvertedImage(const std::string &file)
 #ifdef PUNKRAY_HOUDINI
     std::lock_guard<std::mutex> l(_convertMutex);
     namespace fs = std::filesystem;
-    static const std::string dir = [] {
-        std::string d = HdPunkRay_Getenv("CONVERTED_IMAGES");
-        if (d.empty()) {
-            const char *xdg = getenv("XDG_CACHE_HOME");
-            const char *home = getenv("HOME");
-            d = xdg && *xdg ? std::string(xdg) + "/punkray/converted"
-                : home && *home ? std::string(home) + "/.cache/punkray/converted"
-                                : std::string();
-        }
-        std::error_code ec;
-        if (!d.empty())
-            fs::create_directories(d, ec);
-        return d;
-    }();
+    const std::string &dir = _ConvertedDir();
     if (dir.empty())
         return {};
     std::error_code ec;
     const std::string abs = fs::absolute(file, ec).lexically_normal().string();
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : abs)
-        h = (h ^ c) * 1099511628211ull;
-    char hash[32];
-    snprintf(hash, sizeof(hash), "%016llx", (unsigned long long)h);
+    const std::string hash = _PathHash(abs);
 
     // (tile text, source) pairs; one pair with empty text for a plain file.
     std::vector<std::pair<std::string, std::string>> sources;
@@ -2136,12 +2180,21 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
                     : std::string();
             for (auto &[key, text] : lightChunks)
                 chunks.push_back({key, epoch + text});
+            // The session takes the view from the text and the world from the
+            // chunks. The world goes into the text only for an export or a
+            // checkpoint's hash (a big scene: 100 MB joined and copied again at
+            // every camera move).
+            const bool worldText =
+                !sceneApi || !checkpoint.empty() ||
+                !GetSetting<std::string>(HdPunkRaySettingsTokens->exportPath, "").empty();
             for (auto &[key, text] : shared) {
-                os << text;
+                if (worldText)
+                    os << text;
                 chunks.push_back({key, epoch + text});
             }
             for (auto &c : geomChunks) {
-                os << c.text;
+                if (worldText)
+                    os << c.text;
                 chunks.push_back({c.key, epoch + std::move(c.text), std::move(c.buffers)});
             }
         }
@@ -2234,9 +2287,10 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
             exe = hip;
             _renderDevice = "gpu";
             extra.push_back("--gpu");
-            // HIPRT's fast builder: 10x faster builds, trace time within noise.
+            // HIPRT's builder: "fast" traces a big scene 1.4 times slower,
+            // "quality" no faster than this one. PUNKRAY_BVH_QUALITY: another.
             extra.push_back("--bvh-quality");
-            extra.push_back("fast");
+            extra.push_back(HdPunkRay_Getenv("BVH_QUALITY", "balanced"));
             const int gpuDevice = GetSetting<int>(HdPunkRaySettingsTokens->gpuDevice, -1);
             if (gpuDevice >= 0) {
                 extra.push_back("--gpu-device");

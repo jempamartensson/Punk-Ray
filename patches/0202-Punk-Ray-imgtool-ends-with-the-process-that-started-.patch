@@ -1,0 +1,53 @@
+From d3462e2b80bf401db0fd0ce78ca0a0011883dde5 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 21 Dec 2026 10:27:59 +0100
+Subject: [PATCH] Punk Ray: imgtool ends with the process that started it
+
+As punkray does (PBRT_PARENT_PID). A session stopped while it converted a dome
+map left the conversion running, minutes of CPU time for an 8k sky.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/cmd/imgtool.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/pbrt/cmd/imgtool.cpp b/src/pbrt/cmd/imgtool.cpp
+index 3a4bb1a..9bcf200 100644
+--- a/src/pbrt/cmd/imgtool.cpp
++++ b/src/pbrt/cmd/imgtool.cpp
+@@ -48,6 +48,12 @@ extern "C" {
+ 
+ #include <flip.h>
+ 
++#include <chrono>
++#include <thread>
++#ifndef PBRT_IS_WINDOWS
++#include <unistd.h>
++#endif
++
+ using namespace pbrt;
+ 
+ struct CommandUsage {
+@@ -2470,6 +2476,19 @@ int scale_optix(std::vector<std::string> args) {
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ 
+ int main(int argc, char *argv[]) {
++    // Punk Ray: when run by the Hydra delegate, end with its process (as punkray
++    // does): a stopped session left a sky's conversion running.
++#ifndef PBRT_IS_WINDOWS
++    if (const char *pp = getenv("PBRT_PARENT_PID")) {
++        const pid_t parent = (pid_t)atoi(pp);
++        std::thread([parent]() {
++            while (getppid() == parent)
++                std::this_thread::sleep_for(std::chrono::milliseconds(500));
++            std::_Exit(2);
++        }).detach();
++    }
++#endif
++
+     PBRTOptions opt;
+     InitPBRT(opt);
+ 
+-- 
+2.43.0
+

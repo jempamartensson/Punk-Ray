@@ -1,0 +1,504 @@
+From af21abb762c7d1ec632fdbd5fecaee06fde42053 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 21 Dec 2026 10:27:59 +0100
+Subject: [PATCH] Punk Ray: authored instances are HIPRT instances
+
+They were custom leaves, each walking pbrt's BVH of its prototype in software;
+only shapes promoted by an edit used HIPRT instances. Now every instance of a
+prototype made of plain triangles does, sharing one geometry per prototype.
+Others (alpha, curves, instances inside) stay custom leaves, as does everything
+with HIPRT_INSTANCES=0. Moore Lane (174,553 of 297,714 instances), a sample at
+960x540: tracing 954 -> 515 ms with the fast builder, 606 -> 356 ms with the
+balanced one. Test: PunkRayAPI.HardwareInstances.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/gpu/hiprt.cpp       | 247 +++++++++++++++++++++++------------
+ src/pbrt/gpu/hiprt.h         |  14 ++
+ src/pbrt/punkrayapi_test.cpp | 105 +++++++++++++++
+ 3 files changed, 283 insertions(+), 83 deletions(-)
+
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 42222ef..4750b0a 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -25,6 +25,7 @@
+ #include <pbrt/shapes.h>
+ 
+ #include <algorithm>
++#include <map>
+ #include <atomic>
+ 
+ #include <cstdlib>
+@@ -420,7 +421,7 @@ static void HiprtWarmUpNow() {
+     GPU_CHECK(gpuFree(dB));
+ }
+ 
+-// A top-level primitive HIPRT can intersect as a hardware triangle: a static,
++// A primitive HIPRT can intersect as a hardware triangle: a static,
+ // alpha-free Triangle (GeometricPrimitive or SimplePrimitive).
+ static bool HardwareTriangle(Primitive prim, Point3f v[3]) {
+     Shape shape;
+@@ -948,20 +949,173 @@ HiprtAccel HiprtShapes::Flat(Primitive top, const std::vector<Primitive> &shapeR
+     return BuildHiprtAccel(top, copy, int(prims.size()));
+ }
+ 
++static std::atomic<int> lastInstances{0};
++int PunkRayHiprtInstances() {
++    return lastInstances;
++}
++
++void HiprtShapes::SplitOthers(const std::vector<Primitive> &otherRoots) {
++    split = true;
++    lastInstances = 0;
++    const char *env = PunkRayGetenv("HIPRT_INSTANCES");
++    if (env && std::string(env) == "0") {
++        softOthers = otherRoots;
++        return;
++    }
++    Timer timer;
++    // The prototypes, in order of appearance (by address: pbrt makes one
++    // primitive per object definition).
++    std::map<const void *, int> index;
++    std::vector<Primitive> roots;
++    std::vector<int> protoOf(otherRoots.size(), -1);
++    for (size_t i = 0; i < otherRoots.size(); ++i)
++        if (const TransformedPrimitive *tp = otherRoots[i].CastOrNullptr<TransformedPrimitive>()) {
++            const Primitive proto = tp->PunkRayPrimitive();
++            auto it = index.emplace(proto.ptr(), int(roots.size()));
++            if (it.second)
++                roots.push_back(proto);
++            // (HIPRT inverts the frame.)
++            const Float det = Determinant(tp->PunkRayRenderFromPrimitive()->GetMatrix());
++            if (det != 0 && IsFinite(det) && IsFinite(1 / det))
++                protoOf[i] = it.first->second;
++        }
++    auto leaves = [](const Primitive &p) {
++        const BVHAggregate *bvh = p.CastOrNullptr<BVHAggregate>();
++        return bvh ? std::make_pair(bvh->PunkRayPrims(), bvh->PunkRayPrimCount())
++                   : std::make_pair(&p, 1);
++    };
++    std::vector<char> hardware(roots.size());
++    ParallelFor(0, int64_t(roots.size()), [&](int64_t k) {
++        const auto [prims, n] = leaves(roots[k]);
++        Point3f v[3];
++        hardware[k] = n > 0 && std::all_of(prims, prims + n, [&](Primitive p) {
++            return HardwareTriangle(p, v);
++        });
++    });
++    protos.resize(roots.size());
++    for (size_t i = 0; i < otherRoots.size(); ++i) {
++        const int k = protoOf[i];
++        if (k < 0 || !hardware[k]) {
++            softOthers.push_back(otherRoots[i]);
++            continue;
++        }
++        Entry &e = protos[k];
++        if (!e.built) {
++            if (const BVHAggregate *bvh = roots[k].CastOrNullptr<BVHAggregate>())
++                Build(e, bvh->PunkRayPrims(), bvh->PunkRayPrimCount());
++            else {
++                e.copy = WorldBuffer(&roots[k], 1);
++                Build(e, e.copy, 1);
++            }
++            CHECK(e.tri && !e.custom);
++        }
++        instances.push_back({otherRoots[i].Cast<TransformedPrimitive>(), k});
++    }
++    lastInstances = int(instances.size());
++    LOG_VERBOSE("HIPRT: %d instances of %d prototypes, %d other roots as custom leaves, %.3f s",
++                int(instances.size()),
++                int(std::count(hardware.begin(), hardware.end(), char(1))),
++                int(softOthers.size()), timer.ElapsedSeconds());
++}
++
++void HiprtShapes::Assemble(HiprtAccel *accel) {
++    // The scenes and their instance tables.
++    DestroyWorldScene(triScene);
++    DestroyWorldScene(customScene);
++    FreeWorldBuffer(tables);
++    triScene = customScene = nullptr;
++    std::vector<hiprtGeometry> triGeoms, customGeoms;
++    std::vector<const void *> triPrims, triIndex, customPrims, customIndex;
++    std::vector<const TransformedPrimitive *> triXforms;
++    bool anyFrame = false;
++    auto add = [&](const Entry &e) {
++        if (e.tri) {
++            triGeoms.push_back(e.tri);
++            triPrims.push_back(e.prims);
++            triIndex.push_back(e.triIndex);
++            triXforms.push_back(e.inst);
++            anyFrame |= e.inst != nullptr;
++        }
++        if (e.custom) {
++            customGeoms.push_back(e.custom);
++            customPrims.push_back(e.prims);
++            customIndex.push_back(e.customIndex);
++        }
++    };
++    if (group.active)
++        add(group.e);
++    for (const Entry &e : entries)
++        add(e);
++    add(others);
++    add(whole);
++    for (const auto &[tp, k] : instances) {
++        triGeoms.push_back(protos[k].tri);
++        triPrims.push_back(protos[k].prims);
++        triIndex.push_back(protos[k].triIndex);
++        triXforms.push_back(tp);
++        anyFrame = true;
++    }
++    std::vector<const void *> all;
++    for (auto *v : {&triPrims, &triIndex, &customPrims, &customIndex})
++        all.insert(all.end(), v->begin(), v->end());
++    all.insert(all.end(), triXforms.begin(), triXforms.end());
++    const void **d = WorldBuffer(all.data(), all.size());
++    tables = (void *)d;
++    // One geometry of a kind is traversed alone (a scene costs up to 10%), unless
++    // it has a frame.
++    const void *const *xformTable = d + 2 * triPrims.size() + 2 * customPrims.size();
++    if (triGeoms.size() == 1 && !anyFrame) {
++        accel->triGeom = triGeoms[0];
++        accel->prims = (const Primitive *)triPrims[0];
++        accel->triPrim = (const int *)triIndex[0];
++    } else if (!triGeoms.empty()) {
++        triScene = BuildWorldScene(HiprtContext(), triGeoms, &triXforms);
++        accel->triScene = triScene;
++        accel->triInstPrims = (const Primitive *const *)d;
++        accel->triInstIndex = (const int *const *)(d + triPrims.size());
++        if (anyFrame)
++            accel->triInstXform = (const TransformedPrimitive *const *)xformTable;
++    }
++    d += 2 * triPrims.size();
++    if (!customGeoms.empty() && !funcTable)
++        funcTable = WorldFuncTable(HiprtContext());
++    if (customGeoms.size() == 1) {
++        accel->geom = customGeoms[0];
++        accel->funcTable = funcTable;
++        accel->customPrims = (const Primitive *)customPrims[0];
++        accel->customPrim = (const int *)customIndex[0];
++    } else if (!customGeoms.empty()) {
++        customScene = BuildWorldScene(HiprtContext(), customGeoms);
++        accel->customScene = customScene;
++        accel->funcTable = funcTable;
++        accel->customInstPrims = (const Primitive *const *)d;
++        accel->customInstIndex = (const int *const *)(d + customPrims.size());
++    }
++    triInstances = int(triGeoms.size());
++    customInstances = int(customGeoms.size());
++}
++
+ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shapeRoots,
+-                               const std::vector<Primitive> &otherRoots,
++                               const std::vector<Primitive> &allOtherRoots,
+                                const std::vector<int> &refit) {
+     HiprtAccel accel;
+     if (!top || HiprtDisabled())
+         return accel;
++    if (!split) {
++        InHiprtCacheDir inCacheDir;
++        SplitOthers(allOtherRoots);
++    }
++    const std::vector<Primitive> &otherRoots = softOthers;
+     // PERFPLAN P1.10: the first Update makes the never-edited group (then the
+     // scene assembly below finds it alone and traverses it without a scene).
+     bool regroup = false;
++    bool firstWhole = false;  // no group, but instances: the rest in one geometry
+     if (!updated) {
+         updated = true;
+-        if (!GroupOn())
++        if (!GroupOn() && instances.empty())
+             return flat = Flat(top, shapeRoots, otherRoots);
+-        regroup = true;
++        regroup = GroupOn();
++        firstWhole = !regroup;
+     }
+     // (Its index arrays and prims copy are the world's memory.)
+     DestroyWorldGeometry(flat.triGeom);
+@@ -990,7 +1144,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+         return group.active && i < group.roots.size() && group.roots[i] &&
+                group.roots[i] == shapeRoots[i] && !refitSet.count(int(i));
+     };
+-    if (!regroup && !(wholeEnv && std::string(wholeEnv) == "0")) {
++    if (!regroup && (firstWhole || !(wholeEnv && std::string(wholeEnv) == "0"))) {
+         int64_t total = int64_t(otherRoots.size()), cost = 0;
+         for (size_t i = 0; i < shapeRoots.size(); ++i) {
+             const Primitive root = shapeRoots[i];
+@@ -1009,7 +1163,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+         }
+         if (!group.active && !others.built && !otherRoots.empty())
+             cost += 1000 + int64_t(otherRoots.size());
+-        if (cost > 2 * total) {
++        if (cost > 2 * total || firstWhole) {
+             for (Entry &e : entries)
+                 Release(e);
+             entries.clear();
+@@ -1027,7 +1181,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+                 regroup = true;
+             }
+         }
+-        if (cost > 2 * total && !regroup) {
++        if ((cost > 2 * total || firstWhole) && !regroup) {
+             std::vector<Primitive> prims;
+             prims.reserve(total);
+             for (Primitive root : shapeRoots) {
+@@ -1042,17 +1196,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             prims.insert(prims.end(), otherRoots.begin(), otherRoots.end());
+             whole.copy = WorldBuffer(prims.data(), prims.size());
+             Build(whole, whole.copy, int(prims.size()));
+-            accel.triGeom = whole.tri;
+-            accel.prims = whole.prims;
+-            accel.triPrim = whole.triIndex;
+-            if (whole.custom) {
+-                if (!funcTable)
+-                    funcTable = WorldFuncTable(context);
+-                accel.geom = whole.custom;
+-                accel.funcTable = funcTable;
+-                accel.customPrims = whole.prims;
+-                accel.customPrim = whole.customIndex;
+-            }
++            Assemble(&accel);
+             accel.root = top;
+             LOG_VERBOSE("HIPRT: %d prims in one geometry (changed shapes' cost %d), %.3f s",
+                         int(prims.size()), int(cost), timer.ElapsedSeconds());
+@@ -1141,74 +1285,11 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+     }
+     const double geomSeconds = timer.ElapsedSeconds();
+ 
+-    // The scenes and their instance tables.
+-    DestroyWorldScene(triScene);
+-    DestroyWorldScene(customScene);
+-    FreeWorldBuffer(tables);
+-    triScene = customScene = nullptr;
+-    std::vector<hiprtGeometry> triGeoms, customGeoms;
+-    std::vector<const void *> triPrims, triIndex, customPrims, customIndex;
+-    std::vector<const TransformedPrimitive *> triXforms;
+-    bool anyFrame = false;
+-    auto add = [&](const Entry &e) {
+-        if (e.tri) {
+-            triGeoms.push_back(e.tri);
+-            triPrims.push_back(e.prims);
+-            triIndex.push_back(e.triIndex);
+-            triXforms.push_back(e.inst);
+-            anyFrame |= e.inst != nullptr;
+-        }
+-        if (e.custom) {
+-            customGeoms.push_back(e.custom);
+-            customPrims.push_back(e.prims);
+-            customIndex.push_back(e.customIndex);
+-        }
+-    };
+-    if (group.active)
+-        add(group.e);
+-    for (const Entry &e : entries)
+-        add(e);
+-    add(others);
+-    std::vector<const void *> all;
+-    for (auto *v : {&triPrims, &triIndex, &customPrims, &customIndex})
+-        all.insert(all.end(), v->begin(), v->end());
+-    all.insert(all.end(), triXforms.begin(), triXforms.end());
+-    const void **d = WorldBuffer(all.data(), all.size());
+-    tables = (void *)d;
+-    // One geometry of a kind is traversed alone (a scene costs up to 10%), unless
+-    // it has a frame.
+-    const void *const *xformTable = d + 2 * triPrims.size() + 2 * customPrims.size();
+-    if (triGeoms.size() == 1 && !anyFrame) {
+-        accel.triGeom = triGeoms[0];
+-        accel.prims = (const Primitive *)triPrims[0];
+-        accel.triPrim = (const int *)triIndex[0];
+-    } else if (!triGeoms.empty()) {
+-        triScene = BuildWorldScene(context, triGeoms, &triXforms);
+-        accel.triScene = triScene;
+-        accel.triInstPrims = (const Primitive *const *)d;
+-        accel.triInstIndex = (const int *const *)(d + triPrims.size());
+-        if (anyFrame)
+-            accel.triInstXform = (const TransformedPrimitive *const *)xformTable;
+-    }
+-    d += 2 * triPrims.size();
+-    if (!customGeoms.empty() && !funcTable)
+-        funcTable = WorldFuncTable(context);
+-    if (customGeoms.size() == 1) {
+-        accel.geom = customGeoms[0];
+-        accel.funcTable = funcTable;
+-        accel.customPrims = (const Primitive *)customPrims[0];
+-        accel.customPrim = (const int *)customIndex[0];
+-    } else if (!customGeoms.empty()) {
+-        customScene = BuildWorldScene(context, customGeoms);
+-        accel.customScene = customScene;
+-        accel.funcTable = funcTable;
+-        accel.customInstPrims = (const Primitive *const *)d;
+-        accel.customInstIndex = (const int *const *)(d + customPrims.size());
+-    }
++    Assemble(&accel);
+     accel.root = top;
+     LOG_VERBOSE("HIPRT: %d shapes built, %d moved, %d refit, %d left the group, %d triangle "
+                 "and %d custom instances, %.3f s (geometries %.3f s, scenes %.3f s)",
+-                built, moved, refitted, left, int(triGeoms.size()), int(customGeoms.size()),
++                built, moved, refitted, left, triInstances, customInstances,
+                 timer.ElapsedSeconds(),
+                 geomSeconds, timer.ElapsedSeconds() - geomSeconds);
+     return accel;
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index 7f78995..df0206c 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -290,6 +290,15 @@ class HiprtShapes {
+     };
+     std::vector<Entry> entries;
+     Entry others;
++    // Authored instances (among the other roots) of prototypes made of hardware
++    // triangles alone: one geometry per prototype, a HIPRT instance each, as
++    // promoted shapes (P1.5b). softOthers: the rest, custom leaves as before.
++    // Split at the first Update (the other roots stay the same).
++    bool split = false;
++    std::vector<Primitive> softOthers;
++    std::vector<Entry> protos;
++    std::vector<std::pair<const TransformedPrimitive *, int>> instances;  // its protos index
++    void SplitOthers(const std::vector<Primitive> &otherRoots);
+     // PERFPLAN P1.7: all prims in one geometry, when building the changed
+     // shapes' would cost more (many small shapes: a geometry per curve).
+     Entry whole;
+@@ -318,11 +327,16 @@ class HiprtShapes {
+     hiprtScene triScene = nullptr, customScene = nullptr;
+     hiprtFuncTable funcTable = nullptr;
+     void *tables = nullptr;
++    // The scenes over every geometry kept (and the instances) into accel.
++    void Assemble(HiprtAccel *accel);
++    int triInstances = 0, customInstances = 0;  // (of the last one: the log)
+     static void Release(Entry &e);
+     static void Build(Entry &e, const Primitive *prims, int n, bool refittable = false);
+     static bool Refit(Entry &e);
+ };
+ HiprtShapes *NewWorldHiprtShapes();
++// Authored instances traced as HIPRT instances in the last world made (tests).
++int PunkRayHiprtInstances();
+ 
+ // GPUPLAN L4 A (pbrt --serve): creates the HIPRT context and builds (then
+ // frees) a one-triangle and a one-box geometry, so the build kernels are
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 5997537..f7ed932 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -35,6 +35,11 @@
+ #include <pbrt/gpu/backend.h>
+ #include <pbrt/gpu/util.h>
+ #endif
++#if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
++namespace pbrt {
++int PunkRayHiprtInstances();  // gpu/hiprt.h (which needs HIPRT's headers)
++}
++#endif
+ 
+ #include <fcntl.h>
+ #include <functional>
+@@ -2854,6 +2859,106 @@ TEST(PunkRayAPI, MediumEdits) {
+     Options->wavefront = false;
+ }
+ 
++#if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
++// Authored instances of prototypes made of plain triangles are HIPRT instances;
++// others (alpha, spheres, instances inside) stay custom leaves. The image is the
++// one with every instance a custom leaf (hits round differently), also after an
++// edit of a shape on the kept world.
++TEST(PunkRayAPI, HardwareInstances) {
++    if (!Options->useGPU || !PunkRayCacheAcrossWorlds())
++        return;
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_hwinstances_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    auto sceneText = [&](int e) {
++        std::string t = StringPrintf(R"(
++Film "rgb" "integer xresolution" 64 "integer yresolution" 48 "string filename" "%s/x.pfm"
++Sampler "independent" "integer pixelsamples" 256
++Integrator "volpath" "integer maxdepth" 4
++Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  0 -0.5 9 1]
++Camera "perspective" "float fov" 40
++WorldBegin
++LightSource "infinite" "rgb L" [0.4 0.5 0.6]
++LightSource "distant" "point3 from" [2 5 -3] "point3 to" [0 0 0] "rgb L" [2 2 2]
++Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
++AttributeBegin
++  Translate 0 %f 0
++  Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++    "point3 P" [-6 0 -6  6 0 -6  6 0 6  -6 0 6]
++AttributeEnd
++ObjectBegin "tetra"
++  Material "diffuse" "rgb reflectance" [0.8 0.3 0.2]
++  Shape "trianglemesh" "integer indices" [0 1 2 0 3 1 1 3 2 2 3 0]
++    "point3 P" [0 0 0  1 0 0  0.4 0 0.9  0.5 0.9 0.4]
++    "normal N" [-1 -1 -1  1 -1 -1  0 -1 1  0 1 0]
++ObjectEnd
++ObjectBegin "single"
++  Material "conductor" "float roughness" 0.2
++  Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [0 0 0  1 0 0.3  0.3 0.9 0]
++ObjectEnd
++ObjectBegin "lamp"
++  AreaLightSource "diffuse" "rgb L" [4 3 2] "bool twosided" true
++  Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++    "point3 P" [0 0 0  0.5 0 0  0.5 0.5 0  0 0.5 0]
++ObjectEnd
++ObjectBegin "cut"
++  Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "float alpha" 0.5
++    "point3 P" [0 0 0  0.8 0 0  0.8 0.8 0  0 0.8 0]
++ObjectEnd
++ObjectBegin "mixed"
++  Shape "sphere" "float radius" 0.3
++  Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [0.3 0 0  0.9 0 0  0.6 0.6 0]
++ObjectEnd
++)",
++                                     dir.c_str(), -0.05f * e);
++        const char *names[] = {"tetra", "single", "tetra", "lamp", "cut", "tetra", "mixed"};
++        for (int i = 0; i < 42; ++i)  // (some mirrored, all stretched)
++            t += StringPrintf("AttributeBegin\n Translate %f %f %f\n Rotate %d 0.2 1 0.1\n"
++                              " Scale %f %f 0.9\n ObjectInstance \"%s\"\nAttributeEnd\n",
++                              -3.f + (i % 7), 0.2f + 0.3f * (i % 3), -2.f + 0.8f * (i / 7), 37 * i,
++                              i % 4 == 1 ? -0.8f : 0.8f, 0.7f + 0.1f * (i % 5), names[i % 7]);
++        return t;
++    };
++    auto run = [&](const char *hardware) {
++        setenv("PUNKRAY_HIPRT_INSTANCES", hardware, 1);
++        api::SceneOptions opts;
++        opts.device = "gpu";
++        api::Status st;
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        const api::Status u = ts.Update(sceneText(0));
++        ASSERT_TRUE(u.ok) << u.message;
++        for (int e = 0; e < 3; ++e) {
++            if (e > 0)
++                ASSERT_TRUE(ts.Replace(sceneText(e)).ok);
++            Options->imageFile = StringPrintf("%s/%s_%d.pfm", dir, hardware, e);
++            api::Scene::CommitReport report;
++            ASSERT_TRUE(scene->Commit(&report).ok);
++            EXPECT_EQ(e == 0, report.fullRebuild);
++            // (tetra, single and lamp: 5 of each 7; cut and mixed are leaves.)
++            EXPECT_EQ(*hardware == '1' ? 30 : 0, PunkRayHiprtInstances());
++            ASSERT_TRUE(scene->Render(nullptr).ok);
++            EXPECT_TRUE(scene->Wait().ok);
++        }
++        scene.reset();
++        punkrayWorldFromRender.reset();
++    };
++    run("1");
++    run("0");
++    unsetenv("PUNKRAY_HIPRT_INSTANCES");
++    for (int e = 0; e < 3; ++e) {
++        std::string why;
++        EXPECT_TRUE(CloseImage(StringPrintf("%s/0_%d.pfm", dir, e),
++                               StringPrintf("%s/1_%d.pfm", dir, e), &why))
++            << "edit " << e << ": " << why;
++    }
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++#endif
++
+ // PERFPLAN P1.7: many curves (one shape each, as the delegate writes hair),
+ // a fifth of them edited at each commit: on the GPU, HIPRT builds them as one
+ // geometry (whole) or, with PUNKRAY_HIPRT_WHOLE=0, a geometry each. The last
+-- 
+2.43.0
+

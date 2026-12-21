@@ -3540,3 +3540,15 @@ hashes.)
 - **2026-12-14, P4 adaptive sampling (pbrt patch 173).** Off by default. At equal GPU time 1.2-1.5x on
   five of eight showcase scenes, pyro even, hair 1.08x, rock 0.87x; worst areas 1.5-2.1x except
   rock. Costing volume steps and path depth was tried and removed. "P4 results" in P4.
+- **2026-12-21, camera moves on the GPU (pbrt patches 202-204 and the delegate).** Moore Lane
+  (13.7M faces, 297,714 instances of 33 prototypes), 960x540. A move took 1 s to stop the old render, 75 ms for
+  the scene text, 12 ms to commit and 1.1 s for the first sample, 87% of it ray tracing.
+  - Stopping: a wavefront sample was always finished first. Now a stop is seen at every turn of it.
+  - Text: 107 MB of world text was joined at every move and not used (chunks carry the world). 1 ms.
+  - Tracing: authored instances were custom leaves, each walking pbrt's BVH in software. 174,553
+    (prototypes of plain triangles) are HIPRT instances now: 954 -> 515 ms per sample.
+  - HIPRT's `fast` builder was not "within noise" here: `balanced` 954 -> 606 ms alone, 356 ms with the
+    instances; `quality` no better. Building costs the same (8M triangles: 1.8-1.95 s to commit).
+  - Tried and dropped: the other 123,161 instances (alpha leaves) as hardware triangles, going on behind a
+    transparent hit: no faster (566 against 575 ms).
+  - What wasn't it: the launches of empty queues (0.7 ms per sample) and the prefetch (2 ms).

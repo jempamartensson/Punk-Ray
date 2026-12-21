@@ -166,8 +166,9 @@ of the RAM; 0 keeps none), `PUNKRAY_TILED_TEXTURES` (on the CPU, image textures 
 written once as tile files and memory-mapped after that: later renders, sessions and husk
 frames load them in milliseconds and keep only what rays touch; the directory, default
 `~/.cache/punkray/tiles`, or 0 for off; `PUNKRAY_TILED_TEXTURES_MB` caps it, default 20480),
-`PUNKRAY_CONVERTED_IMAGES` (Houdini: where `.tx`, TIFF and `.rat` textures are converted to,
-default `~/.cache/punkray/converted`), `PUNKRAY_TIMING=1` (prints each render's phases to stderr: scene
+`PUNKRAY_CONVERTED_IMAGES` (where dome maps in pbrt's equal-area form are kept, and in Houdini
+converted `.tx`, TIFF and `.rat` textures; default `~/.cache/punkray/converted`, no cap: an 8k sky
+is 220 MB), `PUNKRAY_BVH_QUALITY` (GPU: HIPRT's builder, `fast`, `balanced` (default) or `quality`), `PUNKRAY_TIMING=1` (prints each render's phases to stderr: scene
 text, sent, pbrt's commit, first pixels), `PUNKRAY_IN_PROCESS=1` (pbrt runs inside the host
 process as `libpunkray.so`, next to `punkray`, or the path given, instead of as a child
 process: for render servers, not for an artist's application; ignored inside Houdini's).

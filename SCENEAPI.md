@@ -1205,6 +1205,8 @@ entry.
   `TransformedPrimitive`'s own transform-in/transform-out (`PunkRayToLeaf`/`PunkRayFromLeaf`,
   the second half out of line: inlined, it cost every GPU render 4-13% in the trace kernels).
   Other prototypes stay one custom leaf (`PUNKRAY_HIPRT_INSTANCES=0` forces that).
+  Since patch 204 authored instances are HIPRT instances too, under the same condition: one
+  geometry per prototype, made at the first build (`HiprtShapes::SplitOthers`).
 - **Fix: the world's transform cache on GPU worlds** is tracked memory in no capture set. It
   grew while an edit's own set was open, and the next edit freed that chunk: moving every shape
   of shaderballs crashed the second edit (also before this step, with promotion off).

@@ -1,0 +1,43 @@
+From 65eb4120969cb802b3cdda4933da6fbd55be79c3 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 21 Dec 2026 10:27:59 +0100
+Subject: [PATCH] Punk Ray: a stopped wavefront render doesn't finish its
+ sample
+
+A stop was only seen between passes, which are whole samples at interactive
+sizes: on Moore Lane every camera move waited a second (960x540, GPU) for the
+old view's sample. It is seen at every turn of the loop now; the cut pass adds
+nothing to the film (a stopped render makes no image).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/wavefront/integrator.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 0c4aeba..13a11d8 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -786,6 +786,10 @@ Float WavefrontPathIntegrator::Render() {
+ 
+                 // Trace rays and estimate radiance up to maximum ray depth
+                 for (int wavefrontDepth = 0; true; ++wavefrontDepth) {
++                    // Punk Ray: a stopped render makes no image: don't finish the
++                    // sample (on a heavy scene a second before each edit shows).
++                    if (wavefrontDepth > 0 && PunkRayRenderCancelled())
++                        break;
+                     // Reset queues before tracing rays
+                     RayQueue *nextQueue = NextRayQueue(wavefrontDepth);
+                     Do(
+@@ -874,6 +878,8 @@ Float WavefrontPathIntegrator::Render() {
+                         break;
+                 }
+ 
++                if (PunkRayRenderCancelled())  // (a pass cut short adds nothing)
++                    break;
+                 if (punkrayLog)
+                     PunkRayRecordPass();
+                 UpdateFilm(adaptive ? punkrayPassRuns : maxQueueSize);
+-- 
+2.43.0
+
