@@ -109,7 +109,7 @@ void HdPunkRayParticleField::Sync(HdSceneDelegate *sd, HdRenderParam *renderPara
 {
     SdfPath const &id = GetId();
     static_cast<HdPunkRayRenderParam *>(renderParam)->Edit();
-    _TextChanged();  // SCENEAPI step 13: the cached text is stale
+    _TextChanged(*dirtyBits);  // SCENEAPI step 13: the cached text is stale
 
     if (HdChangeTracker::IsTransformDirty(*dirtyBits, id))
         _SyncTransform(sd);

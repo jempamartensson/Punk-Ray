@@ -1,0 +1,282 @@
+From daac1c174428961950e33d47546611fecb949285 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 21 Dec 2026 11:12:57 +0100
+Subject: [PATCH] Punk Ray: another picture size keeps the world
+
+The wavefront integrator took a new view only at the size its queues were made
+for, so a drag's smaller pictures, and the full size after it, each built the
+whole world again: 2.0-2.3 s on Moore Lane. Any picture whose passes fit in the
+queues is taken now (0.01 s); a larger one still makes new ones. What the first
+render makes (the emission graphs' queue) is sized for the queues, not for that
+picture. Test: PunkRayAPI.PictureSizes; FirstRenderInLaterView gets its new
+world from another integrator setting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pbrt/punkrayapi_test.cpp      | 94 ++++++++++++++++++++++++++++---
+ src/pbrt/wavefront/integrator.cpp | 55 +++++++++++-------
+ src/pbrt/wavefront/integrator.h   | 10 ++--
+ 3 files changed, 127 insertions(+), 32 deletions(-)
+
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index f7ed932..70f86d1 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -1574,11 +1574,11 @@ TEST(PunkRayAPI, FirstRenderInLaterView) {
+                              StringPrintf("punkray_first_%d", getpid()))
+                                 .string();
+     std::filesystem::create_directories(dir);
+-    auto sceneText = [&](int width, float camX) {
++    auto sceneText = [&](int width, float camX, int depth = 3) {
+         return StringPrintf(R"(
+ Film "rgb" "integer xresolution" %d "integer yresolution" 32 "string filename" "%s/s.pfm"
+ Sampler "independent" "integer pixelsamples" 2
+-Integrator "volpath" "integer maxdepth" 3
++Integrator "volpath" "integer maxdepth" %d
+ Transform [1 0 0 0  0 0.9 -0.44 0  0 0.44 0.9 0  %f -0.5 5 1]
+ Camera "perspective" "float fov" 45
+ WorldBegin
+@@ -1592,7 +1592,7 @@ Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
+ Shape "trianglemesh" "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
+   "integer indices" [0 1 2 0 2 3]
+ )",
+-                            width, dir.c_str(), camX);
++                            width, dir.c_str(), depth, camX);
+     };
+     api::SceneOptions opts;
+     opts.device = Options->useGPU ? "gpu" : "cpu";
+@@ -1619,11 +1619,13 @@ Shape "trianglemesh" "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
+     punkrayWorldFromRender.reset();
+     std::unique_ptr<api::Scene> scene = make();
+     api::TextScene ts(*scene, "srgb");
+-    // The larger image first, then another size: a new world, not rendered.
+-    ASSERT_TRUE(ts.Update(sceneText(144, 0)).ok);
++    // A larger image first, then another integrator: a new world, not rendered.
++    ASSERT_TRUE(ts.Update(sceneText(144, 0, 2)).ok);
+     render(*scene, "large.pfm");
+-    ASSERT_TRUE(ts.Update(sceneText(48, 0)).ok);
+-    ASSERT_TRUE(scene->Commit().ok);
++    ASSERT_TRUE(ts.Replace(sceneText(48, 0)).ok);
++    api::Scene::CommitReport report;
++    ASSERT_TRUE(scene->Commit(&report).ok);
++    EXPECT_TRUE(report.fullRebuild);
+     for (float x : {0.1f, 0.2f, 0.25f, 0.3f}) {
+         ASSERT_TRUE(ts.Update(sceneText(48, x)).ok);
+         render(*scene, "warm.pfm");
+@@ -1636,6 +1638,84 @@ Shape "trianglemesh" "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
+     std::filesystem::remove_all(dir);
+ }
+ 
++// A picture of another size keeps the world while it fits in the wavefront
++// integrator's queues (a drag's smaller pictures, and the full size after it);
++// every size made a new world, 2 s on a heavy scene. Same images as cold ones.
++TEST(PunkRayAPI, PictureSizes) {
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_sizes_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    auto sceneText = [&](int width, float camX, int depth = 3) {
++        return StringPrintf(R"(
++Film "rgb" "integer xresolution" %d "integer yresolution" 32 "string filename" "%s/s.pfm"
++Sampler "independent" "integer pixelsamples" 2
++Integrator "volpath" "integer maxdepth" %d
++Transform [1 0 0 0  0 0.9 -0.44 0  0 0.44 0.9 0  %f -0.5 5 1]
++Camera "perspective" "float fov" 45
++WorldBegin
++Texture "g" "spectrum" "punkraygraph" "string punkraygraph"
++  "uv 0;c 1 1 0 0 0;c 2 0 .2 .2 0;mul 3 0 1;add 4 3 2;out 4"
++AttributeBegin
++  AreaLightSource "diffuse" "string punkrayltexture" "g" "float scale" 4 "bool twosided" true
++  Shape "bilinearmesh" "point3 P" [-1 2 -1  1 2 -1  -1 2 1  1 2 1]
++AttributeEnd
++Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
++Shape "trianglemesh" "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
++  "integer indices" [0 1 2 0 2 3]
++)",
++                            width, dir.c_str(), depth, camX);
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    opts.renderOrigin = api::Point3f{0, 0, 0};  // the same rounding in both scenes
++    api::Status st;
++    auto make = [&]() {
++        std::unique_ptr<api::Scene> s = api::Scene::Create(opts, &st);
++        EXPECT_TRUE(bool(s)) << st.message;
++        return s;
++    };
++    auto render = [&](api::Scene &scene, const std::string &name) {
++        Options->imageFile = dir + "/" + name;
++        ASSERT_TRUE(scene.Commit().ok);
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        api::Status w = scene.Wait();
++        EXPECT_TRUE(w.ok) << w.message;
++    };
++    for (int width : {48, 144, 176}) {
++        std::unique_ptr<api::Scene> cold = make();
++        api::TextScene ts(*cold, "srgb");
++        ASSERT_TRUE(ts.Replace(sceneText(width, 0.3f)).ok);
++        render(*cold, StringPrintf("cold%d.pfm", width));
++        cold.reset();
++        punkrayWorldFromRender.reset();
++    }
++    std::unique_ptr<api::Scene> scene = make();
++    api::TextScene ts(*scene, "srgb");
++    // (Not rendered: what the first render makes must do for the largest size.)
++    ASSERT_TRUE(ts.Replace(sceneText(144, 0)).ok);
++    ASSERT_TRUE(scene->Commit().ok);
++    for (int width : {48, 144, 48, 144, 176, 48}) {
++        SCOPED_TRACE(width);
++        ASSERT_TRUE(ts.Update(sceneText(width, 0.3f)).ok);
++        Options->imageFile = dir + "/warm.pfm";  // (the commit makes the film)
++        api::Scene::CommitReport report;
++        ASSERT_TRUE(scene->Commit(&report).ok);
++        // (The CPU integrators have no queues: any size keeps the world.)
++        EXPECT_EQ(report.fullRebuild,
++                  width == 176 && (Options->useGPU || Options->wavefront));
++        render(*scene, "warm.pfm");
++        std::string why;
++        EXPECT_TRUE(SameImage(dir + StringPrintf("/cold%d.pfm", width), dir + "/warm.pfm",
++                              &why))
++            << why;
++    }
++    scene.reset();
++    punkrayWorldFromRender.reset();
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
+ #ifdef PBRT_HAS_PUNKGRAPH
+ // PERFPLAN P12: a deferred procedural's chunks are cooked during a render
+ // (CPU: the render's memory is the default resource then) and must outlive
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 13a11d8..de2b1b2 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -316,7 +316,6 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     if (RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayHasAov("punkray:time"))
+         Warning("punkray:time is only measured by the CPU integrators; it stays 0 with "
+                 "the wavefront integrator and on the GPU.");
+-    punkrayPixelBounds = film.PixelBounds();
+     samplesPerPixel = sampler.SamplesPerPixel();
+ 
+     // Warn about unsupported stuff...
+@@ -345,24 +344,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ 
+     // Compute number of scanlines to render per pass
+-    Vector2i resolution = film.PixelBounds().Diagonal();
+-    // TODO: make this configurable. Base it on the amount of GPU memory?
+-    int maxSamples = 1024 * 1024;
+-#if defined(PBRT_GPU_HIP)
+-    // Punk Ray (GPUPLAN H5): a 1080p frame in one pass is 6-9% faster on the
+-    // APU (shared memory: larger waves cost little).
+-    if (Options->useGPU)
+-        maxSamples = 2048 * 1024;
+-#endif
+-    // Punk Ray (GPUPLAN H5): PUNKRAY_WAVEFRONT_BATCH sets the work items per pass.
+-    if (const char *b = PunkRayGetenv("WAVEFRONT_BATCH"); b && atoi(b) > 0)
+-        maxSamples = atoi(b);
+-    scanlinesPerPass = std::max(1, maxSamples / resolution.x);
+-    int nPasses = (resolution.y + scanlinesPerPass - 1) / scanlinesPerPass;
+-    scanlinesPerPass = (resolution.y + nPasses - 1) / nPasses;
+-    maxQueueSize = resolution.x * scanlinesPerPass;
+-    LOG_VERBOSE("Will render in %d passes %d scanlines per pass\n", nPasses,
+-                scanlinesPerPass);
++    std::tie(scanlinesPerPass, maxQueueSize) = PunkRayPassSize(film);
++    punkrayQueueCapacity = maxQueueSize;
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+     // Punk Ray (GPUPLAN L2): work queues, per-pixel state and stats are written
+@@ -488,6 +471,29 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ }
+ 
++// Scanlines per pass and their work items (from the constructor: a view of
++// another size needs them again).
++std::pair<int, int> WavefrontPathIntegrator::PunkRayPassSize(Film film) {
++    Vector2i resolution = film.PixelBounds().Diagonal();
++    // TODO: make this configurable. Base it on the amount of GPU memory?
++    int maxSamples = 1024 * 1024;
++#if defined(PBRT_GPU_HIP)
++    // Punk Ray (GPUPLAN H5): a 1080p frame in one pass is 6-9% faster on the
++    // APU (shared memory: larger waves cost little).
++    if (Options->useGPU)
++        maxSamples = 2048 * 1024;
++#endif
++    // Punk Ray (GPUPLAN H5): PUNKRAY_WAVEFRONT_BATCH sets the work items per pass.
++    if (const char *b = PunkRayGetenv("WAVEFRONT_BATCH"); b && atoi(b) > 0)
++        maxSamples = atoi(b);
++    int scanlinesPerPass = std::max(1, maxSamples / resolution.x);
++    int nPasses = (resolution.y + scanlinesPerPass - 1) / scanlinesPerPass;
++    scanlinesPerPass = (resolution.y + nPasses - 1) / nPasses;
++    LOG_VERBOSE("Will render in %d passes %d scanlines per pass\n", nPasses,
++                scanlinesPerPass);
++    return {scanlinesPerPass, resolution.x * scanlinesPerPass};
++}
++
+ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     Camera newCamera = scene.GetCamera();
+     Film newFilm = newCamera.GetFilm();
+@@ -495,7 +501,11 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     const RGBFilm *newRgbFilm = newFilm.CastOrNullptr<RGBFilm>();
+     const bool newLpe = newRgbFilm && newRgbFilm->PunkRayWantsLpe();
+     const bool newOc = newRgbFilm && newRgbFilm->PunkRayWantsOcclusion();
+-    if (newFilm.PixelBounds() != punkrayPixelBounds ||
++    // Another picture size (a drag's smaller one, and back) is fine while its
++    // passes fit in the queues; a larger one needs a new integrator.
++    const auto [newScanlines, newQueueSize] = PunkRayPassSize(newFilm);
++    if (newQueueSize > punkrayQueueCapacity ||
++        (punkrayLog && newQueueSize != maxQueueSize) ||
+         newFilm.UsesVisibleSurface() != initializeVisibleSurface ||
+         newLpe != (punkrayLpe != nullptr) || newOc != (punkrayOcclusion != nullptr) ||
+         (newLpe && newRgbFilm->PunkRayGroups().n != punkrayGroupAovs.n))
+@@ -511,6 +521,8 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     punkrayLimitLoss = newLpe && newRgbFilm->PunkRayWantsLimitLoss();
+     camera = newCamera;
+     film = newFilm;
++    scanlinesPerPass = newScanlines;
++    maxQueueSize = newQueueSize;
+     filter = film.GetFilter();
+     sampler = newSampler;
+     samplesPerPixel = sampler.SamplesPerPixel();
+@@ -641,7 +653,8 @@ Float WavefrontPathIntegrator::Render() {
+         CUDATrackedMemoryResource::CaptureScope worldScope(punkrayCaptureSet);
+ #endif
+         Allocator alloc(memoryResource);
+-        punkrayGraphEmitQueue = alloc.new_object<PunkRayGraphEmitQueue>(maxQueueSize, alloc);
++        punkrayGraphEmitQueue =
++            alloc.new_object<PunkRayGraphEmitQueue>(punkrayQueueCapacity, alloc);
+     }
+ 
+     Timer timer;
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index a7be575..14f5d2d 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -96,6 +96,8 @@ class WavefrontPathIntegrator {
+     // changed, when the film's pixel bounds or first-hit needs differ (the
+     // queues and pixel state are sized for them).
+     bool PunkRayRebind(BasicScene &scene);
++    // scanlinesPerPass and maxQueueSize for a film.
++    static std::pair<int, int> PunkRayPassSize(Film film);
+ 
+     void GenerateCameraRays(int y0, Transform movingFromcamera, int sampleIndex);
+     template <typename Sampler>
+@@ -210,10 +212,10 @@ class WavefrontPathIntegrator {
+ 
+     // WavefrontPathIntegrator Member Variables
+     bool initializeVisibleSurface;
+-    // Punk Ray (L4 B): the film's pixel bounds at construction (the queues are
+-    // sized for them). After a fast-path render its film, camera and sampler
+-    // are freed: PunkRayRebind must not read the old ones.
+-    Bounds2i punkrayPixelBounds;
++    // Punk Ray (L4 B): the work items the queues were made for: PunkRayRebind
++    // takes any picture whose passes fit. (After a fast-path render its film,
++    // camera and sampler are freed: PunkRayRebind must not read the old ones.)
++    int punkrayQueueCapacity = 0;
+     bool haveSubsurface;
+     bool haveMedia;
+     pstd::array<bool, Material::NumTags()> haveBasicEvalMaterial;
+-- 
+2.43.0
+

@@ -410,7 +410,7 @@ void HdPunkRayProcedural::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam,
 {
     SdfPath const &id = GetId();
     static_cast<HdPunkRayRenderParam *>(renderParam)->Edit();
-    _TextChanged();
+    _TextChanged(*dirtyBits);
 
     if (*dirtyBits & HdChangeTracker::DirtyMaterialId)
         SetMaterialId(sd->GetMaterialId(id));

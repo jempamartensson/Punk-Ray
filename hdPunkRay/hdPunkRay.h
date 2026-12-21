@@ -541,8 +541,14 @@ public:
     std::string TextKey(HdRenderIndex &index, HdPunkRayWriteContext const &ctx) const;
 
 protected:
-    // Every Sync (each subclass's) calls this first.
-    void _TextChanged() { ++_textVersion; }
+    // Every Sync (each subclass's) calls this first. A sync without a scene bit
+    // (NewRepr and custom bits alone: Hydra sent every shape one at each light
+    // edit of Punk-Manager with light groups on) changes nothing in the text.
+    void _TextChanged(HdDirtyBits bits)
+    {
+        if (bits & HdChangeTracker::AllSceneDirtyBits & ~HdChangeTracker::Varying)
+            ++_textVersion;
+    }
     std::atomic<uint64_t> _textVersion{1};
     mutable bool _wroteDisplaced = false;
     // PERFPLAN P1.6: a displaced mesh stays diced for the camera it was diced

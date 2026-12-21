@@ -3540,7 +3540,7 @@ hashes.)
 - **2026-12-14, P4 adaptive sampling (pbrt patch 173).** Off by default. At equal GPU time 1.2-1.5x on
   five of eight showcase scenes, pyro even, hair 1.08x, rock 0.87x; worst areas 1.5-2.1x except
   rock. Costing volume steps and path depth was tried and removed. "P4 results" in P4.
-- **2026-12-21, camera moves on the GPU (pbrt patches 202-204 and the delegate).** Moore Lane
+- **2026-12-21, edits on the GPU (pbrt patches 202-205 and the delegate).** Moore Lane
   (13.7M faces, 297,714 instances of 33 prototypes), 960x540. A move took 1 s to stop the old render, 75 ms for
   the scene text, 12 ms to commit and 1.1 s for the first sample, 87% of it ray tracing.
   - Stopping: a wavefront sample was always finished first. Now a stop is seen at every turn of it.
@@ -3551,4 +3551,10 @@ hashes.)
     instances; `quality` no better. Building costs the same (8M triangles: 1.8-1.95 s to commit).
   - Tried and dropped: the other 123,161 instances (alpha leaves) as hardware triangles, going on behind a
     transparent hit: no faster (566 against 575 ms).
+  - Picture size: a drag's start and its end each built the world again (2.0-2.3 s; queues made for one size).
+    Any size that fits in the queues keeps it now (patch 205): 3.3 -> 0.35 s and 3.3 -> 0.65 s to the picture.
+  - Light edits with light groups wrote all 740 shapes' texts (0.66 s, on the CPU too): Hydra syncs every shape
+    with `NewRepr` alone, which counted as a change. What is left of one: the 8k sky's light, made again (0.8 s).
+  - Edit to picture through punk-serve, GPU: move 2.2 -> 0.8 s, light 3.0 -> 1.4 s (12 light groups: 2.3 -> 1.4 s,
+    2.7 -> 2.0 s). The rest of a move is the first sample.
   - What wasn't it: the launches of empty queues (0.7 ms per sample) and the prefetch (2 ms).
