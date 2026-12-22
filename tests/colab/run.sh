@@ -21,7 +21,8 @@ stop() {
   echo "THE VM MAY STILL RUN: colab stop -s $S"
 }
 mkdir -p "$out"
-colab new -s $S --gpu "${GPU:-T4}" || exit 1
+# (NEW_OPTS=--high-mem: the high-memory machine, a pool of its own.)
+colab new -s $S --gpu "${GPU:-T4}" ${NEW_OPTS:-} || exit 1
 [ "${KEEP:-0}" = 1 ] || trap stop EXIT
 # Through ssh: `colab upload` timed out on 170 MB.
 echo "uploading $(du -h "$pack" | cut -f1)"; t=$SECONDS

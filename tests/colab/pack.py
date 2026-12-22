@@ -3,7 +3,7 @@
 #   pack.py OUT.tar.gz --bin BUILD/punkray-cuda [--scenes gpu_work/scenes.txt] [--filter REGEX]
 # Paths under --root become /content/pr/... in the scene files; every existing file a
 # scene names comes along. Prints the size; scenes.txt in the archive has the new paths.
-import argparse, io, os, re, sys, tarfile
+import subprocess, argparse, io, os, re, sys, tarfile
 ap = argparse.ArgumentParser()
 ap.add_argument('out')
 ap.add_argument('--bin')
@@ -52,6 +52,11 @@ lines = []
 with tarfile.open(a.out, 'w:gz', compresslevel=3) as tar:
     if a.bin:
         put(tar, DST + '/bin/punkray-cuda', open(a.bin, 'rb').read(), 0o755)
+    # its libraries that aren't the system's (vast.sh puts them on the library path)
+    for l in subprocess.run(['ldd', a.bin], capture_output=True, text=True).stdout.splitlines():
+        w = l.split()
+        if len(w) > 2 and w[1] == '=>' and w[2].startswith('/') and not re.match(r'/(usr/)?lib', w[2]):
+            put(tar, DST + '/lib/' + w[0], open(w[2], 'rb').read(), 0o755)
     for f in ('render.py', 'probe.sh'):
         put(tar, DST + '/' + f, open(os.path.join(here, f), 'rb').read(), 0o755)
     for line in open(a.scenes):
