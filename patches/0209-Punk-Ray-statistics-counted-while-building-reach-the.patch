@@ -1,0 +1,41 @@
+From 1dd06f37ee46010ecc83b62652b9cddefb4b5e2c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 22 Dec 2026 07:23:00 +0100
+Subject: [PATCH] Punk Ray: statistics counted while building reach the
+ delegate
+
+Scene::Commit builds on its own thread; the statistics a render sends merge
+only the pool's threads and the render thread, so GPU renders through the
+scene API sent Memory alone (no Scene, Geometry, BVH). Commit now merges its
+thread's counters when it ends.
+---
+ src/pbrt/punkrayapi.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 45d94a6..93ff6e7 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -34,6 +34,7 @@
+ #include <pbrt/util/log.h>
+ #include <pbrt/util/memory.h>
+ #include <pbrt/util/punkrayproducts.h>
++#include <pbrt/util/stats.h>
+ #include <pbrt/util/transform.h>
+ #include <pbrt/wavefront/wavefront.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+@@ -3070,6 +3071,11 @@ void Scene::SetProductCache(const std::string &dir, bool write, uint64_t maxByte
+ }
+ 
+ Status Scene::Commit(CommitReport *report) {
++    // Statistics counted while building (scene, geometry, BVH) are this thread's;
++    // the statistics a render sends merge the pool's threads and its own only.
++    struct ReportStats {
++        ~ReportStats() { pbrt::ReportThreadStats(); }
++    } reportStats;
+     // The default resource outside the API's: a view's capture (the default
+     // while a view lives) may be gone when the error comes.
+     pstd::pmr::memory_resource *resource =
+-- 
+2.43.0
+
