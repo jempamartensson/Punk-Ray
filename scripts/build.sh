@@ -4,12 +4,15 @@
 #   scripts/build.sh                 # Houdini flavor only
 #   BLENDER=1 scripts/build.sh       # also the Blender 5.3 flavor (see docs/BUILD_NOTES.md)
 #   GPU=1 scripts/build.sh           # also punkray-hip (AMD GPUs: ROCm in $ROCM, HIPRT 3.2)
+#   CUDA=1 scripts/build.sh          # also punkray-cuda (NVIDIA GPUs: CUDA 13 in $CUDA_HOME, OptiX 9.0)
 #   OIDN=0 scripts/build.sh          # without OpenImageDenoise (pbrt:denoise then warns)
 #   GUIDING=0 scripts/build.sh       # without Open PGL (path guiding then warns)
 #
 # Variables: WORK (default ./_work: pbrt source + build dirs), PREFIX (default ./install),
 # HFS (default /opt/hfs22.0.508), J (parallel jobs, default 8).
 # For GPU=1: ROCM (default /opt/rocm), GPU_TARGETS (default gfx1151; e.g. "gfx1100;gfx1151").
+# For CUDA=1: CUDA_HOME (default /usr/local/cuda), CUDA_ARCH (e.g. sm_86; default: the GPU of the
+# build machine), OPTIX (OptiX 9.0 headers; default: github.com/NVIDIA/optix-dev v9.0.0 in WORK).
 # For the Blender flavor: BLENDER_LIB, USD_SOURCE (OpenUSD v26.08 source tree), TBB_INCLUDE
 # (oneTBB 2022.3 include dir), PYTHON_INCLUDE (Python 3.13 headers, e.g. Houdini's),
 # OSD_INCLUDE (a dir containing OpenSubdiv 3.7's opensubdiv/; default: a link to Houdini's).
@@ -157,6 +160,23 @@ if [ "${GPU:-0}" = 1 ]; then
   ninja -C "$WORK/build/pbrt-hip" -j$J pbrt_exe punkray_inproc
 fi
 
+# Optional: punkray-cuda, the CUDA (NVIDIA GPU) build with OptiX for triangles (pbrt:device gpu).
+# OptiX 9.0 needs driver 570 or newer.
+if [ "${CUDA:-0}" = 1 ]; then
+  CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+  OPTIX=${OPTIX:-$WORK/optix-dev}
+  if [ ! -f "$OPTIX/include/optix.h" ]; then
+    git clone --depth 1 --branch v9.0.0 https://github.com/NVIDIA/optix-dev.git "$OPTIX"
+  fi
+  cuda_arch=()
+  [ -n "${CUDA_ARCH:-}" ] && cuda_arch=(-DPBRT_GPU_SHADER_MODEL="$CUDA_ARCH")
+  CUDACXX="$CUDA_HOME/bin/nvcc" cmake -G Ninja -S "$WORK/pbrt-v4" -B "$WORK/build/pbrt-cuda" \
+        -DCMAKE_BUILD_TYPE=Release -DPBRT_GPU_BACKEND=CUDA -DPBRT_CUDA_OPTIX=ON \
+        -DPBRT_OPTIX_PATH="$OPTIX" -DCUDA_TOOLKIT_ROOT_DIR="$CUDA_HOME" "${cuda_arch[@]}" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DPBRT_OIDN_PATH="$OIDN_DIR"
+  ninja -C "$WORK/build/pbrt-cuda" -j$J pbrt_exe
+fi
+
 # punkray + punkray-imgtool next to each plugin (the delegate looks there first);
 # libpunkray.so (libpunkray-hip.so): pbrt in a host process (PUNKRAY_IN_PROCESS=1)
 for f in $flavors; do
@@ -164,6 +184,7 @@ for f in $flavors; do
   ln -sfn "$WORK/build/pbrt/libpunkray.so" "$PREFIX/$f/libpunkray.so"
   [ "${GPU:-0}" = 1 ] && ln -sfn "$WORK/build/pbrt-hip/punkray-hip" "$PREFIX/$f/punkray-hip"
   [ "${GPU:-0}" = 1 ] && ln -sfn "$WORK/build/pbrt-hip/libpunkray-hip.so" "$PREFIX/$f/libpunkray-hip.so"
+  [ "${CUDA:-0}" = 1 ] && ln -sfn "$WORK/build/pbrt-cuda/punkray-cuda" "$PREFIX/$f/punkray-cuda"
   ln -sfn "$WORK/build/pbrt/punkray-imgtool" "$PREFIX/$f/punkray-imgtool"
   # The VDB -> NanoVDB converter is built with the Houdini flavor; share it.
   [ "$f" = houdini ] || ln -sfn "$PREFIX/houdini/punkray_vdb2nvdb" "$PREFIX/$f/punkray_vdb2nvdb"

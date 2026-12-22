@@ -7,7 +7,7 @@ HIP.
 **Renamed from hdPbrt** (2026-11-30). What changed for users:
 - Plugin id `HdPunkRayRendererPlugin`, shown as "Punk Ray" in renderer menus and Render
   Settings (husk: `-R HdPunkRayRendererPlugin`).
-- Executables `punkray`, `punkray-hip`, `punkray-imgtool`, `punkray_vdb2nvdb`. The old names
+- Executables `punkray`, `punkray-hip`, `punkray-cuda`, `punkray-imgtool`, `punkray_vdb2nvdb`. The old names
   are still found, with a warning.
 - Environment variables `PUNKRAY_*`. The old `HDPBRT_*` names are still read for now, with a
   warning.
@@ -51,11 +51,16 @@ within 2.5% at high sample counts; the published references are 16 spp (`tests/t
 scripts/build.sh                 # pbrt + Houdini flavor, into ./install/houdini
 BLENDER=1 USD_SOURCE=... TBB_INCLUDE=... scripts/build.sh   # also the Blender flavor
 GPU=1 scripts/build.sh           # also punkray-hip (AMD GPUs, ROCm + HIPRT 3.2)
+CUDA=1 scripts/build.sh          # also punkray-cuda (NVIDIA GPUs, CUDA 13 + OptiX 9.0)
 ```
 
 GPU rendering (`pbrt:device` gpu) needs `punkray-hip`, built against ROCm (HIP 7) and HIPRT 3.2
 for the cards in `GPU_TARGETS` (default `gfx1151`, the Radeon 8060S). It renders with pbrt's
 wavefront integrator on the GPU and matches the CPU wavefront integrator on the test scenes.
+On NVIDIA cards `punkray-cuda` does the same, with OptiX finding triangles (CUDA 13, OptiX 9.0
+headers from github.com/NVIDIA/optix-dev, driver 570 or newer; `CUDA_ARCH`, e.g. `sm_86`, when
+the build machine has no NVIDIA GPU). It matches the CPU wavefront integrator on the test scenes
+on a Tesla T4; edits in place rebuild its OptiX geometry whole.
 
 The Houdini flavor builds against `$HFS` (default `/opt/hfs22.0.508`). The Blender flavor builds
 against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the generated
@@ -109,9 +114,10 @@ camera; Karma's `karma:global:dicingcamera` is read when it is empty), `pbrt:fre
 lights; default off),
 `pbrt:materialPreview` (render materials' UsdPreviewSurface instead of their MaterialX or Karma
 Material Builder graph, to compare; default off), `pbrt:exportPath`,
-`pbrt:device` (`cpu` or `gpu`: `punkray-hip` next to `pbrt`, wavefront integrator, so
-`pbrt:integrator` doesn't apply; falls back to the CPU with one warning without `punkray-hip` or
-an AMD GPU), `pbrt:gpuDevice` (-1: automatic, prefers a discrete GPU),
+`pbrt:device` (`cpu` or `gpu`: `punkray-cuda` with an NVIDIA GPU, else `punkray-hip` with an
+AMD GPU, next to `pbrt`; `PUNKRAY_GPU_BACKEND=cuda|hip` allows only one; wavefront integrator, so
+`pbrt:integrator` doesn't apply; falls back to the CPU with one warning without either and its
+GPU), `pbrt:gpuDevice` (-1: automatic, prefers a discrete GPU),
 `pbrt:denoise` (OpenImageDenoise on the finished image, with albedo and normal from the first
 hit; default off; the viewport shows the noisy image while it refines; refraction through
 glass gets blurred, since the guides come from the glass surface),

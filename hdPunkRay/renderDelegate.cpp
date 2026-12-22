@@ -314,8 +314,8 @@ void HdPunkRayRenderDelegate::_Init()
         HdPunkRaySettingsTokens->freezeDicing, VtValue(false));
     add("Material Preview (UsdPreviewSurface instead of MaterialX / Karma graphs)",
         HdPunkRaySettingsTokens->materialPreview, VtValue(false));
-    // GPUPLAN H4: gpu runs punkray-hip --gpu (wavefront integrator; falls back to
-    // the CPU, with one warning, without punkray-hip or an AMD GPU).
+    // GPUPLAN H4: gpu runs punkray-cuda (NVIDIA) or punkray-hip (AMD) --gpu (wavefront
+    // integrator; falls back to the CPU, with one warning, without either and its GPU).
     add("Device (cpu, gpu)", HdPunkRaySettingsTokens->device, VtValue(std::string("cpu")));
     add("GPU Device (-1 = automatic)", HdPunkRaySettingsTokens->gpuDevice, VtValue(-1));
     _PopulateDefaultSettings(_settingDescriptors);
@@ -2268,7 +2268,7 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     if (GetSetting<std::string>(HdPunkRaySettingsTokens->integratorMode,
                                 HdPunkRay_Getenv("INTEGRATOR_MODE", "volpath")) == "wavefront")
         extra.push_back("--wavefront");
-    // GPUPLAN H4: pbrt:device gpu runs punkray-hip (next to punkray) on the GPU, with
+    // GPUPLAN H4: pbrt:device gpu runs punkray-cuda or punkray-hip (next to punkray) on the GPU, with
     // the wavefront integrator (pbrt:integrator doesn't apply; threads only
     // load the scene).
     std::string exe = _PbrtExecutable();
@@ -2279,12 +2279,23 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     if (device.empty())
         device = GetSetting<std::string>(HdPunkRaySettingsTokens->device, "cpu");
     if (device == "gpu") {
+        // HWPLAN C: punkray-cuda (OptiX) where NVIDIA's driver is, else punkray-hip
+        // on an AMD GPU. PUNKRAY_GPU_BACKEND=cuda|hip allows only that one.
+        const std::filesystem::path dir = std::filesystem::path(exe).parent_path();
+        const std::string only = HdPunkRay_Getenv("GPU_BACKEND");
+        const std::string cuda =
+            only == "hip" ? std::string() : _FindTool(dir, "punkray-cuda", "pbrt-cuda");
         const std::string hip =
-            _FindTool(std::filesystem::path(exe).parent_path(), "punkray-hip", "pbrt-hip");
-        const bool haveHip = !hip.empty();
-        const bool haveGpu = access("/dev/kfd", R_OK | W_OK) == 0;
-        if (haveHip && haveGpu) {
-            exe = hip;
+            only == "cuda" ? std::string() : _FindTool(dir, "punkray-hip", "pbrt-hip");
+        const bool haveNvidia = access("/dev/nvidiactl", R_OK | W_OK) == 0;
+        const bool haveAmd = access("/dev/kfd", R_OK | W_OK) == 0;
+        std::string gpuExe;
+        if (!cuda.empty() && haveNvidia)
+            gpuExe = cuda;
+        else if (!hip.empty() && haveAmd)
+            gpuExe = hip;
+        if (!gpuExe.empty()) {
+            exe = gpuExe;
             _renderDevice = "gpu";
             extra.push_back("--gpu");
             // HIPRT's builder: "fast" traces a big scene 1.4 times slower,
@@ -2298,8 +2309,16 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
             }
         } else if (!_warnedGpuFallback) {
             _warnedGpuFallback = true;
-            PUNKRAY_WARN("hdPunkRay: pbrt:device gpu: %s; rendering on the CPU.",
-                    !haveHip ? ("no " + hip).c_str() : "no AMD GPU (/dev/kfd)");
+            std::string why;
+            if (cuda.empty() && hip.empty())
+                why = only == "cuda"   ? "no punkray-cuda next to punkray"
+                      : only == "hip" ? "no punkray-hip next to punkray"
+                                      : "no punkray-cuda or punkray-hip next to punkray";
+            else
+                why = std::string(!cuda.empty() ? "punkray-cuda needs an NVIDIA GPU (/dev/nvidiactl)" : "") +
+                      (!cuda.empty() && !hip.empty() ? ", " : "") +
+                      (!hip.empty() ? "punkray-hip needs an AMD GPU (/dev/kfd)" : "");
+            PUNKRAY_WARN("hdPunkRay: pbrt:device gpu: %s; rendering on the CPU.", why.c_str());
         }
     }
     if (GetSetting<std::string>(HdPunkRaySettingsTokens->guiding, "off") != "off" &&
