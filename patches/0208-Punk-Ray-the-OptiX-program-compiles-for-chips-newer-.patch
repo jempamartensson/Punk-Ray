@@ -1,0 +1,34 @@
+From 3e479380becd7eada4f45f9abba54ddb8f235510 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 21 Dec 2026 21:59:09 +0100
+Subject: [PATCH] Punk Ray: the OptiX program compiles for chips newer than
+ sm_75
+
+nvcc assembles PTX for them to check it, and doesn't know OptiX's functions:
+the program is built for compute_75, and OptiX compiles it for the card.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 80b45bc..eb2905f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -427,6 +427,12 @@ of CUDA installed, please update your PATH.")
+                                       -Xcudafe=--display_error_number -Xcudafe=--diag_suppress=20044)
+           endif ()
+ 
++          # Punk Ray: nvcc assembles PTX for newer chips to check it, and doesn't know
++          # OptiX's functions. OptiX compiles it for the card at run time (the last option counts).
++          if (ARCH MATCHES "^sm_([0-9]+)" AND CMAKE_MATCH_1 GREATER 75)
++            target_compile_options ("${lib_name}" PRIVATE --gpu-architecture=compute_75)
++          endif ()
++
+           # CUDA integration in Visual Studio seems broken as even if "Use
+           # Host Preprocessor Definitions" is checked, the host preprocessor
+           # definitions are still not used when compiling device code.
+-- 
+2.43.0
+

@@ -1,0 +1,406 @@
+From 8f2da6eb3c30b5f33f15bbc98c1cf2899ac390a3 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 21 Dec 2026 19:47:29 +0100
+Subject: [PATCH 206/207] Punk Ray: the CUDA backend builds again, without
+ OptiX
+
+PBRT_CUDA_OPTIX=OFF: kernels traverse pbrt's own BVH (CPUAggregate), as on HIP
+without HIPRT; the binary is punkray-cuda. Builds with CUDA 13.0 for sm_75. Not run
+on a GPU yet, and the OptiX build (the option's default) hasn't been tried.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                     | 50 ++++++++++++++++++++++--------
+ src/pbrt/cmd/imgtool.cpp           | 10 +++---
+ src/pbrt/gpu/backend.cpp           | 13 +++++---
+ src/pbrt/gpu/memory.h              |  9 +++++-
+ src/pbrt/gpu/util.cpp              | 12 ++++++-
+ src/pbrt/textures.h                |  2 +-
+ src/pbrt/wavefront/integrator.cpp  | 18 +++++------
+ src/pbrt/wavefront/integrator.h    |  3 +-
+ src/pbrt/wavefront/surfscatter.cpp |  3 ++
+ 9 files changed, 84 insertions(+), 36 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1c14372..ed14f07 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -27,6 +27,9 @@ option (PBRT_NVML "Use NVML for GPU performance measurement" OFF)
+ option (PBRT_USE_PREGENERATED_RGB_TO_SPECTRUM_TABLES "Use pregenerated rgbspectrum_*.cpp files rather than running rgb2spec_opt to generate them at build time" OFF)
+ set (PBRT_OPTIX_PATH $ENV{PBRT_OPTIX_PATH} CACHE PATH "Path to OptiX SDK")
+ set (PBRT_GPU_SHADER_MODEL "" CACHE STRING "")
++# Punk Ray (HWPLAN C): OFF = CUDA without OptiX: kernels traverse pbrt's own BVH
++# (CPUAggregate, as on HIP without HIPRT), which has every Punk Ray hit feature.
++option (PBRT_CUDA_OPTIX "Trace rays with OptiX on the CUDA backend" ON)
+ # Punk Ray: GPU backend. CUDA = upstream's CUDA + OptiX (used when CUDA and
+ # PBRT_OPTIX_PATH are found); HIP = AMD GPUs through ROCm (configure with
+ # CMAKE_CXX_COMPILER=<rocm>/llvm/bin/clang++); the binary is then pbrt-hip.
+@@ -296,7 +299,7 @@ of CUDA installed, please update your PATH.")
+       message (SEND_ERROR "Unfortunately, pbrt-v4 triggers an internal compiler error in CUDA 11.3.0. Please either use CUDA 11.0-11.2 or 11.3.1 or later.")
+     endif ()
+ 
+-    if ("${PBRT_OPTIX_PATH}" STREQUAL "")
++    if (PBRT_CUDA_OPTIX AND "${PBRT_OPTIX_PATH}" STREQUAL "")
+         message (WARNING "Found CUDA but PBRT_OPTIX_PATH is not set. Disabling GPU compilation.")
+     else ()
+         enable_language (CUDA)
+@@ -308,9 +311,18 @@ of CUDA installed, please update your PATH.")
+             list (APPEND PBRT_DEFINITIONS "PBRT_USE_NVML")
+         endif ()
+         set (PBRT_CUDA_ENABLED ON)
++        if (PBRT_CUDA_OPTIX)
++            list (APPEND PBRT_DEFINITIONS "PBRT_GPU_OPTIX")
++        endif ()
+ 
+         # FIXME
+         include_directories (${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})  # for regular c++ compiles
++        # CUDA 13 moved <nv/target> (cuda_fp16.h) to include/cccl; nvcc adds it itself.
++        foreach (dir ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
++            if (EXISTS "${dir}/cccl/nv/target")
++                include_directories (SYSTEM "$<$<COMPILE_LANGUAGE:CXX>:${dir}/cccl>")
++            endif ()
++        endforeach ()
+ 
+         # http://www.ssl.berkeley.edu/~jimm/grizzly_docs/SSL/opt/intel/cc/9.0/lib/locale/en_US/mcpcom.msg
+         target_compile_options (
+@@ -373,7 +385,9 @@ of CUDA installed, please update your PATH.")
+         set (PBRT_CUDA_LIB cuda)
+         # optix
+         # FIXME
+-        include_directories (${PBRT_OPTIX_PATH}/include)
++        if (PBRT_CUDA_OPTIX)
++            include_directories (${PBRT_OPTIX_PATH}/include)
++        endif ()
+ 
+         # find CUDA's bin2c executable
+         get_filename_component (cuda_compiler_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+@@ -864,13 +878,17 @@ elseif (PBRT_HIP_ENABLED)
+   )
+ elseif (PBRT_CUDA_ENABLED)
+   set (PBRT_GPU_SOURCE
+-    src/pbrt/gpu/optix/aggregate.cpp
+-    src/pbrt/gpu/optix/denoiser.cpp
+-    src/pbrt/gpu/optix/scaler.cpp
+     src/pbrt/gpu/backend.cpp
+     src/pbrt/gpu/memory.cpp
+     src/pbrt/gpu/util.cpp
+   )
++  if (PBRT_CUDA_OPTIX)
++    list (APPEND PBRT_GPU_SOURCE
++      src/pbrt/gpu/optix/aggregate.cpp
++      src/pbrt/gpu/optix/denoiser.cpp
++      src/pbrt/gpu/optix/scaler.cpp
++    )
++  endif ()
+   set (PBRT_GPU_SOURCE_HEADERS
+     src/pbrt/gpu/optix/aggregate.h
+     src/pbrt/gpu/backend.h
+@@ -952,7 +970,9 @@ if (PBRT_CUDA_ENABLED OR PBRT_HIP_ENABLED OR PBRT_SYCL_ENABLED)
+       PROPERTIES COMPILE_OPTIONS "${PBRT_HIP_COMPILE_OPTIONS}")
+   else ()
+     set_source_files_properties (${PBRT_GPU_COMPILED_SOURCE} PROPERTIES LANGUAGE CUDA)
+-    cuda_compile_and_embed (PBRT_EMBEDDED_PTX src/pbrt/gpu/optix/optix.cu optix.cu)
++    if (PBRT_CUDA_OPTIX)
++      cuda_compile_and_embed (PBRT_EMBEDDED_PTX src/pbrt/gpu/optix/optix.cu optix.cu)
++    endif ()
+   endif ()
+ endif ()
+ 
+@@ -1070,7 +1090,7 @@ target_include_directories (pbrt_lib PUBLIC
+   ${GLAD_INCLUDE}
+ )
+ 
+-if (PBRT_CUDA_ENABLED AND PBRT_OPTIX_PATH)
++if (PBRT_CUDA_ENABLED AND PBRT_CUDA_OPTIX)
+     target_include_directories (pbrt_lib SYSTEM PUBLIC ${PBRT_OPTIX_PATH}/include)
+ endif ()
+ 
+@@ -1170,11 +1190,13 @@ endif ()
+ 
+ if (PBRT_CUDA_ENABLED)
+   set_property (TARGET pbrt_lib PROPERTY CUDA_SEPARABLE_COMPILATION ON)
+-  add_library (pbrt_embedded_ptx_lib STATIC
+-      ${PBRT_EMBEDDED_PTX}
+-      )
+-  add_dependencies (pbrt_embedded_ptx_lib pbrt_soa_generated)
+-  list (APPEND ALL_PBRT_LIBS pbrt_embedded_ptx_lib)
++  if (PBRT_CUDA_OPTIX)
++    add_library (pbrt_embedded_ptx_lib STATIC
++        ${PBRT_EMBEDDED_PTX}
++        )
++    add_dependencies (pbrt_embedded_ptx_lib pbrt_soa_generated)
++    list (APPEND ALL_PBRT_LIBS pbrt_embedded_ptx_lib)
++  endif ()
+   if (PBRT_NVML)
+     list (APPEND ALL_PBRT_LIBS "nvidia-ml")
+   endif ()
+@@ -1255,6 +1277,8 @@ if (PBRT_SYCL_ENABLED)
+   set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME punkray-sycl)
+ elseif (PBRT_HIP_ENABLED)
+   set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME punkray-hip)
++elseif (PBRT_CUDA_ENABLED)
++  set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME punkray-cuda)
+ else ()
+   set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME punkray)
+ endif ()
+@@ -1279,7 +1303,7 @@ if (NOT WIN32 AND NOT APPLE AND NOT PBRT_SYCL_ENABLED)
+     "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/pbrt/cmd/punkrayinproc.map"
+     "LINKER:--exclude-libs,ALL" "LINKER:-Bsymbolic" "LINKER:--no-undefined")
+   set_target_properties (punkray_inproc PROPERTIES
+-    OUTPUT_NAME $<IF:$<BOOL:${PBRT_HIP_ENABLED}>,punkray-hip,punkray>
++    OUTPUT_NAME $<IF:$<BOOL:${PBRT_HIP_ENABLED}>,punkray-hip,$<IF:$<BOOL:${PBRT_CUDA_ENABLED}>,punkray-cuda,punkray>>
+     LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/pbrt/cmd/punkrayinproc.map")
+   # A host linking the client only: punkray-inproc-test <lib> <punkray> <dir> [--gpu]
+   add_executable (punkray_inproc_test src/pbrt/cmd/punkray_inproc_test.cpp)
+diff --git a/src/pbrt/cmd/imgtool.cpp b/src/pbrt/cmd/imgtool.cpp
+index 9bcf200..e357115 100644
+--- a/src/pbrt/cmd/imgtool.cpp
++++ b/src/pbrt/cmd/imgtool.cpp
+@@ -9,10 +9,10 @@
+ #include <pbrt/filters.h>
+ #include <pbrt/options.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-#ifdef PBRT_GPU_CUDA
++#ifdef PBRT_GPU_OPTIX
+ #include <pbrt/gpu/optix/denoiser.h>
+ #include <pbrt/gpu/optix/scaler.h>
+-#endif  // PBRT_GPU_CUDA
++#endif  // PBRT_GPU_OPTIX
+ #include <pbrt/gpu/util.h>
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/util/args.h>
+@@ -150,7 +150,7 @@ static std::map<std::string, CommandUsage> commandUsage = {
+                        absolute value of per-pixel differences.
+     --reference <name> Filename for reference image
+ )")}},
+-#ifdef PBRT_GPU_CUDA  // Punk Ray: OptiX denoiser/scaler
++#ifdef PBRT_GPU_OPTIX  // Punk Ray: OptiX denoiser/scaler
+     {"denoise-optix",
+      {"denoise-optix [options] <filename>",
+       "Denoises the image using NVIDIA's OptiX denoiser which is\n"
+@@ -2239,7 +2239,7 @@ int makeequiarea(std::vector<std::string> args) {
+     return 0;
+ }
+ 
+-#ifdef PBRT_GPU_CUDA  // Punk Ray: OptiX denoiser/scaler
++#ifdef PBRT_GPU_OPTIX  // Punk Ray: OptiX denoiser/scaler
+ int denoise_optix(std::vector<std::string> args) {
+     std::string inFilename, outFilename;
+ 
+@@ -2513,7 +2513,7 @@ int main(int argc, char *argv[]) {
+         return convert(args);
+     else if (cmd == "diff")
+         return diff(args);
+-#ifdef PBRT_GPU_CUDA  // Punk Ray: OptiX denoiser/scaler
++#ifdef PBRT_GPU_OPTIX  // Punk Ray: OptiX denoiser/scaler
+     else if (cmd == "denoise-optix")
+         return denoise_optix(args);
+     else if (cmd == "scale-optix")
+diff --git a/src/pbrt/gpu/backend.cpp b/src/pbrt/gpu/backend.cpp
+index 9a43f72..cc21494 100644
+--- a/src/pbrt/gpu/backend.cpp
++++ b/src/pbrt/gpu/backend.cpp
+@@ -271,6 +271,13 @@ std::string GPUDeviceDescription(int device) {
+ #define PBRT_SELFTEST_DEVICE 0
+ #endif
+ 
++// (At namespace scope: nvcc refuses types local to a function in kernels.)
++struct GPUSelfTestCounters {
++    int count;
++    AtomicFloat f;
++    AtomicDouble d;
++};
++
+ // GPUPLAN H1 acceptance: a kernel fills a buffer, and the atomics the
+ // wavefront queues and film use (int, float, double adds) count every thread.
+ bool GPUSelfTest(std::string *report) {
+@@ -279,11 +286,7 @@ bool GPUSelfTest(std::string *report) {
+     GPU_CHECK(gpuMallocManaged(&buf, n * sizeof(int)));
+     GPUParallelFor("GPU self-test fill", n, PBRT_CPU_GPU_LAMBDA(int i) { buf[i] = 2 * i + 1; });
+ 
+-    struct Counters {
+-        int count;
+-        AtomicFloat f;
+-        AtomicDouble d;
+-    };
++    using Counters = GPUSelfTestCounters;
+     Counters *c;
+     GPU_CHECK(gpuMallocManaged(&c, sizeof(Counters)));
+     new (c) Counters{0, AtomicFloat(0.f), AtomicDouble(0.)};
+diff --git a/src/pbrt/gpu/memory.h b/src/pbrt/gpu/memory.h
+index 168c862..ce63e05 100644
+--- a/src/pbrt/gpu/memory.h
++++ b/src/pbrt/gpu/memory.h
+@@ -180,6 +180,13 @@ inline bool PunkRayCacheAcrossWorlds() {
+     return true;
+ }
+ 
++// Not inline in GPUVisibleNew: nvcc (13.0) turns placement new of an over-aligned
++// type into a call of an operator new that doesn't exist, in templates only.
++inline pstd::pmr::monotonic_buffer_resource *PunkRayMakeBufferResource(
++    void *mem, pstd::pmr::memory_resource *upstream) {
++    return new (mem) pstd::pmr::monotonic_buffer_resource(1024 * 1024, upstream);
++}
++
+ // Objects GPU kernels dereference (primitives, BVHs): managed memory on GPU
+ // runs, the default allocator otherwise.
+ // Objects come from per-thread monotonic buffers over that memory (one
+@@ -214,7 +221,7 @@ T *GPUVisibleNew(Args &&...args) {
+         // (with `new` it leaked: 64 bytes per thread and epoch).
+         void *mem = upstream->allocate(sizeof(pstd::pmr::monotonic_buffer_resource),
+                                        alignof(pstd::pmr::monotonic_buffer_resource));
+-        resource = new (mem) pstd::pmr::monotonic_buffer_resource(1024 * 1024, upstream);
++        resource = PunkRayMakeBufferResource(mem, upstream);
+         resourceUpstream = upstream;
+         resourceGeneration = generation;
+     }
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index 8dbcaf7..1885046 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -159,7 +159,17 @@ void GPUInit() {
+         (void)gpuGetLastError();
+     LOG_VERBOSE("Stack size %d", stackSize);
+ #else
+-    GPU_CHECK(gpuDeviceSetLimit(gpuLimitStackSize, 8192));
++#if defined(PBRT_GPU_OPTIX)
++    size_t punkrayStack = 8192;
++#else
++    // Punk Ray (HWPLAN C): without OptiX the trace kernels recurse through
++    // Primitive::Intersect as on HIP (see above), with nvcc's larger frames.
++    // A T4 (40 SMs x 1024 threads) reserves 640 MB for it.
++    size_t punkrayStack = 16384;
++#endif
++    if (const char *e = getenv("PUNKRAY_GPU_STACK"))
++        punkrayStack = size_t(atol(e));
++    GPU_CHECK(gpuDeviceSetLimit(gpuLimitStackSize, punkrayStack));
+     size_t stackSize;
+     GPU_CHECK(gpuDeviceGetLimit(&stackSize, gpuLimitStackSize));
+     LOG_VERBOSE("Reset stack size to %d", stackSize);
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 8f856c8..ca8d411 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -357,7 +357,7 @@ class SpectrumPunkRayPrimvarTexture {
+             if (ctx.punkrayPrimvars.Lookup(id, 1, v))
+                 v[0] *= scale;
+             // (The comparison also takes a NaN to the minimum.)
+-            const Float T = v[0] > BlackbodyMin ? std::min<Float>(v[0], BlackbodyMax)
++            const Float T = v[0] > BlackbodyMin ? std::min(v[0], Float(BlackbodyMax))
+                                                 : BlackbodyMin;
+             // log of the normalization: nearly linear in 1 / T.
+             const Float x = (1 / T - 1 / BlackbodyMax) /
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index de2b1b2..8a71154 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -15,7 +15,7 @@
+ #include <pbrt/cameras.h>
+ #include <pbrt/film.h>
+ #include <pbrt/filters.h>
+-#ifdef PBRT_GPU_CUDA
++#ifdef PBRT_GPU_OPTIX
+ #include <pbrt/gpu/optix/aggregate.h>
+ #endif
+ #ifdef PBRT_BUILD_GPU_RENDERER
+@@ -203,7 +203,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     // Punk Ray (SCENEAPI step 24): the other lights (an image infinite
+     // light's map) finish while the aggregate is built (not with OptiX, whose
+     // build mustn't run alongside CPU writes to managed memory).
+-#if defined(PBRT_GPU_CUDA)
++#if defined(PBRT_GPU_OPTIX)
+     const bool nonAreaLater = false;
+ #else
+     const bool nonAreaLater = true;
+@@ -243,14 +243,14 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     sampler = scene.GetSampler();
+ 
+     if (Options->useGPU && !Options->gpuHybrid) {
+-#if defined(PBRT_GPU_CUDA)
++#if defined(PBRT_GPU_OPTIX)
+         CUDATrackedMemoryResource *mr =
+             dynamic_cast<CUDATrackedMemoryResource *>(memoryResource);
+         CHECK(mr);
+         aggregate = new OptiXAggregate(scene, mr, textures, shapeIndexToAreaLights, media,
+                                        namedMaterials, materials);
+-#elif defined(PBRT_GPU_HIP)
+-        // Punk Ray (GPUPLAN H3a): pbrt's own BVH and primitives traversed in
++#elif defined(PBRT_GPU_HIP) || defined(PBRT_GPU_CUDA)
++        // Punk Ray (GPUPLAN H3a; CUDA without OptiX: HWPLAN C): pbrt's own BVH and primitives traversed in
+         // kernels (CPUAggregate launches them on GPU runs); HIPRT replaces the
+         // traversal in H3b.
+         aggregate = new CPUAggregate(scene, textures, shapeIndexToAreaLights, media,
+@@ -901,7 +901,7 @@ Float WavefrontPathIntegrator::Render() {
+             // Copy updated film pixels to buffer for the display server.
+             // Punk Ray (GPUPLAN H4.4): CUDA only; HIP (APU, shared memory) reads
+             // the film directly, with all channels (A, Z, ids).
+-#ifdef PBRT_GPU_CUDA
++#ifdef PBRT_GPU_OPTIX
+             if (Options->useGPU && !Options->displayServer.empty())
+                 UpdateDisplayRGBFromFilm(pixelBounds);
+ #endif
+@@ -1251,7 +1251,7 @@ void WavefrontPathIntegrator::StartDisplayThread() {
+     Bounds2i pixelBounds = film.PixelBounds();
+     Vector2i resolution = pixelBounds.Diagonal();
+ 
+-#ifdef PBRT_GPU_CUDA
++#ifdef PBRT_GPU_OPTIX
+     if (Options->useGPU) {
+         // Allocate staging memory on the GPU to store the current WIP
+         // image.
+@@ -1312,7 +1312,7 @@ void WavefrontPathIntegrator::StartDisplayThread() {
+                 }
+             });
+     } else
+-#endif  // PBRT_GPU_CUDA
++#endif  // PBRT_GPU_OPTIX
+     {
+         // Punk Ray (W3): also stream coverage (A), depth (Z) and the ids when the
+         // film records them, as volpath does (ids as floats, exact to 2^24).
+@@ -1392,7 +1392,7 @@ void WavefrontPathIntegrator::StopDisplayThread() {
+     if (Options->useGPU) {
+         // Wait until rendering is all done before we start to shut down the
+         // display stuff..
+-#ifdef PBRT_GPU_CUDA
++#ifdef PBRT_GPU_OPTIX
+         if (!Options->displayServer.empty()) {
+             *exitCopyThread = true;
+             copyThread->join();
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 14f5d2d..babb98c 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -270,6 +270,8 @@ class WavefrontPathIntegrator {
+     // kernels this integrator launches (its tag's basic or universal
+     // evaluation, subsurface).
+     bool PunkRayMaterialFits(Material m);
++    // (Launches a kernel: nvcc wants such member functions public.)
++    void PunkRayLpeShadowRays();
+ 
+   private:
+ 
+@@ -290,7 +292,6 @@ class WavefrontPathIntegrator {
+     // Punk Ray (GPUPLAN L15.3): light-path state per pixel sample, when the
+     // film has light-path AOVs (else nullptr).
+     PunkRayLpeState *punkrayLpe = nullptr;
+-    void PunkRayLpeShadowRays();
+     // PERFPLAN P11: the film's light-group AOVs and their sums per pixel
+     // sample (punkrayGroupAovs.n spectra each; nullptr without any).
+     PunkRayGroupAovs punkrayGroupAovs;
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index a8be9e2..b8a20e1 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -87,6 +87,9 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+     ForAllQueued(
+         desc.c_str(), queue, maxQueueSize,
+         PBRT_CPU_GPU_LAMBDA(const MaterialEvalWorkItem<ConcreteMaterial> w) {
++            // (nvcc: a lambda may not capture anything first inside if constexpr.)
++            (void)this;
++            (void)nextRayQueue;
+             // Punk Ray (GPUPLAN L17 step 4): an opacity graph, on the GPU: the
+             // stochastic test the traversal makes for other alpha textures; a
+             // ray that passes goes on at the same depth, as through an interface.
+-- 
+2.43.0
+
