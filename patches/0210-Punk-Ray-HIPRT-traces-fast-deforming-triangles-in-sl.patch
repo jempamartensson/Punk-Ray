@@ -1,0 +1,795 @@
+From 8a25670aafac7b776b3ab9804dc38faab27f6c70 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 22 Dec 2026 11:29:23 +0100
+Subject: [PATCH] Punk Ray: HIPRT traces fast deforming triangles in slices of
+ the shutter
+
+A deforming triangle was one custom leaf whose box covered its motion over
+the whole shutter; where a mesh moves many times its triangles' size the
+boxes overlap and a ray tests a great many. Such triangles now go in 2 to 32
+geometries, each with the boxes of an equal part of the shutter, and a ray
+looks in the one of its time. pbrt's Intersect still makes the hit: images
+are bit-identical. PUNKRAY_HIPRT_SLICES=n sets the count (0: off).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/gpu/hiprt.cpp       | 299 ++++++++++++++++++++++++++++++++++-
+ src/pbrt/gpu/hiprt.h         |  72 ++++++++-
+ src/pbrt/punkrayapi_test.cpp | 104 ++++++++++++
+ 3 files changed, 465 insertions(+), 10 deletions(-)
+
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index 4750b0a..afba78a 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -147,12 +147,21 @@ static std::vector<hiprtFuncTable> worldFuncTables;
+ static std::vector<hiprtScene> worldScenes;
+ static std::vector<void *> worldBuffers;
+ static std::vector<HiprtShapes *> worldShapes;
++// Motion slices (HiprtAccel::nSlices): the part of the shutter that every
++// slice of the live world divides, from the first set of leaves sliced (one
++// that comes later with other times is still right: the end slices hold all
++// times beyond). Forgotten when no slices are left.
++static struct {
++    bool set = false;
++    Float t0 = 0, t1 = 1;
++} sliceRange;
+ static const bool worldObjectsRegistered =
+     (PunkRayRegisterWorldCache([] {
+          std::lock_guard<std::mutex> lock(worldObjectsMutex);
+          for (HiprtShapes *s : worldShapes)
+              delete s;
+          worldShapes.clear();
++         sliceRange = {};
+          if (worldGeometries.empty() && worldFuncTables.empty() && worldScenes.empty() &&
+              worldBuffers.empty())
+              return;
+@@ -437,6 +446,85 @@ static bool HardwareTriangle(Primitive prim, Point3f v[3]) {
+     return tri && tri->PunkRayStaticVertices(v);
+ }
+ 
++static std::atomic<int> lastSlices{0};
++int PunkRayHiprtSlices() {
++    return lastSlices;
++}
++
++static const Triangle *DeformingTriangle(const Primitive &prim) {
++    Shape shape;
++    if (const GeometricPrimitive *g = prim.CastOrNullptr<GeometricPrimitive>())
++        shape = g->PunkRayShape();
++    else if (const SimplePrimitive *sp = prim.CastOrNullptr<SimplePrimitive>())
++        shape = sp->PunkRayShape();
++    else
++        return nullptr;
++    const Triangle *tri = shape.CastOrNullptr<Triangle>();
++    return tri && tri->PunkRayMesh()->nPoses > 1 ? tri : nullptr;
++}
++
++// How large a deforming triangle's box over the shutter is for its largest
++// box at one pose (1: it hardly moves; 0: not one).
++static Float MotionRatio(const Primitive &prim) {
++    const Triangle *tri = DeformingTriangle(prim);
++    if (!tri)
++        return 0;
++    const TriangleMesh *mesh = tri->PunkRayMesh();
++    const int *v = &mesh->vertexIndices[3 * tri->PunkRayTriIndex()];
++    Bounds3f whole;
++    Float still = 0;
++    for (int k = 0; k < mesh->nPoses; ++k) {
++        const Point3f *p = mesh->poseP[k];
++        const Bounds3f b = Union(Bounds3f(p[v[0]], p[v[1]]), p[v[2]]);
++        still = std::max(still, Length(b.Diagonal()));
++        whole = Union(whole, b);
++    }
++    const Float moved = Length(whole.Diagonal());
++    return still > 0 && IsFinite(moved) ? std::min<Float>(moved / still, 64) : 0;
++}
++
++constexpr Float kFastRatio = 2;  // (moves about its own size, or more)
++
++// Slices for n leaves of this mean ratio: until a slice's boxes are about
++// twice the triangles; 0: none. PUNKRAY_HIPRT_SLICES: this many (0: off).
++static int SliceCount(int64_t n, double meanRatio) {
++    // (Each slice has every leaf again.)
++    constexpr int64_t minLeaves = 64, maxTotal = 8 << 20;
++    int want = 0;
++    if (const char *e = PunkRayGetenv("HIPRT_SLICES"))
++        want = std::min(std::atoi(e), 32);
++    else if (n >= minLeaves)
++        want = int(std::min(32., std::ceil(meanRatio / 2)));
++    if (n == 0 || want < 2)
++        return 0;
++    int k = 2;
++    while (k < want && k < 32)
++        k *= 2;
++    while (k >= 2 && k * n > maxTotal)
++        k /= 2;
++    return k >= 2 ? k : 0;
++}
++
++// The leaves of prims[0..n) that move far, for SliceCount.
++struct FastLeaves {
++    int64_t n = 0, sum = 0;  // (sum of ratios, in 1/16: the same in any order)
++    Float t0 = Infinity, t1 = -Infinity;
++    int Slices() const { return SliceCount(n, n ? sum / (16. * n) : 0); }
++    void Add(const Primitive &prim, Float ratio) {
++        const TriangleMesh *mesh = DeformingTriangle(prim)->PunkRayMesh();
++        ++n;
++        sum += int64_t(ratio * 16);
++        t0 = std::min(t0, mesh->poseTimes[0]);
++        t1 = std::max(t1, mesh->poseTimes[mesh->nPoses - 1]);
++    }
++    void Add(const FastLeaves &f) {
++        n += f.n;
++        sum += f.sum;
++        t0 = std::min(t0, f.t0);
++        t1 = std::max(t1, f.t1);
++    }
++};
++
+ static bool HiprtDisabled() {
+     const char *e = PunkRayGetenv("HIPRT");
+     return e && std::string(e) == "0";
+@@ -447,6 +535,7 @@ static bool HiprtDisabled() {
+ struct HiprtGeometries {
+     hiprtGeometry tri = nullptr, custom = nullptr;
+     std::vector<int> triPrim, customPrim;
++    HiprtSlices slices;
+ };
+ 
+ struct HiprtBox {
+@@ -459,6 +548,74 @@ static HiprtBox BoxOf(Primitive prim) {
+                     {float(b.pMax.x), float(b.pMax.y), float(b.pMax.z), 0.f}};
+ }
+ 
++// The box of a deforming triangle in slice k of n: its motion between the
++// slice's ends (linear between poses, still beyond them).
++static HiprtBox SliceBox(const Primitive &prim, int k, int n) {
++    if (!prim) {  // (left the group: never entered)
++        const float big = std::numeric_limits<float>::max();
++        return HiprtBox{{big, big, big, 0.f}, {-big, -big, -big, 0.f}};
++    }
++    const Triangle *tri = DeformingTriangle(prim);
++    const TriangleMesh *mesh = tri->PunkRayMesh();
++    const int *v = &mesh->vertexIndices[3 * tri->PunkRayTriIndex()];
++    // A little longer than the slice: the device rounds a ray's time to one.
++    const double t0 = sliceRange.t0, width = (double(sliceRange.t1) - t0) / n;
++    const double pad = width / 64 + 1e-6 * std::max(std::abs(t0), std::abs(t0 + n * width));
++    const Float a = k == 0 ? -Infinity : Float(t0 + k * width - pad);
++    const Float b = k == n - 1 ? Infinity : Float(t0 + (k + 1) * width + pad);
++    Bounds3f box;
++    for (Float t : {a, b}) {
++        const TriangleMesh::MotionSegment s = mesh->MotionFactor(t);
++        for (int c = 0; c < 3; ++c)
++            box = Union(box, mesh->P(v[c], s));
++    }
++    for (int p = 0; p < mesh->nPoses; ++p)
++        if (mesh->poseTimes[p] > a && mesh->poseTimes[p] < b)
++            for (int c = 0; c < 3; ++c)
++                box = Union(box, mesh->poseP[p][v[c]]);
++    // (Interpolated vertices are rounded, here and on the device.)
++    HiprtBox out{};
++    for (int c = 0; c < 3; ++c) {
++        const float e = 1e-6f * float(std::max(std::abs(box.pMin[c]), std::abs(box.pMax[c])));
++        out.lo[c] = float(box.pMin[c]) - e;
++        out.hi[c] = float(box.pMax[c]) + e;
++    }
++    return out;
++}
++
++// Builds count slices over sl.leaves, or with count 0 refits sl's (some of the
++// leaves gone: the never-edited group's).
++static void BuildSlices(hiprtContext context, HiprtSlices &sl, int count, bool refittable,
++                        bool compact) {
++    const size_t n = sl.leaves.size();
++    const bool refit = count == 0;
++    if (refit)
++        count = int(sl.geoms.size());
++    std::vector<HiprtBox> boxes(n);
++    void *dBoxes;
++    GPU_CHECK(gpuMalloc(&dBoxes, n * sizeof(HiprtBox)));
++    for (int k = 0; k < count; ++k) {
++        ParallelFor(0, int64_t(n), [&](int64_t b, int64_t e) {
++            for (int64_t i = b; i < e; ++i)
++                boxes[i] = SliceBox(sl.leaves[i], k, count);
++        });
++        GPU_CHECK(gpuMemcpy(dBoxes, boxes.data(), n * sizeof(HiprtBox), gpuMemcpyHostToDevice));
++        hiprtAABBListPrimitive list;
++        list.aabbs = dBoxes;
++        list.aabbCount = uint32_t(n);
++        list.aabbStride = sizeof(HiprtBox);
++        hiprtGeometryBuildInput input;
++        input.type = hiprtPrimitiveTypeAABBList;
++        input.primitive.aabbList = list;
++        input.geomType = 0;
++        if (refit)
++            BuildGeometry(context, input, sl.geoms[k]);
++        else
++            sl.geoms.push_back(BuildWorldGeometry(context, input, refittable, compact));
++    }
++    GPU_CHECK(gpuFree(dBoxes));
++}
++
+ // PERFPLAN P1.10: the build inputs on the device (world buffers), kept for
+ // the caller's refits: vertices, boxes (null when none).
+ struct HiprtKeep {
+@@ -513,16 +670,47 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+     } else {
+         // In parallel (PERFPLAN P10.3: 0.32 s serial at 8M triangles): classify,
+         // number each class in order, then fill.
++        // (slot: 1 a hardware triangle, 2 one that moves far, 0 another leaf.)
+         std::vector<int> slot(n);
++        FastLeaves fast;
++        std::mutex m;
+         ParallelFor(0, n, [&](int64_t b, int64_t e) {
++            FastLeaves f;
+             for (int64_t i = b; i < e; ++i) {
+                 Point3f v[3];
+                 slot[i] = (hwTriangles && HardwareTriangle(prims[i], v)) ? 1 : 0;
++                if (slot[i])
++                    continue;
++                if (Float q = MotionRatio(prims[i]); q > kFastRatio) {
++                    slot[i] = 2;
++                    f.Add(prims[i], q);
++                }
+             }
++            std::lock_guard<std::mutex> lock(m);
++            fast.Add(f);
+         });
++        if (const int count = fast.Slices()) {
++            Timer sliceTimer;
++            if (!sliceRange.set)
++                sliceRange = {true, fast.t0, fast.t1};
++            HiprtSlices &sl = out.slices;
++            for (int i = 0; i < n; ++i)
++                if (slot[i] == 2) {
++                    sl.prim.push_back(i);
++                    sl.leaves.push_back(prims[i]);
++                }
++            BuildSlices(context, sl, count, refittable, keep != nullptr);
++            sl.index = WorldBuffer(sl.prim.data(), sl.prim.size());
++            LOG_VERBOSE("HIPRT: %d motion slices of %d deforming triangles, %.3f s", count,
++                        int(sl.prim.size()), sliceTimer.ElapsedSeconds());
++        }
++        // (A leaf in the slices has slot INT_MAX: in neither class.)
++        const bool sliced = !out.slices.geoms.empty();
+         int nTri = 0, nCustom = 0;
+         for (int i = 0; i < n; ++i)
+-            slot[i] = slot[i] ? nTri++ : ~(nCustom++);
++            slot[i] = slot[i] == 1               ? nTri++
++                      : (slot[i] == 2 && sliced) ? std::numeric_limits<int>::max()
++                                                 : ~(nCustom++);
+         triPrim.resize(nTri);
+         customPrim.resize(nCustom);
+         verts.resize(3 * size_t(nTri));
+@@ -530,6 +718,8 @@ static HiprtGeometries BuildGeometries(hiprtContext context, const Primitive *pr
+         ParallelFor(0, n, [&](int64_t b, int64_t e) {
+             for (int64_t i = b; i < e; ++i) {
+                 const int k = slot[i];
++                if (k == std::numeric_limits<int>::max())
++                    continue;
+                 if (k >= 0) {
+                     Point3f v[3];
+                     HardwareTriangle(prims[i], v);
+@@ -640,6 +830,13 @@ static hiprtFuncTable WorldFuncTable(hiprtContext context) {
+     return table;
+ }
+ 
++static void SetSlices(HiprtAccel *accel, int n) {
++    accel->nSlices = n;
++    accel->sliceT0 = float(sliceRange.t0);
++    const float width = float(sliceRange.t1) - float(sliceRange.t0);
++    accel->sliceScale = width > 0 ? n / width : 0.f;
++}
++
+ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+     HiprtAccel accel;
+     if (n <= 0 || HiprtDisabled())
+@@ -663,6 +860,17 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+         accel.customPrim = copyIndex(customPrim);
+         accel.funcTable = WorldFuncTable(context);
+     }
++    lastSlices = int(g.slices.geoms.size());
++    if (!g.slices.geoms.empty()) {
++        hiprtGeometry *d = alloc.allocate_object<hiprtGeometry>(g.slices.geoms.size());
++        std::copy(g.slices.geoms.begin(), g.slices.geoms.end(), d);
++        SetSlices(&accel, int(g.slices.geoms.size()));
++        accel.sliceGeoms = d;
++        accel.slicePrims = prims;
++        accel.slicePrim = g.slices.index;
++        if (!accel.funcTable)
++            accel.funcTable = WorldFuncTable(context);
++    }
+ 
+     accel.prims = prims;
+     accel.root = root;
+@@ -675,7 +883,8 @@ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n) {
+ // the world.
+ static hiprtScene BuildWorldScene(hiprtContext context,
+                                   const std::vector<hiprtGeometry> &geoms,
+-                                  const std::vector<const TransformedPrimitive *> *xforms = nullptr) {
++                                  const std::vector<const TransformedPrimitive *> *xforms = nullptr,
++                                  const std::vector<uint32_t> *masks = nullptr) {
+     std::vector<hiprtInstance> instances(geoms.size());
+     for (size_t i = 0; i < geoms.size(); ++i) {
+         instances[i].type = hiprtInstanceTypeGeometry;
+@@ -690,7 +899,12 @@ static hiprtScene BuildWorldScene(hiprtContext context,
+                 for (int k = 0; k < 4; ++k)
+                     frames[i].matrix[r][k] = float(m[r][k]);
+         }
+-    void *dInst, *dFrames;
++    void *dInst, *dFrames, *dMasks = nullptr;
++    if (masks) {
++        GPU_CHECK(gpuMalloc(&dMasks, masks->size() * sizeof(uint32_t)));
++        GPU_CHECK(gpuMemcpy(dMasks, masks->data(), masks->size() * sizeof(uint32_t),
++                            gpuMemcpyHostToDevice));
++    }
+     GPU_CHECK(gpuMalloc(&dInst, instances.size() * sizeof(hiprtInstance)));
+     GPU_CHECK(gpuMalloc(&dFrames, frames.size() * sizeof(hiprtFrameMatrix)));
+     GPU_CHECK(gpuMemcpy(dInst, instances.data(), instances.size() * sizeof(hiprtInstance),
+@@ -700,6 +914,7 @@ static hiprtScene BuildWorldScene(hiprtContext context,
+     hiprtSceneBuildInput input;
+     input.instances = dInst;
+     input.instanceFrames = dFrames;
++    input.instanceMasks = dMasks;
+     input.instanceCount = uint32_t(geoms.size());
+     input.frameCount = uint32_t(geoms.size());
+     input.frameType = hiprtFrameTypeMatrix;
+@@ -724,6 +939,8 @@ static hiprtScene BuildWorldScene(hiprtContext context,
+         GPU_CHECK(gpuFree(temp));
+     GPU_CHECK(gpuFree(dInst));
+     GPU_CHECK(gpuFree(dFrames));
++    if (dMasks)
++        GPU_CHECK(gpuFree(dMasks));
+     std::lock_guard<std::mutex> lock(worldObjectsMutex);
+     worldScenes.push_back(scene);
+     return scene;
+@@ -739,6 +956,9 @@ HiprtShapes *NewWorldHiprtShapes() {
+ void HiprtShapes::Release(Entry &e) {
+     DestroyWorldGeometry(e.tri);
+     DestroyWorldGeometry(e.custom);
++    for (hiprtGeometry g : e.slices.geoms)
++        DestroyWorldGeometry(g);
++    FreeWorldBuffer(e.slices.index);
+     FreeWorldBuffer(e.triIndex);
+     FreeWorldBuffer(e.customIndex);
+     FreeWorldBuffer(e.copy);
+@@ -756,6 +976,7 @@ void HiprtShapes::Build(Entry &e, const Primitive *prims, int n, bool refittable
+     e.custom = g.custom;
+     e.triPrim = g.triPrim;
+     e.customPrim = g.customPrim;
++    e.slices = std::move(g.slices);
+     if (g.tri)
+         e.triIndex = WorldBuffer(g.triPrim.data(), g.triPrim.size());
+     if (g.custom)
+@@ -763,7 +984,8 @@ void HiprtShapes::Build(Entry &e, const Primitive *prims, int n, bool refittable
+ }
+ 
+ bool HiprtShapes::Refit(Entry &e) {
+-    if (!e.refittable || e.inst || (!e.tri && !e.custom))
++    // (Motion slices: a mesh with deformation poses is made again, never refit.)
++    if (!e.refittable || e.inst || (!e.tri && !e.custom) || !e.slices.geoms.empty())
+         return false;
+     HiprtGeometries g;
+     g.tri = e.tri;
+@@ -794,6 +1016,7 @@ void HiprtShapes::ReleaseGroup() {
+ void HiprtShapes::BuildGroup(const std::vector<Primitive> &shapeRoots,
+                              const std::vector<Primitive> &otherRoots) {
+     ReleaseGroup();
++    sliceRange = {};  // (no entry is left either)
+     Timer timer;
+     const size_t n = shapeRoots.size();
+     group.roots.assign(n, Primitive());
+@@ -830,6 +1053,7 @@ void HiprtShapes::BuildGroup(const std::vector<Primitive> &shapeRoots,
+     e.custom = g.custom;
+     e.triPrim = std::move(g.triPrim);
+     e.customPrim = std::move(g.customPrim);
++    e.slices = std::move(g.slices);
+     if (e.tri)
+         e.triIndex = WorldBuffer(e.triPrim.data(), e.triPrim.size());
+     if (e.custom)
+@@ -896,6 +1120,11 @@ void HiprtShapes::LeaveGroup(int i) {
+         GPU_CHECK(gpuMemcpy((HiprtBox *)group.dBoxes + cb, boxes.data(),
+                             boxes.size() * sizeof(HiprtBox), gpuMemcpyHostToDevice));
+     }
++    const auto [sb, se] = range(e.slices.prim);
++    if (sb < se) {
++        std::fill(e.slices.leaves.begin() + sb, e.slices.leaves.begin() + se, Primitive());
++        group.slicesDirty = true;
++    }
+     group.dirty = true;
+ }
+ 
+@@ -903,8 +1132,11 @@ void HiprtShapes::RefitGroup() {
+     if (!group.dirty)
+         return;
+     group.dirty = false;
+-    const Entry &e = group.e;
++    Entry &e = group.e;
+     hiprtContext context = HiprtContext();
++    if (group.slicesDirty)
++        BuildSlices(context, e.slices, 0, true, false);
++    group.slicesDirty = false;
+     if (e.tri) {
+         const size_t nTri = e.triPrim.size();
+         hiprtTriangleMeshPrimitive mesh;
+@@ -1022,11 +1254,13 @@ void HiprtShapes::Assemble(HiprtAccel *accel) {
+     // The scenes and their instance tables.
+     DestroyWorldScene(triScene);
+     DestroyWorldScene(customScene);
++    DestroyWorldScene(sliceScene);
+     FreeWorldBuffer(tables);
+-    triScene = customScene = nullptr;
++    triScene = customScene = sliceScene = nullptr;
+     std::vector<hiprtGeometry> triGeoms, customGeoms;
+     std::vector<const void *> triPrims, triIndex, customPrims, customIndex;
+     std::vector<const TransformedPrimitive *> triXforms;
++    std::vector<const Entry *> sliced;
+     bool anyFrame = false;
+     auto add = [&](const Entry &e) {
+         if (e.tri) {
+@@ -1041,6 +1275,8 @@ void HiprtShapes::Assemble(HiprtAccel *accel) {
+             customPrims.push_back(e.prims);
+             customIndex.push_back(e.customIndex);
+         }
++        if (!e.slices.geoms.empty())
++            sliced.push_back(&e);
+     };
+     if (group.active)
+         add(group.e);
+@@ -1059,8 +1295,50 @@ void HiprtShapes::Assemble(HiprtAccel *accel) {
+     for (auto *v : {&triPrims, &triIndex, &customPrims, &customIndex})
+         all.insert(all.end(), v->begin(), v->end());
+     all.insert(all.end(), triXforms.begin(), triXforms.end());
++    // The motion slices: one set's geometries, or an instance of every
++    // slice's of every set. (A set with fewer slices than the most: each of
++    // its covers a run of the others', all being powers of two.)
++    int nSlices = 0;
++    for (const Entry *e : sliced)
++        nSlices = std::max(nSlices, int(e->slices.geoms.size()));
++    const size_t sliceTable = all.size();
++    std::vector<hiprtGeometry> sliceGeoms;
++    std::vector<uint32_t> sliceMasks;
++    std::vector<const void *> slicePrims, sliceIndex;
++    for (const Entry *e : sliced) {
++        const int run = nSlices / int(e->slices.geoms.size());
++        const uint32_t bits = run == 32 ? ~0u : (1u << run) - 1;
++        for (size_t k = 0; k < e->slices.geoms.size(); ++k) {
++            sliceGeoms.push_back(e->slices.geoms[k]);
++            sliceMasks.push_back(bits << (k * run));
++            slicePrims.push_back(e->prims);
++            sliceIndex.push_back(e->slices.index);
++        }
++    }
++    if (sliced.size() == 1)
++        all.insert(all.end(), sliceGeoms.begin(), sliceGeoms.end());
++    else
++        for (auto *v : {&slicePrims, &sliceIndex})
++            all.insert(all.end(), v->begin(), v->end());
+     const void **d = WorldBuffer(all.data(), all.size());
+     tables = (void *)d;
++    lastSlices = nSlices;
++    if (nSlices) {
++        if (!funcTable)
++            funcTable = WorldFuncTable(HiprtContext());
++        accel->funcTable = funcTable;
++        SetSlices(accel, nSlices);
++        if (sliced.size() == 1) {
++            accel->sliceGeoms = (const hiprtGeometry *)(d + sliceTable);
++            accel->slicePrims = sliced[0]->prims;
++            accel->slicePrim = sliced[0]->slices.index;
++        } else {
++            sliceScene = BuildWorldScene(HiprtContext(), sliceGeoms, nullptr, &sliceMasks);
++            accel->sliceScene = sliceScene;
++            accel->sliceInstPrims = (const Primitive *const *)(d + sliceTable);
++            accel->sliceInstIndex = (const int *const *)(d + sliceTable + slicePrims.size());
++        }
++    }
+     // One geometry of a kind is traversed alone (a scene costs up to 10%), unless
+     // it has a frame.
+     const void *const *xformTable = d + 2 * triPrims.size() + 2 * customPrims.size();
+@@ -1120,6 +1398,8 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+     // (Its index arrays and prims copy are the world's memory.)
+     DestroyWorldGeometry(flat.triGeom);
+     DestroyWorldGeometry(flat.geom);
++    for (int k = 0; k < flat.nSlices; ++k)  // (the first Update's: no scene)
++        DestroyWorldGeometry(flat.sliceGeoms[k]);
+     if (flat.funcTable && Unregister(worldFuncTables, flat.funcTable))
+         HIPRT_CHECK(hiprtDestroyFuncTable(HiprtContext(), flat.funcTable));
+     flat = HiprtAccel();
+@@ -1171,8 +1451,9 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             Release(whole);
+             DestroyWorldScene(triScene);
+             DestroyWorldScene(customScene);
++            DestroyWorldScene(sliceScene);
+             FreeWorldBuffer(tables);
+-            triScene = customScene = nullptr;
++            triScene = customScene = sliceScene = nullptr;
+             tables = nullptr;
+             if (GroupOn()) {
+                 // P1.10: a new group over every shape (assembled below).
+@@ -1195,6 +1476,8 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+             }
+             prims.insert(prims.end(), otherRoots.begin(), otherRoots.end());
+             whole.copy = WorldBuffer(prims.data(), prims.size());
++            if (!group.active)
++                sliceRange = {};
+             Build(whole, whole.copy, int(prims.size()));
+             Assemble(&accel);
+             accel.root = top;
+@@ -1263,7 +1546,7 @@ HiprtAccel HiprtShapes::Update(Primitive top, const std::vector<Primitive> &shap
+                 e.copy = WorldBuffer(&proto, 1);
+                 Build(e, e.copy, 1);
+             }
+-            if (e.tri && !e.custom) {
++            if (e.tri && !e.custom && e.slices.geoms.empty()) {
+                 e.inst = tp;
+                 e.proto = proto;
+                 continue;
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index df0206c..b4fab01 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -73,9 +73,24 @@ struct HiprtAccel {
+     // prototype's, in its own space, under the instance's frame, and the
+     // candidate is confirmed through the instance's transform.
+     const TransformedPrimitive *const *triInstXform = nullptr;
++    // Motion slices: deforming triangles that move far for their size. A box
++    // over the whole shutter would overlap very many others, so the shutter is
++    // cut into nSlices equal parts with a geometry each, whose boxes cover
++    // only that part's motion; a ray looks in the one its time falls in. (The
++    // hit is still pbrt's, at the ray's time: the image does not change.) More
++    // than one such set of leaves: a scene of every slice's geometry, slice
++    // k's under ray mask 1 << k.
++    int nSlices = 0;
++    float sliceT0 = 0, sliceScale = 0;  // slice = (time - sliceT0) * sliceScale
++    const hiprtGeometry *sliceGeoms = nullptr;
++    const Primitive *slicePrims = nullptr;
++    const int *slicePrim = nullptr;  // leaf -> slicePrims index
++    hiprtScene sliceScene = nullptr;
++    const Primitive *const *sliceInstPrims = nullptr;
++    const int *const *sliceInstIndex = nullptr;
+ 
+     PBRT_CPU_GPU explicit operator bool() const {
+-        return geom || triGeom || triScene || customScene;
++        return geom || triGeom || triScene || customScene || nSlices;
+     }
+ 
+ #if defined(__HIPCC__)
+@@ -141,6 +156,23 @@ struct HiprtAccel {
+                                                hiprtTraversalHintDefault, &payload, funcTable);
+             (void)tr.getNextHit();
+         }
++        if (nSlices) {
++            const int k = Slice(ray.time);
++            const Float t = si ? si->tHit : tMax;
++            if (sliceScene) {
++                PunkRayHiprtPayload payload{nullptr, nullptr,        &ray,          t,
++                                            &si,     sliceInstPrims, sliceInstIndex};
++                hiprtSceneTraversalClosest tr(sliceScene, ToHiprt(ray, t), 1u << k,
++                                              hiprtTraversalHintDefault, &payload, funcTable);
++                (void)tr.getNextHit();
++            } else {
++                PunkRayHiprtPayload payload{slicePrims, slicePrim, &ray, t, &si};
++                hiprtGeomCustomTraversalClosest tr(sliceGeoms[k], ToHiprt(ray, t),
++                                                   hiprtTraversalHintDefault, &payload,
++                                                   funcTable);
++                (void)tr.getNextHit();
++            }
++        }
+         return si;
+ #else
+         return {};
+@@ -173,6 +205,24 @@ struct HiprtAccel {
+                 }
+             }
+         }
++        if (nSlices) {
++            const int k = Slice(ray.time);
++            if (sliceScene) {
++                PunkRayHiprtPayload payload{nullptr, nullptr,        &ray,          tMax,
++                                            nullptr, sliceInstPrims, sliceInstIndex};
++                hiprtSceneTraversalAnyHit tr(sliceScene, ToHiprt(ray, tMax), 1u << k,
++                                             hiprtTraversalHintDefault, &payload, funcTable);
++                if (tr.getNextHit().hasHit())
++                    return true;
++            } else {
++                PunkRayHiprtPayload payload{slicePrims, slicePrim, &ray, tMax, nullptr};
++                hiprtGeomCustomTraversalAnyHit tr(sliceGeoms[k], ToHiprt(ray, tMax),
++                                                  hiprtTraversalHintDefault, &payload,
++                                                  funcTable);
++                if (tr.getNextHit().hasHit())
++                    return true;
++            }
++        }
+         if (customScene) {
+             PunkRayHiprtPayload payload{nullptr, nullptr, &ray,           tMax,
+                                         nullptr, customInstPrims, customInstIndex};
+@@ -193,6 +243,11 @@ struct HiprtAccel {
+     }
+ 
+   private:
++    // The motion slice of a time (the end slices also hold all times beyond).
++    PBRT_GPU int Slice(Float time) const {
++        const float x = (float(time) - sliceT0) * sliceScale;
++        return x > 0 ? (x < float(nSlices - 1) ? int(x) : nSlices - 1) : 0;
++    }
+     PBRT_GPU const TransformedPrimitive *TriXform(const hiprtHit &hit) const {
+         return triScene && triInstXform ? triInstXform[hit.instanceID] : nullptr;
+     }
+@@ -244,6 +299,15 @@ struct HiprtAccel {
+ // HIPRT is disabled (PUNKRAY_HIPRT=0) or there is nothing to trace.
+ HiprtAccel BuildHiprtAccel(Primitive root, const Primitive *prims, int n);
+ 
++// The motion slices of a set of leaves (HiprtAccel::nSlices): the geometry of
++// each part of the shutter, and what a refit needs.
++struct HiprtSlices {
++    std::vector<hiprtGeometry> geoms;  // a power of two, at most 32
++    std::vector<int> prim;             // leaf -> prims index
++    std::vector<Primitive> leaves;     // host copies; null: no longer there
++    int *index = nullptr;              // prim, on the device
++};
++
+ // PERFPLAN P1.5: HIPRT kept per top-level root (a shape's BVH, or one
+ // primitive), so a shape edit builds only the changed shapes' geometries and
+ // the two small scenes. Update's roots are by index; a root that differs from
+@@ -287,6 +351,7 @@ class HiprtShapes {
+         // leaf (host copies of triIndex, customIndex), for a refit.
+         std::vector<int> triPrim, customPrim;
+         bool refittable = false;  // built without spatial splits
++        HiprtSlices slices;       // the leaves that move far for their size
+     };
+     std::vector<Entry> entries;
+     Entry others;
+@@ -313,6 +378,7 @@ class HiprtShapes {
+         void *empty = nullptr;  // the BVHAggregate left slots point at
+         bool active = false;
+         bool dirty = false;  // members left since the last refit
++        bool slicesDirty = false;  // some with motion slices
+     } group;
+     static bool GroupOn();
+     void BuildGroup(const std::vector<Primitive> &shapeRoots,
+@@ -324,7 +390,7 @@ class HiprtShapes {
+     HiprtAccel flat;  // until the second Update
+     HiprtAccel Flat(Primitive top, const std::vector<Primitive> &shapeRoots,
+                     const std::vector<Primitive> &otherRoots);
+-    hiprtScene triScene = nullptr, customScene = nullptr;
++    hiprtScene triScene = nullptr, customScene = nullptr, sliceScene = nullptr;
+     hiprtFuncTable funcTable = nullptr;
+     void *tables = nullptr;
+     // The scenes over every geometry kept (and the instances) into accel.
+@@ -335,6 +401,8 @@ class HiprtShapes {
+     static bool Refit(Entry &e);
+ };
+ HiprtShapes *NewWorldHiprtShapes();
++// Motion slices of the last accelerator made; 0: none (tests).
++int PunkRayHiprtSlices();
+ // Authored instances traced as HIPRT instances in the last world made (tests).
+ int PunkRayHiprtInstances();
+ 
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 70f86d1..8f06a85 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -38,6 +38,7 @@
+ #if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
+ namespace pbrt {
+ int PunkRayHiprtInstances();  // gpu/hiprt.h (which needs HIPRT's headers)
++int PunkRayHiprtSlices();
+ }
+ #endif
+ 
+@@ -3616,6 +3617,109 @@ TEST(PunkRayAPI, DeformRefit) {
+     Options->wavefront = false;
+ }
+ 
++// Motion slices (gpu/hiprt.h): deforming meshes that move far are traced in
++// slices of the shutter; the images are those without slices, bit for bit,
++// also when edited shapes have slices of their own (other counts and times
++// than the rest's).
++TEST(PunkRayAPI, HiprtMotionSlices) {
++    if (!Options->useGPU || !PunkRayCacheAcrossWorlds())
++        return;
++    const char *hiprt = PunkRayGetenv("HIPRT");
++    if (hiprt && std::string(hiprt) == "0")
++        return;
++#if !defined(PBRT_GPU_HIP) || !defined(PBRT_HIPRT)
++    return;
++#else
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_slices_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    auto sceneText = [&](int e) {
++        std::string t = R"(
++Film "rgb" "integer xresolution" 64 "integer yresolution" 48 "string filename" "x.pfm"
++Sampler "independent" "integer pixelsamples" 64
++Integrator "volpath" "integer maxdepth" 4
++Transform [1 0 0 0  0 0.95 -0.3 0  0 0.3 0.95 0  0 -0.5 9 1]
++Camera "perspective" "float fov" 40 "float shutteropen" 0 "float shutterclose" 1
++WorldBegin
++LightSource "infinite" "rgb L" [0.4 0.5 0.6]
++LightSource "distant" "point3 from" [2 6 -5] "point3 to" [0 0 0] "rgb L" [2 2 2]
++Material "diffuse" "rgb reflectance" [0.7 0.5 0.4]
++Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++  "point3 P" [-6 -1.5 -6  6 -1.5 -6  6 -1.5 6  -6 -1.5 6]
++)";
++        // Wavy sheets, each edited once in turn, with its own speed and times.
++        const int n = 20;
++        const float far[4] = {0.3f, 0.8f, 1.6f, 3.f};
++        const char *times[4] = {"0 1", "0 1", "0.2 0.7", "-0.5 1.5"};
++        for (int s = 0; s < 4; ++s) {
++            const float d = far[s] * (e > s ? 1.3f : 1.f);
++            std::string P, P1, idx;
++            for (int j = 0; j <= n; ++j)
++                for (int i = 0; i <= n; ++i) {
++                    const float x = -3 + 1.6f * s + 1.2f * i / n, y = -1 + 2.f * j / n;
++                    const float z = 0.2f * std::sin(5 * x + 3 * y);
++                    P += StringPrintf("%f %f %f ", x, z, y);
++                    P1 += StringPrintf("%f %f %f ", x + 0.3f * d, z + d * std::cos(y), y);
++                    if (i < n && j < n) {
++                        const int a = j * (n + 1) + i;
++                        idx += StringPrintf("%d %d %d %d %d %d ", a, a + 1, a + n + 2, a,
++                                            a + n + 2, a + n + 1);
++                    }
++                }
++            t += StringPrintf("Shape \"trianglemesh\" \"integer indices\" [%s]\n"
++                              " \"point3 P\" [%s]\n \"point3 P1\" [%s]\n"
++                              " \"float motiontimes\" [%s]\n",
++                              idx, P, P1, times[s]);
++        }
++        return t;
++    };
++    const std::string quality = Options->bvhQuality;
++    for (const char *q : {"fast", "quality"}) {  // (with the group, without)
++        SCOPED_TRACE(q);
++        Options->bvhQuality = q;
++        for (const char *slices : {"0", "", "4"}) {
++            SCOPED_TRACE(slices);
++            if (*slices)
++                setenv("PUNKRAY_HIPRT_SLICES", slices, 1);
++            else
++                unsetenv("PUNKRAY_HIPRT_SLICES");
++            api::SceneOptions opts;
++            opts.device = "gpu";
++            api::Status st;
++            std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++            ASSERT_TRUE(bool(scene)) << st.message;
++            api::TextScene ts(*scene, "srgb");
++            const api::Status u = ts.Update(sceneText(0));
++            ASSERT_TRUE(u.ok) << u.message;
++            for (int e = 0; e <= 4; ++e) {
++                SCOPED_TRACE(e);
++                if (e > 0)
++                    ASSERT_TRUE(ts.Replace(sceneText(e)).ok);
++                const std::string image = StringPrintf("%s/%s_%d.pfm", dir, slices, e);
++                Options->imageFile = image;
++                ASSERT_TRUE(scene->Commit().ok);
++                if (*slices)
++                    EXPECT_EQ(std::atoi(slices), PunkRayHiprtSlices());
++                else
++                    EXPECT_GE(PunkRayHiprtSlices(), 2);
++                ASSERT_TRUE(scene->Render(nullptr).ok);
++                EXPECT_TRUE(scene->Wait().ok);
++                std::string why;
++                if (*slices != '0')
++                    EXPECT_TRUE(SameImage(StringPrintf("%s/0_%d.pfm", dir, e), image, &why))
++                        << why;
++            }
++            scene.reset();
++            punkrayWorldFromRender.reset();
++        }
++    }
++    Options->bvhQuality = quality;
++    unsetenv("PUNKRAY_HIPRT_SLICES");
++    std::filesystem::remove_all(dir);
++#endif
++}
++
+ // CPU volpath, CPU wavefront, and the GPU with pbrt_test --gpu.
+ TEST(PunkRayAPI, LightsOnlyCommit) {
+     // With the L2 arena (--gpu-memory device) every world change rebuilds.
+-- 
+2.43.0
+
