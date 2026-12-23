@@ -1,0 +1,418 @@
+From 37def5a1914760a680504c57e1135129386e7014 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 22 Dec 2026 20:46:46 +0100
+Subject: [PATCH 212/214] CUDA: the host reads what the GPU writes through
+ copies; Blackwell's compiler options
+
+On a graphics card with its own memory a host read of managed memory moves the page and
+stalls the kernels that use it. PUNKRAY_GPU_OWN_MEMORY (gpu/util.h) marks those backends:
+- the live picture (display server) reads a copy of the film, taken on a stream of its own;
+- the path recorder reads its counters in a kernel and its paths through copies, and its
+  loop asks for the queue size as the renderer's does.
+RTX 5060 Ti: the display cost 17-38% of a render, now nothing; the recorder 2-9x faster.
+Images bit-identical.
+
+sm_120 compiles with -Xptxas -O1 (PUNKRAY_CUDA_CODEGEN) and wants CUDA 13.3: 251 of 251
+renders on an RTX 5090 and a 5060 Ti, 80 of 80 images match the CPU; other settings crash.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ CMakeLists.txt                       | 22 ++++++-
+ src/pbrt/film.cpp                    | 28 +++++++++
+ src/pbrt/film.h                      |  6 ++
+ src/pbrt/gpu/util.cpp                | 25 ++++++++
+ src/pbrt/gpu/util.h                  | 13 ++++
+ src/pbrt/util/containers.h           |  2 +
+ src/pbrt/wavefront/integrator.cpp    | 19 +++---
+ src/pbrt/wavefront/punkrayrecord.cpp | 88 ++++++++++++++++++++++------
+ 8 files changed, 174 insertions(+), 29 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e0a9ff9..d37ee53 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -346,7 +346,7 @@ of CUDA installed, please update your PATH.")
+                 "$<$<CXX_COMPILER_ID:MSVC>:$<$<COMPILE_LANGUAGE:CUDA>:--forward-slash-prefix-opts>>"
+                 "$<$<COMPILE_LANGUAGE:CUDA>:--std=c++17;--use_fast_math;--expt-relaxed-constexpr;--extended-lambda;--forward-unknown-to-host-compiler>"
+                 # The "$<NOT:$<BOOL:$<TARGET_PROPERTY:CUDA_PTX_COMPILATION>>>" part is to not add debugging symbols when generating PTX files for OptiX; see https://github.com/mmp/pbrt-v4/issues/69#issuecomment-715499748.
+-                "$<$<COMPILE_LANGUAGE:CUDA>:$<IF:$<AND:$<CONFIG:Debug>,$<NOT:$<BOOL:$<TARGET_PROPERTY:CUDA_PTX_COMPILATION>>>>,-G;-g,-lineinfo;-maxrregcount;128>>"
++                "$<$<COMPILE_LANGUAGE:CUDA>:$<IF:$<AND:$<CONFIG:Debug>,$<NOT:$<BOOL:$<TARGET_PROPERTY:CUDA_PTX_COMPILATION>>>>,-G;-g,-lineinfo>>"
+         )
+ 
+         if (PBRT_GPU_SHADER_MODEL STREQUAL "")
+@@ -382,6 +382,26 @@ of CUDA installed, please update your PATH.")
+             string (APPEND CMAKE_CUDA_FLAGS " --gpu-architecture=${ARCH}")
+         endif ()
+ 
++        # Punk Ray: the compiler's code generation options (a list; "none" for none). On
++        # Blackwell (sm_120) recursive functions called garbage addresses with any other
++        # setting tried, and with CUDA 13.0 (13.3.1 with -O1 renders every scene).
++        if (ARCH MATCHES "^(sm|compute)_([0-9]+)" AND CMAKE_MATCH_2 GREATER_EQUAL 120)
++            set (codegen "-Xptxas;-O1")
++            if (CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.3)
++                message (WARNING "Blackwell needs CUDA 13.3 or later; some scenes crash with ${CMAKE_CUDA_COMPILER_VERSION}.")
++            endif ()
++        else ()
++            set (codegen "-maxrregcount;128")
++        endif ()
++        set (PUNKRAY_CUDA_CODEGEN "${codegen}" CACHE STRING "nvcc code generation options")
++        if (NOT PUNKRAY_CUDA_CODEGEN STREQUAL "none")
++            target_compile_options (
++                cuda_build_configuration
++                INTERFACE
++                    "$<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<AND:$<CONFIG:Debug>,$<NOT:$<BOOL:$<TARGET_PROPERTY:CUDA_PTX_COMPILATION>>>>>:${PUNKRAY_CUDA_CODEGEN}>>"
++            )
++        endif ()
++
+         set (PBRT_CUDA_LIB cuda)
+         # optix
+         # FIXME
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 2325f4b..06b7405 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -14,10 +14,15 @@
+ #include <pbrt/util/punkrayenv.h>
+ #include <pbrt/film.h>
+ 
++#include <memory>
++
+ #include <pbrt/bsdf.h>
+ #include <pbrt/cameras.h>
+ #include <pbrt/filters.h>
+ #include <pbrt/options.h>
++#ifdef PBRT_BUILD_GPU_RENDERER
++#include <pbrt/gpu/util.h>
++#endif
+ #include <pbrt/paramdict.h>
+ #include <pbrt/util/bluenoise.h>
+ #include <pbrt/util/check.h>
+@@ -645,6 +650,29 @@ Spectrum PixelSensor::swatchReflectances[nSwatchReflectances]{
+ STAT_MEMORY_COUNTER("Memory/Film pixels", filmPixelMemory);
+ 
+ // RGBFilm Method Definitions
++const RGBFilm *RGBFilm::PunkRayOnHost(PunkRayHostCopy *copy) const {
++#ifdef PUNKRAY_GPU_OWN_MEMORY
++    if (Options->useGPU) {
++        copy->film.resize(sizeof(RGBFilm) + alignof(RGBFilm));
++        void *p = copy->film.data();
++        size_t space = copy->film.size();
++        RGBFilm *film = (RGBFilm *)std::align(alignof(RGBFilm), sizeof(RGBFilm), p, space);
++        PunkRayCopyToHost((void *)film, this, sizeof(RGBFilm));
++        const size_t n = film->pixels.size();
++        copy->pixels.resize(n * sizeof(Pixel));
++        PunkRayCopyToHost(copy->pixels.data(), film->pixels.begin(), copy->pixels.size());
++        film->pixels.PunkRayPointAt((Pixel *)copy->pixels.data());
++        if (film->aovSum && film->nAovs > 0) {
++            copy->aovs.resize(n * film->aovStride * sizeof(float));
++            PunkRayCopyToHost(copy->aovs.data(), film->aovSum, copy->aovs.size());
++            film->aovSum = (float *)copy->aovs.data();
++        }
++        return film;
++    }
++#endif
++    return this;
++}
++
+ RGBFilm::RGBFilm(FilmBaseParameters p, const RGBColorSpace *colorSpace,
+                  Float maxComponentValue, bool writeFP16, Allocator alloc)
+     : FilmBase(p),
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 6d25297..e07d5e9 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -859,6 +859,12 @@ class RGBFilm : public FilmBase {
+         }
+         return GetPixelRGB(p, splatScale);
+     }
++    // The film as it is now, for the host to read while kernels write it: a graphics card
++    // with its own memory would stall on the pages the host touches. Itself elsewhere.
++    struct PunkRayHostCopy {
++        std::vector<std::byte> film, pixels, aovs;
++    };
++    const RGBFilm *PunkRayOnHost(PunkRayHostCopy *copy) const;
+     // A new render on this film: the display shows its own pixels until it is
+     // denoised again (the buffers stay: a display update may be reading them).
+     void PunkRayDropDenoised() { __atomic_store_n(&denoisedValid, false, __ATOMIC_RELEASE); }
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index 51a483c..be7f58c 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -293,6 +293,31 @@ std::pair<gpuEvent_t, gpuEvent_t> GetProfilerEvents(const char *description) {
+     return {pe.start, pe.stop};
+ }
+ 
++#ifdef PUNKRAY_GPU_OWN_MEMORY
++void PunkRayCopyToHost(void *dst, const void *src, size_t bytes) {
++    static thread_local cudaStream_t stream = [] {
++        GPUThreadInit();
++        cudaStream_t s;
++        GPU_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
++        return s;
++    }();
++    if (bytes == 0)
++        return;
++    GPU_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream));
++    GPU_CHECK(cudaStreamSynchronize(stream));
++}
++
++void *PunkRayPinnedAlloc(size_t bytes) {
++    void *p = nullptr;
++    GPU_CHECK(cudaHostAlloc(&p, bytes, cudaHostAllocMapped));
++    return p;
++}
++
++void PunkRayPinnedFree(void *p) {
++    GPU_CHECK(cudaFreeHost(p));
++}
++#endif
++
+ void GPUWait() {
+     GPU_CHECK(gpuDeviceSynchronize());
+ }
+diff --git a/src/pbrt/gpu/util.h b/src/pbrt/gpu/util.h
+index 3747436..a5106c1 100644
+--- a/src/pbrt/gpu/util.h
++++ b/src/pbrt/gpu/util.h
+@@ -167,6 +167,19 @@ void GPUParallelFor(const char *description, int nItems, F func) {
+ // GPU Synchronization Function Declarations
+ void GPUWait();
+ 
++// Punk Ray: does the GPU have its own memory, so that a host read of managed memory
++// moves the page and stalls the kernels that use it (CUDA cards)? Then the host reads
++// what the GPU writes through copies.
++#if !defined(PBRT_GPU_HIP) && !defined(PBRT_GPU_SYCL)
++#define PUNKRAY_GPU_OWN_MEMORY 1
++#endif
++#ifdef PUNKRAY_GPU_OWN_MEMORY
++// Copies on a stream of the calling thread's own, while kernels may run. Returns when done.
++void PunkRayCopyToHost(void *dst, const void *src, size_t bytes);
++void *PunkRayPinnedAlloc(size_t bytes);
++void PunkRayPinnedFree(void *p);
++#endif
++
+ void ReportKernelStats();
+ 
+ void GPUInit();
+diff --git a/src/pbrt/util/containers.h b/src/pbrt/util/containers.h
+index cae45e2..4a8c2b4 100644
+--- a/src/pbrt/util/containers.h
++++ b/src/pbrt/util/containers.h
+@@ -258,6 +258,8 @@ class Array2D {
+     }
+ 
+     PBRT_CPU_GPU
++    // Punk Ray: other values, for a bytewise copy of an owner (never destroyed).
++    void PunkRayPointAt(T *v) { values = v; }
+     int size() const { return extent.Area(); }
+     PBRT_CPU_GPU
+     int XSize() const { return extent.pMax.x - extent.pMin.x; }
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index bf55256..da630e0 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -603,16 +603,12 @@ void WavefrontPathIntegrator::PunkRayTakeLights(Allocator alloc) {
+ // Punk Ray: the number of items in a queue, read on the host.
+ int PunkRayQueueSize(RayQueue *q) {
+ #ifdef PBRT_BUILD_GPU_RENDERER
+-#if !defined(PBRT_GPU_HIP) && !defined(PBRT_GPU_SYCL)
++#ifdef PUNKRAY_GPU_OWN_MEMORY
+     // A graphics card with its own memory: a read here moves the queue's page to the
+     // host, and the next kernels, which all use it, stall until it is back. The GPU
+     // writes the number to pinned host memory instead.
+     if (Options->useGPU) {
+-        static int *size = [] {
+-            void *p = nullptr;
+-            GPU_CHECK(cudaHostAlloc(&p, sizeof(int), cudaHostAllocMapped));
+-            return (int *)p;
+-        }();
++        static int *size = (int *)PunkRayPinnedAlloc(sizeof(int));
+         int *dst = size;
+         GPUParallelFor(
+             "Read ray queue size", 1, PBRT_CPU_GPU_LAMBDA(int) { *dst = q->Size(); });
+@@ -861,7 +857,7 @@ Float WavefrontPathIntegrator::Render() {
+                         // (The bound below cuts paths with several long
+                         // subsurface walks; volpath gives each walk 256 steps.)
+                         if (wavefrontDepth >= (maxDepth + 1) * (64 + 256) ||
+-                            NextRayQueue(wavefrontDepth)->Size() == 0)
++                            PunkRayQueueSize(NextRayQueue(wavefrontDepth)) == 0)
+                             break;
+                         continue;
+                     }
+@@ -1269,8 +1265,13 @@ void WavefrontPathIntegrator::StartDisplayThread() {
+                 channels.push_back(ch);
+         DisplayDynamic(
+             film.GetFilename(), Point2i(pixelBounds.Diagonal()), channels,
+-            [pixelBounds, this, rgbFilm, alpha, depth, ids, nAov](
+-                Bounds2i b, pstd::span<pstd::span<float>> displayValue) {
++            [pixelBounds, this, filmHere = rgbFilm, alpha, depth, ids, nAov,
++             copy = std::make_shared<RGBFilm::PunkRayHostCopy>(),
++             now = (const RGBFilm *)nullptr](
++                Bounds2i b, pstd::span<pstd::span<float>> displayValue) mutable {
++                if (filmHere && b.pMin == Point2i(0, 0))  // an update's first tile
++                    now = filmHere->PunkRayOnHost(copy.get());
++                const RGBFilm *rgbFilm = now;
+                 int index = 0;
+                 for (Point2i p : b) {
+                     Point2i pp = pixelBounds.pMin + p;
+diff --git a/src/pbrt/wavefront/punkrayrecord.cpp b/src/pbrt/wavefront/punkrayrecord.cpp
+index ebf3a49..c6c424a 100644
+--- a/src/pbrt/wavefront/punkrayrecord.cpp
++++ b/src/pbrt/wavefront/punkrayrecord.cpp
+@@ -21,6 +21,10 @@
+ 
+ namespace pbrt {
+ 
++static int PunkRayLogCapacity(int maxQueueSize) {
++    return 4 * std::max(maxQueueSize, 1024);
++}
++
+ void WavefrontPathIntegrator::PunkRayRecordInit(BasicScene &scene, Allocator alloc) {
+     punkrayRecorder = new PunkRayWavefrontRecorder;
+     punkrayRecorder->filename =
+@@ -35,7 +39,7 @@ void WavefrontPathIntegrator::PunkRayRecordInit(BasicScene &scene, Allocator all
+     punkrayLog = alloc.new_object<PunkRayPathLog>();
+     punkrayLog->states = alloc.allocate_object<PunkRayPathState>(maxQueueSize);
+     punkrayLog->paths = alloc.allocate_object<PunkRayPathLogPath>(maxQueueSize);
+-    punkrayLog->capacity = 4 * std::max(maxQueueSize, 1024);
++    punkrayLog->capacity = PunkRayLogCapacity(maxQueueSize);
+     punkrayLog->vertices = alloc.allocate_object<PunkRayPathLogVertex>(punkrayLog->capacity);
+ }
+ 
+@@ -46,6 +50,52 @@ static void RecordWait() {
+ #endif
+ }
+ 
++// The log's counters, read and reset without the host touching their page (a graphics
++// card with its own memory would stall on it; PunkRayQueueSize).
++struct PunkRayLogCounts {
++    int count, truncated;
++};
++PunkRayLogCounts PunkRayReadLogCounts(PunkRayPathLog *log, bool resetCount, bool resetTruncated) {
++#ifdef PUNKRAY_GPU_OWN_MEMORY
++    if (Options->useGPU) {
++        static PunkRayLogCounts *host =
++            (PunkRayLogCounts *)PunkRayPinnedAlloc(sizeof(PunkRayLogCounts));
++        PunkRayLogCounts *dst = host;
++        GPUParallelFor(
++            "Record: read counts", 1, PBRT_CPU_GPU_LAMBDA(int) {
++                dst->count = log->count;
++                dst->truncated = log->truncated;
++                if (resetCount)
++                    log->count = 0;
++                if (resetTruncated)
++                    log->truncated = 0;
++            });
++        GPUWait();
++        return *host;
++    }
++#endif
++    RecordWait();
++    PunkRayLogCounts c{log->count, log->truncated};
++    if (resetCount)
++        log->count = 0;
++    if (resetTruncated)
++        log->truncated = 0;
++    return c;
++}
++
++// n items the GPU wrote, for the host: the items themselves, or a copy (in hold).
++template <typename T>
++static const T *RecordOnHost(const T *items, size_t n, std::vector<T> *hold) {
++#ifdef PUNKRAY_GPU_OWN_MEMORY
++    if (Options->useGPU) {
++        hold->resize(n);
++        PunkRayCopyToHost(hold->data(), items, n * sizeof(T));
++        return hold->data();
++    }
++#endif
++    return items;
++}
++
+ void WavefrontPathIntegrator::PunkRayRecordStart(int firstSample) {
+     if (firstSample > 0)
+         ErrorExit("The path recorder can't resume from a checkpoint: the cache would miss the "
+@@ -57,10 +107,8 @@ void WavefrontPathIntegrator::PunkRayRecordStart(int firstSample) {
+         punkrayRecorder->writer->bssrdfEnds = -1;  // (not counted)
+     punkrayRecorder->hostSeconds = 0;
+     // (what a stopped render left)
+-    RecordWait();
+     punkrayRecorder->spill.clear();
+-    punkrayLog->count = 0;
+-    punkrayLog->truncated = 0;
++    PunkRayReadLogCounts(punkrayLog, true, true);
+ }
+ 
+ void WavefrontPathIntegrator::PunkRayRecordFinish(int samplesReached) {
+@@ -266,13 +314,13 @@ void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
+ 
+ // Between iterations: makes room for the next one's vertices.
+ void WavefrontPathIntegrator::PunkRayRecordMakeRoom() {
+-    RecordWait();
+-    PunkRayPathLog &log = *punkrayLog;
+-    const int n = std::min(log.count, log.capacity);
+-    if (n > log.capacity / 2) {
+-        punkrayRecorder->spill.insert(punkrayRecorder->spill.end(), log.vertices,
+-                                      log.vertices + n);
+-        log.count = 0;
++    const int capacity = PunkRayLogCapacity(maxQueueSize);
++    const int n = std::min(PunkRayReadLogCounts(punkrayLog, false, false).count, capacity);
++    if (n > capacity / 2) {
++        std::vector<PunkRayPathLogVertex> hold;
++        const PunkRayPathLogVertex *v = RecordOnHost(punkrayLog->vertices, n, &hold);
++        punkrayRecorder->spill.insert(punkrayRecorder->spill.end(), v, v + n);
++        PunkRayReadLogCounts(punkrayLog, true, false);
+     }
+ }
+ 
+@@ -298,18 +346,22 @@ void WavefrontPathIntegrator::PunkRayRecordPass() {
+             r.lambda = pixelSampleState.lambda[i];
+             r.filterWeight = pixelSampleState.filterWeight[i];
+         });
+-    RecordWait();
++    const PunkRayLogCounts counts = PunkRayReadLogCounts(log, true, true);
+ 
+     Timer timer;
+     PunkRayPathWriter &writer = *punkrayRecorder->writer;
+     std::vector<PunkRayPathLogVertex> &spill = punkrayRecorder->spill;
+-    const size_t nSpill = spill.size(), nLog = std::min(log->count, log->capacity);
++    const size_t nSpill = spill.size(), nLog = std::min(counts.count, PunkRayLogCapacity(maxQueueSize));
++    std::vector<PunkRayPathLogVertex> vertexHold;
++    std::vector<PunkRayPathLogPath> pathHold;
++    const PunkRayPathLogVertex *vertices = RecordOnHost(log->vertices, nLog, &vertexHold);
++    const PunkRayPathLogPath *paths = RecordOnHost(log->paths, maxQueueSize, &pathHold);
+     auto vertex = [&](size_t i) -> const PunkRayPathLogVertex & {
+-        return i < nSpill ? spill[i] : log->vertices[i - nSpill];
++        return i < nSpill ? spill[i] : vertices[i - nSpill];
+     };
+     std::vector<size_t> first(maxQueueSize + 1);
+     for (int i = 0; i < maxQueueSize; ++i)
+-        first[i + 1] = first[i] + std::max(0, log->paths[i].n);
++        first[i + 1] = first[i] + std::max(0, paths[i].n);
+     CHECK_EQ(first[maxQueueSize], nSpill + nLog);
+     std::vector<uint32_t> order(nSpill + nLog);
+     pbrt::ParallelFor(0, int64_t(nSpill + nLog), [&](int64_t start, int64_t end) {
+@@ -321,7 +373,7 @@ void WavefrontPathIntegrator::PunkRayRecordPass() {
+     pbrt::ParallelFor(0, maxQueueSize, [&](int64_t start, int64_t end) {
+         PunkRayPathBuffer &b = writer.Buffer();
+         for (int64_t i = start; i < end; ++i) {
+-            const PunkRayPathLogPath &r = log->paths[i];
++            const PunkRayPathLogPath &r = paths[i];
+             if (r.n < 0)
+                 continue;
+             b.Begin(Point2i(r.pixel[0], r.pixel[1]));
+@@ -337,9 +389,7 @@ void WavefrontPathIntegrator::PunkRayRecordPass() {
+             writer.FlushIfFull(b);
+         }
+     });
+-    writer.truncated += log->truncated;
+-    log->truncated = 0;
+-    log->count = 0;
++    writer.truncated += counts.truncated;
+     spill.clear();
+     punkrayRecorder->hostSeconds += timer.ElapsedSeconds();
+ }
+-- 
+2.43.0
+

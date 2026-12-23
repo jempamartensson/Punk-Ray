@@ -1,0 +1,398 @@
+From 53f8a3b9e1cb1ae865914b163610a4501350274f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 22 Dec 2026 23:22:43 +0100
+Subject: [PATCH 214/214] CUDA: rays from node graphs with OptiX
+
+A material kernel whose graphs send rays (rao, rdist, rcurv, redge) runs once to write the
+rays down, OptiX finds a candidate for each, and it runs again with them; pbrt's Intersect
+makes the hit. A ray that isn't the one written down, or had no room (4M per pass; more go in
+parts), takes pbrt's BVH. PUNKRAY_GRAPH_RAYS=0 turns it off.
+
+RTX 5060 Ti: ambient occlusion 3657 -> 672 ms (terminator), rounded edges 2276 -> 1264 ms
+(motion). Images are the same bits but where two surfaces lie in the same place (a box on the
+floor): either is the nearest there, as with HIPRT. All 80 comparison scenes match the CPU
+(251 of 251 renders), 48 of 48 API and adaptive tests pass.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/util/punkraygraph.cpp     |   9 ++
+ src/pbrt/util/punkraygraph.h       |   3 +
+ src/pbrt/wavefront/aggregate.cpp   | 174 ++++++++++++++++++++++++++++-
+ src/pbrt/wavefront/aggregate.h     |  19 ++++
+ src/pbrt/wavefront/surfscatter.cpp |  33 ++++++
+ 5 files changed, 237 insertions(+), 1 deletion(-)
+
+diff --git a/src/pbrt/util/punkraygraph.cpp b/src/pbrt/util/punkraygraph.cpp
+index f2e4d31..c6a848a 100644
+--- a/src/pbrt/util/punkraygraph.cpp
++++ b/src/pbrt/util/punkraygraph.cpp
+@@ -4,6 +4,7 @@
+ // Punk Ray: procedural graphs: the assembler, and displacement's evaluation
+ // (see punkraygraph.h).
+ 
++#include <atomic>
+ #include <pbrt/util/punkraygraph.h>
+ #include <pbrt/util/memory.h>
+ 
+@@ -56,6 +57,8 @@ const OpInfo kOps[] = {
+     {"redge", OpRayEdge, 2},
+ };
+ 
++std::atomic<bool> rayNodesSeen{false};
++
+ // Whether operand k of `op` names a register (else it is a literal).
+ bool IsRegister(int op, int k) {
+     switch (op) {
+@@ -244,6 +247,8 @@ std::unique_ptr<PunkRayGraph> PunkRayGraph::Assemble(const std::string &program,
+             continue;
+         const Instr &n = in[i];
+         g->code.push_back(n.op | int(n.a.size()) << 8);
++        if (n.op >= OpRayAo && n.op <= OpRayEdge)
++            rayNodesSeen = true;
+         const size_t dstAt = g->code.size();
+         g->code.push_back(0);
+         std::vector<int> dead;
+@@ -376,4 +381,8 @@ PunkRayGraph::V4 PunkRayGraph::Evaluate(const Vertex &vx) const {
+     return Code().Evaluate(Context{*this, vx}, R.data());
+ }
+ 
++bool PunkRayGraphRayNodesSeen() {
++    return rayNodesSeen;
++}
++
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/punkraygraph.h b/src/pbrt/util/punkraygraph.h
+index 52e8e6c..bbc97f7 100644
+--- a/src/pbrt/util/punkraygraph.h
++++ b/src/pbrt/util/punkraygraph.h
+@@ -1008,6 +1008,9 @@ class PunkRayGraph {
+     std::vector<int> pvWidths, pvAttr;
+ };
+ 
++// Whether a program with ray nodes (rao, rdist, rcurv, redge) was ever made.
++bool PunkRayGraphRayNodesSeen();
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_UTIL_PUNKRAYGRAPH_H
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index d47c2cf..87c3f6e 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -17,6 +17,7 @@
+ #include <pbrt/materials.h>
+ #include <pbrt/scene.h>
+ #include <pbrt/textures.h>
++#include <pbrt/util/punkraygraph.h>
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/punkrayenv.h>
+ #include <pbrt/util/file.h>
+@@ -265,6 +266,145 @@ void CPUAggregate::PunkRayBindShadeTracer() const {
+     PunkRaySetShadeTracer(Tracer());
+ }
+ 
++#if defined(PBRT_GPU_OPTIX)
++struct PunkRayGraphRays {
++    int mode;         // 0 off, 1 writing rays down, 2 with their candidates
++    int first, last;  // the items of this pass
++    int room;
++    PunkRayOptixRay *rays;
++    int *next;                  // per ray: its item's next one
++    int *total;                 // rays asked for
++    int *head, *tail, *cursor;  // per item
++    OptixAccel optix;
++};
++PBRT_GPU PunkRayGraphRays *punkrayGraphRaysGPU;
++
++PBRT_CPU_GPU bool PunkRayGraphRaysRecording() {
++#ifdef PBRT_IS_GPU_CODE
++    return punkrayGraphRaysGPU && punkrayGraphRaysGPU->mode == 1;
++#else
++    return false;
++#endif
++}
++
++PBRT_CPU_GPU bool PunkRayGraphRaysSkip() {
++#ifdef PBRT_IS_GPU_CODE
++    const PunkRayGraphRays *g = punkrayGraphRaysGPU;
++    if (!g || g->mode == 0)
++        return false;
++    const int item = blockIdx.x * blockDim.x + threadIdx.x;  // (GPUParallelFor's index)
++    return item < g->first || item >= g->last;
++#else
++    return false;
++#endif
++}
++
++// The passes of the kernel being run (one at a time).
++static struct {
++    PunkRayGraphRays g{};
++    PunkRayGraphRays *device = nullptr;
++    int *count = nullptr;
++    int items = 0, perPass = 0, itemRoom = 0;
++} graphPasses;
++
++static void SetGraphRays(const PunkRayGraphRays &g) {
++    PunkRayGraphRays *device = graphPasses.device;
++    GPUParallelFor("Graph rays: set up", 1, PBRT_CPU_GPU_LAMBDA(int) { *device = g; });
++}
++
++static void RecordGraphRays() {
++    auto &s = graphPasses;
++    const PunkRayGraphRays g = s.g;
++    GPUParallelFor("Graph rays: reset", s.items, PBRT_CPU_GPU_LAMBDA(int i) {
++        if (i == 0)
++            *g.total = 0;
++        g.head[i] = g.tail[i] = -1;
++    });
++    SetGraphRays(g);
++}
++
++bool CPUAggregate::PunkRayGraphRaysBegin(int items) const {
++    if (!Options->useGPU || Options->gpuHybrid || !punkrayOptix || !*punkrayOptix ||
++        !PunkRayGraphRayNodesSeen())
++        return false;
++    const char *env = PunkRayGetenv("GRAPH_RAYS");  // (0: pbrt's BVH)
++    if (env && std::string(env) == "0")
++        return false;
++    auto &s = graphPasses;
++    const int room = 4 * 1024 * 1024;
++    if (!s.device) {
++        GPU_CHECK(gpuMalloc((void **)&s.device, sizeof(PunkRayGraphRays)));
++        GPU_CHECK(gpuMalloc((void **)&s.g.next, room * sizeof(int)));
++        GPU_CHECK(gpuMalloc((void **)&s.g.total, sizeof(int)));
++        s.count = (int *)PunkRayPinnedAlloc(sizeof(int));
++        PunkRayGraphRays *d = s.device;
++        GPU_CHECK(gpuMemcpyToSymbol(punkrayGraphRaysGPU, &d, sizeof(d)));
++    }
++    if (items > s.itemRoom) {
++        GPU_CHECK(gpuDeviceSynchronize());
++        for (int **p : {&s.g.head, &s.g.tail, &s.g.cursor}) {
++            if (*p)
++                GPU_CHECK(gpuFree(*p));
++            GPU_CHECK(gpuMalloc((void **)p, items * sizeof(int)));
++        }
++        s.itemRoom = items;
++    }
++    s.items = s.perPass = items;
++    s.g.mode = 1;
++    s.g.first = 0;
++    s.g.last = items;
++    s.g.room = room;
++    s.g.rays = punkrayOptix->Rays(room);
++    RecordGraphRays();
++    return true;
++}
++
++bool CPUAggregate::PunkRayGraphRaysNext() const {
++    auto &s = graphPasses;
++    auto off = [&] {
++        s.g.mode = 0;
++        SetGraphRays(s.g);
++    };
++    if (s.g.mode == 0)
++        return false;
++    if (s.g.mode == 2) {
++        if (s.g.last >= s.items) {
++            off();
++            return false;
++        }
++        s.g.first = s.g.last;
++        s.g.last = std::min(s.g.first + s.perPass, s.items);
++        s.g.mode = 1;
++        RecordGraphRays();
++        return true;
++    }
++    const PunkRayGraphRays g = s.g;
++    int *count = s.count;
++    GPUParallelFor("Graph rays: count", 1, PBRT_CPU_GPU_LAMBDA(int) { *count = *g.total; });
++    GPUWait();
++    const int n = *count;
++    if (n == 0 && g.first == 0 && g.last == s.items) {
++        off();  // (No rays: the kernel itself.)
++        return true;
++    }
++    if (n > g.room && g.first == 0 && g.last == s.items && s.items > 1) {
++        // Too many at once: the items in parts, with some room for uneven ones.
++        s.perPass = std::max(1, int(int64_t(s.items) * g.room / n * 4 / 5));
++        s.g.last = std::min(s.perPass, s.items);
++        RecordGraphRays();
++        return true;
++    }
++    s.g.mode = 2;
++    s.g.optix = {};
++    if (n > 0)
++        s.g.optix = punkrayOptix->Trace("OptiX: node graph rays", std::min(n, g.room));
++    GPUParallelFor("Graph rays: start", s.items,
++                   PBRT_CPU_GPU_LAMBDA(int i) { g.cursor[i] = g.head[i]; });
++    SetGraphRays(s.g);
++    return true;
++}
++#endif
++
+ PBRT_CPU_GPU bool PunkRayShadeTrace(const Ray &r, Float tMax, Float *t, Normal3f *n) {
+ #ifdef PBRT_IS_GPU_CODE
+ #if defined(PBRT_GPU_SYCL)
+@@ -287,10 +427,42 @@ PBRT_CPU_GPU bool PunkRayShadeTrace(const Ray &r, Float tMax, Float *t, Normal3f
+ #endif
+     if (!tracer || !*tracer)
+         return false;
++#if defined(PBRT_GPU_OPTIX) && defined(PBRT_IS_GPU_CODE)
++    int slot = -1;
++    const PunkRayGraphRays *g = punkrayGraphRaysGPU;
++    if (g && g->mode != 0) {
++        const int item = blockIdx.x * blockDim.x + threadIdx.x;
++        const PunkRayOptixRay q = PunkRayToOptix(r, tMax, false);
++        if (g->mode == 1) {
++            const int at = atomicAdd(g->total, 1);
++            if (at >= 0 && at < g->room) {
++                g->rays[at] = q;
++                g->next[at] = -1;
++                (g->tail[item] < 0 ? g->head[item] : g->next[g->tail[item]]) = at;
++                g->tail[item] = at;
++            }
++            return false;
++        }
++        const int at = g->cursor[item];
++        if (at >= 0) {
++            g->cursor[item] = g->next[at];
++            const PunkRayOptixRay &w = g->rays[at];
++            if (w.o[0] == q.o[0] && w.o[1] == q.o[1] && w.o[2] == q.o[2] && w.d[0] == q.d[0] &&
++                w.d[1] == q.d[1] && w.d[2] == q.d[2] && w.tMax == q.tMax && w.time == q.time)
++                slot = at;
++        }
++    }
++#endif
+     Ray ray = r;
+     Float passed = 0;
+     for (int i = 0; i < 4; ++i) {
+-        pstd::optional<ShapeIntersection> si = tracer->Intersect(ray, tMax - passed);
++        pstd::optional<ShapeIntersection> si;
++#if defined(PBRT_GPU_OPTIX) && defined(PBRT_IS_GPU_CODE)
++        if (i == 0 && slot >= 0)
++            si = g->optix.Intersect(tracer->aggregate, ray, tMax, slot);
++        else
++#endif
++            si = tracer->Intersect(ray, tMax - passed);
+         if (!si)
+             return false;
+         if (si->intr.material) {
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index 19e128d..388476c 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -75,6 +75,16 @@ struct PunkRayTracer {
+ 
+ void PunkRaySetShadeTracer(const PunkRayTracer &tracer);
+ 
++#if defined(PBRT_GPU_OPTIX)
++// Rays of node graphs with OptiX: a material kernel runs once to write down the rays its
++// graphs send (PunkRayShadeTrace then finds nothing), and again with OptiX's candidates for
++// them. A ray that isn't the one written down (it depends on what an earlier one hit), or
++// that had no room, goes through pbrt's BVH.
++// In a kernel: whether this pass writes rays down, and whether it leaves this item out.
++PBRT_CPU_GPU bool PunkRayGraphRaysRecording();
++PBRT_CPU_GPU bool PunkRayGraphRaysSkip();
++#endif
++
+ class CPUAggregate : public WavefrontAggregate {
+   public:
+     CPUAggregate(BasicScene &scene, NamedTextures &textures,
+@@ -147,6 +157,15 @@ class CPUAggregate : public WavefrontAggregate {
+   private:
+     std::vector<Primitive> punkrayShapeRoots, punkrayOtherRoots;
+     const ParameterDictionary *punkrayAccelParams = nullptr;
++#if defined(PBRT_GPU_OPTIX)
++  public:
++    // Around a kernel over items work items: false if it just runs; else it runs until
++    // Next says no more.
++    bool PunkRayGraphRaysBegin(int items) const;
++    bool PunkRayGraphRaysNext() const;
++
++  private:
++#endif
+     void PunkRayBuildHiprt(const std::vector<int> &refit = {},
+                            const std::vector<int> &changed = {});
+     Primitive aggregate;
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index b8a20e1..8d1e6b0 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -17,6 +17,7 @@
+ #include <pbrt/util/containers.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/vecmath.h>
++#include <pbrt/wavefront/aggregate.h>
+ #include <pbrt/wavefront/integrator.h>
+ 
+ #include <type_traits>
+@@ -84,12 +85,34 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+ 
+     RayQueue *nextRayQueue = NextRayQueue(wavefrontDepth);
+     auto queue = evalQueue->Get<MaterialEvalWorkItem<ConcreteMaterial>>();
++    // Punk Ray (HWPLAN C): the rays graphs send, with OptiX (wavefront/aggregate.h).
++    constexpr bool Graph = std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>;
++    const CPUAggregate *rayPasses = nullptr;
++#if defined(PBRT_GPU_OPTIX)
++    if (Graph && Options->useGPU) {
++        rayPasses = dynamic_cast<const CPUAggregate *>(aggregate);
++        if (rayPasses && !rayPasses->PunkRayGraphRaysBegin(maxQueueSize))
++            rayPasses = nullptr;
++    }
++#endif
++    bool again;
++    do {
+     ForAllQueued(
+         desc.c_str(), queue, maxQueueSize,
+         PBRT_CPU_GPU_LAMBDA(const MaterialEvalWorkItem<ConcreteMaterial> w) {
+             // (nvcc: a lambda may not capture anything first inside if constexpr.)
+             (void)this;
+             (void)nextRayQueue;
++#if defined(PBRT_GPU_OPTIX)
++            bool recording = false;
++            if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>) {
++                if (PunkRayGraphRaysSkip())
++                    return;
++                recording = PunkRayGraphRaysRecording();
++            }
++#else
++            constexpr bool recording = false;
++#endif
+             // Punk Ray (GPUPLAN L17 step 4): an opacity graph, on the GPU: the
+             // stochastic test the traversal makes for other alpha textures; a
+             // ray that passes goes on at the same depth, as through an interface.
+@@ -101,6 +124,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     const Float a = PunkRayGraphTextureEvaluator(
+                         w.ns, w.wo, w.dpdus, punkrayRayTypes[w.pixelIndex])(opacity, octx);
+                     if (a < 1 && (a <= 0 || HashFloat(Point3f(w.pi), w.wo) > a)) {
++                        if (recording)
++                            return;
+                         Ray ray = SpawnRay(w.pi, w.n, w.time, -w.wo);
+                         // (The ray keeps its medium, as past a traversal alpha:
+                         // that of the side it came from, not the one it enters.)
+@@ -226,6 +251,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             }
+             using ConcreteBxDF = typename ConcreteMaterial::BxDF;
+             ConcreteBxDF bxdf = w.material->GetBxDF(texEval, ctx, lambda);
++            if (recording)
++                return;
+             BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
+             // Punk Ray (GPUPLAN L17): the viewer's direction for the BSDF.
+             Vector3f woBsdf = w.wo;
+@@ -586,6 +613,12 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                          SafeDiv(Ld, r_u)[3]);
+             }
+         });
++        again = false;
++#if defined(PBRT_GPU_OPTIX)
++        again = rayPasses && rayPasses->PunkRayGraphRaysNext();
++#endif
++    } while (again);
++    (void)rayPasses;
+ }
+ 
+ }  // namespace pbrt
+-- 
+2.43.0
+

@@ -1,0 +1,73 @@
+From 0b8b3d0b99fed275919b4fbac8f355610726a435 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 22 Dec 2026 18:32:16 +0100
+Subject: [PATCH 211/214] Punk Ray: NVIDIA cards don't stall on the ray count
+ after every bounce
+
+The host read the next ray queue's size from managed memory after each
+bounce. The read moved the queue's page to the host, and the kernels that
+followed stalled until it was back on the card. The GPU now writes the number
+to pinned host memory. RTX 5060 Ti, 64-256 spp: terminator_scene 23.3 -> 3.3 s,
+gen_primvar_motion 10.4 -> 0.65 s, curved_scene 5.4 -> 0.75 s; the images are
+bit-identical. Only the CUDA backend changes.
+
+CMake: the OptiX program is compiled for compute_75 with a virtual
+architecture (compute_120) as well.
+
+Built with CUDA 13.3.1 for sm_120: with 13.0's compiler, scenes with instances
+stop with an illegal memory access on Blackwell cards.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ CMakeLists.txt                    |  2 +-
+ src/pbrt/wavefront/integrator.cpp | 19 ++++++++++++++++++-
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index eb2905f..e0a9ff9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -429,7 +429,7 @@ of CUDA installed, please update your PATH.")
+ 
+           # Punk Ray: nvcc assembles PTX for newer chips to check it, and doesn't know
+           # OptiX's functions. OptiX compiles it for the card at run time (the last option counts).
+-          if (ARCH MATCHES "^sm_([0-9]+)" AND CMAKE_MATCH_1 GREATER 75)
++          if (ARCH MATCHES "^(sm|compute)_([0-9]+)" AND CMAKE_MATCH_2 GREATER 75)
+             target_compile_options ("${lib_name}" PRIVATE --gpu-architecture=compute_75)
+           endif ()
+ 
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 60cfe96..bf55256 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -601,8 +601,25 @@ void WavefrontPathIntegrator::PunkRayTakeLights(Allocator alloc) {
+ 
+ // WavefrontPathIntegrator Method Definitions
+ // Punk Ray: the number of items in a queue, read on the host.
+-static int PunkRayQueueSize(RayQueue *q) {
++int PunkRayQueueSize(RayQueue *q) {
+ #ifdef PBRT_BUILD_GPU_RENDERER
++#if !defined(PBRT_GPU_HIP) && !defined(PBRT_GPU_SYCL)
++    // A graphics card with its own memory: a read here moves the queue's page to the
++    // host, and the next kernels, which all use it, stall until it is back. The GPU
++    // writes the number to pinned host memory instead.
++    if (Options->useGPU) {
++        static int *size = [] {
++            void *p = nullptr;
++            GPU_CHECK(cudaHostAlloc(&p, sizeof(int), cudaHostAllocMapped));
++            return (int *)p;
++        }();
++        int *dst = size;
++        GPUParallelFor(
++            "Read ray queue size", 1, PBRT_CPU_GPU_LAMBDA(int) { *dst = q->Size(); });
++        GPUWait();
++        return *size;
++    }
++#endif
+     if (Options->useGPU)
+         GPUWait();
+ #endif
+-- 
+2.43.0
+

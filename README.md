@@ -59,8 +59,9 @@ for the cards in `GPU_TARGETS` (default `gfx1151`, the Radeon 8060S). It renders
 wavefront integrator on the GPU and matches the CPU wavefront integrator on the test scenes.
 On NVIDIA cards `punkray-cuda` does the same, with OptiX finding triangles (CUDA 13, OptiX 9.0
 headers from github.com/NVIDIA/optix-dev, driver 570 or newer; `CUDA_ARCH`, e.g. `sm_86`, when
-the build machine has no NVIDIA GPU). It matches the CPU wavefront integrator on the test scenes
-on a Tesla T4; edits in place rebuild its OptiX geometry whole.
+the build machine has no NVIDIA GPU). RTX 50 and RTX PRO Blackwell cards (`CUDA_ARCH=sm_120`)
+need CUDA 13.3.1. It matches the CPU wavefront integrator on the test scenes on a Tesla T4, an RTX 5060 Ti
+and an RTX PRO 6000 Blackwell.
 
 The Houdini flavor builds against `$HFS` (default `/opt/hfs22.0.508`). The Blender flavor builds
 against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the generated
