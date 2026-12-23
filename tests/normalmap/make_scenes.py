@@ -32,7 +32,7 @@ def scene(name, mat, uv, n, xform='', tex='', stock=''):
 LookAt 0.6 -1.2 4  0 0 0  0 1 0
 Camera "perspective" "float fov" 40
 Sampler "zsobol" "integer pixelsamples" 64
-Integrator "volpath" "integer maxdepth" 4
+Integrator "volpath" "integer maxdepth" %d
 Film "rgb" "integer xresolution" 96 "integer yresolution" 96 "string filename" "x.pfm"
 WorldBegin
 AttributeBegin
@@ -41,11 +41,15 @@ AttributeBegin
 AttributeEnd
 LightSource "distant" "point3 from" [-2 1 1.5] "point3 to" [0 0 0] "rgb L" [0.2 0.5 1.5]
 LightSource "infinite" "rgb L" [.05 .05 .05]
+# (Direct light only, but for glass: rays leave authored normals from a lifted point and could meet the quad again.)
+# (Black just below: normal maps take no light from behind the surface, authored normals do.)
+Material "diffuse" "rgb reflectance" [0 0 0]
+Shape "bilinearmesh" "point3 P" [-50 -50 -.01  50 -50 -.01  -50 50 -.01  50 50 -.01]
 %s
 %s %s
 %s
 Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [%s] "point2 uv" [%s] "normal N" [%s]
-''' % (tex, mat, stock, xform, fl(P), fl(uv), fl([n] * 4)))
+''' % (4 if 'dielectric' in mat else 1, tex, mat, stock, xform, fl(P), fl(uv), fl([n] * 4)))
 
 m = norm([0.35, 0.2, 1])
 pfm('tilt.pfm', m * .5 + .5)

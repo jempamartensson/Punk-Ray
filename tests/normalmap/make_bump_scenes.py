@@ -22,11 +22,15 @@ pfm('n.pfm', 8, 8, lambda x, y: (.3 + .05 * x, .7 - .05 * y, .9))
 HEAD = '''LookAt 0 -3 3.2  0 0 .2  0 0 1
 Camera "perspective" "float fov" 42
 Sampler "zsobol" "integer pixelsamples" 64
-Integrator "volpath" "integer maxdepth" 5
+Integrator "volpath" "integer maxdepth" 1
 Film "rgb" "integer xresolution" 160 "integer yresolution" 120 "string filename" "x.pfm"
 WorldBegin
 LightSource "infinite" "rgb L" [.4 .4 .4]
 LightSource "distant" "point3 from" [2 -2 4] "point3 to" [0 0 0] "rgb L" [2 2 2]
+# (Direct light only: rays leave authored normals from a lifted point and could meet the quad again.)
+# (Black just below: bump maps take no light from behind the surface, authored normals do.)
+Material "diffuse" "rgb reflectance" [0 0 0]
+Shape "bilinearmesh" "point3 P" [-50 -50 -.01  50 -50 -.01  -50 50 -.01  50 50 -.01]
 '''
 UV, MIRRORED = '0 0  1 0  1 1  0 1', '1 0  0 0  0 1  1 1'
 P = '-1.5 -1.5 0  1.5 -1.5 0  1.5 1.5 0  -1.5 1.5 0'
