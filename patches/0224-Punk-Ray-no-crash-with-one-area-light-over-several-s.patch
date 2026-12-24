@@ -1,0 +1,75 @@
+From 2b34692f99da7c6df0aad0cdb0e082e5c82dd22e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 24 Dec 2026 09:37:13 +0100
+Subject: [PATCH 224/225] Punk Ray: no crash with one area light over several
+ shapes, or a tiny quadric
+
+A scene file with one AreaLightSource before several shapes crashed after
+rendering: each shape's light had a copy of the same parameters, and all
+freed them (since d6d18c8, 2026-12-06). They are freed once now.
+
+A sphere, cylinder or disk scaled by under about 1e-19 stopped the render in
+a check, as its normals can't be worked out. It isn't made any more.
+
+Found by validation/torture. Unit tests: CPU 530, AMD pass.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/scene.cpp  | 10 ++++++++--
+ src/pbrt/shapes.cpp | 11 +++++++++++
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 14acdde..0701f8e 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -15,6 +15,7 @@
+ #include <pbrt/cpu/integrators.h>
+ #include <pbrt/gpu/memory.h>  // (GPUVisibleNew: all builds)
+ #include <optional>
++#include <set>
+ #include <pbrt/lightsamplers.h>  // (PERFPLAN P7: mesh-light BVHs)
+ #include <pbrt/materials.h>
+ #include <pbrt/options.h>
+@@ -1123,8 +1124,13 @@ BasicScene::~BasicScene() {
+         e.parameters.FreeParameters();
+     for (SceneEntity &e : materials)
+         e.parameters.FreeParameters();
+-    for (SceneEntity &e : areaLights)
+-        e.parameters.FreeParameters();
++    // (One AreaLightSource over several shapes: each has a copy with the same parameters.)
++    std::set<const ParsedParameter *> freed;
++    for (SceneEntity &e : areaLights) {
++        const ParsedParameterVector &params = e.parameters.GetParameterVector();
++        if (params.empty() || freed.insert(params[0]).second)
++            e.parameters.FreeParameters();
++    }
+     for (auto *list : {&serialFloatTextures, &serialSpectrumTextures, &asyncSpectrumTextures})
+         for (auto &[name, e] : *list)
+             e.parameters.FreeParameters();
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index 45ff91e..4fb6d25 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -2070,6 +2070,17 @@ pstd::vector<Shape> Shape::Create(
+     const std::map<std::string, FloatTexture> &floatTextures, const FileLoc *loc,
+     Allocator alloc) {
+     pstd::vector<Shape> shapes(alloc);
++    // Punk Ray: a quadric so small that its normals can't be worked out (scaled by under about
++    // 1e-19) isn't made: a hit stopped the render.
++    if (name == "sphere" || name == "cylinder" || name == "disk") {
++        const Vector3f x = (*renderFromObject)(Vector3f(1, 0, 0)),
++                       y = (*renderFromObject)(Vector3f(0, 1, 0)),
++                       z = (*renderFromObject)(Vector3f(0, 0, 1));
++        const bool flat = LengthSquared(Cross(x, y)) == 0;
++        if (flat && (name == "disk" || (LengthSquared(Cross(y, z)) == 0 &&
++                                        LengthSquared(Cross(z, x)) == 0)))
++            return shapes;
++    }
+     if (name == "punkraygaussians")
+         shapes = PunkRayGaussian::Create(renderFromObject, parameters, loc, alloc);
+     else if (name == "punkrayparticles")  // Punk Ray (PERFPLAN P7)
+-- 
+2.43.0
+

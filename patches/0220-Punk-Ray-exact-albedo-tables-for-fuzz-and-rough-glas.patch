@@ -1,0 +1,179 @@
+From 5181e7a74c23c5c4f8a8e21cbd8dd2cdf9b21b21 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 24 Dec 2026 08:55:34 +0100
+Subject: [PATCH 220/225] Punk Ray: exact albedo tables for fuzz and rough
+ glass
+
+The tables that keep fuzz over a base and rough glass at the right energy
+were summed over too few, badly placed points: fuzz got up to 1.8% too bright
+at a ball's rim (its lobe is strongest near the horizon), glass of roughness
+0.3 0.5% dark (the rare steep microfacets were missed). The points now go
+where they matter: at most 0.02% and 0.1% off. Building them takes as long as
+before to the eye (0.3 s in all). Found by validation/known (white furnace).
+
+Test: PunkRayLayered.AlbedoTablesExact.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/bsdfs_test.cpp  | 44 ++++++++++++++++++++++++++++++++++++++++
+ src/pbrt/punkrayalbedo.h | 40 +++++++++++++++++++++---------------
+ 2 files changed, 68 insertions(+), 16 deletions(-)
+
+diff --git a/src/pbrt/bsdfs_test.cpp b/src/pbrt/bsdfs_test.cpp
+index 9dccbd3..7557d8c 100644
+--- a/src/pbrt/bsdfs_test.cpp
++++ b/src/pbrt/bsdfs_test.cpp
+@@ -819,6 +819,50 @@ TEST(Hair, SamplingConsistency) {
+         }
+ }
+ 
++// Punk Ray: the albedo tables against a much finer sum: Charlie sheen, and what rough glass
++// keeps from either side (validation/known: white furnace).
++TEST(PunkRayLayered, AlbedoTablesExact) {
++    PunkRayInitDielectricAlbedo();
++    const int n = 500;
++    for (Float alpha : {0.0625f, 0.125f, 0.5f})
++        for (Float c : {0.125f, 0.25f, 0.5f}) {
++            const Vector3f wo(SafeSqrt(1 - c * c), 0, c);
++            double sum = 0;
++            for (int a = 0; a < n; ++a)
++                for (int b = 0; b < n; ++b) {
++                    const Float x = (a + 0.5f) / n, z = x * x, phi = 2 * Pi * (b + 0.5f) / n;
++                    const Float s = SafeSqrt(1 - z * z);
++                    const Vector3f wh =
++                        Normalize(wo + Vector3f(s * std::cos(phi), s * std::sin(phi), z));
++                    sum += 4 * Pi * x * z * PunkRayCharlieD(alpha, wh.z) * PunkRayAshikhminV(c, z);
++                }
++            EXPECT_NEAR(sum / (n * n), PunkRaySheenAlbedo(c, alpha), 1e-3f) << alpha << " " << c;
++        }
++    for (Float etaRel : {1.5f, 1 / 1.5f})
++        for (Float r : {0.25f, 0.5f, 0.75f})
++            for (Float c : {0.25f, 0.5f, 1.f}) {
++                TrowbridgeReitzDistribution distrib(r * r, r * r);
++                const Vector3f wo(SafeSqrt(1 - c * c), 0, c);
++                double sum = 0;
++                for (int a = 0; a < n; ++a)
++                    for (int b = 0; b < n; ++b) {
++                        Float w;
++                        const Vector3f wm =
++                            distrib.Sample_wm(wo, PunkRayAlbedoPoint(a, b, n, &w));
++                        const Vector3f wi = Reflect(wo, wm);
++                        const Float F = FrDielectric(Dot(wo, wm), etaRel);
++                        Vector3f wt;
++                        Float etap;
++                        if (wi.z > 0)
++                            sum += w * F * distrib.G(wo, wi) / distrib.G1(wo);
++                        if (F < 1 && Refract(wo, Normal3f(wm), etaRel, &etap, &wt) && wt.z < 0)
++                            sum += w * (1 - F) * distrib.G(wo, wt) / distrib.G1(wo);
++                    }
++                EXPECT_NEAR(sum / (n * n), PunkRayDielectricRTAlbedo(c, r * r, etaRel), 2e-3f)
++                    << etaRel << " " << r << " " << c;
++            }
++}
++
+ // Punk Ray (patch 178): the layered BxDF's diffuse transmission (thin walls).
+ // From both sides: f cos integrates to the base's share, sampling gives the
+ // same, and the pdf is the sampled one; also next to straight transmission.
+diff --git a/src/pbrt/punkrayalbedo.h b/src/pbrt/punkrayalbedo.h
+index bfc7917..ec26573 100644
+--- a/src/pbrt/punkrayalbedo.h
++++ b/src/pbrt/punkrayalbedo.h
+@@ -56,11 +56,19 @@ inline Float PunkRayAlbedoEtaAt(int i) {
+     return 1 + (kAlbedoEtaMax - 1) * t * t;
+ }
+ 
++// Point (a, b) of n x n for Sample_wm with its weight: denser towards u[0] = 1, the rare steep
++// microfacets, which evenly spread points miss (rough glass lost 0.5% in a white furnace).
++inline Point2f PunkRayAlbedoPoint(int a, int b, int n, Float *weight) {
++    const Float y = 1 - (a + 0.5f) / n;
++    *weight = 2 * y;
++    return Point2f(std::min<Float>(1 - y * y, OneMinusEpsilon), (b + 0.5f) / n);
++}
++
+ // The dielectric entries of eta index i / kAlbedoRough and roughness index
+ // i % kAlbedoRough (all cosines). One pass over the samples for the four sums,
+ // each accumulated in its own order.
+ inline void PunkRayFillAlbedoEntry(PunkRayAlbedoTables *t, int i) {
+-    constexpr int n = 48;  // n x n stratified VNDF samples per entry
++    constexpr int n = 96;  // n x n VNDF samples per entry
+     const int ie = int(i / kAlbedoRough), ir = int(i % kAlbedoRough);
+     Float eta = PunkRayAlbedoEtaAt(ie);
+     {
+@@ -89,25 +97,25 @@ inline void PunkRayFillAlbedoEntry(PunkRayAlbedoTables *t, int i) {
+             double sum = 0, sumIn = 0, e[2] = {0, 0};
+             for (int a = 0; a < n; ++a)
+                 for (int b = 0; b < n; ++b) {
+-                    Point2f u((a + 0.5f) / n, (b + 0.5f) / n);
+-                    Vector3f wm = distrib.Sample_wm(wo, u);
++                    Float w;
++                    Vector3f wm = distrib.Sample_wm(wo, PunkRayAlbedoPoint(a, b, n, &w));
+                     Vector3f wi = Reflect(wo, wm);
+                     Float g = wi.z > 0 ? distrib.G(wo, wi) : 0;
+                     if (wi.z > 0) {
+                         // f cos / pdf for VNDF sampling = F G2 / G1(wo)
+-                        sum += FrDielectric(AbsDot(wo, wm), eta) * g / g1;
+-                        sumIn += FrDielectric(AbsDot(wo, wm), 1 / eta) * g / g1;
++                        sum += w * FrDielectric(AbsDot(wo, wm), eta) * g / g1;
++                        sumIn += w * FrDielectric(AbsDot(wo, wm), 1 / eta) * g / g1;
+                     }
+                     for (int side = 0; side < 2; ++side) {
+                         Float etaRel = side == 0 ? eta : 1 / eta;
+                         Float F = FrDielectric(Dot(wo, wm), etaRel);
+                         if (wi.z > 0)
+-                            e[side] += F * g / g1;
++                            e[side] += w * F * g / g1;
+                         Vector3f wt;
+                         Float etap;
+                         if (F < 1 && Refract(wo, (Normal3f)wm, etaRel, &etap, &wt) &&
+                             wt.z < 0)
+-                            e[side] += (1 - F) * distrib.G(wo, wt) / g1;
++                            e[side] += w * (1 - F) * distrib.G(wo, wt) / g1;
+                     }
+                 }
+             t->albedo[ie][ir][ic] = float(sum / (n * n));
+@@ -120,7 +128,8 @@ inline void PunkRayFillAlbedoEntry(PunkRayAlbedoTables *t, int i) {
+ }
+ 
+ // The sheen entries of alpha index ia (all cosines): Charlie sheen with
+-// Ashikhmin visibility, cosine-sampled: f cos / pdf = pi D V.
++// Ashikhmin visibility. The points are even in the square root of wi's cosine, as the lobe
++// is strongest near the horizon (cosine-sampled, fuzz got 1.8% too bright at the rim).
+ inline void PunkRayFillSheenRow(PunkRayAlbedoTables *t, int ia) {
+     Float alpha = std::max<Float>(Float(ia) / (kSheenAlpha - 1), 0.01f);
+     for (int ic = 0; ic < kSheenCos; ++ic) {
+@@ -130,12 +139,11 @@ inline void PunkRayFillSheenRow(PunkRayAlbedoTables *t, int ia) {
+         constexpr int m = 64;
+         for (int a = 0; a < m; ++a)
+             for (int b = 0; b < m; ++b) {
+-                Vector3f wi = SampleCosineHemisphere(
+-                    Point2f((a + 0.5f) / m, (b + 0.5f) / m));
+-                if (wi.z <= 0)
+-                    continue;
++                const Float x = (a + 0.5f) / m, z = x * x, sinT = SafeSqrt(1 - z * z);
++                const Float phi = 2 * Pi * (b + 0.5f) / m;
++                Vector3f wi(sinT * std::cos(phi), sinT * std::sin(phi), z);
+                 Vector3f wh = Normalize(wo + wi);
+-                sum += Pi * PunkRayCharlieD(alpha, wh.z) * PunkRayAshikhminV(c, wi.z);
++                sum += 4 * Pi * x * z * PunkRayCharlieD(alpha, wh.z) * PunkRayAshikhminV(c, z);
+             }
+         t->sheen[ia][ic] = float(std::min(sum / (m * m), 1.0));
+     }
+@@ -159,11 +167,11 @@ inline void PunkRayFillGgxRow(PunkRayAlbedoTables *t, int ir) {
+         double sum = 0;
+         for (int a = 0; a < n; ++a)
+             for (int b = 0; b < n; ++b) {
+-                const Vector3f wm =
+-                    distrib.Sample_wm(wo, Point2f((a + 0.5f) / n, (b + 0.5f) / n));
++                Float w;
++                const Vector3f wm = distrib.Sample_wm(wo, PunkRayAlbedoPoint(a, b, n, &w));
+                 const Vector3f wi = Reflect(wo, wm);
+                 if (wi.z > 0)
+-                    sum += distrib.G(wo, wi) / g1;
++                    sum += w * distrib.G(wo, wi) / g1;
+             }
+         t->ggx[ir][ic] = float(std::min(sum / (n * n), 1.0));
+     }
+-- 
+2.43.0
+

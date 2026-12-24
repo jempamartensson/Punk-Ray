@@ -1,0 +1,73 @@
+From 5c8965daaff45040e2940b0be622384fd9de5b34 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 24 Dec 2026 09:19:24 +0100
+Subject: [PATCH 223/225] Punk Ray: a render quicker than HIPRT's warm-up no
+ longer crashes at the end
+
+The warm-up thread was joined only when statics are destroyed, after
+CleanupPBRT had cleared Options, which its builds read: a scene with a light
+and no shapes crashed on AMD. CleanupPBRT now waits for it first. 0 of 40
+quick renders crash. Found by validation/blackbody.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/gpu/hiprt.cpp | 2 ++
+ src/pbrt/gpu/hiprt.h   | 2 ++
+ src/pbrt/pbrt.cpp      | 7 +++++++
+ 3 files changed, 11 insertions(+)
+
+diff --git a/src/pbrt/gpu/hiprt.cpp b/src/pbrt/gpu/hiprt.cpp
+index afba78a..7df8b91 100644
+--- a/src/pbrt/gpu/hiprt.cpp
++++ b/src/pbrt/gpu/hiprt.cpp
+@@ -389,6 +389,8 @@ void PunkRayHiprtWarmUp() {
+     });
+ }
+ 
++void PunkRayHiprtWarmUpWait() { WaitForWarmUp(); }
++
+ static void HiprtWarmUpNow() {
+     hiprtContext context = HiprtContext();
+     InHiprtCacheDir inCacheDir;
+diff --git a/src/pbrt/gpu/hiprt.h b/src/pbrt/gpu/hiprt.h
+index b4fab01..7b4fe7f 100644
+--- a/src/pbrt/gpu/hiprt.h
++++ b/src/pbrt/gpu/hiprt.h
+@@ -411,6 +411,8 @@ int PunkRayHiprtInstances();
+ // loaded before a scene needs them. Returns at once: the work is on a thread
+ // of its own, and the first other use of HIPRT waits for it.
+ void PunkRayHiprtWarmUp();
++// Waits for it, before what it reads goes (CleanupPBRT: a render quicker than the warm-up crashed).
++void PunkRayHiprtWarmUpWait();
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/pbrt.cpp b/src/pbrt/pbrt.cpp
+index 6a5eebc..c6dd53e 100644
+--- a/src/pbrt/pbrt.cpp
++++ b/src/pbrt/pbrt.cpp
+@@ -5,6 +5,9 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
++#if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
++#include <pbrt/gpu/hiprt.h>
++#endif
+ 
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #include <pbrt/gpu/memory.h>
+@@ -150,6 +153,10 @@ void InitPBRT(const PBRTOptions &opt) {
+ }
+ 
+ void CleanupPBRT() {
++#if defined(PBRT_GPU_HIP) && defined(PBRT_HIPRT)
++    if (Options->useGPU)
++        PunkRayHiprtWarmUpWait();  // (it reads Options)
++#endif
+     ForEachThread(ReportThreadStats);
+ 
+     if (Options->recordPixelStatistics)
+-- 
+2.43.0
+

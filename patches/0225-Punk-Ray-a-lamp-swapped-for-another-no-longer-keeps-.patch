@@ -1,0 +1,204 @@
+From fa8a8e36512255ff5182da92f98fdab06803d378 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 24 Dec 2026 09:56:32 +0100
+Subject: [PATCH 225/225] Punk Ray: a lamp swapped for another no longer keeps
+ the picture before
+
+A lamp and what it lights replaced by others (visibility in a sequence): the
+world was kept, but the new lamp's own "interface" material wasn't added to
+it. The commit failed ("no named material defined") and Hydra kept the last
+picture: 21 of 48 frames in validation/moorelane. Such materials are added
+now (since P1.9, 2026-12-15).
+
+An error while a world is changed in place now builds it once from the start,
+with a warning, before the commit fails.
+
+Tests: PunkRayAPI.LampSwap, LampSwapWavefront. CPU and AMD unit tests pass.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/cpu/render.cpp      |  4 ++
+ src/pbrt/cpu/render.h        |  2 +
+ src/pbrt/punkrayapi.cpp      | 30 +++++++++---
+ src/pbrt/punkrayapi_test.cpp | 88 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 118 insertions(+), 6 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 5bb2dc6..2059bce 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -424,6 +424,10 @@ Material PunkRayAddCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+     return made;
+ }
+ 
++void PunkRayAddCPUInterface(PunkRayCPUWorld *world, const std::string &name) {
++    world->namedMaterials.emplace(name, nullptr);
++}
++
+ void PunkRayReplaceCPUTexture(PunkRayCPUWorld *world, const std::string &name,
+                               const PunkRayMadeTexture &made) {
+     CHECK(made.ok);
+diff --git a/src/pbrt/cpu/render.h b/src/pbrt/cpu/render.h
+index 78bdb2c..bb31fa0 100644
+--- a/src/pbrt/cpu/render.h
++++ b/src/pbrt/cpu/render.h
+@@ -114,6 +114,8 @@ bool PunkRayAddCPUTexture(PunkRayCPUWorld *world, const std::string &name, bool
+ Material PunkRayAddCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+                                const ParameterDictionary &params, const FileLoc *loc,
+                                Allocator alloc);
++// An "interface" material (no surface) the world doesn't have yet.
++void PunkRayAddCPUInterface(PunkRayCPUWorld *world, const std::string &name);
+ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+                                 const std::string &type, const ParameterDictionary &params,
+                                 const FileLoc *loc, Allocator alloc);
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 8902ddc..943162e 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -2010,6 +2010,12 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+         return Declined(fits ? "the wavefront integrator can't take the lights"
+                              : "a texture, material or medium can't be made in place");
+     }
++    // New "interface" materials: only their type is in the world's key, so a
++    // lamp made again as another (its own such material with it) keeps the
++    // world, and its shape needs the name.
++    for (const auto &[id, mt] : materials)
++        if (mt.type.empty() || mt.type == "interface" || mt.type == "none")
++            pbrt::PunkRayAddCPUInterface(lw, MaterialName(id));
+     for (auto &[ord, m] : addedTexs) {
+         world->textureMem[ord] = std::move(m);
+         world->textureBytes[ord] = desc.textures.at(ord);
+@@ -3118,12 +3124,24 @@ Status Scene::Commit(CommitReport *report) {
+             }
+         }
+     } productScope(impl->productDir, impl->productWrite, impl->productMaxBytes);
+-    try {
+-        pbrt::PunkRayRecoverScope recover;
+-        return commit(report);
+-    } catch (const pbrt::PunkRayFatalError &e) {
+-        impl->Recover(resource, gpuMark);
+-        return Status::Error(std::string("Commit: ") + e.what());
++    // An error while an existing world is changed in place may be the change's
++    // and not the scene's: the world is gone then, and is built once from the
++    // start (the picture before it would be kept otherwise).
++    for (bool again = false;; again = true) {
++        const bool inPlace = bool(impl->world);
++        try {
++            pbrt::PunkRayRecoverScope recover;
++            Status s = commit(report);
++            if (again && report)
++                report->rebuilt.push_back("after an error");
++            return s;
++        } catch (const pbrt::PunkRayFatalError &e) {
++            impl->Recover(resource, gpuMark);
++            if (again || !inPlace)
++                return Status::Error(std::string("Commit: ") + e.what());
++            pbrt::Warning("Changing the scene in place failed (%s): building it again.",
++                          e.what());
++        }
+     }
+ }
+ 
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index c3ec75f..c8643fc 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -2792,6 +2792,94 @@ AttributeEnd
+     std::filesystem::remove_all(dir);
+ }
+ 
++// A lamp on an "interface" shape and the object it lights, both replaced by
++// others: the world is kept, and the new lamp's own material was missing in it
++// ("no named material defined": the picture before stayed).
++static void RunLampSwap(bool wavefront) {
++    const std::string dir =
++        (std::filesystem::temp_directory_path() / StringPrintf("punkray_lamp_%d", getpid()))
++            .string();
++    std::filesystem::create_directories(dir);
++    Options->wavefront = wavefront;
++    api::Status st;
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    struct Made {
++        api::MaterialHandle none, grey;
++        api::ShapeHandle lamp, ball;
++    };
++    auto start = [&] {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        if (!scene)
++            return scene;
++        Transform lookAt = LookAt(Point3f(0, 0, 5), Point3f(0, 0, 0), Vector3f(0, 1, 0));
++        api::CameraHandle cam = scene->CreateCamera(
++            "perspective", api::Params().Float("fov", 40),
++            api::XformKeys::FromObjectFromWorld({}, {api::FromPbrt(lookAt.GetMatrix())}));
++        scene->SetCamera(cam);
++        scene->SetSampler("independent", api::Params().Int("pixelsamples", 4));
++        scene->SetFilm("rgb", api::Params().Int("xresolution", 32).Int("yresolution", 32));
++        return scene;
++    };
++    auto make = [](api::Scene &scene, float x) {
++        Made m;
++        m.none = scene.CreateMaterial("interface", api::Params());
++        api::ShapeBinding lamp;
++        lamp.material = m.none;
++        lamp.areaLight = api::Params().Rgb("L", api::RGB(20, 20, 20));
++        lamp.xform = api::FromPbrt(Translate(Vector3f(x, 1.5f, 1)).GetMatrix());
++        m.lamp = scene.CreateShape("sphere", api::Params().Float("radius", 0.2f), lamp);
++        m.grey = scene.CreateMaterial("diffuse",
++                                      api::Params().Rgb("reflectance", api::RGB(.5f, .5f, .5f)));
++        api::ShapeBinding ball;
++        ball.material = m.grey;
++        m.ball = scene.CreateShape("sphere", api::Params().Float("radius", 0.8f), ball);
++        return m;
++    };
++    auto render = [&](api::Scene &scene, const std::string &file,
++                      api::Scene::CommitReport *report) {
++        Options->imageFile = dir + "/" + file;
++        api::Status s = scene.Commit(report);
++        ASSERT_TRUE(s.ok) << s.message;
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++    };
++    {
++        std::unique_ptr<api::Scene> scene = start();
++        ASSERT_TRUE(bool(scene)) << st.message;
++        Made m = make(*scene, -1);
++        api::Scene::CommitReport report;
++        render(*scene, "first.pfm", &report);
++        ASSERT_TRUE(scene->Delete(m.ball).ok);
++        ASSERT_TRUE(scene->Delete(m.grey).ok);
++        ASSERT_TRUE(scene->Delete(m.lamp).ok);
++        ASSERT_TRUE(scene->Delete(m.none).ok);
++        make(*scene, 1);
++        api::Scene::CommitReport swap;
++        render(*scene, "kept.pfm", &swap);
++        EXPECT_EQ(0, std::count(swap.rebuilt.begin(), swap.rebuilt.end(), "after an error"));
++    }
++    {
++        std::unique_ptr<api::Scene> scene = start();
++        ASSERT_TRUE(bool(scene)) << st.message;
++        make(*scene, 1);
++        render(*scene, "cold.pfm", nullptr);
++    }
++    std::string why;
++    EXPECT_TRUE(CloseImage(dir + "/kept.pfm", dir + "/cold.pfm", &why)) << why;
++    EXPECT_FALSE(SameImage(dir + "/first.pfm", dir + "/kept.pfm", &why));
++    std::filesystem::remove_all(dir);
++    Options->wavefront = false;
++}
++
++TEST(PunkRayAPI, LampSwap) {
++    RunLampSwap(false);
++}
++
++TEST(PunkRayAPI, LampSwapWavefront) {
++    RunLampSwap(true);
++}
++
+ TEST(PunkRayAPI, ShapeEdits) {
+     if (!PunkRayCacheAcrossWorlds())
+         return;
+-- 
+2.43.0
+

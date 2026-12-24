@@ -1,0 +1,84 @@
+From a5b963177a7cefe20b059380f5eb79d6bcb6afc5 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 24 Dec 2026 10:54:02 +0100
+Subject: [PATCH 226/226] Punk Ray: NVIDIA: a film in ordinary memory isn't
+ started on the card
+
+RGBFilm's pixels are started by a kernel on NVIDIA (since cc96f82). A film
+in ordinary memory, as the integrator tests make them, worked only where the
+driver lets kernels reach such memory: on others pbrt_test --gpu stopped at
+once ("an illegal memory access"). Renders keep the film in the card's
+memory and weren't affected. The pointer is asked about first now, in
+PunkRayCopyToHost too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/film.cpp     |  3 ++-
+ src/pbrt/gpu/util.cpp | 11 +++++++++++
+ src/pbrt/gpu/util.h   |  3 +++
+ 3 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 913c34f..7d748dd 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -654,7 +654,8 @@ STAT_MEMORY_COUNTER("Memory/Film pixels", filmPixelMemory);
+ // RGBFilm Method Definitions
+ void RGBFilm::PunkRayStartPixels() {
+ #ifdef PUNKRAY_GPU_OWN_MEMORY
+-    if (Options->useGPU) {
++    // (A film in ordinary memory, as the tests make them, is started here.)
++    if (Options->useGPU && PunkRayGPUCanReach(pixels.begin())) {
+         GPUThreadInit();
+         void *px = pixels.begin();
+         GPUParallelFor("Start film pixels", pixelBounds.Area(),
+diff --git a/src/pbrt/gpu/util.cpp b/src/pbrt/gpu/util.cpp
+index 2e1e6dd..f0d0bf1 100644
+--- a/src/pbrt/gpu/util.cpp
++++ b/src/pbrt/gpu/util.cpp
+@@ -15,6 +15,7 @@
+ #include <pbrt/util/log.h>
+ #include <pbrt/util/print.h>
+ 
++#include <cstring>
+ #include <algorithm>
+ #include <mutex>
+ #include <vector>
+@@ -295,9 +296,19 @@ std::pair<gpuEvent_t, gpuEvent_t> GetProfilerEvents(const char *description) {
+ }
+ 
+ #ifdef PUNKRAY_GPU_OWN_MEMORY
++bool PunkRayGPUCanReach(const void *p) {
++    cudaPointerAttributes a;
++    return cudaPointerGetAttributes(&a, p) == cudaSuccess &&
++           a.type != cudaMemoryTypeUnregistered;
++}
++
+ void PunkRayCopyToHost(void *dst, const void *src, size_t bytes) {
+     if (bytes == 0)
+         return;
++    if (!PunkRayGPUCanReach(src)) {
++        std::memcpy(dst, src, bytes);
++        return;
++    }
+     static thread_local const bool threadReady = (GPUThreadInit(), true);
+     (void)threadReady;
+     // Streams of their own, so that a copy doesn't wait for the kernels; shared, since
+diff --git a/src/pbrt/gpu/util.h b/src/pbrt/gpu/util.h
+index a5106c1..b3939a9 100644
+--- a/src/pbrt/gpu/util.h
++++ b/src/pbrt/gpu/util.h
+@@ -176,6 +176,9 @@ void GPUWait();
+ #ifdef PUNKRAY_GPU_OWN_MEMORY
+ // Copies on a stream of the calling thread's own, while kernels may run. Returns when done.
+ void PunkRayCopyToHost(void *dst, const void *src, size_t bytes);
++// Whether p is memory CUDA knows. Ordinary memory isn't: kernels reach it on
++// some machines only (the driver's pageable memory access).
++bool PunkRayGPUCanReach(const void *p);
+ void *PunkRayPinnedAlloc(size_t bytes);
+ void PunkRayPinnedFree(void *p);
+ #endif
+-- 
+2.43.0
+

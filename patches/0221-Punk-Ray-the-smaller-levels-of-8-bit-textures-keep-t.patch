@@ -1,0 +1,136 @@
+From 08e02334ce7db233aa5ff8268ef4f14a2e0ebc64 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 24 Dec 2026 08:58:27 +0100
+Subject: [PATCH 221/225] Punk Ray: the smaller levels of 8-bit textures keep
+ their average
+
+Each MIP level was averaged in floats and then rounded to 8 bits, every texel
+of an even area the same way: up to 0.9% off on a fine checkerboard seen at
+an angle with the trilinear filter (the plugin's default). Texels now take the
+value below or above in the proportion that keeps the linear average, at no
+cost in memory; what 8 bits hold exactly stays as it is. Within 0.06% now.
+The tile files get a new version, so they are made again once. Found by
+validation/known (3.4).
+
+Test: Image.PunkRayPyramidAverage.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/util/image.cpp        | 42 +++++++++++++++++++++++++++++++---
+ src/pbrt/util/image_test.cpp   | 28 +++++++++++++++++++++++
+ src/pbrt/util/punkraytiles.cpp |  2 +-
+ 3 files changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/src/pbrt/util/image.cpp b/src/pbrt/util/image.cpp
+index bf62148..9636bb8 100644
+--- a/src/pbrt/util/image.cpp
++++ b/src/pbrt/util/image.cpp
+@@ -360,6 +360,34 @@ class PunkRayPyramidBudget {
+ };
+ }  // namespace
+ 
++// Punk Ray: a row of a smaller level in 8 bits. Rounding every texel the same way shifts even areas
++// by up to half a step (0.9% on a fine checkerboard, more in the dark), so texels take the value
++// below or above, in the proportion that keeps the linear average. What 8 bits hold stays as it is.
++static void PunkRayDitherRow(pstd::span<const float> linear, int y, int level, int nChannels,
++                             ColorEncoding encoding, pstd::span<uint8_t> out) {
++    float table[256];
++    uint8_t all[256];
++    for (int i = 0; i < 256; ++i)
++        all[i] = uint8_t(i);
++    encoding.ToLinear(pstd::span<const uint8_t>(all, 256), pstd::span<float>(table, 256));
++    for (size_t i = 0; i < linear.size(); ++i) {
++        const float v = linear[i];
++        const int hi = int(std::lower_bound(table, table + 256, v) - table);
++        if (hi == 0 || hi == 256 || !(v == v)) {
++            out[i] = hi == 256 ? 255 : 0;
++            continue;
++        }
++        const int x = int(i / nChannels), c = int(i % nChannels);
++        const float t = (v - table[hi - 1]) / (table[hi] - table[hi - 1]);
++        // An even pattern (the plane's golden ratio), moved per level and channel.
++        const double u = 0.7548776662466927 * x + 0.5698402909980532 * y +
++                         0.3819660112501051 * (c + 3 * level) + 0.25;
++        const float threshold = float(u - std::floor(u));
++        // (within a hundredth of a step: rounding noise of the averages)
++        out[i] = uint8_t(t > 0.99f || (t > 0.01f && t > threshold) ? hi : hi - 1);
++    }
++}
++
+ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
+                                            Allocator alloc) {
+     // Float working image plus the next level (a quarter) of it.
+@@ -421,9 +449,17 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
+             int yEnd = std::min(2 * int(y) + 2, image.resolution[1]);
+             int offset = image.PixelOffset({0, yStart});
+             size_t count = (yEnd - yStart) * nChannels * image.resolution[0];
+-            pyramid[i].CopyRectIn(
+-                Bounds2i({0, yStart}, {image.resolution[0], yEnd}),
+-                pstd::span<const float>(image.p32.data() + offset, count));
++            pstd::span<const float> rows(image.p32.data() + offset, count);
++            if (i > 0 && Is8Bit(origFormat)) {
++                const size_t width = size_t(nChannels) * image.resolution[0];
++                for (int yy = yStart; yy < yEnd; ++yy)
++                    PunkRayDitherRow(rows.subspan((yy - yStart) * width, width), yy, i, nChannels,
++                                     origEncoding,
++                                     pstd::span<uint8_t>(pyramid[i].p8.data() +
++                                                             pyramid[i].PixelOffset({0, yy}),
++                                                         width));
++            } else
++                pyramid[i].CopyRectIn(Bounds2i({0, yStart}, {image.resolution[0], yEnd}), rows);
+         });
+         image = std::move(nextImage);
+     }
+diff --git a/src/pbrt/util/image_test.cpp b/src/pbrt/util/image_test.cpp
+index f15b154..0f808e4 100644
+--- a/src/pbrt/util/image_test.cpp
++++ b/src/pbrt/util/image_test.cpp
+@@ -815,3 +815,31 @@ TEST(ImageIO, RoundTripPNG) {
+ TEST(ImageIO, RoundTripQOI) {
+     TestRoundTrip("out.qoi");
+ }
++
++// Punk Ray: the smaller levels of an 8-bit texture keep its linear average (validation/known 3.4),
++// and an even area keeps its exact value.
++TEST(Image, PunkRayPyramidAverage) {
++    for (ColorEncoding encoding : {ColorEncoding::sRGB, ColorEncoding::Linear}) {
++        Image checks(PixelFormat::U256, {128, 128}, {"Y"}, encoding), even = checks;
++        const float lo = encoding.ToFloatLinear(12.f / 255), hi = encoding.ToFloatLinear(181.f / 255);
++        for (int y = 0; y < 128; ++y)
++            for (int x = 0; x < 128; ++x) {
++                checks.SetChannel({x, y}, 0, (x + y) % 2 ? lo : hi);
++                even.SetChannel({x, y}, 0, lo);
++            }
++        const float first = even.GetChannel({0, 0}, 0);
++        double average = (checks.GetChannel({0, 0}, 0) + checks.GetChannel({1, 0}, 0)) / 2;
++        pstd::vector<Image> a = Image::GeneratePyramid(checks, WrapMode::Repeat);
++        pstd::vector<Image> b = Image::GeneratePyramid(even, WrapMode::Repeat);
++        for (int level = 1; level <= 3; ++level) {
++            const Point2i res = a[level].Resolution();
++            double sum = 0;
++            for (int y = 0; y < res.y; ++y)
++                for (int x = 0; x < res.x; ++x) {
++                    sum += a[level].GetChannel({x, y}, 0);
++                    EXPECT_EQ(first, b[level].GetChannel({x, y}, 0));
++                }
++            EXPECT_NEAR(1, sum / (res.x * res.y) / average, 1e-3) << "level " << level;
++        }
++    }
++}
+diff --git a/src/pbrt/util/punkraytiles.cpp b/src/pbrt/util/punkraytiles.cpp
+index 74dbf4a..0be7fcd 100644
+--- a/src/pbrt/util/punkraytiles.cpp
++++ b/src/pbrt/util/punkraytiles.cpp
+@@ -29,7 +29,7 @@ namespace pbrt {
+ namespace {
+ 
+ constexpr char kMagic[8] = {'P', 'R', 'T', 'I', 'L', 'E', 'S', '1'};
+-constexpr uint32_t kVersion = 1;
++constexpr uint32_t kVersion = 2;  // 2: smaller levels dithered
+ constexpr int kTileLog2 = 6;
+ constexpr uint64_t kAlign = 4096;
+ 
+-- 
+2.43.0
+
