@@ -198,6 +198,13 @@ CAMERA_SETTINGS = [
     ('pbrt:rawSensor', 'Raw Camera RGB', 'bool', False, None, 'Sensor',
      'Named and table sensors: write camera-native RGB (no fit to the working space), as '
      'the camera\'s raw file holds it. Table sensors are raw unless this is set off.'),
+    ('pbrt:whiteBalance', 'White Balance (K)', 'float', 0.0, (0, 12000), 'Sensor',
+     'The colour temperature of the light that comes out neutral, as on a camera: 3200 for '
+     'tungsten, 5600 for daylight. 0: off (the published cameras are then at 6500). From 4000 K '
+     'daylight, below that a blackbody. Not for bands, film and raw camera RGB.'),
+    ('pbrt:tint', 'Tint', 'float', 0.0, (-150, 150), 'Sensor',
+     'Green/magenta part of the white balance, on the scale of raw converters: above 0 more '
+     'magenta (for greenish light), below 0 greener. Needs White Balance.'),
     ('pbrt:filmStock', 'Film Stock', 'string', 'punkray_synthetic_negative', None, 'Sensor',
      'pbrt:sensor film: a stock in data/film (name) or a .json path. The image is the raw layer '
      'exposures (0.18 = mid grey): view it through punkray-film.ocio (tools/filmsim/make_ocio.py) '

@@ -188,6 +188,58 @@
     }
 
     parm {
+        name    "xn__pbrtwhiteBalance_control_3fb"
+        label   "White Balance (K)"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtwhiteBalance_21a"
+        label   "White Balance (K)"
+        type    float
+        size    1
+        default { 0.0 }
+        range   { 0 12000 }
+        help    "The colour temperature of the light that comes out neutral, as on a camera: 3200 for tungsten, 5600 for daylight. 0: off (the published cameras are then at 6500). From 4000 K daylight, below that a blackbody. Not for bands, film and raw camera RGB."
+        parmtag { "spare_category" "Sensor" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrtwhiteBalance_control_3fb == block } { xn__pbrtwhiteBalance_control_3fb == none }"
+    }
+
+    parm {
+        name    "xn__pbrttint_control_21a"
+        label   "Tint"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrttint_1oa"
+        label   "Tint"
+        type    float
+        size    1
+        default { 0.0 }
+        range   { -150 150 }
+        help    "Green/magenta part of the white balance, on the scale of raw converters: above 0 more magenta (for greenish light), below 0 greener. Needs White Balance."
+        parmtag { "spare_category" "Sensor" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__pbrttint_control_21a == block } { xn__pbrttint_control_21a == none }"
+    }
+
+    parm {
         name    "xn__pbrtfilmStock_control_79a"
         label   "Film Stock"
         type    string

@@ -118,6 +118,22 @@ void HdPunkRayCamera::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
                     "or a camera such as canon_eos_5d_mkii)",
                     GetId().GetText(), mode.c_str());
         }
+        // White balance: the light that comes out neutral, kelvin (0 = off; a
+        // camera's own default is 6500) and green/magenta tint. The raw kinds of
+        // sensor write what the layers or channels caught, so it has no part there.
+        auto number = [&](const char *name) {
+            VtValue v = get(name);
+            return v.IsHolding<float>()    ? v.UncheckedGet<float>()
+                   : v.IsHolding<double>() ? float(v.UncheckedGet<double>())
+                   : v.IsHolding<int>()    ? float(v.UncheckedGet<int>())
+                                           : 0.f;
+        };
+        if (const float kelvin = number("pbrt:whiteBalance"); kelvin > 0) {
+            std::ostringstream os;
+            os << " \"float whitebalance\" " << GfClamp(kelvin, 1000.f, 25000.f)
+               << " \"float punkraytint\" " << GfClamp(number("pbrt:tint"), -150.f, 150.f);
+            sensor += os.str();
+        }
         // GPUPLAN L6.5: a real lens (pbrt realistic camera).
         auto str = [&](const char *name) -> std::string {
             VtValue v = get(name);

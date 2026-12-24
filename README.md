@@ -262,7 +262,9 @@ ship for now (`data/film/README.md`).
 Real cameras: `pbrt:sensor` can also be one of pbrt's published camera curves (`canon_eos_5d_mkii`,
 Nikon D850, Sony A7 III, ...) or `table` with `pbrt:sensorFile` (a `wavelength_nm,r,g,b` CSV such as
 the spectral rig exports; `# exposure_k:` scales to raw digital numbers); `pbrt:rawSensor` writes
-camera-native RGB as in the raw file. `tools/camera/compare_raw.py` checks a ColorChecker render
+camera-native RGB as in the raw file. `pbrt:whiteBalance` (kelvin, 0 = off)
+and `pbrt:tint` (above 0: more magenta) set the light that comes out neutral, for these cameras and
+the standard one: a grey card under that light is grey. `tools/camera/compare_raw.py` checks a ColorChecker render
 against a raw photo (or the curves' prediction).
 Measured materials: a shader input `pbrt:reflectanceSpectrum` (a `wavelength_nm,reflectance` CSV),
 or a constant primvar of that name (`pbrt_reflectanceSpectrum` from SOPs/Blender) per object,

@@ -1,0 +1,295 @@
+From dc9dcba8d65b048b42393e5edf1808a9137d97e3 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 24 Dec 2026 12:06:33 +0100
+Subject: [PATCH 227/227] Punk Ray: camera white balance: grey stays grey,
+ tint, no infrared
+
+- A camera sensor's matrix is the best fit to the 24 patches that keeps a
+  white balanced grey neutral (it was 0.6 to 7% off).
+- The cameras' published curves end at 380 and 720 nm. Their last values were
+  held out to 1100 nm, which counted under tungsten light, and only in the
+  fit: renders sample to 830 nm.
+- "float punkraytint": the white balance off the blackbody curve, green to
+  magenta, on the scale of raw converters.
+- Tests: neutral over cameras, kelvin, tint; the direction; the gains of the
+  Canon 5D Mark IV, Nikon D850 and Sony A7 III against DxOMark's within 5%.
+- imgtool: writing an image with alpha as PFM said so by crashing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/film.cpp       |  64 +++++++++++++++++++++++-
+ src/pbrt/film.h         |  30 ++++++++++++
+ src/pbrt/film_test.cpp  | 106 ++++++++++++++++++++++++++++++++++++++++
+ src/pbrt/util/image.cpp |   2 +-
+ 4 files changed, 199 insertions(+), 3 deletions(-)
+
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 7d748dd..a80597e 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -260,8 +260,12 @@ PixelSensor *PixelSensor::Create(const ParameterDictionary &parameters,
+     // "round" numbers like 1 and 100.
+     Float imagingRatio = exposureTime * ISO / 100;
+ 
+-    DenselySampledSpectrum dIllum =
+-        Spectra::D(whiteBalanceTemp == 0 ? 6500.f : whiteBalanceTemp, alloc);
++    // Punk Ray: "float punkraytint", see PunkRayWhiteBalanceLight().
++    const Float tint = parameters.GetOneFloat("punkraytint", 0);
++    if (tint != 0 && whiteBalanceTemp == 0)
++        whiteBalanceTemp = 6500;
++    DenselySampledSpectrum dIllum = PunkRayWhiteBalanceLight(
++        whiteBalanceTemp == 0 ? 6500.f : whiteBalanceTemp, tint, alloc);
+     Spectrum sensorIllum = whiteBalanceTemp != 0 ? &dIllum : nullptr;
+ 
+     if (sensorName == "cie1931") {
+@@ -403,6 +407,17 @@ PixelSensor *PixelSensor::Create(const ParameterDictionary &parameters,
+         if (!r || !g || !b)
+             ErrorExit(loc, "%s: unknown sensor type", sensorName);
+ 
++        // Punk Ray: the curves are measured over 380-720 nm. The named spectra
++        // hold their end values from there to Lambda_min and Lambda_max (1100 nm),
++        // a small infrared response that counts under tungsten light: a camera
++        // has a filter against it, so nothing is seen outside the measurements.
++        Spectrum *curves[3] = {&r, &g, &b};
++        for (Spectrum *s : curves) {
++            const Spectrum held = *s;
++            *s = alloc.new_object<DenselySampledSpectrum>(DenselySampledSpectrum::SampleFunction(
++                [&](Float l) { return held(l); }, 380, 720, alloc));
++        }
++
+         // Punk Ray (GPUPLAN L8.2): "bool punkrayrawsensor": camera-native RGB
+         // (no XYZ fit), wavelengths sampled where the curves are.
+         if (parameters.GetOneBool("punkrayrawsensor", false)) {
+@@ -423,6 +438,51 @@ PixelSensor *PixelSensor::Create(const ParameterDictionary &parameters,
+     }
+ }
+ 
++DenselySampledSpectrum PixelSensor::PunkRayWhiteBalanceLight(Float kelvin, Float tint,
++                                                             Allocator alloc) {
++    DenselySampledSpectrum light = Spectra::D(kelvin, alloc);
++    if (tint == 0)
++        return light;
++    // The direction away from the blackbody curve, towards green
++    auto uv = [](Point2f p) {
++        const Float d = -2 * p.x + 12 * p.y + 3;
++        return Point2f(4 * p.x / d, 6 * p.y / d);
++    };
++    const BlackbodySpectrum cooler(kelvin * 0.99f), hotter(kelvin * 1.01f);
++    const Vector2f along =
++        uv(SpectrumToXYZ(&hotter).xy()) - uv(SpectrumToXYZ(&cooler).xy());
++    Vector2f away = Normalize(Vector2f(-along.y, along.x));
++    if (away.y < 0)
++        away = -away;
++    const Point2f to = uv(SpectrumToXYZ(&light).xy()) + away * (tint / 3000);
++    const Float d = 2 * to.x - 8 * to.y + 4;
++    const XYZ target = XYZ::FromxyY(Point2f(3 * to.x / d, 2 * to.y / d));
++
++    // The daylight times 1 + a X + b Y + c Z has that colour, and stays smooth.
++    const Spectrum cmf[3] = {&Spectra::X(), &Spectra::Y(), &Spectra::Z()};
++    SquareMatrix<3> m = SquareMatrix<3>::Zero();
++    XYZ now(0, 0, 0);
++    for (Float l = Lambda_min; l <= Lambda_max; ++l)
++        for (int r = 0; r < 3; ++r) {
++            now[r] += light(l) * cmf[r](l);
++            for (int c = 0; c < 3; ++c)
++                m[r][c] += light(l) * cmf[r](l) * cmf[c](l);
++        }
++    const Float Y = now[1];
++    for (int r = 0; r < 3; ++r)
++        for (int c = 0; c < 3; ++c)
++            m[r][c] /= Y;
++    pstd::optional<SquareMatrix<3>> inv = Inverse(m);
++    CHECK(inv.has_value());
++    const XYZ k = Mul<XYZ>(*inv, target - now / Y);
++    return DenselySampledSpectrum::SampleFunction(
++        [&](Float l) {
++            const Float s = 1 + k[0] * cmf[0](l) + k[1] * cmf[1](l) + k[2] * cmf[2](l);
++            return light(l) * std::max<Float>(s, 0);
++        },
++        Lambda_min, Lambda_max, alloc);
++}
++
+ PixelSensor *PixelSensor::CreateDefault(Allocator alloc) {
+     return Create(ParameterDictionary(), RGBColorSpace::sRGB, 1.0, nullptr, alloc);
+ }
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 7a6c630..8a64ecf 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -79,8 +79,38 @@ class PixelSensor {
+         if (!m)
+             ErrorExit("Sensor XYZ from RGB matrix could not be solved.");
+         XYZFromSensorRGB = *m;
++
++        // Punk Ray: the best fit to the swatches that keeps neutral neutral: a
++        // white surface under the sensor's illuminant is exactly the output
++        // white (the plain fit is 0.6 to 4% off there, more under tungsten).
++        const ConstantSpectrum one(1.f);
++        const RGB w = ProjectReflectance<RGB>(&one, sensorIllum, &r_bar, &g_bar, &b_bar);
++        const XYZ white = ProjectReflectance<XYZ>(&one, &outputColorSpace->illuminant,
++                                                  &Spectra::X(), &Spectra::Y(),
++                                                  &Spectra::Z()) *
++                          (sensorWhiteY / sensorWhiteG);
++        SquareMatrix<3> AtA = SquareMatrix<3>::Zero();
++        for (int i = 0; i < nSwatchReflectances; ++i)
++            for (int r = 0; r < 3; ++r)
++                for (int c = 0; c < 3; ++c)
++                    AtA[r][c] += rgbCamera[i][r] * rgbCamera[i][c];
++        if (pstd::optional<SquareMatrix<3>> inv = Inverse(AtA)) {
++            const RGB g = Mul<RGB>(*inv, w);
++            const Float wg = w[0] * g[0] + w[1] * g[1] + w[2] * g[2];
++            const XYZ off = white - Mul<XYZ>(XYZFromSensorRGB, w);
++            for (int r = 0; r < 3; ++r)
++                for (int c = 0; c < 3; ++c)
++                    XYZFromSensorRGB[r][c] += off[r] * g[c] / wg;
++        }
+     }
+ 
++    // Punk Ray: the light that a white balance makes neutral: D(kelvin) (a
++    // blackbody below 4000 K), moved off the blackbody curve by tint / 3000 in
++    // CIE 1960 uv, the scale of raw converters. Tint > 0 is for greener light
++    // (the picture gets more magenta), < 0 for more magenta light.
++    static DenselySampledSpectrum PunkRayWhiteBalanceLight(Float kelvin, Float tint,
++                                                           Allocator alloc = {});
++
+     // Punk Ray "punkraybands": raw channel responses (no color matrix: the film
+     // writes them as they are), wavelengths sampled uniformly over
+     // [lambdaMin, lambdaMax].
+diff --git a/src/pbrt/film_test.cpp b/src/pbrt/film_test.cpp
+index 04f2b40..31dc2e5 100644
+--- a/src/pbrt/film_test.cpp
++++ b/src/pbrt/film_test.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <pbrt/film.h>
+ #include <pbrt/filters.h>
++#include <pbrt/paramdict.h>
++#include <pbrt/parser.h>
+ #include <pbrt/pbrt.h>
+ #include <pbrt/util/colorspace.h>
+ #include <pbrt/util/image.h>
+@@ -152,3 +154,107 @@ TEST(SpectralFilm, TerminatedSecondaryWavelengths) {
+         }
+     }
+ }
++
++// Punk Ray: white balance.
++static PixelSensor *MakeSensor(const std::string &name, Float kelvin, Float tint,
++                               const RGBColorSpace *cs) {
++    ParsedParameterVector v;
++    auto add = [&](const char *type, const char *n) {
++        ParsedParameter *p = new ParsedParameter(FileLoc());
++        p->type = type;
++        p->name = n;
++        v.push_back(p);
++        return p;
++    };
++    add("string", "sensor")->AddString(name);
++    if (kelvin > 0)
++        add("float", "whitebalance")->AddFloat(kelvin);
++    if (tint != 0)
++        add("float", "punkraytint")->AddFloat(tint);
++    return PixelSensor::Create(ParameterDictionary(v, cs), cs, 1.f, nullptr, {});
++}
++
++// What the film writes for a grey card under a light, in the output colour space.
++static RGB GreyCard(const PixelSensor &s, Spectrum light, const RGBColorSpace *cs) {
++    double c[3] = {0, 0, 0};
++    for (Float l = Lambda_min; l <= Lambda_max; ++l) {
++        const RGB r = s.PunkRayResponse(l);
++        for (int i = 0; i < 3; ++i)
++            c[i] += 0.18 * light(l) * r[i];
++    }
++    const RGB rgb = Mul<RGB>(cs->RGBFromXYZ * s.XYZFromSensorRGB, RGB(c[0], c[1], c[2]));
++    return rgb / rgb.g;
++}
++
++TEST(PixelSensor, PunkRayWhiteBalanceNeutral) {
++    for (const RGBColorSpace *cs : {RGBColorSpace::sRGB, RGBColorSpace::ACES2065_1})
++        for (const char *name : {"cie1931", "canon_eos_5d_mkiv", "sony_ilce_7m3", "nikon_d850"})
++            for (Float kelvin : {2856.f, 3200.f, 4300.f, 5500.f, 6500.f, 9000.f})
++                for (Float tint : {-40.f, 0.f, 40.f}) {
++                    PixelSensor *s = MakeSensor(name, kelvin, tint, cs);
++                    DenselySampledSpectrum light =
++                        PixelSensor::PunkRayWhiteBalanceLight(kelvin, tint);
++                    const RGB g = GreyCard(*s, &light, cs);
++                    EXPECT_NEAR(g.r, 1, 1e-3f) << name << " " << kelvin << " " << tint;
++                    EXPECT_NEAR(g.b, 1, 1e-3f) << name << " " << kelvin << " " << tint;
++                }
++}
++
++TEST(PixelSensor, PunkRayWhiteBalanceDirection) {
++    const RGBColorSpace *cs = RGBColorSpace::sRGB;
++    DenselySampledSpectrum day = Spectra::D(5500, {});
++    for (const char *name : {"cie1931", "canon_eos_5d_mkiv"}) {
++        // A camera set to tungsten sees daylight blue; set to shade, orange.
++        const RGB cool = GreyCard(*MakeSensor(name, 3200, 0, cs), &day, cs);
++        const RGB warm = GreyCard(*MakeSensor(name, 9000, 0, cs), &day, cs);
++        EXPECT_GT(cool.b, 1.2f * cool.r) << name;
++        EXPECT_GT(warm.r, 1.2f * warm.b) << name;
++        // Tint > 0: magenta.
++        const RGB magenta = GreyCard(*MakeSensor(name, 5500, 30, cs), &day, cs);
++        EXPECT_GT(magenta.r, 1.01f) << name;
++        EXPECT_GT(magenta.b, 1.01f) << name;
++    }
++    // 30 is 0.01 in CIE 1960 uv.
++    auto uv = [](const DenselySampledSpectrum &s) {
++        const Point2f p = SpectrumToXYZ(&s).xy();
++        const Float d = -2 * p.x + 12 * p.y + 3;
++        return Point2f(4 * p.x / d, 6 * p.y / d);
++    };
++    for (Float kelvin : {3200.f, 5500.f})
++        EXPECT_NEAR(Distance(uv(Spectra::D(kelvin, {})),
++                             uv(PixelSensor::PunkRayWhiteBalanceLight(kelvin, 30))),
++                    0.01f, 2e-4f);
++}
++
++// No white balance asked for: the standard observer is left as it was.
++TEST(PixelSensor, PunkRayWhiteBalanceOff) {
++    const SquareMatrix<3> m = MakeSensor("cie1931", 0, 0, RGBColorSpace::sRGB)->XYZFromSensorRGB;
++    EXPECT_TRUE(m.IsIdentity());
++}
++
++// The gains that make a grey card neutral, against DxOMark's measurements of
++// the same cameras (R and B, G = 1; under CIE D50 and A).
++TEST(PixelSensor, PunkRayWhiteBalancePublished) {
++    const struct {
++        const char *camera, *light;
++        Float r, b;
++    } published[] = {{"canon_eos_5d_mkiv", "stdillum-D50", 1.95f, 1.46f},
++                     {"canon_eos_5d_mkiv", "stdillum-A", 1.29f, 2.20f},
++                     {"nikon_d850", "stdillum-D50", 1.93f, 1.49f},
++                     {"nikon_d850", "stdillum-A", 1.19f, 2.40f},
++                     {"sony_ilce_7m3", "stdillum-D50", 2.32f, 1.59f},
++                     {"sony_ilce_7m3", "stdillum-A", 1.54f, 2.56f}};
++    for (const auto &p : published) {
++        PixelSensor *s = MakeSensor(p.camera, 0, 0, RGBColorSpace::sRGB);
++        Spectrum light = GetNamedSpectrum(p.light);
++        double c[3] = {0, 0, 0};
++        for (Float l = Lambda_min; l <= Lambda_max; ++l)
++            for (int i = 0; i < 3; ++i)
++                c[i] += light(l) * s->PunkRayResponse(l)[i];
++        EXPECT_EQ(s->PunkRayResponse(375), RGB(0, 0, 0));  // measured over 380-720 nm
++        EXPECT_GT(s->PunkRayResponse(720).r, 0);
++        EXPECT_EQ(s->PunkRayResponse(725), RGB(0, 0, 0));
++        EXPECT_NEAR(c[1] / c[0] / p.r, 1, 0.05) << p.camera << " " << p.light;
++        EXPECT_NEAR(c[1] / c[2] / p.b, 1, 0.05) << p.camera << " " << p.light;
++    }
++}
+diff --git a/src/pbrt/util/image.cpp b/src/pbrt/util/image.cpp
+index 9636bb8..ddd821d 100644
+--- a/src/pbrt/util/image.cpp
++++ b/src/pbrt/util/image.cpp
+@@ -1888,7 +1888,7 @@ bool Image::WritePFM(const std::string &filename, const ImageMetadata &metadata)
+     }
+ 
+     if (NChannels() != 3) {
+-        Error("%s: only 3-channel images are supported for PFM.");
++        Error("%s: only 3-channel images are supported for PFM.", filename);
+         return false;
+     }
+ 
+-- 
+2.43.0
+
