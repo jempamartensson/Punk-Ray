@@ -1,0 +1,87 @@
+From 1ddabd6e0fcf1a41857c02a370e3d2209bf00ef9 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 23 Dec 2026 20:39:23 +0100
+Subject: [PATCH 218/219] Punk Ray: rough coats weigh their two ways out with
+ the right pdf
+
+LayeredBxDF::f combines two ways through the exit interface (the direction
+sampled from wi, and the walk's own) with the power heuristic, but took the
+pdf of sampling wi from the walk's direction instead of the walk's direction
+from wi. The weights didn't add up to one: a rough coat's f was about 7% too
+bright against its own Sample_f, and changed by up to 5% when light and
+viewer were swapped (validation/same, 3.8). Now within 0.1%. Glossy coated
+balls get about 2% darker in a normal picture.
+
+Test: LayeredBxDF.PunkRayCoatSampledAndIntegrated.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/bsdfs_test.cpp | 28 ++++++++++++++++++++++++++++
+ src/pbrt/bxdfs.h        |  6 ++++--
+ 2 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/bsdfs_test.cpp b/src/pbrt/bsdfs_test.cpp
+index d723d3b..9dccbd3 100644
+--- a/src/pbrt/bsdfs_test.cpp
++++ b/src/pbrt/bsdfs_test.cpp
+@@ -922,3 +922,31 @@ TEST(BSDFs, PunkRayBlockBehind) {
+     EXPECT_GT(nGlassBehind, 1000);
+     EXPECT_GT(nSmooth, 100);
+ }
++
++// Punk Ray: sampling a rough coat and integrating its f give the same albedo.
++// (The walk's two ways out through the coat were weighted with the pdf of the
++// wrong direction: f was up to 10% too bright.)
++TEST(LayeredBxDF, PunkRayCoatSampledAndIntegrated) {
++    for (Float rough : {.1f, .3f, .5f}) {
++        const Float alpha = TrowbridgeReitzDistribution::RoughnessToAlpha(rough);
++        CoatedDiffuseBxDF b(DielectricBxDF(1.5f, TrowbridgeReitzDistribution(alpha, alpha)),
++                            DiffuseBxDF(SampledSpectrum(.6f)), .01f, SampledSpectrum(0.f),
++                            0.f, 10, 1);
++        RNG rng(7);
++        const int n = 300000;
++        double sampled = 0, integrated = 0;
++        for (int i = 0; i < n; ++i) {
++            // (A new direction each time: f's walk is seeded with it.)
++            const Float phi = 2 * Pi * rng.Uniform<Float>();
++            const Vector3f wo = SphericalDirection(std::sin(Radians(50)), std::cos(Radians(50)), phi);
++            const Float uc = rng.Uniform<Float>();
++            const Point2f u{rng.Uniform<Float>(), rng.Uniform<Float>()};
++            if (auto bs = b.Sample_f(wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All))
++                sampled += bs->f[0] * AbsCosTheta(bs->wi) / bs->pdf;
++            const Vector3f wi = SampleCosineHemisphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
++            if (wi.z > 0)
++                integrated += b.f(wo, wi, TransportMode::Radiance)[0] * Pi;
++        }
++        EXPECT_LT(std::abs(integrated / sampled - 1), .015) << rough;
++    }
++}
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index 473d44c..fd1ed61 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -776,8 +776,10 @@ class LayeredBxDF {
+                             // Account for scattering through _exitInterface_
+                             SampledSpectrum fExit = exitInterface.f(-w, wi, mode);
+                             if (fExit) {
++                                // Punk Ray: the other way to get here is _wis_, sampled
++                                // from _wi_: its pdf, not -w's (the weights add up to one).
+                                 Float exitPDF = exitInterface.PDF(
+-                                    -w, wi, mode, BxDFReflTransFlags::Transmission);
++                                    wi, -w, !mode, BxDFReflTransFlags::Transmission);
+                                 Float wt = PowerHeuristic(1, ps->pdf, 1, exitPDF);
+                                 f += beta * Tr(zp - exitZ, ps->wi) * fExit * wt;
+                             }
+@@ -828,7 +830,7 @@ class LayeredBxDF {
+                             Float wt = 1;
+                             if (!IsSpecular(nonExitInterface.Flags())) {
+                                 Float exitPDF = exitInterface.PDF(
+-                                    -w, wi, mode, BxDFReflTransFlags::Transmission);
++                                    wi, -w, !mode, BxDFReflTransFlags::Transmission);
+                                 wt = PowerHeuristic(1, bs->pdf, 1, exitPDF);
+                             }
+                             f += beta * Tr(thickness, bs->wi) * fExit * wt;
+-- 
+2.43.0
+

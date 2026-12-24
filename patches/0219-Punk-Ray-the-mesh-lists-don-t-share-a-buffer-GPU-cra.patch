@@ -1,0 +1,46 @@
+From 31e75d2d8f4eb1a0924700a31704e43e76623779 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 23 Dec 2026 23:01:54 +0100
+Subject: [PATCH 219/219] Punk Ray: the mesh lists don't share a buffer (GPU
+ crash at load)
+
+On GPU runs the lists of triangle and of bilinear meshes grew from one
+monotonic buffer, each under a lock of its own, while shapes are made in
+parallel: a mesh of each kind added at once could get the same memory, and a
+triangle then read a bilinear mesh (a segmentation fault while the BVH was
+built; upstream pbrt does the same). About 1 of 600 renders of a small scene
+with both kinds on an RTX 5090; 4 of 25 of a scene made for it on AMD, 0 of
+150 now, all with the same picture. Test: validation/race.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/pbrt.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/pbrt.cpp b/src/pbrt/pbrt.cpp
+index d103b2f..6a5eebc 100644
+--- a/src/pbrt/pbrt.cpp
++++ b/src/pbrt/pbrt.cpp
+@@ -115,8 +115,16 @@ void InitPBRT(const PBRTOptions &opt) {
+         RGBToSpectrumTable::Init(alloc);
+ 
+         RGBColorSpace::Init(alloc);
+-        Triangle::Init(alloc);
+-        BilinearPatch::Init(alloc);
++        // Punk Ray: the mesh lists grow while shapes are made in parallel, each
++        // under a lock of its own: with one buffer for both, a triangle mesh and
++        // a bilinear one added at once could get the same memory (a crash in
++        // about 1 of 600 renders of a small scene with both).
++        auto listMemory = [] {
++            return Allocator(new pstd::pmr::monotonic_buffer_resource(
++                64 * 1024, CUDATrackedMemoryResource::ProcessResource()));
++        };
++        Triangle::Init(listMemory());
++        BilinearPatch::Init(listMemory());
+ #else
+         LOG_FATAL("Options::useGPU set with non-GPU build");
+ #endif
+-- 
+2.43.0
+

@@ -1,0 +1,510 @@
+From 253af424c3dd0434a48a8666f28767be8b75c580 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 23 Dec 2026 10:54:27 +0100
+Subject: [PATCH 215/219] Punk Ray: exact small suns, and no light through
+ walls (shadow rays, small triangles)
+
+Found by a closed sphere with a light inside (99 cases; CPU, CPU wavefront, AMD):
+- A distant light keeps 1 - cos of its half angle, not a float cosine: the sun was 0.25% dark at
+  0.53 degrees, 74% bright at 0.03 and blown out from 0.02 down. Now within 0.003%.
+- Shadow rays stopped 1/10000 of their length before the light and skipped walls there (30-37%
+  of the light got out of a sheet 1e-4 from the lamp). Lights without a surface: no gap; others: what
+  rounding needs (PunkRayShadowTMax).
+- The error bound of a triangle hit mixed z in ray lengths with x, y in scene units, so shadow
+  rays missed triangles of about 1e-5 units. One function for both users (TriangleDeltaT).
+
+Tests: DistantLight.AngularSize, PunkRayShadowRays.*.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/cpu/integrators.cpp       | 10 ++--
+ src/pbrt/cpu/integrators.h         |  3 +-
+ src/pbrt/lights.cpp                |  6 +-
+ src/pbrt/lights.h                  | 40 +++++++++----
+ src/pbrt/lights_test.cpp           | 30 ++++++++++
+ src/pbrt/ray.h                     | 16 +++++
+ src/pbrt/shapes.cpp                | 37 ++++++------
+ src/pbrt/shapes_test.cpp           | 93 ++++++++++++++++++++++++++++++
+ src/pbrt/wavefront/integrator.cpp  |  3 +-
+ src/pbrt/wavefront/media.cpp       |  3 +-
+ src/pbrt/wavefront/subsurface.cpp  |  3 +-
+ src/pbrt/wavefront/surfscatter.cpp |  3 +-
+ 12 files changed, 207 insertions(+), 40 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 7793dd6..f677e0b 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -548,14 +548,15 @@ SampledSpectrum Integrator::Tr(const Interaction &p0, const Interaction &p1,
+         return Tr;
+ 
+     while (true) {
+-        pstd::optional<ShapeIntersection> si = Intersect(ray, 1 - ShadowEpsilon);
++        const Float shadowTMax = PunkRayShadowTMax(ray, p1.n);
++        pstd::optional<ShapeIntersection> si = Intersect(ray, shadowTMax);
+         // Handle opaque surface along ray's path
+         if (si && si->intr.material)
+             return SampledSpectrum(0.0f);
+ 
+         // Update transmittance for current ray segment
+         if (ray.medium) {
+-            Point3f pExit = ray(si ? si->tHit : (1 - ShadowEpsilon));
++            Point3f pExit = ray(si ? si->tHit : shadowTMax);
+             ray.d = pExit - ray.o;
+ 
+             SampledSpectrum T_maj =
+@@ -2114,7 +2115,8 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+ 
+     while (lightRay.d != Vector3f(0, 0, 0)) {
+         // Trace ray through media to estimate transmittance
+-        pstd::optional<ShapeIntersection> si = Intersect(lightRay, 1 - ShadowEpsilon);
++        const Float shadowTMax = PunkRayShadowTMax(lightRay, ls->pLight.n);
++        pstd::optional<ShapeIntersection> si = Intersect(lightRay, shadowTMax);
+         // Handle opaque surface along ray's path (Punk Ray: unless shadow
+         // linking says it doesn't block this light; then it's passed through
+         // like a medium boundary)
+@@ -2132,7 +2134,7 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+ 
+         // Update transmittance for current ray segment
+         if (lightRay.medium) {
+-            Float tMax = si ? si->tHit : (1 - ShadowEpsilon);
++            Float tMax = si ? si->tHit : shadowTMax;
+             Float u = rng.Uniform<Float>();
+             SampledSpectrum T_maj =
+                 SampleT_maj(lightRay, tMax, u, rng, lambda,
+diff --git a/src/pbrt/cpu/integrators.h b/src/pbrt/cpu/integrators.h
+index 872d585..644020f 100644
+--- a/src/pbrt/cpu/integrators.h
++++ b/src/pbrt/cpu/integrators.h
+@@ -54,7 +54,8 @@ class Integrator {
+     bool IntersectP(const Ray &ray, Float tMax = Infinity) const;
+ 
+     bool Unoccluded(const Interaction &p0, const Interaction &p1) const {
+-        return !IntersectP(p0.SpawnRayTo(p1), 1 - ShadowEpsilon);
++        Ray ray = p0.SpawnRayTo(p1);
++        return !IntersectP(ray, PunkRayShadowTMax(ray, p1.n));
+     }
+ 
+     SampledSpectrum Tr(const Interaction &p0, const Interaction &p1,
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 35c8401..48ee3d0 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -407,8 +407,10 @@ DistantLight *DistantLight::Create(const Transform &renderFromLight,
+     // Punk Ray: "float punkrayangle", the angular diameter in degrees (0 = a
+     // single direction). The radiance inside the cone is L (in nits).
+     Float angle = Clamp(parameters.GetOneFloat("punkrayangle", 0), 0, 360);
+-    Float cosThetaMax = angle > 0 ? std::cos(Radians(angle) / 2) : 1;
+-    return alloc.new_object<DistantLight>(finalRenderFromLight, L, sc, cosThetaMax);
++    // 1 - cos(angle / 2) without the cancellation
++    double sinQuarter = std::sin(double(angle) * (3.14159265358979323846 / 180) / 4);
++    return alloc.new_object<DistantLight>(finalRenderFromLight, L, sc,
++                                          Float(2 * sinQuarter * sinQuarter));
+ }
+ 
+ STAT_MEMORY_COUNTER("Memory/Light image and distributions", imageBytes);
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index c05aed7..799d46f 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -349,16 +349,16 @@ class PointLight : public LightBase {
+ class DistantLight : public LightBase {
+   public:
+     // DistantLight Public Methods
+-    // Punk Ray: cosThetaMax < 1 gives the light an angular size (a cone of
++    // Punk Ray: oneMinusCosThetaMax > 0 gives the light an angular size (a cone of
+     // directions around its axis, like the sun), which makes it an
+     // infinite light that BSDF-sampled rays can hit.
+     DistantLight(const Transform &renderFromLight, Spectrum Lemit, Float scale,
+-                 Float cosThetaMax = 1)
+-        : LightBase(cosThetaMax < 1 ? LightType::Infinite : LightType::DeltaDirection,
++                 Float oneMinusCosThetaMax = 0)
++        : LightBase(oneMinusCosThetaMax > 0 ? LightType::Infinite : LightType::DeltaDirection,
+                     renderFromLight, {}),
+           Lemit(LookupSpectrum(Lemit)),
+           scale(scale),
+-          cosThetaMax(cosThetaMax) {}
++          oneMinusCosThetaMax(oneMinusCosThetaMax) {}
+ 
+     static DistantLight *Create(const Transform &renderFromLight,
+                                 const ParameterDictionary &parameters,
+@@ -369,20 +369,20 @@ class DistantLight : public LightBase {
+ 
+     PBRT_CPU_GPU
+     Float PDF_Li(LightSampleContext, Vector3f wi, bool allowIncompletePDF) const {
+-        if (cosThetaMax >= 1)
++        if (oneMinusCosThetaMax <= 0)
+             return 0;
+         // Punk Ray: angular size
+         Vector3f wl = Normalize(renderFromLight.ApplyInverse(wi));
+-        return wl.z >= cosThetaMax ? UniformConePDF(cosThetaMax) : 0;
++        return InCone(wl) ? ConePDF() : 0;
+     }
+ 
+     // Punk Ray: radiance toward an escaping ray inside the light's cone.
+     PBRT_CPU_GPU
+     SampledSpectrum Le(const Ray &ray, const SampledWavelengths &lambda) const {
+-        if (cosThetaMax >= 1)
++        if (oneMinusCosThetaMax <= 0)
+             return SampledSpectrum(0.f);
+         Vector3f wl = Normalize(renderFromLight.ApplyInverse(ray.d));
+-        return wl.z >= cosThetaMax ? scale * Lemit->Sample(lambda) : SampledSpectrum(0.f);
++        return InCone(wl) ? scale * Lemit->Sample(lambda) : SampledSpectrum(0.f);
+     }
+ 
+     PBRT_CPU_GPU
+@@ -408,12 +408,16 @@ class DistantLight : public LightBase {
+     pstd::optional<LightLiSample> SampleLi(LightSampleContext ctx, Point2f u,
+                                            SampledWavelengths lambda,
+                                            bool allowIncompletePDF) const {
+-        if (cosThetaMax < 1) {
++        if (oneMinusCosThetaMax > 0) {
+             // Punk Ray: uniform sample of the light's cone of directions.
+-            Vector3f wi = Normalize(renderFromLight(SampleUniformCone(u, cosThetaMax)));
++            Float oneMinusCos = u[0] * oneMinusCosThetaMax;
++            Vector3f wl =
++                SphericalDirection(SafeSqrt(oneMinusCos * (2 - oneMinusCos)),
++                                   1 - oneMinusCos, u[1] * 2 * Pi);
++            Vector3f wi = Normalize(renderFromLight(wl));
+             Point3f pOutside = ctx.p() + wi * (2 * sceneRadius);
+             return LightLiSample(scale * Lemit->Sample(lambda), wi,
+-                                 UniformConePDF(cosThetaMax),
++                                 ConePDF(),
+                                  Interaction(pOutside, nullptr));
+         }
+         Vector3f wi = Normalize(renderFromLight(Vector3f(0, 0, 1)));
+@@ -423,10 +427,22 @@ class DistantLight : public LightBase {
+     }
+ 
+   private:
++    // DistantLight Private Methods
++    // Punk Ray: is a direction (light space, normalized) inside the cone?
++    PBRT_CPU_GPU
++    bool InCone(Vector3f wl) const {
++        Float oneMinusCos = wl.z > 0 ? (Sqr(wl.x) + Sqr(wl.y)) / (1 + wl.z) : 1 - wl.z;
++        return oneMinusCos <= oneMinusCosThetaMax;
++    }
++    PBRT_CPU_GPU
++    Float ConePDF() const { return 1 / (2 * Pi * oneMinusCosThetaMax); }
++
+     // DistantLight Private Members
+     const DenselySampledSpectrum *Lemit;
+     Float scale;
+-    Float cosThetaMax = 1;  // Punk Ray
++    // Punk Ray: 1 - cos(half angle). A float cosine has no digits left for it at the
++    // sun's 0.53 degrees (0.25% dark), and is 1 below 0.02.
++    Float oneMinusCosThetaMax = 0;
+     Point3f sceneCenter;
+     Float sceneRadius;
+ };
+diff --git a/src/pbrt/lights_test.cpp b/src/pbrt/lights_test.cpp
+index b25bb75..dc45d7e 100644
+--- a/src/pbrt/lights_test.cpp
++++ b/src/pbrt/lights_test.cpp
+@@ -204,3 +204,33 @@ TEST(LightBounds, Basics) {
+         EXPECT_LT(impLow / impHigh, .2);
+     }
+ }
++
++// Punk Ray: a distant light with an angular size, from far below the sun's to everywhere.
++TEST(DistantLight, AngularSize) {
++    static ConstantSpectrum one(1.f);
++    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5f);
++    for (double angle : {0.0001, 0.001, 0.01, 0.02, 0.05, 0.1, 0.53, 5., 90., 180., 270., 360.}) {
++        double sq = std::sin(angle * 3.14159265358979323846 / 720);
++        double solidAngle = 2 * 3.14159265358979323846 * 2 * sq * sq;
++        DistantLight light(Rotate(37, Vector3f(1, 2, 3)), &one, 1.f, Float(2 * sq * sq));
++        light.Preprocess(Bounds3f(Point3f(-1, -1, -1), Point3f(1, 1, 1)));
++        LightSampleContext ctx(Point3fi(Point3f(0, 0, 0)), Normal3f(0, 0, 1),
++                               Normal3f(0, 0, 1));
++        int inside = 0, n = 0;
++        for (Point2f u : Hammersley2D(4096)) {
++            pstd::optional<LightLiSample> ls = light.SampleLi(ctx, u, lambda, false);
++            ASSERT_TRUE(bool(ls));
++            EXPECT_NEAR(ls->pdf * solidAngle, 1, 1e-5) << angle;
++            ++n;
++            Float pdf = light.PDF_Li(ctx, ls->wi, false);
++            bool seen = bool(light.Le(Ray(Point3f(0, 0, 0), ls->wi), lambda));
++            EXPECT_EQ(pdf > 0, seen);
++            inside += pdf > 0;
++            if (pdf > 0)
++                EXPECT_EQ(pdf, ls->pdf);
++        }
++        // Directions have 24 bits: samples at the edge of tiny cones may round out of them.
++        if (angle >= 0.01)
++            EXPECT_GE(inside, 0.99 * n) << angle;
++    }
++}
+diff --git a/src/pbrt/ray.h b/src/pbrt/ray.h
+index 983418a..05fc36d 100644
+--- a/src/pbrt/ray.h
++++ b/src/pbrt/ray.h
+@@ -107,6 +107,22 @@ PBRT_CPU_GPU inline Ray SpawnRayTo(Point3fi pFrom, Normal3f nFrom, Float time,
+     return Ray(pf, pt - pf, time);
+ }
+ 
++// Punk Ray: how far along a shadow ray (made by SpawnRayTo: the light at t = 1) to look for
++// blockers. A constant 1 - ShadowEpsilon skips walls nearer to the light than 1/10000 of the
++// ray. A light without a surface (nLight zero: points, spots, distant) can't block itself;
++// before a surface the gap is what rounding needs, never more than ShadowEpsilon.
++PBRT_CPU_GPU inline Float PunkRayShadowTMax(const Ray &ray, Normal3f nLight) {
++    if (nLight == Normal3f(0, 0, 0))
++        return OneMinusEpsilon;
++    Point3f end = ray.o + ray.d;
++    Float size = std::max(MaxComponentValue(Abs(Vector3f(ray.o))),
++                          MaxComponentValue(Abs(Vector3f(end))));
++    Float gap = 64 * MachineEpsilon * size, approach = AbsDot(ray.d, nLight);
++    return 1 - (gap < ShadowEpsilon * approach
++                    ? std::max<Float>(gap / approach, 4 * MachineEpsilon)
++                    : ShadowEpsilon);
++}
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_RAY_H
+diff --git a/src/pbrt/shapes.cpp b/src/pbrt/shapes.cpp
+index a1770aa..45ff91e 100644
+--- a/src/pbrt/shapes.cpp
++++ b/src/pbrt/shapes.cpp
+@@ -180,6 +180,23 @@ void Triangle::Init(Allocator alloc) {
+ 
+ STAT_MEMORY_COUNTER("Memory/Triangles", triangleBytes);
+ 
++// Punk Ray: the error bound of a triangle hit's t, for IntersectTriangle and
++// PunkRayTriangleRejects. maxX, maxY: of the sheared vertices; maxZt: of their z divided by
++// the ray direction's (dz). The shear used z before that division: with the divided one,
++// shadow rays (a direction as long as the way to the light) missed triangles of 1e-5 units.
++PBRT_CPU_GPU static inline Float TriangleDeltaT(Float maxX, Float maxY, Float maxZt, Float dz,
++                                                Float maxE, Float invDet) {
++    // Compute $\delta_z$ term for triangle $t$ error bounds
++    Float deltaZ = gamma(3) * maxZt;
++    // Compute $\delta_x$ and $\delta_y$ terms for triangle $t$ error bounds
++    Float maxZ = maxZt * std::abs(dz);
++    Float deltaX = gamma(5) * (maxX + maxZ);
++    Float deltaY = gamma(5) * (maxY + maxZ);
++    // Compute $\delta_e$ term for triangle $t$ error bounds
++    Float deltaE = 2 * (gamma(2) * maxX * maxY + deltaY * maxX + deltaX * maxY);
++    return 3 * (gamma(3) * maxE * maxZt + deltaE * maxZt + deltaZ * maxE) * std::abs(invDet);
++}
++
+ // Punk Ray: whether IntersectTriangle misses a triangle that another tracer
+ // (HIPRT) hit for another reason than its edges: the triangle is degenerate or
+ // seen edge-on, or the hit is within rounding error of the ray's origin (the
+@@ -210,12 +227,8 @@ PBRT_CPU_GPU bool PunkRayTriangleRejects(const Ray &ray, Point3f p0, Point3f p1,
+         return true;
+     Float invDet = 1 / det;
+     Float t = (e0 * pt[0].z + e1 * pt[1].z + e2 * pt[2].z) * invDet;
+-    // The error bound of t, as in IntersectTriangle.
+-    Float deltaZ = gamma(3) * maxZ;
+-    Float deltaX = gamma(5) * (maxX + maxZ), deltaY = gamma(5) * (maxY + maxZ);
+-    Float deltaE = 2 * (gamma(2) * maxX * maxY + deltaY * maxX + deltaX * maxY);
+     Float maxE = std::max(std::abs(e0), std::max(std::abs(e1), std::abs(e2)));
+-    Float deltaT = 3 * (gamma(3) * maxE * maxZ + deltaE * maxZ + deltaZ * maxE) * std::abs(invDet);
++    Float deltaT = TriangleDeltaT(maxX, maxY, maxZ, d.z, maxE, invDet);
+     return !(t > deltaT);
+ }
+ 
+@@ -299,23 +312,13 @@ PBRT_CPU_GPU pstd::optional<TriangleIntersection> IntersectTriangle(const Ray &r
+     DCHECK(!IsNaN(t));
+ 
+     // Ensure that computed triangle $t$ is conservatively greater than zero
+-    // Compute $\delta_z$ term for triangle $t$ error bounds
+     Float maxZt = MaxComponentValue(Abs(Vector3f(p0t.z, p1t.z, p2t.z)));
+-    Float deltaZ = gamma(3) * maxZt;
+-
+-    // Compute $\delta_x$ and $\delta_y$ terms for triangle $t$ error bounds
+     Float maxXt = MaxComponentValue(Abs(Vector3f(p0t.x, p1t.x, p2t.x)));
+     Float maxYt = MaxComponentValue(Abs(Vector3f(p0t.y, p1t.y, p2t.y)));
+-    Float deltaX = gamma(5) * (maxXt + maxZt);
+-    Float deltaY = gamma(5) * (maxYt + maxZt);
+-
+-    // Compute $\delta_e$ term for triangle $t$ error bounds
+-    Float deltaE = 2 * (gamma(2) * maxXt * maxYt + deltaY * maxXt + deltaX * maxYt);
++    Float maxE = MaxComponentValue(Abs(Vector3f(e0, e1, e2)));
+ 
+     // Compute $\delta_t$ term for triangle $t$ error bounds and check _t_
+-    Float maxE = MaxComponentValue(Abs(Vector3f(e0, e1, e2)));
+-    Float deltaT =
+-        3 * (gamma(3) * maxE * maxZt + deltaE * maxZt + deltaZ * maxE) * std::abs(invDet);
++    Float deltaT = TriangleDeltaT(maxXt, maxYt, maxZt, d.z, maxE, invDet);
+     if (t <= deltaT)
+         return {};
+ 
+diff --git a/src/pbrt/shapes_test.cpp b/src/pbrt/shapes_test.cpp
+index 4c6276a..b072efb 100644
+--- a/src/pbrt/shapes_test.cpp
++++ b/src/pbrt/shapes_test.cpp
+@@ -490,3 +490,96 @@ TEST(BilinearPatch, Offset) {
+         }
+     }
+ }
++
++// Punk Ray: shadow rays end just before the light (PunkRayShadowTMax): a light must not
++// shadow itself, and a wall right before it must block it.
++TEST(PunkRayShadowRays, LightsDontShadowThemselves) {
++    RNG rng;
++    int nRays = 0, nBlocked = 0;
++    for (Float offset : {0.f, 100.f, 10000.f})
++        for (Float size : {0.01f, 1.f, 30.f}) {
++            Transform tr = Translate(Vector3f(offset, -offset, offset / 2)) *
++                           Rotate(50, Vector3f(1, 2, 3)),
++                      inv = Inverse(tr);
++            Sphere sphere(&tr, &inv, false, size, -size, size, 360);
++            Disk disk(&tr, &inv, false, 0, size, 0, 360);
++            Cylinder cylinder(&tr, &inv, false, size, -size, size, 360);
++            TriangleMesh *mesh = new TriangleMesh(
++                tr, false, {0, 1, 2},
++                {Point3f(-size, -size, 0), Point3f(size, -size, 0), Point3f(0, size, 0)}, {},
++                {}, {}, {}, Allocator());
++            pstd::vector<Shape> shapes = Triangle::CreateTriangles(mesh, Allocator());
++            shapes.push_back(&sphere);
++            shapes.push_back(&disk);
++            shapes.push_back(&cylinder);
++            for (Shape shape : shapes)
++                for (int i = 0; i < 20000; ++i) {
++                    Float dist =
++                        size * (1.5f + std::pow(10.f, Lerp(rng.Uniform<Float>(), -1, 3)));
++                    Vector3f dir = SampleUniformSphere(
++                        Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
++                    Point3f p = tr(Point3f(0, 0, 0)) + dist * dir;
++                    ShapeSampleContext ctx{Point3fi(p), Normal3f(), Normal3f(), 0};
++                    pstd::optional<ShapeSample> ss = shape.Sample(
++                        ctx, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
++                    if (!ss)
++                        continue;
++                    // Seen from outside, and not along the surface.
++                    Vector3f d = Normalize(ss->intr.p() - p);
++                    Float cosLight = -Dot(d, ss->intr.n);
++                    if (shape.Is<Disk>() || shape.Is<Triangle>())
++                        cosLight = std::abs(cosLight);
++                    if (cosLight < 0.01f)
++                        continue;
++                    Ray ray = SpawnRayTo(Point3fi(p), Normal3f(), 0, ss->intr.pi, ss->intr.n);
++                    Float tMax = PunkRayShadowTMax(ray, ss->intr.n);
++                    EXPECT_LT(tMax, 1);
++                    EXPECT_GE(tMax, 1 - ShadowEpsilon);
++                    ++nRays;
++                    nBlocked += shape.IntersectP(ray, tMax);
++                }
++        }
++    EXPECT_GT(nRays, 500000);
++    EXPECT_EQ(nBlocked, 0);
++}
++
++TEST(PunkRayShadowRays, WallsNextToTheLightBlock) {
++    // A point light just behind a wall, seen from up to 1000 units away.
++    for (Float gap : {1e-2f, 1e-3f, 1e-4f, 1e-5f})
++        for (Float dist : {1.f, 10.f, 100.f, 1000.f}) {
++            Transform tr = Translate(Vector3f(0, 0, gap)), inv = Inverse(tr);
++            Disk wall(&tr, &inv, false, 0, 1, 0, 360);
++            Ray ray = SpawnRayTo(Point3fi(Point3f(0.1f * dist, 0, dist)), Normal3f(), 0,
++                                 Point3fi(Point3f(0, 0, 0)), Normal3f());
++            // Single precision can't tell them apart below a few 1e-7 of the distance.
++            if (gap > 1e-6f * dist)
++                EXPECT_TRUE(wall.IntersectP(ray, PunkRayShadowTMax(ray, Normal3f())))
++                    << gap << " " << dist;
++        }
++}
++
++// The same ray with a direction of any length finds the same small triangles.
++TEST(PunkRayShadowRays, TinyTriangles) {
++    RNG rng;
++    int nMissed = 0;
++    for (Float size : {1e-2f, 1e-4f, 1e-5f, 1e-6f})
++        for (int i = 0; i < 20000; ++i) {
++            auto u = [&]() { return Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()); };
++            Point3f c = Point3f(0, 0, 0) + size * 40 * SampleUniformSphere(u());
++            Vector3f n = SampleUniformSphere(u()), s, t;
++            CoordinateSystem(n, &s, &t);
++            Point3f p0 = c + size * s, p1 = c + size * t, p2 = c - size * (s + t);
++            // Through the middle, from a few triangle sizes away, not along the surface.
++            Vector3f w = SampleUniformSphere(u());
++            if (AbsDot(w, n) < 0.1f)
++                continue;
++            Point3f o = c - size * 30 * w;
++            for (Float length : {1e-6f, 1e-3f, 1.f, 1e3f}) {
++                Ray ray(o, w * length);
++                nMissed += !IntersectTriangle(ray, Infinity, p0, p1, p2);
++                // The GPU's ray hardware asks this instead.
++                nMissed += PunkRayTriangleRejects(ray, p0, p1, p2);
++            }
++        }
++    EXPECT_EQ(nMissed, 0);
++}
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 02b3859..7736ba0 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -1152,7 +1152,8 @@ void WavefrontPathIntegrator::PunkRayGraphEmission() {
+             pstd::optional<LightLiSample> ls = gl->PunkRaySampleLiGraph(ctx, w.u, w.lambda);
+             if (!ls || !ls->L)
+                 return;
+-            shadowRayQueue->Push(ShadowRayWorkItem{w.ray, 1 - ShadowEpsilon, w.lambda,
++            const Float shadowTMax = PunkRayShadowTMax(w.ray, ls->pLight.n);
++            shadowRayQueue->Push(ShadowRayWorkItem{w.ray, shadowTMax, w.lambda,
+                                                    w.beta * ls->L, w.r_u, w.r_l,
+                                                    w.pixelIndex, w.shadowLink});
+         });
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 8c56518..218860f 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -425,6 +425,7 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                     Ray ray(w.p, ls->pLight.p() - w.p, w.time, w.medium);
+ 
+                     // Enqueue shadow ray
++                    const Float shadowTMax = PunkRayShadowTMax(ray, ls->pLight.n);
+                     if (graphL)
+                         punkrayGraphEmitQueue->Push(PunkRayGraphEmitWorkItem{
+                             ray, w.lambda, beta, r_u, r_l, w.pixelIndex,
+@@ -432,7 +433,7 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                             ctx.time, raySamples.direct.u});
+                     else
+                         shadowRayQueue->Push(
+-                            ShadowRayWorkItem{ray, 1 - ShadowEpsilon, w.lambda, Ld, r_u, r_l,
++                            ShadowRayWorkItem{ray, shadowTMax, w.lambda, Ld, r_u, r_l,
+                                               w.pixelIndex, PunkRayShadowLinkBit(light)});
+ 
+                     PBRT_DBG("Enqueued medium shadow ray depth %d "
+diff --git a/src/pbrt/wavefront/subsurface.cpp b/src/pbrt/wavefront/subsurface.cpp
+index 54aee56..ce8d074 100644
+--- a/src/pbrt/wavefront/subsurface.cpp
++++ b/src/pbrt/wavefront/subsurface.cpp
+@@ -208,12 +208,13 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
+                     ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside
+                                                         : w.mediumInterface.inside;
+ 
++                const Float shadowTMax = PunkRayShadowTMax(ray, ls->pLight.n);
+                 if (graphL)
+                     punkrayGraphEmitQueue->Push(PunkRayGraphEmitWorkItem{
+                         ray, lambda, beta, r_u, r_l, w.pixelIndex, -1, light, ctx.pi, ctx.n,
+                         ctx.ns, ctx.time, raySamples.direct.u});
+                 else
+-                    shadowRayQueue->Push(ShadowRayWorkItem{ray, 1 - ShadowEpsilon, lambda,
++                    shadowRayQueue->Push(ShadowRayWorkItem{ray, shadowTMax, lambda,
+                                                            Ld, r_u, r_l, w.pixelIndex});
+             }
+         });
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 8d1e6b0..a778532 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -594,12 +594,13 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     ray.medium = Dot(ray.d, w.n) > 0 ? w.mediumInterface.outside
+                                                      : w.mediumInterface.inside;
+ 
++                const Float shadowTMax = PunkRayShadowTMax(ray, ls->pLight.n);
+                 if (graphL)
+                     punkrayGraphEmitQueue->Push(PunkRayGraphEmitWorkItem{
+                         ray, lambda, beta, r_u, r_l, w.pixelIndex, PunkRayShadowLinkBit(light),
+                         light, ctx.pi, ctx.n, ctx.ns, ctx.time, raySamples.direct.u});
+                 else
+-                    shadowRayQueue->Push(ShadowRayWorkItem{ray, 1 - ShadowEpsilon, lambda,
++                    shadowRayQueue->Push(ShadowRayWorkItem{ray, shadowTMax, lambda,
+                                                            Ld, r_u, r_l, w.pixelIndex,
+                                                            PunkRayShadowLinkBit(light)});
+ 
+-- 
+2.43.0
+

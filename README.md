@@ -31,7 +31,7 @@ errors, so it runs as a separate process instead:
 3. pbrt streams its progressive image, plus first-hit depth, over its tev display-server
    protocol. The final image is read from the PFM pbrt writes when it exits.
 
-Punk Ray's pbrt is pbrt-v4 `20e41fd` plus the 66 commits in `patches/` (branch `punkray` in
+Punk Ray's pbrt is pbrt-v4 `20e41fd` plus the commits in `patches/` (branch `punkray` in
 `src/pbrt-v4`). Among them: pbrt exits when its parent process dies, its RGB film can record
 and stream depth, per-pixel prim/instance ids (selection) and coverage (alpha) for the
 viewport, triangle meshes can deform over the shutter (deformation motion blur), and instances
@@ -60,8 +60,8 @@ wavefront integrator on the GPU and matches the CPU wavefront integrator on the 
 On NVIDIA cards `punkray-cuda` does the same, with OptiX finding triangles (CUDA 13, OptiX 9.0
 headers from github.com/NVIDIA/optix-dev, driver 570 or newer; `CUDA_ARCH`, e.g. `sm_86`, when
 the build machine has no NVIDIA GPU). RTX 50 and RTX PRO Blackwell cards (`CUDA_ARCH=sm_120`)
-need CUDA 13.3.1. It matches the CPU wavefront integrator on the test scenes on a Tesla T4, an RTX 5060 Ti
-and an RTX PRO 6000 Blackwell.
+need CUDA 13.3.1. It matches the CPU wavefront integrator on the test scenes on a Tesla T4, an RTX 5060 Ti,
+an RTX 5090 and an RTX PRO 6000 Blackwell.
 
 The Houdini flavor builds against `$HFS` (default `/opt/hfs22.0.508`). The Blender flavor builds
 against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the generated

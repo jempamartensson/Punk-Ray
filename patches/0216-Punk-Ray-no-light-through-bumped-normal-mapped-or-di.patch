@@ -1,0 +1,377 @@
+From 93d2615f19be7afbbf34cc68aa7d8890a41700aa Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 23 Dec 2026 14:55:27 +0100
+Subject: [PATCH 216/219] Punk Ray: no light through bumped, normal-mapped or
+ displaced walls
+
+Found by the closed shell with a light inside (validation/leaks, now 161 cases;
+all exactly 0 on CPU, CPU wavefront and AMD):
+- A tilted shading normal let opaque surfaces take light from, and bounce it to,
+  behind the real surface (6-19% through a sheet at strong bumps). They now drop
+  it, except where rays start from the smooth surface (terminator lift).
+- A viewer below the shading normal counts as just above it, as for normal maps
+  already: no black outlines on coarse smooth meshes and steep bumps.
+- The lift is used only where it clears the facet.
+- Displacement: vertices of a uv seam whose heights differ meet halfway instead
+  of opening a crack.
+Cost: a white diffuse sphere in a furnace keeps 0.996 / 0.968 / 0.870 at bump
+0.03 / 0.1 / 0.3. Transmissive materials and hair are unchanged.
+
+Tests: BSDFs.PunkRayBlockBehind, TriQuadMesh.DisplaceSeamsStayClosed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8XazJTWenspFy5dfxG
+---
+ src/pbrt/bsdf.h                    | 43 +++++++++++++++++++++---
+ src/pbrt/bsdfs_test.cpp            | 52 ++++++++++++++++++++++++++++++
+ src/pbrt/cpu/punkraypath.h         |  6 ++--
+ src/pbrt/interaction.cpp           |  3 ++
+ src/pbrt/interaction.h             |  6 ++--
+ src/pbrt/shapes.h                  |  6 +++-
+ src/pbrt/util/mesh.h               | 22 +++++++++++++
+ src/pbrt/util/mesh_test.cpp        | 40 +++++++++++++++++++++++
+ src/pbrt/wavefront/surfscatter.cpp |  2 ++
+ 9 files changed, 170 insertions(+), 10 deletions(-)
+
+diff --git a/src/pbrt/bsdf.h b/src/pbrt/bsdf.h
+index c9da2e4..43332a9 100644
+--- a/src/pbrt/bsdf.h
++++ b/src/pbrt/bsdf.h
+@@ -63,11 +63,38 @@ class BSDF {
+         return LocalToRender(Normalize(Vector3f(wo.x, wo.y, side * 0.01f)));
+     }
+ 
++    // Punk Ray: no light through bumped walls. A bump or normal map, or smooth
++    // normals on a strongly displaced mesh, tilt the shading normal ns, so light could arrive from, or bounce to, behind the
++    // surface itself (its normal ng), and leak through a closed wall. Opaque
++    // surfaces drop such light. Directions between the facet and the mesh's smooth
++    // normal nsMesh stay if the ray starts from the smooth surface there (see
++    // PunkRayTerminatorWeight; lift: the hit has that offset). Where the viewer is
++    // below ns, wo counts as just above its horizon (PunkRaySetWoSide): otherwise
++    // little but blocked directions is left, and outlines of coarse smooth meshes
++    // and steep bumps go black.
++    PBRT_CPU_GPU
++    void PunkRayBlockBehind(Vector3f woRender, Normal3f ng, Normal3f nsMesh, bool lift) {
++        // (hair scatters all around, whatever its flags say)
++        if (IsTransmissive(bxdf.Flags()) || bxdf.Is<HairBxDF>())
++            return;
++        const bool back = Dot(woRender, ng) < 0;
++        punkrayBlock = true;
++        punkrayWoSide = back ? -1 : 1;
++        punkrayNg = back ? -ng : ng;
++        punkrayNsMesh = (lift && !back) ? nsMesh : punkrayNg;
++    }
++    PBRT_CPU_GPU
++    bool PunkRayBlocked(Vector3f wiRender) const {
++        if (!punkrayBlock || Dot(wiRender, punkrayNg) > 0)
++            return false;
++        return Dot(wiRender, punkrayNsMesh) <= 0 || Dot(wiRender, shadingFrame.z) <= 0;
++    }
++
+     PBRT_CPU_GPU
+     SampledSpectrum f(Vector3f woRender, Vector3f wiRender,
+                       TransportMode mode = TransportMode::Radiance) const {
+         Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
+-        if (wo.z == 0)
++        if (wo.z == 0 || PunkRayBlocked(wiRender))
+             return {};
+         return bxdf.f(wo, wi, mode);
+     }
+@@ -77,7 +104,7 @@ class BSDF {
+     SampledSpectrum PunkRayDiffuseF(Vector3f woRender, Vector3f wiRender,
+                                     TransportMode mode = TransportMode::Radiance) const {
+         Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
+-        if (wo.z == 0)
++        if (wo.z == 0 || PunkRayBlocked(wiRender))
+             return {};
+         return bxdf.PunkRayDiffuseF(wo, wi, mode);
+     }
+@@ -86,7 +113,7 @@ class BSDF {
+     PBRT_CPU_GPU SampledSpectrum f(Vector3f woRender, Vector3f wiRender,
+                                    TransportMode mode = TransportMode::Radiance) const {
+         Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
+-        if (wo.z == 0)
++        if (wo.z == 0 || PunkRayBlocked(wiRender))
+             return {};
+         const BxDF *specificBxDF = bxdf.CastOrNullptr<BxDF>();
+         return specificBxDF->f(wo, wi, mode);
+@@ -112,6 +139,8 @@ class BSDF {
+                  bs->f[0], bs->f[1], bs->f[2], bs->f[3], bs->pdf,
+                  (bs->pdf > 0) ? (bs->f[0] / bs->pdf) : 0, bs->wi.x, bs->wi.y, bs->wi.z);
+         bs->wi = LocalToRender(bs->wi);
++        if (PunkRayBlocked(bs->wi))
++            return {};
+         return bs;
+     }
+ 
+@@ -120,7 +149,7 @@ class BSDF {
+               TransportMode mode = TransportMode::Radiance,
+               BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+         Vector3f wo = PunkRayLocalWo(woRender), wi = RenderToLocal(wiRender);
+-        if (wo.z == 0)
++        if (wo.z == 0 || PunkRayBlocked(wiRender))
+             return 0;
+         return bxdf.PDF(wo, wi, mode, sampleFlags);
+     }
+@@ -151,6 +180,8 @@ class BSDF {
+                  (bs->pdf > 0) ? (bs->f[0] / bs->pdf) : 0, bs->wi.x, bs->wi.y, bs->wi.z);
+ 
+         bs->wi = LocalToRender(bs->wi);
++        if (PunkRayBlocked(bs->wi))
++            return {};
+ 
+         return bs;
+     }
+@@ -161,7 +192,7 @@ class BSDF {
+         TransportMode mode = TransportMode::Radiance,
+         BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+         Vector3f wo = PunkRayLocalWo(woRender), wi = RenderToLocal(wiRender);
+-        if (wo.z == 0)
++        if (wo.z == 0 || PunkRayBlocked(wiRender))
+             return 0;
+         const BxDF *specificBxDF = bxdf.Cast<BxDF>();
+         return specificBxDF->PDF(wo, wi, mode, sampleFlags);
+@@ -189,6 +220,8 @@ class BSDF {
+     BxDF bxdf;
+     Frame shadingFrame;
+     Float punkrayWoSide = 0;
++    bool punkrayBlock = false;  // PunkRayBlockBehind
++    Normal3f punkrayNg, punkrayNsMesh;
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/bsdfs_test.cpp b/src/pbrt/bsdfs_test.cpp
+index a0c7653..d723d3b 100644
+--- a/src/pbrt/bsdfs_test.cpp
++++ b/src/pbrt/bsdfs_test.cpp
+@@ -870,3 +870,55 @@ TEST(PunkRayLayered, DiffuseTransmission) {
+                 EXPECT_LT(pdf / n, 1.01);
+             }
+ }
++
++// Punk Ray: a tilted shading normal (bump or normal map) lets no light through an
++// opaque surface; glass keeps its transmission.
++TEST(BSDFs, PunkRayBlockBehind) {
++    const Normal3f ng(0, 0, 1);
++    const Vector3f x(1, 0, 0);
++    DiffuseBxDF diffuse(SampledSpectrum(0.8f));
++    DielectricBxDF glass(1.5f, TrowbridgeReitzDistribution(0.3f, 0.3f));
++    RNG rng;
++    int nBehind = 0, nFront = 0, nGlassBehind = 0, nSmooth = 0;
++    for (int i = 0; i < 20000; ++i) {
++        auto u = [&]() { return Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()); };
++        const Normal3f ns = Normal3f(Normalize(Vector3f(0.8f, 0, 0.6f)));
++        const Vector3f wo = SampleUniformSphere(u()), wi = SampleUniformSphere(u());
++        const bool behind = wo.z * wi.z < 0;
++        BSDF bumped(ns, Cross(Vector3f(0, 1, 0), Vector3f(ns)), &diffuse);
++        BSDF open = bumped;
++        bumped.PunkRayBlockBehind(wo, ng, ng, false);
++        const SampledSpectrum f = bumped.f(wo, wi);
++        const Float pdf = bumped.PDF(wo, wi);
++        if (behind) {
++            nBehind += bool(open.f(wo, wi));
++            EXPECT_FALSE(f);
++            EXPECT_EQ(pdf, 0);
++        } else {
++            // (a viewer below ns counts as just above its horizon)
++            if (Dot(wo, ns) * wo.z < 0.02f * std::abs(wo.z))
++                continue;
++            nFront += bool(f);
++            EXPECT_NEAR(f[0], open.f(wo, wi)[0], 1e-5f * (f[0] + 1e-2f));
++            EXPECT_NEAR(pdf, open.PDF(wo, wi), 1e-5f * (pdf + 1e-2f));
++        }
++        if (pstd::optional<BSDFSample> bs = bumped.Sample_f(wo, 0.5f, u()))
++            EXPECT_GT(bs->wi.z * wo.z, 0);
++        // Between the facet and the mesh's own smooth normal, seen from the
++        // front: kept when rays start from the smooth surface.
++        BSDF smooth = open;
++        smooth.PunkRayBlockBehind(wo, ng, ns, true);
++        if (behind && smooth.f(wo, wi)) {
++            ++nSmooth;
++            EXPECT_TRUE(wo.z > 0 && Dot(wi, ns) > 0);
++        }
++        BSDF g(ns, x, &glass);
++        g.PunkRayBlockBehind(wo, ng, ng, false);
++        nGlassBehind += behind && g.f(wo, wi);
++    }
++    // (the test isn't empty)
++    EXPECT_GT(nBehind, 1000);
++    EXPECT_GT(nFront, 1000);
++    EXPECT_GT(nGlassBehind, 1000);
++    EXPECT_GT(nSmooth, 100);
++}
+diff --git a/src/pbrt/cpu/punkraypath.h b/src/pbrt/cpu/punkraypath.h
+index 4394207..3a82a20 100644
+--- a/src/pbrt/cpu/punkraypath.h
++++ b/src/pbrt/cpu/punkraypath.h
+@@ -44,11 +44,13 @@ static Float PunkRayTerminatorWeight(const SurfaceInteraction &si, Vector3f wo,
+     if (LengthSquared(si.punkrayShadowLift) == 0)
+         return 0;
+     const Vector3f ns(si.shading.n), ng(si.n);
+-    if (Dot(wo, ns) <= 0 || Dot(wi, ns) <= 0)
++    // (A viewer in front of the facet but below ns counts as just above ns, see
++    // BSDF::PunkRayBlockBehind; ng is on the side of ns.)
++    if (Dot(wo, ng) <= 0 || Dot(wi, ns) <= 0)
+         return 0;
+     const Float cutoff = 0.1f;
+     const Float normalDot = Dot(ns, wi);
+-    const Float facetDot = Dot(ng, wo) > 0 ? Dot(ng, wi) : -Dot(ng, wi);
++    const Float facetDot = Dot(ng, wi);
+     return Clamp(normalDot < cutoff ? 2 - (facetDot + normalDot) / cutoff
+                                     : 1 - facetDot / cutoff,
+                  0, 1);
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index be1a781..0bed9a4 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -179,6 +179,7 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+     const PunkRayNormalMap *normalMap = material.GetNormalMap();
+     // Punk Ray (GPUPLAN L17): node graphs see the normal without a normal map.
+     const PunkRayGraphTextureEvaluator graphEval(shading.n, wo, shading.dpdu, punkrayRayType);
++    const Normal3f nsMesh = shading.n;
+     if (displacement || normalMap) {
+         // Get shading $\dpdu$ and $\dpdv$ using normal or bump map
+         Vector3f dpdu, dpdv;
+@@ -200,6 +201,8 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+         SampledSpectrum r = bsdf.rho(wo, {sampler.Get1D()}, {sampler.Get2D()});
+         bsdf = BSDF(shading.n, shading.dpdu, scratchBuffer.Alloc<DiffuseBxDF>(r));
+     }
++    if (bsdf && shading.n != n)
++        bsdf.PunkRayBlockBehind(wo, n, nsMesh, LengthSquared(punkrayShadowLift) > 0);
+     return bsdf;
+ }
+ 
+diff --git a/src/pbrt/interaction.h b/src/pbrt/interaction.h
+index e921792..2c32c29 100644
+--- a/src/pbrt/interaction.h
++++ b/src/pbrt/interaction.h
+@@ -306,11 +306,13 @@ PBRT_CPU_GPU inline Float PunkRayTerminatorWeight(Vector3f lift, Normal3f ns, No
+                                                  Vector3f wo, Vector3f wi) {
+     if (LengthSquared(lift) == 0)
+         return 0;
+-    if (Dot(wo, ns) <= 0 || Dot(wi, ns) <= 0)
++    // (A viewer in front of the facet but below ns counts as just above ns, see
++    // BSDF::PunkRayBlockBehind; ng is on the side of ns.)
++    if (Dot(wo, ng) <= 0 || Dot(wi, ns) <= 0)
+         return 0;
+     const Float cutoff = 0.1f;
+     const Float normalDot = Dot(ns, wi);
+-    const Float facetDot = Dot(ng, wo) > 0 ? Dot(ng, wi) : -Dot(ng, wi);
++    const Float facetDot = Dot(ng, wi);
+     return Clamp(normalDot < cutoff ? 2 - (facetDot + normalDot) / cutoff
+                                     : 1 - facetDot / cutoff,
+                  0, 1);
+diff --git a/src/pbrt/shapes.h b/src/pbrt/shapes.h
+index f7ede8d..9a93cdb 100644
+--- a/src/pbrt/shapes.h
++++ b/src/pbrt/shapes.h
+@@ -1073,7 +1073,11 @@ class Triangle {
+                 if (d < 0)
+                     lift -= b[i] * d * n;
+             }
+-            isect.punkrayShadowLift = lift;
++            // Only a lift that clears the facet: where vertex normals point far away
++            // from it (folds of displaced meshes) or right at a vertex, a ray from
++            // the "lifted" point could start behind the surface.
++            if (Dot(lift, isect.n) > 4 * Dot(Abs(isect.n), isect.pi.Error()))
++                isect.punkrayShadowLift = lift;
+         }
+         if (mesh->nPunkRayPrimvars > 0) {
+             PunkRayPrimvarHit &h = isect.punkrayPrimvars;
+diff --git a/src/pbrt/util/mesh.h b/src/pbrt/util/mesh.h
+index 0987869..9b1a207 100644
+--- a/src/pbrt/util/mesh.h
++++ b/src/pbrt/util/mesh.h
+@@ -292,6 +292,28 @@ struct TriQuadMesh {
+             averageOverGroups(dispN);
+             lap("average normals");
+             callDisplace(m, dispN.data());
++            // Heights that differ across a uv seam would open it: such vertices
++            // meet halfway. (Not where opposite normals keep two layers apart.)
++            if (grouped) {
++                std::vector<Vector3f> sum(nv, Vector3f(0, 0, 0));
++                std::vector<int> count(nv, 0);
++                std::vector<char> differ(nv, 0);
++                for (size_t i = 0; i < nv; ++i) {
++                    const int g = group[i];
++                    if (dispN[i] != dispN[g])
++                        continue;
++                    sum[g] += Vector3f(m.p[i]);
++                    ++count[g];
++                    if (m.p[i] != m.p[g])
++                        differ[g] = 1;
++                }
++                // (the group's first vertex moves last)
++                for (size_t i = nv; i-- > 0;) {
++                    const int g = group[i];
++                    if (differ[g] && dispN[i] == dispN[g])
++                        m.p[i] = Point3f(sum[g] / Float(count[g]));
++                }
++            }
+             lap("displace");
+             m.ComputeNormals();
+             lap("normals");
+diff --git a/src/pbrt/util/mesh_test.cpp b/src/pbrt/util/mesh_test.cpp
+index de05307..d79cbd1 100644
+--- a/src/pbrt/util/mesh_test.cpp
++++ b/src/pbrt/util/mesh_test.cpp
+@@ -187,3 +187,43 @@ TEST(PunkRayMesh, WeldedSeam) {
+     }
+     EXPECT_GE(seam, 11);
+ }
++
++// Punk Ray: a uv seam stays closed where the heights on its two sides differ, and
++// two layers with opposite normals stay apart.
++TEST(TriQuadMesh, DisplaceSeamsStayClosed) {
++    TriQuadMesh m;
++    // Two triangles folded along the edge x = 0, each with its own vertices and uvs.
++    m.p = {Point3f(0, 0, 0), Point3f(0, 1, 0), Point3f(-1, 0, 0),
++           Point3f(0, 0, 0), Point3f(1, 0, 0.5f), Point3f(0, 1, 0)};
++    m.uv = {Point2f(0, 0), Point2f(0, 1), Point2f(0.1f, 0),
++            Point2f(0.9f, 0), Point2f(1, 0), Point2f(0.9f, 1)};
++    m.triIndices = {0, 1, 2, 3, 4, 5};
++    auto height = [](Point3f *p, const Normal3f *n, const Point2f *uv, int nVertices) {
++        for (int i = 0; i < nVertices; ++i)
++            p[i] += Vector3f(0.1f * uv[i].x * n[i]);
++    };
++    auto dist = [](Point3f a, Point3f b) { return Distance(a, b); };
++    const TriQuadMesh d = m.Displace(dist, 0.2f, height, nullptr, true, 0, nullptr, false);
++    // On the seam: x == 0 in the plain refined mesh.
++    auto none = [](Point3f *, const Normal3f *, const Point2f *, int) {};
++    const TriQuadMesh flat = m.Displace(dist, 0.2f, none, nullptr, true, 0, nullptr, false);
++    ASSERT_EQ(d.p.size(), flat.p.size());
++    int nSeam = 0;
++    for (size_t i = 0; i < d.p.size(); ++i)
++        for (size_t j = 0; j < i; ++j)
++            if (flat.p[i] == flat.p[j]) {
++                EXPECT_EQ(d.p[i], d.p[j]);
++                EXPECT_NE(d.p[i], flat.p[i]);
++                ++nSeam;
++            }
++    EXPECT_GT(nSeam, 4);
++
++    // The same triangle twice, facing opposite ways.
++    TriQuadMesh two;
++    two.p = {Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(0, 1, 0),
++             Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(0, 1, 0)};
++    two.uv = std::vector<Point2f>(6, Point2f(1, 0));
++    two.triIndices = {0, 1, 2, 3, 5, 4};
++    const TriQuadMesh apart = two.Displace(dist, 5.f, height, nullptr, true, 0, nullptr, false);
++    EXPECT_NEAR(std::abs(apart.p[0].z - apart.p[3].z), 0.2f, 1e-5f);
++}
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index a778532..b8c5580 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -254,6 +254,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             if (recording)
+                 return;
+             BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);
++            if (ns != w.n)
++                bsdf.PunkRayBlockBehind(w.wo, w.n, w.ns, LengthSquared(w.lift) > 0);
+             // Punk Ray (GPUPLAN L17): the viewer's direction for the BSDF.
+             Vector3f woBsdf = w.wo;
+             if constexpr (!std::is_same_v<TextureEvaluator, BasicTextureEvaluator>)
+-- 
+2.43.0
+
