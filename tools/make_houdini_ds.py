@@ -168,6 +168,11 @@ LIGHT_SETTINGS = [
      'see differently from an RGB light. band: a Gaussian at Wavelength with FWHM Bandwidth (nm, '
      '360-1100), carrying the radiant power of a white light of the same intensity, so it can be '
      'invisible infrared; ignores color. Textured lights stay RGB.'),
+    ('pbrt:realBrightness', 'Real Brightness', 'bool', False, None, 'Spectrum',
+     'A light with a color temperature is as bright as a real glowing body that hot, in cd/m2 '
+     '(1800 K: 117 thousand, 3200 K: 51.3 million), times intensity, exposure and color. Normalize '
+     'Power is ignored: a hot surface is equally bright at any size. Use it with the camera\'s '
+     'ISO, shutter and f-stop, or the picture is far too bright. Off: brightness 1, as USD.'),
     ('pbrt:wavelength', 'Wavelength (nm)', 'float', 850.0, (360, 1100), 'Spectrum',
      'Peak wavelength of a band light.', ('pbrt:spectrum', 'band')),
     ('pbrt:bandwidth', 'Bandwidth (nm)', 'float', 40.0, (1, 400), 'Spectrum',

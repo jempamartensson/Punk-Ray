@@ -230,7 +230,10 @@ sRGB/Rec.709 primaries) and converted, as Karma does.
 Lights with a color temperature emit a real black-body spectrum (times their color), so film
 and camera-sensor renders see true tungsten or daylight; under ACEScg (white D60) a 6500 K light
 reads slightly blue, where Karma adapts it to white (`pbrt:spectrum` = `rgb` gives the RGB
-version). Other lights stay RGB, which only matches a real light for the CIE observer: for film
+version). `pbrt:realBrightness` (off by default) also gives such a light the brightness of a real
+glowing body that hot, in cd/m2, times intensity and exposure and without `normalize`; use it with
+the camera's ISO, shutter and f-stop. Other lights stay RGB, which only matches a real light for
+the CIE observer: for film
 or sensor renders, light with color temperatures. Lights and cameras can also work in
 nanometers: `pbrt:spectrum` band / blackbody on lights, `pbrt:sensor` bands on cameras (e.g. infrared false color, 360-1100 nm); in Houdini they are
 on the pbrt tab of Light and Camera LOPs. For infrared, a material's diffuse reflectance above

@@ -82,6 +82,32 @@ GfVec3f _Blackbody(float kelvin)
     return lum > 0.f ? rgb / lum : GfVec3f(1.f);
 }
 
+// Luminance (cd/m2) of a black body: 683 lm/W times Planck's law weighted with
+// the CIE 1931 y curve (5 nm steps, within 1e-4 of 1 nm).
+double _BlackbodyLuminance(double kelvin)
+{
+    static const double y[] = {  // 360 to 830 nm
+        3.917e-06, 6.965e-06, 1.239e-05, 2.202e-05, 3.9e-05, 6.4e-05, 0.00012, 0.000217,
+        0.000396, 0.00064, 0.00121, 0.00218, 0.004, 0.0073, 0.0116, 0.01684, 0.023, 0.0298,
+        0.038, 0.048, 0.06, 0.0739, 0.09098, 0.1126, 0.13902, 0.1693, 0.20802, 0.2586,
+        0.323, 0.4073, 0.503, 0.6082, 0.71, 0.7932, 0.862, 0.91485, 0.954, 0.9803, 0.99495,
+        1., 0.995, 0.9786, 0.952, 0.9154, 0.87, 0.8163, 0.757, 0.6949, 0.631, 0.5668,
+        0.503, 0.4412, 0.381, 0.321, 0.265, 0.217, 0.175, 0.1382, 0.107, 0.0816, 0.061,
+        0.04458, 0.032, 0.0232, 0.017, 0.01192, 0.00821, 0.005723, 0.004102, 0.002929,
+        0.002091, 0.001484, 0.001047, 0.00074, 0.00052, 0.0003611, 0.0002492, 0.0001719,
+        0.00012, 8.48e-05, 6e-05, 4.24e-05, 3e-05, 2.12e-05, 1.499e-05, 1.06e-05,
+        7.4657e-06, 5.2578e-06, 3.7029e-06, 2.6078e-06, 1.8366e-06, 1.2934e-06, 9.1093e-07,
+        6.4153e-07, 4.5181e-07,
+    };
+    const double step = 5e-9;
+    double sum = 0, l = 360e-9;
+    for (double v : y) {
+        sum += v * 1.191042972e-16 / (std::pow(l, 5) * std::expm1(1.438776877e-2 / (l * kelvin)));
+        l += step;
+    }
+    return 683.002 * sum * step;
+}
+
 // Area scale factor of the light's transform in its local XY plane / overall.
 double _ScaleXY(const GfMatrix4d &m)
 {
@@ -151,8 +177,8 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
         VtValue tv = sd->GetLightParamValue(id, HdLightTokens->textureFile);
         textured = tv.IsHolding<SdfAssetPath>() && !tv.UncheckedGet<SdfAssetPath>().GetAssetPath().empty();
     }
-    const bool normalize = _Get<bool>(sd, id, HdLightTokens->normalize, false);
-    const float scale = intensity * std::exp2(exposure);
+    bool normalize = _Get<bool>(sd, id, HdLightTokens->normalize, false);
+    float scale = intensity * std::exp2(exposure);
     // pbrt:spectrum:
     // - "auto" (default): "blackbody" when inputs:enableColorTemperature is on,
     //   else "rgb". Image lights stay RGB.
@@ -178,6 +204,14 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
     if (!bandLight && !blackbodyLight && spectrumMode != "rgb")
         PUNKRAY_WARN("hdPunkRay: %s: pbrt:spectrum \"%s\" unknown (auto, rgb, blackbody, band)",
                      id.GetText(), spectrumMode.GetText());
+    // pbrt:realBrightness: a light with a color temperature is as bright as a
+    // black body that hot (cd/m2), times intensity, exposure and color. That is
+    // the surface's brightness whatever its size, so normalize doesn't apply.
+    if (_Get<bool>(sd, id, TfToken("pbrt:realBrightness"), false) &&
+        (blackbodyLight || (colorTemperature && !bandLight))) {
+        scale *= float(_BlackbodyLuminance(GfClamp(kelvin, 500.f, 50000.f)));
+        normalize = false;
+    }
     // The spectral filter of a black body (its color); the RGB path multiplies
     // the color temperature in instead.
     const GfVec3f tint = blackbodyLight ? color : GfVec3f(1);

@@ -39,6 +39,31 @@
     }
 
     parm {
+        name    "xn__pbrtrealBrightness_control_djb"
+        label   "Real Brightness"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtrealBrightness_c5a"
+        label   "Real Brightness"
+        type    toggle
+        size    1
+        default { 0 }
+        help    "A light with a color temperature is as bright as a real glowing body that hot, in cd/m2 (1800 K: 117 thousand, 3200 K: 51.3 million), times intensity, exposure and color. Normalize Power is ignored: a hot surface is equally bright at any size. Use it with the camera's ISO, shutter and f-stop, or the picture is far too bright. Off: brightness 1, as USD."
+        parmtag { "spare_category" "Spectrum" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__pbrtrealBrightness_control_djb == block } { xn__pbrtrealBrightness_control_djb == none }"
+    }
+
+    parm {
         name    "xn__pbrtwavelength_control_ucb"
         label   "Wavelength (nm)"
         type    string
