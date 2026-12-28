@@ -57,6 +57,11 @@ with tarfile.open(a.out, 'w:gz', compresslevel=3) as tar:
         w = l.split()
         if len(w) > 2 and w[1] == '=>' and w[2].startswith('/') and not re.match(r'/(usr/)?lib', w[2]):
             put(tar, DST + '/lib/' + w[0], open(w[2], 'rb').read(), 0o755)
+            if w[0].startswith('libOpenImageDenoise.so'):  # what it loads while running: ldd doesn't list it
+                d = os.path.dirname(w[2])
+                for f in sorted(os.listdir(d)):
+                    if re.match(r'libOpenImageDenoise_device_(cpu|cuda)\.so|libtbb\.so\.12$', f):
+                        put(tar, DST + '/lib/' + f, open(os.path.join(d, f), 'rb').read(), 0o755)
     for f in ('render.py', 'probe.sh'):
         put(tar, DST + '/' + f, open(os.path.join(here, f), 'rb').read(), 0o755)
     for line in open(a.scenes):
