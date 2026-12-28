@@ -1,0 +1,1491 @@
+From 1da907d45855db882723b292fd62f3bbc5019edb Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 28 Dec 2026 18:20:35 +0100
+Subject: [PATCH] Punk Ray: rough metal, glass and coats keep the light that
+ scatters more than once
+
+pbrt's GGX lobes are single-scattering: light that would bounce again between
+microfacets is lost (white furnace at alpha 0.3: metal .85, glass .75, white
+under a clear coat .69, coated metal .57). conductor, dielectric, coateddiffuse
+and coatedconductor get "string punkraymicrofacet": walk (default: the
+microsurface random walk of Heitz et al. 2016), compensated (Kulla-Conty style
+tables) or single (as before). PUNKRAY_MICROFACET sets the default. White
+furnace now .999-1.000 at alpha .05-1, CPU and AMD.
+
+- LayeredBxDF::f(): a failed exit sample only removes the terms that use it.
+- PunkRayLayeredBxDF isn't touched: its metal lobe has patch 195's scale.
+- The averages the compensated mode needs are in the build-time albedo tables.
+- Tests: energy, reciprocity, f() against Sample_f().
+
+CLOSUREPLAN C0b (branch closure, 2026-12-05), merged in C0.0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                        |   1 +
+ src/pbrt/bxdfs.cpp                    | 246 ++++++++++++++++-
+ src/pbrt/bxdfs.h                      | 170 +++++++++++-
+ src/pbrt/cmd/punkray_albedo_gen.cpp   |   1 +
+ src/pbrt/materials.cpp                |  40 ++-
+ src/pbrt/materials.h                  |  25 +-
+ src/pbrt/options.h                    |   3 +
+ src/pbrt/pbrt.cpp                     |   2 +
+ src/pbrt/punkrayalbedo.h              |  22 ++
+ src/pbrt/punkraymicrosurface_test.cpp | 260 ++++++++++++++++++
+ src/pbrt/util/punkraymicrosurface.h   | 380 ++++++++++++++++++++++++++
+ src/pbrt/util/scattering.h            |   2 +
+ 12 files changed, 1136 insertions(+), 16 deletions(-)
+ create mode 100644 src/pbrt/punkraymicrosurface_test.cpp
+ create mode 100644 src/pbrt/util/punkraymicrosurface.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d37ee53..97d40e2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1463,6 +1463,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/parser_test.cpp
+   src/pbrt/punkrayadaptive_test.cpp
+   src/pbrt/punkrayapi_test.cpp
++  src/pbrt/punkraymicrosurface_test.cpp
+   src/pbrt/samplers_test.cpp
+   src/pbrt/shapes_test.cpp
+ 
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index f5ff7f2..e3961c2 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -91,6 +91,16 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
+     BxDFReflTransFlags sampleFlags) const {
+     if (Split())
+         return SampleSplit(wo, uc, u, mode, sampleFlags);
++    if (Walk())
++        return SampleWalk(wo, uc, u, mode, sampleFlags);
++    if (Compensated())
++        return SampleCompensated(wo, uc, u, mode, sampleFlags);
++    return SampleSingle(wo, uc, u, mode, sampleFlags);
++}
++
++PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::SampleSingle(
++    Vector3f wo, Float uc, Point2f u, TransportMode mode,
++    BxDFReflTransFlags sampleFlags) const {
+     if (eta == 1 || mfDistrib.EffectivelySmooth()) {
+         // Sample perfect specular dielectric BSDF
+         // Punk Ray: spectral with a thin film (Fr)
+@@ -189,6 +199,15 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
+ PBRT_CPU_GPU SampledSpectrum DielectricBxDF::f(Vector3f wo, Vector3f wi, TransportMode mode) const {
+     if (Split())
+         return fSplit(wo, wi, mode);
++    if (Walk())
++        return fWalk(wo, wi, mode);
++    if (Compensated())
++        return fSingle(wo, wi, mode) + fCompensation(wo, wi, mode);
++    return fSingle(wo, wi, mode);
++}
++
++PBRT_CPU_GPU SampledSpectrum DielectricBxDF::fSingle(Vector3f wo, Vector3f wi,
++                                                     TransportMode mode) const {
+     if (eta == 1 || mfDistrib.EffectivelySmooth())
+         return SampledSpectrum(0.f);
+     // Evaluate rough dielectric BSDF
+@@ -232,6 +251,128 @@ PBRT_CPU_GPU Float DielectricBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode m
+                           BxDFReflTransFlags sampleFlags) const {
+     if (Split())
+         return PDFSplit(wo, wi, sampleFlags);
++    if (Walk())
++        return PDFWalk(wo, wi, sampleFlags);
++    if (Compensated())
++        return PDFCompensated(wo, wi, sampleFlags);
++    return PDFSingle(wo, wi, sampleFlags);
++}
++
++// Punk Ray (CLOSUREPLAN C0b): tabulated compensation (opt-in fast path).
++// pbrt's single scattering plus, from each side s, a diffuse-like lobe
++// carrying the missing energy 1 - E_s(mu_o) (E_s: the R + T albedo of the
++// single-scattering lobe, patch 21's tables). In power (Importance) units:
++//   reflection   (1 - k_s) (1 - E_s(mu_o)) (1 - E_s(mu_i))  / (pi (1 - Eavg_s))
++//   transmission    k_s    (1 - E_s(mu_o)) (1 - E_s'(mu_i)) / (pi (1 - Eavg_s'))
++// which conserves energy for any k_s. Reciprocity (Radiance f(a, b) =
++// Importance f(b, a), Radiance transmission = power / etap^2) ties the
++// split: k_in = k_out (1 - Eavg_out) / (eta^2 (1 - Eavg_in)). k_out starts at
++// the hemispherical-average Fresnel transmittance from outside.
++PBRT_CPU_GPU void DielectricBxDF::CompensationSplit(Float alpha, Float *kOut,
++                                                    Float *kIn) const {
++    // 8-point Gauss-Legendre on mu in [0, 1] of 2 mu F(mu).
++    const Float x[8] = {0.0198551f, 0.1016668f, 0.2372338f, 0.4082827f,
++                        0.5917173f, 0.7627662f, 0.8983332f, 0.9801449f};
++    const Float w[8] = {0.0506143f, 0.1111905f, 0.1568533f, 0.1813419f,
++                        0.1813419f, 0.1568533f, 0.1111905f, 0.0506143f};
++    Float Favg = 0;
++    for (int i = 0; i < 8; ++i)
++        Favg += w[i] * 2 * x[i] * FrDielectric(x[i], eta);
++    Float eOut = 1 - PunkRayDielectricRTAlbedoAvg(alpha, eta);
++    Float eIn = 1 - PunkRayDielectricRTAlbedoAvg(alpha, 1 / eta);
++    *kOut = 1 - Favg;
++    *kIn = eIn > 0 ? *kOut * eOut / (Sqr(eta) * eIn) : 0;
++    if (*kIn > 1) {
++        *kOut /= *kIn;
++        *kIn = 1;
++    }
++}
++
++PBRT_CPU_GPU SampledSpectrum DielectricBxDF::fCompensation(Vector3f wo, Vector3f wi,
++                                                           TransportMode mode) const {
++    Float cosTheta_o = CosTheta(wo), cosTheta_i = CosTheta(wi);
++    if (cosTheta_i == 0 || cosTheta_o == 0)
++        return {};
++    Float alpha = mfDistrib.MeanAlpha();
++    bool oOut = cosTheta_o > 0, iOut = cosTheta_i > 0, reflect = oOut == iOut;
++    Float kOut, kIn;
++    CompensationSplit(alpha, &kOut, &kIn);
++    Float k = oOut ? kOut : kIn;
++    Float etaO = oOut ? eta : 1 / eta, etaI = iOut ? eta : 1 / eta;
++    Float missO = 1 - PunkRayDielectricRTAlbedo(std::abs(cosTheta_o), alpha, etaO);
++    Float missI = 1 - PunkRayDielectricRTAlbedo(std::abs(cosTheta_i), alpha, etaI);
++    Float norm = 1 - PunkRayDielectricRTAlbedoAvg(alpha, etaI);
++    if (norm <= 0 || missO <= 0 || missI <= 0)
++        return {};
++    Float g = (reflect ? 1 - k : k) * missO * missI / (Pi * norm);
++    SampledSpectrum f(g);
++    if (!reflect) {
++        f *= tint * TopThroughput(wo);
++        if (mode == TransportMode::Radiance)
++            f /= Sqr(oOut ? eta : 1 / eta);
++    }
++    return f;
++}
++
++// Sampling: the single-scattering lobe, or (probability MultiPdfWeight) a
++// cosine lobe on a side chosen by the compensation's own R/T split.
++PBRT_CPU_GPU Float DielectricBxDF::CompensationSideProb(Vector3f wo,
++                                                        BxDFReflTransFlags sampleFlags) const {
++    // Probability of the cosine lobe going to the reflection side.
++    if (!(sampleFlags & BxDFReflTransFlags::Transmission))
++        return 1;
++    if (!(sampleFlags & BxDFReflTransFlags::Reflection))
++        return 0;
++    Float kOut, kIn;
++    CompensationSplit(mfDistrib.MeanAlpha(), &kOut, &kIn);
++    return Clamp(1 - (CosTheta(wo) > 0 ? kOut : kIn), 0.1f, 0.9f);
++}
++
++PBRT_CPU_GPU Float DielectricBxDF::PDFCompensated(Vector3f wo, Vector3f wi,
++                                                  BxDFReflTransFlags sampleFlags) const {
++    if (CosTheta(wi) == 0 || CosTheta(wo) == 0)
++        return 0;
++    bool reflect = CosTheta(wo) * CosTheta(wi) > 0;
++    Float pR = CompensationSideProb(wo, sampleFlags);
++    Float pSide = reflect ? pR : 1 - pR;
++    Float w = PunkRayMicrosurface(mfDistrib).MultiPdfWeight();
++    return (1 - w) * PDFSingle(wo, wi, sampleFlags) + w * pSide * AbsCosTheta(wi) * InvPi;
++}
++
++PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::SampleCompensated(
++    Vector3f wo, Float uc, Point2f u, TransportMode mode,
++    BxDFReflTransFlags sampleFlags) const {
++    if (wo.z == 0)
++        return {};
++    Float w = PunkRayMicrosurface(mfDistrib).MultiPdfWeight();
++    Vector3f wi;
++    if (uc < w) {
++        Float uc2 = uc / w;
++        Float pR = CompensationSideProb(wo, sampleFlags);
++        wi = SampleCosineHemisphere(u);
++        bool toReflect = uc2 < pR;
++        bool sameSideAsWo = toReflect;
++        if ((wo.z > 0) != sameSideAsWo)
++            wi.z = -wi.z;
++    } else {
++        pstd::optional<BSDFSample> bs =
++            SampleSingle(wo, (uc - w) / (1 - w), u, mode, sampleFlags);
++        if (!bs)
++            return {};
++        wi = bs->wi;
++    }
++    Float pdf = PDFCompensated(wo, wi, sampleFlags);
++    if (pdf == 0 || wi.z == 0)
++        return {};
++    bool reflect = SameHemisphere(wo, wi);
++    Float etap = reflect ? 1 : (wo.z > 0 ? eta : 1 / eta);
++    return BSDFSample(f(wo, wi, mode), wi, pdf,
++                      reflect ? BxDFFlags::GlossyReflection : BxDFFlags::GlossyTransmission,
++                      etap);
++}
++
++PBRT_CPU_GPU Float DielectricBxDF::PDFSingle(Vector3f wo, Vector3f wi,
++                                             BxDFReflTransFlags sampleFlags) const {
+     if (eta == 1 || mfDistrib.EffectivelySmooth())
+         return 0;
+     // Evaluate sampling PDF of rough dielectric BSDF
+@@ -279,6 +420,90 @@ PBRT_CPU_GPU Float DielectricBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode m
+     return pdf;
+ }
+ 
++// Punk Ray (CLOSUREPLAN C0b): microsurface random walk.
++// Deterministic pdf for MIS: the single-scattering pdf (unrestricted) mixed
++// with cosine lobes on both sides. Restricted flags only zero the other
++// side: SampleWalk samples unconditionally and fails on the wrong side, so
++// its reported pdf and this one agree.
++PBRT_CPU_GPU Float DielectricBxDF::PDFWalk(Vector3f wo, Vector3f wi,
++                                           BxDFReflTransFlags sampleFlags) const {
++    bool reflect = CosTheta(wo) * CosTheta(wi) > 0;
++    if (reflect && !(sampleFlags & BxDFReflTransFlags::Reflection))
++        return 0;
++    if (!reflect && !(sampleFlags & BxDFReflTransFlags::Transmission))
++        return 0;
++    if (CosTheta(wi) == 0 || CosTheta(wo) == 0)
++        return 0;
++    Float w = PunkRayMicrosurface(mfDistrib).MultiPdfWeight();
++    return (1 - w) * PDFSingle(wo, wi, BxDFReflTransFlags::All) +
++           w * AbsCosTheta(wi) * (InvPi / 2);
++}
++
++PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::SampleWalk(
++    Vector3f wo, Float uc, Point2f u, TransportMode mode,
++    BxDFReflTransFlags sampleFlags) const {
++    if (wo.z == 0)
++        return {};
++    RNG rng(Hash(msSeed, uc), Hash(u));
++    Vector3f wi;
++    if (!PunkRayMicrosurface(mfDistrib).SampleDielectric(wo, uc, u, rng, eta, &wi))
++        return {};
++    Float pdf = PDFWalk(wo, wi, sampleFlags);
++    if (pdf == 0)
++        return {};
++    bool reflect = SameHemisphere(wo, wi);
++    SampledSpectrum weight(1.f);
++    Float etap = 1;
++    if (!reflect) {
++        etap = wo.z > 0 ? eta : 1 / eta;
++        weight *= tint * TopThroughput(wo);
++        if (mode == TransportMode::Radiance)
++            weight /= Sqr(etap);
++    }
++    BSDFSample bs(weight * pdf / AbsCosTheta(wi), wi, pdf,
++                  reflect ? BxDFFlags::GlossyReflection : BxDFFlags::GlossyTransmission,
++                  etap);
++    bs.pdfIsProportional = true;
++    return bs;
++}
++
++PBRT_CPU_GPU SampledSpectrum DielectricBxDF::fWalk(Vector3f wo, Vector3f wi,
++                                                   TransportMode mode) const {
++    Float cosTheta_o = CosTheta(wo), cosTheta_i = CosTheta(wi);
++    if (cosTheta_i == 0 || cosTheta_o == 0)
++        return {};
++    bool reflect = cosTheta_i * cosTheta_o > 0;
++    Float etap = reflect ? 1 : (cosTheta_o > 0 ? eta : 1 / eta);
++    PunkRayMicrosurface ms(mfDistrib);
++    // Single scattering in closed form (as pbrt's, with the walk's G2).
++    Float fs = 0;
++    Vector3f wm = wi * etap + wo;
++    if (LengthSquared(wm) > 0) {
++        wm = FaceForward(Normalize(wm), Normal3f(0, 0, 1));
++        if (!(Dot(wm, wi) * cosTheta_i < 0 || Dot(wm, wo) * cosTheta_o < 0)) {
++            Float F = FrDielectric(Dot(wo, wm), eta);
++            if (reflect)
++                fs = F * mfDistrib.D(wm) * ms.G2Reflection(wo, wi) /
++                     std::abs(4 * cosTheta_i * cosTheta_o);
++            else {
++                Float denom = Sqr(Dot(wi, wm) + Dot(wo, wm) / etap) * cosTheta_i * cosTheta_o;
++                fs = (1 - F) * mfDistrib.D(wm) * ms.G2Transmission(wo, wi) *
++                     std::abs(Dot(wi, wm) * Dot(wo, wm) / denom);
++            }
++        }
++    }
++    // Higher orders: the walk's next-event estimate (Importance mode).
++    RNG rng(Hash(msSeed, wo), Hash(wi));
++    Float fm = ms.DielectricMulti(wo, wi, rng, eta) / std::abs(cosTheta_i);
++    SampledSpectrum f(fs + fm);
++    if (!reflect) {
++        f *= tint * TopThroughput(wo);
++        if (mode == TransportMode::Radiance)
++            f /= Sqr(etap);
++    }
++    return f;
++}
++
+ PBRT_CPU_GPU Float DielectricBxDF::TopThroughput(Vector3f wo) const {
+     if (topWeight <= 0)
+         return 1;
+@@ -296,7 +521,7 @@ PBRT_CPU_GPU Float DielectricBxDF::TopThroughput(Vector3f wo) const {
+ }
+ 
+ PBRT_CPU_GPU Float DielectricBxDF::MultiScatterScale(Vector3f wo) const {
+-    if (!multiScatter)
++    if (!multiScatter || msMode != PunkRayMicrofacet::Single)
+         return 1;
+     Float etaRel = CosTheta(wo) > 0 ? eta : 1 / eta;
+     Float E = PunkRayDielectricRTAlbedo(AbsCosTheta(wo), mfDistrib.MeanAlpha(), etaRel);
+@@ -1485,6 +1710,25 @@ PBRT_CPU_GPU Float PunkRayGgxAlbedo(Float cosTheta, Float alpha) {
+                 Lerp(tc, Float(t.ggx[r0 + 1][c0]), Float(t.ggx[r0 + 1][c0 + 1])));
+ }
+ 
++PBRT_CPU_GPU Float PunkRayGgxAlbedoAvg(Float alpha) {
++    Float fr = Clamp(std::sqrt(std::max<Float>(alpha, 0)), 0, 1) * (kAlbedoRough - 1);
++    int r0 = std::min(int(fr), kAlbedoRough - 2);
++    return Lerp(fr - r0, Float(PunkRayTables().ggxAvg[r0]),
++                Float(PunkRayTables().ggxAvg[r0 + 1]));
++}
++
++PBRT_CPU_GPU Float PunkRayDielectricRTAlbedoAvg(Float alpha, Float etaRel) {
++    int side = etaRel < 1 ? 1 : 0;
++    Float eta = Clamp(side ? 1 / etaRel : etaRel, 1, kAlbedoEtaMax);
++    Float fe = std::sqrt((eta - 1) / (kAlbedoEtaMax - 1)) * (kAlbedoEta - 1);
++    Float fr = Clamp(std::sqrt(std::max<Float>(alpha, 0)), 0, 1) * (kAlbedoRough - 1);
++    int e0 = std::min(int(fe), kAlbedoEta - 2), r0 = std::min(int(fr), kAlbedoRough - 2);
++    Float te = fe - e0, tr = fr - r0;
++    auto at = [&](int e, int r) { return Float(PunkRayTables().rtAvg[side][e][r]); };
++    return Lerp(te, Lerp(tr, at(e0, r0), at(e0, r0 + 1)),
++                Lerp(tr, at(e0 + 1, r0), at(e0 + 1, r0 + 1)));
++}
++
+ PBRT_CPU_GPU Float PunkRaySheenAlbedo(Float cosTheta, Float alpha) {
+     Float fa = Clamp(alpha, 0, 1) * (kSheenAlpha - 1);
+     Float fc = Clamp(cosTheta, 0, 1) * (kSheenCos - 1);
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index fd1ed61..b7bb4de 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -19,6 +19,7 @@
+ #include <pbrt/util/math.h>
+ #include <pbrt/util/memory.h>
+ #include <pbrt/util/pstd.h>
++#include <pbrt/util/punkraymicrosurface.h>
+ #include <pbrt/util/scattering.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/taggedptr.h>
+@@ -266,6 +267,12 @@ PBRT_CPU_GPU inline Float PunkRayThinFilmR(Float cosTheta, Float lambdaNm, Float
+     return (airy(rs12, rs23) + airy(rp12, rp23)) / 2;
+ }
+ 
++// Punk Ray (C0b, compensated mode): F = 1 GGX conductor albedo, its cosine-
++// weighted average, and that of the dielectric R + T albedo.
++PBRT_CPU_GPU Float PunkRayGgxAlbedo(Float cosTheta, Float alpha);
++PBRT_CPU_GPU Float PunkRayGgxAlbedoAvg(Float alpha);
++PBRT_CPU_GPU Float PunkRayDielectricRTAlbedoAvg(Float alpha, Float etaRel);
++
+ // DielectricBxDF Definition
+ class DielectricBxDF {
+   public:
+@@ -337,6 +344,25 @@ class DielectricBxDF {
+         rDistrib.Regularize();
+     }
+ 
++    // Punk Ray (CLOSUREPLAN C0b): microfacet multiple scattering. Walk: the
++    // microsurface random walk (util/punkraymicrosurface.h); seed from
++    // PunkRayWalkSeed (per sample). Lobes with split roughness or a thin
++    // film keep single scattering.
++    PBRT_CPU_GPU
++    void SetMicrofacet(PunkRayMicrofacet m, uint64_t seed) {
++        msMode = m;
++        msSeed = seed;
++    }
++    PBRT_CPU_GPU bool Walk() const {
++        return msMode == PunkRayMicrofacet::Walk && !Split() && !HasFilm() && eta != 1 &&
++               !mfDistrib.EffectivelySmooth();
++    }
++    // Tabulated compensation (opt-in; PunkRayInitDielectricAlbedo() first).
++    PBRT_CPU_GPU bool Compensated() const {
++        return msMode == PunkRayMicrofacet::Compensated && !Split() && !HasFilm() &&
++               eta != 1 && !mfDistrib.EffectivelySmooth();
++    }
++
+   private:
+     // DielectricBxDF Private Members
+     Float eta;
+@@ -366,6 +392,31 @@ class DielectricBxDF {
+     // (as Typhoon's coupled dielectric interface does).
+     bool multiScatter = false;
+     PBRT_CPU_GPU Float MultiScatterScale(Vector3f wo) const;
++    // Punk Ray (C0b): see SetMicrofacet.
++    PunkRayMicrofacet msMode = PunkRayMicrofacet::Single;
++    uint64_t msSeed = 0;
++    PBRT_CPU_GPU Float PDFSingle(Vector3f wo, Vector3f wi,
++                                 BxDFReflTransFlags sampleFlags) const;
++    PBRT_CPU_GPU Float PDFWalk(Vector3f wo, Vector3f wi,
++                               BxDFReflTransFlags sampleFlags) const;
++    PBRT_CPU_GPU pstd::optional<BSDFSample> SampleWalk(Vector3f wo, Float uc, Point2f u,
++                                                       TransportMode mode,
++                                                       BxDFReflTransFlags sampleFlags) const;
++    PBRT_CPU_GPU SampledSpectrum fWalk(Vector3f wo, Vector3f wi, TransportMode mode) const;
++    PBRT_CPU_GPU pstd::optional<BSDFSample> SampleSingle(Vector3f wo, Float uc, Point2f u,
++                                                         TransportMode mode,
++                                                         BxDFReflTransFlags sampleFlags) const;
++    PBRT_CPU_GPU SampledSpectrum fSingle(Vector3f wo, Vector3f wi, TransportMode mode) const;
++    PBRT_CPU_GPU void CompensationSplit(Float alpha, Float *kOut, Float *kIn) const;
++    PBRT_CPU_GPU SampledSpectrum fCompensation(Vector3f wo, Vector3f wi,
++                                               TransportMode mode) const;
++    PBRT_CPU_GPU Float CompensationSideProb(Vector3f wo,
++                                            BxDFReflTransFlags sampleFlags) const;
++    PBRT_CPU_GPU Float PDFCompensated(Vector3f wo, Vector3f wi,
++                                      BxDFReflTransFlags sampleFlags) const;
++    PBRT_CPU_GPU pstd::optional<BSDFSample> SampleCompensated(
++        Vector3f wo, Float uc, Point2f u, TransportMode mode,
++        BxDFReflTransFlags sampleFlags) const;
+     // Punk Ray: thin film (see SetFilm). Fr() is the interface reflectance for
+     // incidence cosine cosTheta_i (negative: from inside), Fresnel lerped
+     // with the film's spectral Airy reflectance by the film weight; the
+@@ -475,6 +526,42 @@ class ConductorBxDF {
+                   SampledSpectrum k)
+         : mfDistrib(mfDistrib), eta(eta), k(k) {}
+ 
++    // Punk Ray (CLOSUREPLAN C0b): microfacet multiple scattering (see
++    // DielectricBxDF::SetMicrofacet).
++    PBRT_CPU_GPU
++    void SetMicrofacet(PunkRayMicrofacet m, uint64_t seed) {
++        msMode = m;
++        msSeed = seed;
++    }
++    PBRT_CPU_GPU bool Walk() const {
++        return msMode == PunkRayMicrofacet::Walk && !mfDistrib.EffectivelySmooth();
++    }
++    PBRT_CPU_GPU bool Compensated() const {
++        return msMode == PunkRayMicrofacet::Compensated && !mfDistrib.EffectivelySmooth();
++    }
++    // Kulla-Conty 2017: Fms (1 - E(mu_o)) (1 - E(mu_i)) / (pi (1 - Eavg)), with
++    // E the F = 1 albedo and Fms = Favg^2 Eavg / (1 - Favg (1 - Eavg)).
++    PBRT_CPU_GPU SampledSpectrum fCompensation(Vector3f wo, Vector3f wi) const {
++        Float alpha = mfDistrib.MeanAlpha();
++        Float Eavg = PunkRayGgxAlbedoAvg(alpha);
++        if (Eavg >= 1)
++            return {};
++        Float g = (1 - PunkRayGgxAlbedo(AbsCosTheta(wo), alpha)) *
++                  (1 - PunkRayGgxAlbedo(AbsCosTheta(wi), alpha)) /
++                  (Pi * (1 - Eavg));
++        // Favg = 2 int F mu dmu (8-point Gauss-Legendre).
++        const Float x[8] = {0.0198551f, 0.1016668f, 0.2372338f, 0.4082827f,
++                            0.5917173f, 0.7627662f, 0.8983332f, 0.9801449f};
++        const Float w[8] = {0.0506143f, 0.1111905f, 0.1568533f, 0.1813419f,
++                            0.1813419f, 0.1568533f, 0.1111905f, 0.0506143f};
++        SampledSpectrum Favg(0.f);
++        for (int i = 0; i < 8; ++i)
++            Favg += w[i] * 2 * x[i] * FrComplex(x[i], eta, k);
++        SampledSpectrum Fms =
++            Favg * Favg * Eavg / (SampledSpectrum(1.f) - Favg * (1 - Eavg));
++        return Fms * g;
++    }
++
+     PBRT_CPU_GPU
+     BxDFFlags Flags() const {
+         return mfDistrib.EffectivelySmooth() ? BxDFFlags::SpecularReflection
+@@ -497,6 +584,40 @@ class ConductorBxDF {
+         // Sample microfacet normal $\wm$ and reflected direction $\wi$
+         if (wo.z == 0)
+             return {};
++        if (Walk()) {
++            // Punk Ray (C0b): microsurface walk; the weight is exact.
++            bool flip = wo.z < 0;
++            Vector3f woW = flip ? -wo : wo, wiW;
++            RNG rng(Hash(msSeed, uc), Hash(u));
++            SampledSpectrum weight;
++            if (!PunkRayMicrosurface(mfDistrib).SampleConductor(
++                    woW, u, rng, [&](Float c) { return FrComplex(c, eta, k); }, &wiW,
++                    &weight))
++                return {};
++            Vector3f wi = flip ? -wiW : wiW;
++            Float pdf = PDF(wo, wi, mode, BxDFReflTransFlags::All);
++            if (pdf == 0 || wi.z == 0)
++                return {};
++            BSDFSample bs(weight * pdf / AbsCosTheta(wi), wi, pdf,
++                          BxDFFlags::GlossyReflection);
++            bs.pdfIsProportional = true;
++            return bs;
++        }
++        if (Compensated()) {
++            // Punk Ray (C0b): single-scattering lobe or (MultiPdfWeight) cosine.
++            Float w = PunkRayMicrosurface(mfDistrib).MultiPdfWeight();
++            Vector3f wi;
++            if (uc < w) {
++                wi = SampleCosineHemisphere(u);
++                if (wo.z < 0)
++                    wi.z = -wi.z;
++            } else
++                wi = Reflect(wo, mfDistrib.Sample_wm(wo, u));
++            Float pdf = PDF(wo, wi, mode, sampleFlags);
++            if (!SameHemisphere(wo, wi) || pdf == 0 || wi.z == 0)
++                return {};
++            return BSDFSample(f(wo, wi, mode), wi, pdf, BxDFFlags::GlossyReflection);
++        }
+         Vector3f wm = mfDistrib.Sample_wm(wo, u);
+         Vector3f wi = Reflect(wo, wm);
+         if (!SameHemisphere(wo, wi))
+@@ -535,7 +656,19 @@ class ConductorBxDF {
+         // Evaluate Fresnel factor _F_ for conductor BRDF
+         SampledSpectrum F = FrComplex(AbsDot(wo, wm), eta, k);
+ 
+-        return mfDistrib.D(wm) * F * mfDistrib.G(wo, wi) / (4 * cosTheta_i * cosTheta_o);
++        SampledSpectrum fs =
++            mfDistrib.D(wm) * F * mfDistrib.G(wo, wi) / (4 * cosTheta_i * cosTheta_o);
++        if (Walk()) {
++            // Punk Ray (C0b): add the walk's higher orders (stochastic).
++            bool flip = wo.z < 0;
++            Vector3f woW = flip ? -wo : wo, wiW = flip ? -wi : wi;
++            RNG rng(Hash(msSeed, woW), Hash(wiW));
++            fs += PunkRayMicrosurface(mfDistrib).ConductorMulti(
++                      woW, wiW, rng, [&](Float c) { return FrComplex(c, eta, k); }) /
++                  cosTheta_i;
++        } else if (Compensated())
++            fs += fCompensation(wo, wi);
++        return fs;
+     }
+ 
+     PBRT_CPU_GPU
+@@ -553,7 +686,14 @@ class ConductorBxDF {
+         if (LengthSquared(wm) == 0)
+             return 0;
+         wm = FaceForward(Normalize(wm), Normal3f(0, 0, 1));
+-        return mfDistrib.PDF(wo, wm) / (4 * AbsDot(wo, wm));
++        Float pdf = mfDistrib.PDF(wo, wm) / (4 * AbsDot(wo, wm));
++        if (Walk() || Compensated()) {
++            // Punk Ray (C0b): deterministic pdf for MIS (the walk's own is
++            // unknown): the single-scattering pdf mixed with a cosine lobe.
++            Float w = PunkRayMicrosurface(mfDistrib).MultiPdfWeight();
++            pdf = (1 - w) * pdf + w * AbsCosTheta(wi) * InvPi;
++        }
++        return pdf;
+     }
+ 
+     PBRT_CPU_GPU
+@@ -567,6 +707,9 @@ class ConductorBxDF {
+     // ConductorBxDF Private Members
+     TrowbridgeReitzDistribution mfDistrib;
+     SampledSpectrum eta, k;
++    // Punk Ray (C0b)
++    PunkRayMicrofacet msMode = PunkRayMicrofacet::Single;
++    uint64_t msSeed = 0;
+ };
+ 
+ // TopOrBottomBxDF Definition
+@@ -714,8 +857,12 @@ class LayeredBxDF {
+             uc = r();
+             pstd::optional<BSDFSample> wis = exitInterface.Sample_f(
+                 wi, uc, Point2f(r(), r()), !mode, BxDFReflTransFlags::Transmission);
+-            if (!wis || !wis->f || wis->pdf == 0 || wis->wi.z == 0)
+-                continue;
++            // Punk Ray (C0a/C0b): a failed exit sample only
++            // removes the terms that use it. Dropping the whole walk also drops
++            // the other strategy's terms: biased whenever the exit interface
++            // samples unconditionally (microsurface walk: it fails when the
++            // walk leaves by reflection).
++            bool haveWis = wis && wis->f && wis->pdf != 0 && wis->wi.z != 0;
+ 
+             // Declare state for random walk through BSDF layers
+             SampledSpectrum beta = wos->f * AbsCosTheta(wos->wi) / wos->pdf;
+@@ -755,11 +902,14 @@ class LayeredBxDF {
+                     if (0 < zp && zp < thickness) {
+                         // Handle scattering event in layered BSDF medium
+                         // Account for scattering through _exitInterface_ using _wis_
+-                        Float wt = 1;
+-                        if (!IsSpecular(exitInterface.Flags()))
+-                            wt = PowerHeuristic(1, wis->pdf, 1, phase.PDF(-w, -wis->wi));
+-                        f += beta * albedo * phase.p(-w, -wis->wi) * wt *
+-                             Tr(zp - exitZ, wis->wi) * wis->f / wis->pdf;
++                        if (haveWis) {
++                            Float wt = 1;
++                            if (!IsSpecular(exitInterface.Flags()))
++                                wt = PowerHeuristic(1, wis->pdf, 1,
++                                                    phase.PDF(-w, -wis->wi));
++                            f += beta * albedo * phase.p(-w, -wis->wi) * wt *
++                                 Tr(zp - exitZ, wis->wi) * wis->f / wis->pdf;
++                        }
+ 
+                         // Sample phase function and update layered path state
+                         Point2f u{r(), r()};
+@@ -803,7 +953,7 @@ class LayeredBxDF {
+ 
+                 } else {
+                     // Account for scattering at _nonExitInterface_
+-                    if (!IsSpecular(nonExitInterface.Flags())) {
++                    if (haveWis && !IsSpecular(nonExitInterface.Flags())) {
+                         // Add NEE contribution along presampled _wis_ direction
+                         Float wt = 1;
+                         if (!IsSpecular(exitInterface.Flags()))
+diff --git a/src/pbrt/cmd/punkray_albedo_gen.cpp b/src/pbrt/cmd/punkray_albedo_gen.cpp
+index 0cd5fef..e8c7a03 100644
+--- a/src/pbrt/cmd/punkray_albedo_gen.cpp
++++ b/src/pbrt/cmd/punkray_albedo_gen.cpp
+@@ -47,6 +47,7 @@ int main(int argc, char *argv[]) {
+     InParallel(kAlbedoEta * kAlbedoRough, [&](int i) { PunkRayFillAlbedoEntry(t.get(), i); });
+     InParallel(kSheenAlpha, [&](int ia) { PunkRayFillSheenRow(t.get(), ia); });
+     InParallel(kAlbedoRough, [&](int ir) { PunkRayFillGgxRow(t.get(), ir); });
++    PunkRayFillAlbedoAverages(t.get());
+ 
+     const std::string tmp = std::string(argv[1]) + ".tmp";
+     FILE *f = fopen(tmp.c_str(), "w");
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index fd90aa5..655e6a8 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -351,7 +351,9 @@ PBRT_CPU_GPU CoatedDiffuseBxDF CoatedDiffuseMaterial::GetBxDF(TextureEvaluator t
+     SampledSpectrum a = Clamp(texEval(albedo, ctx, lambda), 0, 1);
+     Float gg = Clamp(texEval(g, ctx), -1, 1);
+ 
+-    return CoatedDiffuseBxDF(DielectricBxDF(sampledEta, distrib), DiffuseBxDF(r), thick,
++    DielectricBxDF top(sampledEta, distrib);
++    top.SetMicrofacet(punkrayMicrofacet, PunkRayWalkSeed(lambda));
++    return CoatedDiffuseBxDF(top, DiffuseBxDF(r), thick,
+                              a, gg, maxDepth, nSamples);
+ }
+ 
+@@ -462,9 +464,12 @@ PBRT_CPU_GPU CoatedConductorBxDF CoatedConductorMaterial::GetBxDF(TextureEvaluat
+     SampledSpectrum a = Clamp(texEval(albedo, ctx, lambda), 0, 1);
+     Float gg = Clamp(texEval(g, ctx), -1, 1);
+ 
+-    return CoatedConductorBxDF(DielectricBxDF(ieta, interfaceDistrib),
+-                               ConductorBxDF(conductorDistrib, ce, ck), thick, a, gg,
+-                               maxDepth, nSamples);
++    DielectricBxDF top(ieta, interfaceDistrib);
++    ConductorBxDF bottom(conductorDistrib, ce, ck);
++    uint64_t seed = PunkRayWalkSeed(lambda);
++    top.SetMicrofacet(punkrayMicrofacet, seed);
++    bottom.SetMicrofacet(punkrayMicrofacet, seed ^ 0x9e3779b97f4a7c15ull);
++    return CoatedConductorBxDF(top, bottom, thick, a, gg, maxDepth, nSamples);
+ }
+ 
+ template PBRT_CPU_GPU CoatedConductorBxDF CoatedConductorMaterial::GetBxDF(
+@@ -855,6 +860,16 @@ std::string PunkRayNormalMap::ToString() const {
+ 
+ STAT_COUNTER("Scene/Materials", nMaterialsCreated);
+ 
++PunkRayMicrofacet PunkRayMicrofacetFromString(const std::string &s, const FileLoc *loc) {
++    if (s == "single")
++        return PunkRayMicrofacet::Single;
++    if (s == "walk")
++        return PunkRayMicrofacet::Walk;
++    if (s == "compensated")
++        return PunkRayMicrofacet::Compensated;
++    ErrorExit(loc, "%s: unknown \"punkraymicrofacet\" (single, walk, compensated).", s);
++}
++
+ Material Material::Create(const std::string &name,
+                           const TextureParameterDictionary &parameters, Image *normalMapImage,
+                           /*const */ std::map<std::string, Material> &namedMaterials,
+@@ -914,6 +929,23 @@ Material Material::Create(const std::string &name,
+     if (!material)
+         ErrorExit(loc, "%s: unable to create material.", name);
+ 
++    // Punk Ray (CLOSUREPLAN C0b): microfacet multiple scattering.
++    if (name == "conductor" || name == "dielectric" || name == "coateddiffuse" ||
++        name == "coatedconductor") {
++        PunkRayMicrofacet mf = PunkRayMicrofacetFromString(
++            parameters.GetOneString("punkraymicrofacet", Options->punkrayMicrofacet), loc);
++        if (mf == PunkRayMicrofacet::Compensated)
++            PunkRayInitDielectricAlbedo();
++        if (auto *m = material.CastOrNullptr<ConductorMaterial>())
++            m->SetPunkRayMicrofacet(mf);
++        else if (auto *m = material.CastOrNullptr<DielectricMaterial>())
++            m->SetPunkRayMicrofacet(mf);
++        else if (auto *m = material.CastOrNullptr<CoatedDiffuseMaterial>())
++            m->SetPunkRayMicrofacet(mf);
++        else if (auto *m = material.CastOrNullptr<CoatedConductorMaterial>())
++            m->SetPunkRayMicrofacet(mf);
++    }
++
+     parameters.ReportUnused();
+     ++nMaterialsCreated;
+     return material;
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index c57d51a..59f9559 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -279,6 +279,11 @@ class DielectricMaterial {
+ 
+     std::string ToString() const;
+ 
++    // Punk Ray (CLOSUREPLAN C0b): microfacet multiple scattering of the
++    // rough lobes ("string punkraymicrofacet").
++    void SetPunkRayMicrofacet(PunkRayMicrofacet m) { punkrayMicrofacet = m; }
++    PunkRayMicrofacet punkrayMicrofacet = PunkRayMicrofacet::Single;
++
+     template <typename TextureEvaluator>
+     PBRT_CPU_GPU void GetBSSRDF(TextureEvaluator texEval, MaterialEvalContext ctx,
+                                 SampledWavelengths &lambda) const {}
+@@ -312,6 +317,7 @@ class DielectricMaterial {
+         if (tint)
+             t = Clamp(texEval(tint, ctx, lambda), 0, 1);
+         DielectricBxDF bxdf(sampledEta, distrib, t, topWeight, multiScatter);
++        bxdf.SetMicrofacet(punkrayMicrofacet, PunkRayWalkSeed(lambda));
+         if (uReflRoughness) {
+             // Punk Ray: reflection with its own roughness (same remap rule).
+             Float ur = texEval(uReflRoughness, ctx), vr = texEval(vReflRoughness, ctx);
+@@ -700,7 +706,9 @@ class ConductorMaterial {
+             ks = 2 * Sqrt(r) / Sqrt(ClampZero(SampledSpectrum(1) - r));
+         }
+         TrowbridgeReitzDistribution distrib(uRough, vRough);
+-        return ConductorBxDF(distrib, etas, ks);
++        ConductorBxDF bxdf(distrib, etas, ks);
++        bxdf.SetMicrofacet(punkrayMicrofacet, PunkRayWalkSeed(lambda));
++        return bxdf;
+     }
+ 
+     ConductorMaterial(SpectrumTexture eta, SpectrumTexture k, SpectrumTexture reflectance,
+@@ -734,6 +742,11 @@ class ConductorMaterial {
+ 
+     std::string ToString() const;
+ 
++    // Punk Ray (CLOSUREPLAN C0b): microfacet multiple scattering of the
++    // rough lobes ("string punkraymicrofacet").
++    void SetPunkRayMicrofacet(PunkRayMicrofacet m) { punkrayMicrofacet = m; }
++    PunkRayMicrofacet punkrayMicrofacet = PunkRayMicrofacet::Single;
++
+   private:
+     // ConductorMaterial Private Data
+     FloatTexture displacement;
+@@ -797,6 +810,11 @@ class CoatedDiffuseMaterial {
+ 
+     std::string ToString() const;
+ 
++    // Punk Ray (CLOSUREPLAN C0b): microfacet multiple scattering of the
++    // rough lobes ("string punkraymicrofacet").
++    void SetPunkRayMicrofacet(PunkRayMicrofacet m) { punkrayMicrofacet = m; }
++    PunkRayMicrofacet punkrayMicrofacet = PunkRayMicrofacet::Single;
++
+   private:
+     // CoatedDiffuseMaterial Private Members
+     FloatTexture displacement;
+@@ -1084,6 +1102,11 @@ class CoatedConductorMaterial {
+ 
+     std::string ToString() const;
+ 
++    // Punk Ray (CLOSUREPLAN C0b): microfacet multiple scattering of the
++    // rough lobes ("string punkraymicrofacet").
++    void SetPunkRayMicrofacet(PunkRayMicrofacet m) { punkrayMicrofacet = m; }
++    PunkRayMicrofacet punkrayMicrofacet = PunkRayMicrofacet::Single;
++
+   private:
+     // CoatedConductorMaterial Private Members
+     FloatTexture displacement;
+diff --git a/src/pbrt/options.h b/src/pbrt/options.h
+index e07c94e..c4ab80b 100644
+--- a/src/pbrt/options.h
++++ b/src/pbrt/options.h
+@@ -52,6 +52,9 @@ struct PBRTOptions : BasicPBRTOptions {
+     // Punk Ray (PERFPLAN P2): --tiled-textures <dir|1|0>, texture tile files
+     // (util/punkraytiles.h); empty: PUNKRAY_TILED_TEXTURES decides.
+     std::string tiledTextures;
++    // Punk Ray (CLOSUREPLAN C0b): default "punkraymicrofacet" of rough lobes
++    // (walk | compensated | single: stock pbrt); PUNKRAY_MICROFACET overrides.
++    std::string punkrayMicrofacet = "walk";
+     LogLevel logLevel = LogLevel::Error;
+     std::string logFile;
+     bool logUtilization = false;
+diff --git a/src/pbrt/pbrt.cpp b/src/pbrt/pbrt.cpp
+index c6dd53e..e83ece6 100644
+--- a/src/pbrt/pbrt.cpp
++++ b/src/pbrt/pbrt.cpp
+@@ -63,6 +63,8 @@ static LONG WINAPI handleExceptions(PEXCEPTION_POINTERS info) {
+ // API Function Definitions
+ void InitPBRT(const PBRTOptions &opt) {
+     Options = new PBRTOptions(opt);
++    if (const char *m = getenv("PUNKRAY_MICROFACET"))
++        Options->punkrayMicrofacet = m;
+     // API Initialization
+ 
+     Imf::setGlobalThreadCount(opt.nThreads ? opt.nThreads : AvailableCores());
+diff --git a/src/pbrt/punkrayalbedo.h b/src/pbrt/punkrayalbedo.h
+index ec26573..75d3b95 100644
+--- a/src/pbrt/punkrayalbedo.h
++++ b/src/pbrt/punkrayalbedo.h
+@@ -35,6 +35,9 @@ struct PunkRayAlbedoTables {
+     float sheen[kSheenAlpha][kSheenCos];
+     // GGX reflection with a Fresnel term of 1 (a white metal), single scattering.
+     float ggx[kAlbedoRough][kAlbedoCos];
++    // Cosine-weighted averages (2 int E mu dmu) of rt and ggx (CLOSUREPLAN C0b).
++    float rtAvg[2][kAlbedoEta][kAlbedoRough];
++    float ggxAvg[kAlbedoRough];
+ };
+ 
+ // The tables (punkrayalbedo_tables.cpp, generated).
+@@ -177,6 +180,25 @@ inline void PunkRayFillGgxRow(PunkRayAlbedoTables *t, int ir) {
+     }
+ }
+ 
++// The averages, once every rt and ggx entry is filled: trapezoid on the cosine grid.
++inline void PunkRayFillAlbedoAverages(PunkRayAlbedoTables *t) {
++    auto avg = [](const float *e) {
++        double sum = 0;
++        for (int ic = 0; ic + 1 < kAlbedoCos; ++ic) {
++            const double m0 = double(ic) / (kAlbedoCos - 1);
++            const double m1 = double(ic + 1) / (kAlbedoCos - 1);
++            sum += 0.5 * (e[ic] * m0 + e[ic + 1] * m1) * (m1 - m0);
++        }
++        return float(std::min(2 * sum, 1.0));
++    };
++    for (int ir = 0; ir < kAlbedoRough; ++ir) {
++        t->ggxAvg[ir] = avg(t->ggx[ir]);
++        for (int side = 0; side < 2; ++side)
++            for (int ie = 0; ie < kAlbedoEta; ++ie)
++                t->rtAvg[side][ie][ir] = avg(t->rt[side][ie][ir]);
++    }
++}
++
+ }  // namespace pbrt
+ 
+ #endif  // PBRT_PUNKRAYALBEDO_H
+diff --git a/src/pbrt/punkraymicrosurface_test.cpp b/src/pbrt/punkraymicrosurface_test.cpp
+new file mode 100644
+index 0000000..6c7f931
+--- /dev/null
++++ b/src/pbrt/punkraymicrosurface_test.cpp
+@@ -0,0 +1,260 @@
++// Punk Ray (CLOSUREPLAN C0b): tests of the multiple-scattering microfacet lobes
++// (util/punkraymicrosurface.h through ConductorBxDF / DielectricBxDF).
++//
++// f() and Sample_f() are independent estimators of the same BSDF: sampling
++// walks all orders, f() adds the closed-form single scattering to a
++// next-event estimate of the rest. The tests compare them per outgoing-angle
++// bin, check energy (lossless microsurfaces reflect + transmit everything)
++// and reciprocity.
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/bxdfs.h>
++#include <pbrt/util/rng.h>
++#include <pbrt/util/sampling.h>
++
++#include <vector>
++
++using namespace pbrt;
++
++namespace {
++
++constexpr int kBins = 8;  // cos(theta_i) bins per hemisphere (2 * kBins total)
++
++int BinOf(Vector3f wi) {
++    int b = std::min<int>(kBins - 1, int(std::abs(wi.z) * kBins));
++    return wi.z > 0 ? kBins + b : kBins - 1 - b;
++}
++
++struct Albedo {
++    std::vector<double> bins = std::vector<double>(2 * kBins, 0.);
++    double R() const {
++        double s = 0;
++        for (int i = kBins; i < 2 * kBins; ++i) s += bins[i];
++        return s;
++    }
++    double T() const {
++        double s = 0;
++        for (int i = 0; i < kBins; ++i) s += bins[i];
++        return s;
++    }
++};
++
++template <typename MakeBxDF>
++Albedo SampledAlbedo(MakeBxDF make, Vector3f wo, TransportMode mode, int n) {
++    Albedo a;
++    RNG rng(7);
++    for (int i = 0; i < n; ++i) {
++        auto bxdf = make(uint64_t(i) * 2654435761ull);
++        Float uc = rng.Uniform<Float>();
++        Float u0 = rng.Uniform<Float>(), u1 = rng.Uniform<Float>();
++        pstd::optional<BSDFSample> bs = bxdf.Sample_f(wo, uc, Point2f(u0, u1), mode);
++        if (!bs || bs->pdf == 0)
++            continue;
++        a.bins[BinOf(bs->wi)] += bs->f[0] * AbsCosTheta(bs->wi) / bs->pdf / n;
++    }
++    return a;
++}
++
++// Integral of f() over wi. Half the directions are uniform, half come from
++// _lobe_ (the single-scattering lobe, which has a closed-form pdf): uniform ones
++// alone hardly ever hit a narrow lobe, and the result was mostly noise (alpha
++// 0.05: up to 6% off, depending on the compiler's order of evaluation).
++template <typename MakeBxDF, typename Lobe>
++Albedo IntegratedAlbedo(MakeBxDF make, const Lobe &lobe, Vector3f wo, TransportMode mode, int n,
++                        bool sphere, int seed = 11) {
++    Albedo a;
++    RNG rng(seed);
++    const Float uniformPDF = sphere ? UniformSpherePDF() : UniformHemispherePDF();
++    for (int i = 0; i < n; ++i) {
++        auto bxdf = make(uint64_t(i) * 40503ull + 17);
++        Float uc = rng.Uniform<Float>();
++        Float u0 = rng.Uniform<Float>(), u1 = rng.Uniform<Float>();
++        Vector3f wi;
++        if (i & 1) {
++            pstd::optional<BSDFSample> bs = lobe.Sample_f(
++                wo, uc, Point2f(u0, u1), mode, BxDFReflTransFlags::All);
++            if (!bs)
++                continue;
++            wi = bs->wi;
++        } else {
++            wi = sphere ? SampleUniformSphere(Point2f(u0, u1))
++                        : SampleUniformHemisphere(Point2f(u0, u1));
++            if (!sphere && wo.z < 0)
++                wi = -wi;
++        }
++        Float pdf = 0.5f * (uniformPDF + lobe.PDF(wo, wi, mode, BxDFReflTransFlags::All));
++        SampledSpectrum f = bxdf.f(wo, wi, mode);
++        a.bins[BinOf(wi)] += f[0] * AbsCosTheta(wi) / pdf / n;
++    }
++    return a;
++}
++
++Vector3f Dir(Float cosTheta, Float phi = 0.3f) {
++    Float s = SafeSqrt(1 - cosTheta * cosTheta);
++    return Vector3f(s * std::cos(phi), s * std::sin(phi), cosTheta);
++}
++
++ConductorBxDF WhiteConductor(Float alpha, uint64_t seed, PunkRayMicrofacet mode) {
++    // eta 1, k huge: F = 1 to within 1e-6.
++    ConductorBxDF b(TrowbridgeReitzDistribution(alpha, alpha), SampledSpectrum(1.f),
++                    SampledSpectrum(2000.f));
++    b.SetMicrofacet(mode, seed);
++    return b;
++}
++
++DielectricBxDF Glass(Float alpha, uint64_t seed, Float eta = 1.5f,
++                     PunkRayMicrofacet mode = PunkRayMicrofacet::Walk) {
++    DielectricBxDF b(eta, TrowbridgeReitzDistribution(alpha, alpha));
++    b.SetMicrofacet(mode, seed);
++    return b;
++}
++
++}  // namespace
++
++TEST(PunkRayMicrosurface, ConductorEnergy) {
++    for (Float alpha : {0.05f, 0.2f, 0.5f, 1.0f}) {
++        for (Float mu : {1.0f, 0.5f, 0.1f}) {
++            Vector3f wo = Dir(mu);
++            auto make = [&](uint64_t s) {
++                return WhiteConductor(alpha, s, PunkRayMicrofacet::Walk);
++            };
++            Albedo smp = SampledAlbedo(make, wo, TransportMode::Radiance, 200000);
++            const ConductorBxDF lobe = WhiteConductor(alpha, 0, PunkRayMicrofacet::Single);
++            Albedo itg =
++                IntegratedAlbedo(make, lobe, wo, TransportMode::Radiance, 400000, false);
++            Albedo single = IntegratedAlbedo([&](uint64_t) { return lobe; }, lobe, wo,
++                                             TransportMode::Radiance, 400000, false);
++            EXPECT_NEAR(smp.R(), 1.0, 0.004) << "alpha " << alpha << " mu " << mu;
++            EXPECT_NEAR(itg.R(), 1.0, 0.01) << "alpha " << alpha << " mu " << mu;
++            // Per-bin agreement of the two estimators.
++            for (int b = kBins; b < 2 * kBins; ++b)
++                EXPECT_NEAR(smp.bins[b], itg.bins[b], 0.01 + 0.04 * smp.bins[b])
++                    << "alpha " << alpha << " mu " << mu << " bin " << b;
++            if (alpha >= 0.5f)
++                EXPECT_LT(single.R(), 0.97);  // the energy the walk restores
++        }
++    }
++}
++
++TEST(PunkRayMicrosurface, DielectricEnergy) {
++    for (Float alpha : {0.05f, 0.2f, 0.5f, 1.0f}) {
++        for (Float mu : {1.0f, 0.5f, 0.1f, -0.9f, -0.5f}) {
++            Vector3f wo = Dir(mu);
++            auto make = [&](uint64_t s) { return Glass(alpha, s); };
++            // Importance mode carries power: R + T = 1 from either side.
++            Albedo smp = SampledAlbedo(make, wo, TransportMode::Importance, 200000);
++            Albedo itg = IntegratedAlbedo(make, Glass(alpha, 0, 1.5f, PunkRayMicrofacet::Single),
++                                          wo, TransportMode::Importance, 600000, true);
++            EXPECT_NEAR(smp.R() + smp.T(), 1.0, 0.004) << "alpha " << alpha << " mu " << mu;
++            EXPECT_NEAR(itg.R() + itg.T(), 1.0, 0.01) << "alpha " << alpha << " mu " << mu;
++            for (int b = 0; b < 2 * kBins; ++b)
++                EXPECT_NEAR(smp.bins[b], itg.bins[b], 0.01 + 0.06 * smp.bins[b])
++                    << "alpha " << alpha << " mu " << mu << " bin " << b;
++        }
++    }
++}
++
++TEST(PunkRayMicrosurface, Reciprocity) {
++    // Conductor: f(wo, wi) = f(wi, wo). Dielectric: the Radiance-mode f(wo, wi)
++    // equals the Importance-mode f(wi, wo) (pbrt's adjoint convention).
++    // Both are stochastic: compare means over many seeds.
++    const int n = 20000;
++    for (Float alpha : {0.3f, 0.8f}) {
++        // bt: inside, near the refracted direction (single scattering reaches it).
++        Vector3f a = Dir(0.8f, 0.2f), b = Dir(0.35f, 2.4f), bt = Dir(-0.85f, 0.2f + Pi);
++        double c1 = 0, c2 = 0, r1 = 0, r2 = 0, t1 = 0, t2 = 0;
++        for (int i = 0; i < n; ++i) {
++            auto c = WhiteConductor(alpha, 1000 + i, PunkRayMicrofacet::Walk);
++            c1 += c.f(a, b, TransportMode::Radiance)[0] / n;
++            c2 += c.f(b, a, TransportMode::Radiance)[0] / n;
++            auto g = Glass(alpha, 5000 + i);
++            r1 += g.f(a, b, TransportMode::Radiance)[0] / n;
++            r2 += g.f(b, a, TransportMode::Importance)[0] / n;
++            t1 += g.f(a, bt, TransportMode::Radiance)[0] / n;
++            t2 += g.f(bt, a, TransportMode::Importance)[0] / n;
++        }
++        EXPECT_NEAR(c1 / c2, 1.0, 0.03) << alpha;
++        EXPECT_NEAR(r1 / r2, 1.0, 0.03) << alpha;
++        EXPECT_NEAR(t1 / t2, 1.0, 0.03) << alpha;
++    }
++}
++
++TEST(PunkRayMicrosurface, SingleScatteringUnchangedForReflection) {
++    // The walk's closed-form single scattering of a conductor is pbrt's lobe:
++    // at low roughness (little multiple scattering) f agrees closely.
++    for (Float mu : {0.9f, 0.4f}) {
++        Vector3f wo = Dir(mu), wi = Dir(mu, 0.3f + Pi);
++        double fw = 0;
++        const int n = 4000;
++        for (int i = 0; i < n; ++i)
++            fw += WhiteConductor(0.05f, i, PunkRayMicrofacet::Walk)
++                      .f(wo, wi, TransportMode::Radiance)[0] / n;
++        Float fs = WhiteConductor(0.05f, 0, PunkRayMicrofacet::Single)
++                       .f(wo, wi, TransportMode::Radiance)[0];
++        EXPECT_NEAR(fw / fs, 1.0, 0.01) << mu;
++    }
++}
++
++
++// Compensated mode (opt-in fast path): deterministic, energy-conserving by
++// construction (up to the tables), reciprocal; its error against the walk
++// is printed per angle bin.
++TEST(PunkRayMicrosurface, CompensatedEnergyAndError) {
++    PunkRayInitDielectricAlbedo();
++    for (Float alpha : {0.05f, 0.2f, 0.5f, 1.0f}) {
++        for (Float mu : {1.0f, 0.5f, 0.1f}) {
++            Vector3f wo = Dir(mu);
++            auto comp = [&](uint64_t s) {
++                return WhiteConductor(alpha, s, PunkRayMicrofacet::Compensated);
++            };
++            auto walk = [&](uint64_t s) {
++                return WhiteConductor(alpha, s, PunkRayMicrofacet::Walk);
++            };
++            Albedo c = SampledAlbedo(comp, wo, TransportMode::Radiance, 200000);
++            Albedo ci = IntegratedAlbedo(comp, WhiteConductor(alpha, 0, PunkRayMicrofacet::Single),
++                                         wo, TransportMode::Radiance, 400000, false);
++            Albedo w = SampledAlbedo(walk, wo, TransportMode::Radiance, 400000);
++            EXPECT_NEAR(c.R(), 1.0, 0.015) << "conductor alpha " << alpha << " mu " << mu;
++            EXPECT_NEAR(ci.R(), c.R(), 0.01) << "conductor alpha " << alpha << " mu " << mu;
++            double err = 0;
++            for (int b = kBins; b < 2 * kBins; ++b)
++                err += std::abs(c.bins[b] - w.bins[b]);
++            printf("conductor alpha %.2f mu %.1f  E comp %.4f walk %.4f  L1(bins) %.4f\n",
++                   alpha, mu, c.R(), w.R(), err);
++        }
++        for (Float mu : {1.0f, 0.5f, 0.1f, -0.9f, -0.5f}) {
++            Vector3f wo = Dir(mu);
++            auto comp = [&](uint64_t s) {
++                return Glass(alpha, s, 1.5f, PunkRayMicrofacet::Compensated);
++            };
++            auto walk = [&](uint64_t s) { return Glass(alpha, s); };
++            Albedo c = SampledAlbedo(comp, wo, TransportMode::Importance, 200000);
++            Albedo w = SampledAlbedo(walk, wo, TransportMode::Importance, 400000);
++            EXPECT_NEAR(c.R() + c.T(), 1.0, 0.02) << "glass alpha " << alpha << " mu " << mu;
++            double err = 0;
++            for (int b = 0; b < 2 * kBins; ++b)
++                err += std::abs(c.bins[b] - w.bins[b]);
++            printf("glass     alpha %.2f mu %+.1f  R/T comp %.4f/%.4f walk %.4f/%.4f  "
++                   "L1(bins) %.4f\n",
++                   alpha, mu, c.R(), c.T(), w.R(), w.T(), err);
++        }
++    }
++}
++
++TEST(PunkRayMicrosurface, CompensatedReciprocity) {
++    PunkRayInitDielectricAlbedo();
++    for (Float alpha : {0.3f, 0.8f}) {
++        Vector3f a = Dir(0.8f, 0.2f), b = Dir(0.35f, 2.4f), bt = Dir(-0.45f, 2.4f);
++        auto c = WhiteConductor(alpha, 0, PunkRayMicrofacet::Compensated);
++        EXPECT_NEAR(c.f(a, b, TransportMode::Radiance)[0] /
++                        c.f(b, a, TransportMode::Radiance)[0], 1.0, 1e-4);
++        auto g = Glass(alpha, 0, 1.5f, PunkRayMicrofacet::Compensated);
++        EXPECT_NEAR(g.f(a, b, TransportMode::Radiance)[0] /
++                        g.f(b, a, TransportMode::Importance)[0], 1.0, 1e-4);
++        EXPECT_NEAR(g.f(a, bt, TransportMode::Radiance)[0] /
++                        g.f(bt, a, TransportMode::Importance)[0], 1.0, 1e-4);
++    }
++}
+diff --git a/src/pbrt/util/punkraymicrosurface.h b/src/pbrt/util/punkraymicrosurface.h
+new file mode 100644
+index 0000000..dc602ab
+--- /dev/null
++++ b/src/pbrt/util/punkraymicrosurface.h
+@@ -0,0 +1,380 @@
++// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
++// The pbrt source code is licensed under the Apache License, Version 2.0.
++// SPDX: Apache-2.0
++//
++// Punk Ray (CLOSUREPLAN C0b): multiple-scattering microfacet lobes.
++//
++// The microsurface random walk of Heitz, Hanika, d'Eon and Dachsbacher 2016
++// ("Multiple-Scattering Microfacet BSDFs with the Smith Model"): a GGX
++// (Trowbridge-Reitz) Smith microsurface with uniformly distributed heights in
++// [-1, 1]. A ray walks the microsurface until it leaves it; every bounce picks
++// a visible normal, then reflects (conductor) or reflects / refracts by
++// Fresnel (dielectric). The microsurface is lossless where its Fresnel is:
++// an F = 1 conductor and a clear dielectric reflect + transmit everything.
++//
++// Its single-scattering term is the classic microfacet BSDF with height-
++// correlated masking-shadowing:
++//   reflection    G2 = 1 / (1 + L(wo) + L(wi))        (as pbrt)
++//   transmission  G2 = B(1 + L(wo), 1 + L(wi))         (Beta function; pbrt
++//                 uses the reflection form for transmission too)
++// so the lobes evaluate the single-scattering term in closed form and add
++// the higher orders with a stochastic estimate (next-event estimation along
++// the walk), while sampling walks all orders and returns the exact weight.
++//
++// Conventions: the walk starts on wo's side, travelling -wo (as pbrt samples
++// from wo), and its phase functions are normalized densities, so it carries
++// power: its value is the Importance-mode f |cos wi|. Radiance mode divides
++// net transmission by etap^2 like DielectricBxDF does.
++
++#ifndef PBRT_UTIL_PUNKRAYMICROSURFACE_H
++#define PBRT_UTIL_PUNKRAYMICROSURFACE_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/util/math.h>
++#include <pbrt/util/rng.h>
++#include <pbrt/util/scattering.h>
++#include <pbrt/util/spectrum.h>
++#include <pbrt/util/vecmath.h>
++
++#include <cmath>
++#include <limits>
++
++namespace pbrt {
++
++// How a rough lobe treats microfacet multiple scattering
++// ("string punkraymicrofacet").
++enum class PunkRayMicrofacet : uint8_t {
++    Single = 0,       // pbrt's single scattering (loses energy)
++    Walk = 1,         // microsurface random walk (reference)
++    Compensated = 2,  // tabulated energy compensation (opt-in approximation)
++};
++
++// Bounce cap of a walk. Russian roulette on the weight ends almost every
++// walk long before; the cap only guards against pathological directions.
++static constexpr int PunkRayMicrosurfaceMaxOrder = 256;
++
++PBRT_CPU_GPU inline Float PunkRayLGamma(Float x) {
++#ifdef PBRT_IS_GPU_CODE
++    return lgammaf(x);
++#else
++    return std::lgamma(x);
++#endif
++}
++
++class PunkRayMicrosurface {
++  public:
++    PBRT_CPU_GPU
++    explicit PunkRayMicrosurface(const TrowbridgeReitzDistribution &d)
++        : ax(d.AlphaX()), ay(d.AlphaY()) {}
++    PBRT_CPU_GPU PunkRayMicrosurface(Float ax, Float ay) : ax(ax), ay(ay) {}
++
++    static constexpr Float Inf = std::numeric_limits<Float>::infinity();
++
++    // GGX normal distribution (normals in the upper hemisphere only).
++    PBRT_CPU_GPU Float D(Vector3f wm) const {
++        if (wm.z <= 0)
++            return 0;
++        Float c2 = Sqr(wm.z);
++        Float e = Sqr(wm.x / ax) + Sqr(wm.y / ay);
++        return 1 / (Pi * ax * ay * Sqr(c2 + e));
++    }
++
++    // Smith Lambda for a direction's magnitude: L(w) for w.z > 0.
++    PBRT_CPU_GPU Float LambdaUp(Vector3f w) const {
++        Float z2 = Sqr(w.z);
++        Float s2 = Sqr(w.x * ax) + Sqr(w.y * ay);
++        if (z2 <= 0)
++            return Inf;
++        return (std::sqrt(1 + s2 / z2) - 1) / 2;
++    }
++    // Signed Lambda: L(-w) = -1 - L(w).
++    PBRT_CPU_GPU Float Lambda(Vector3f w) const {
++        return w.z >= 0 ? LambdaUp(w) : -1 - LambdaUp(w);
++    }
++
++    // Uniform height distribution on [-1, 1].
++    PBRT_CPU_GPU static Float C1(Float h) { return Clamp(0.5f * (h + 1), 0, 1); }
++    PBRT_CPU_GPU static Float InvC1(Float u) { return Clamp(2 * u - 1, -1, 1); }
++    PBRT_CPU_GPU static Float Top() { return 1.5f; }  // above every microfacet
++
++    // Probability that a ray leaving height h along w escapes upward.
++    PBRT_CPU_GPU Float G1(Vector3f w, Float h) const {
++        if (w.z >= 0.9999f)
++            return 1;
++        if (w.z <= 0)
++            return 0;
++        return std::pow(C1(h), LambdaUp(w));
++    }
++
++    // Next intersection height of a ray at height hr travelling along wr,
++    // or +Inf when it leaves the microsurface.
++    PBRT_CPU_GPU Float SampleHeight(Vector3f wr, Float hr, Float U) const {
++        if (wr.z > 0.9999f)
++            return Inf;
++        if (wr.z < -0.9999f)
++            return InvC1(U * C1(hr));
++        if (std::abs(wr.z) < 1e-4f)
++            return hr;
++        Float g1 = G1(wr, hr);
++        if (U > 1 - g1)
++            return Inf;
++        Float L = Lambda(wr);
++        return InvC1(C1(hr) / std::pow(1 - U, 1 / L));
++    }
++
++    // Visible projected area of the microsurface from w (any w).
++    PBRT_CPU_GPU Float ProjectedArea(Vector3f w) const {
++        if (w.z > 0.9999f)
++            return 1;
++        if (w.z < -0.9999f)
++            return 0;
++        if (w.z >= 0)
++            return w.z * (1 + LambdaUp(w));
++        return -w.z * LambdaUp(w);  // |w.z| L(-w)
++    }
++
++    // Density of visible normals wm seen from wi (any wi).
++    PBRT_CPU_GPU Float Dwi(Vector3f wi, Vector3f wm) const {
++        Float c = Dot(wi, wm);
++        if (wm.z <= 0 || c <= 0)
++            return 0;
++        Float pa = ProjectedArea(wi);
++        if (pa <= 0)
++            return 0;
++        return c * D(wm) / pa;
++    }
++
++    // Sample a visible normal seen from wi, wi anywhere on the sphere
++    // (Dupuy & Benyoub 2023: spherical caps in the stretched configuration;
++    // the cap z >= -wi.z keeps the normal in the upper hemisphere, which also
++    // covers directions below the horizon).
++    PBRT_CPU_GPU Vector3f SampleVNDF(Vector3f wi, Point2f u) const {
++        Vector3f wis = Normalize(Vector3f(ax * wi.x, ay * wi.y, wi.z));
++        Float phi = 2 * Pi * u[1];
++        Float z = (1 - u[0]) * (1 + wis.z) - wis.z;
++        Float sinTheta = SafeSqrt(1 - z * z);
++        Vector3f c(sinTheta * std::cos(phi), sinTheta * std::sin(phi), z);
++        Vector3f h = c + wis;
++        if (LengthSquared(h) == 0)
++            return Vector3f(0, 0, 1);
++        Vector3f wm(ax * h.x, ay * h.y, std::max<Float>(h.z, 1e-7f));
++        return Normalize(wm);
++    }
++
++    // Classic single-scattering masking-shadowing of this microsurface.
++    PBRT_CPU_GPU Float G2Reflection(Vector3f wo, Vector3f wi) const {
++        return 1 / (1 + LambdaUp(wo) + LambdaUp(wi));
++    }
++    PBRT_CPU_GPU Float G2Transmission(Vector3f wo, Vector3f wi) const {
++        Float lo = LambdaUp(wo), li = LambdaUp(wi);
++        if (IsInf(lo) || IsInf(li))
++            return 0;
++        return std::exp(PunkRayLGamma(1 + lo) + PunkRayLGamma(1 + li) -
++                        PunkRayLGamma(2 + lo + li));
++    }
++
++    // --- Conductor -------------------------------------------------------
++    // Fresnel: functor SampledSpectrum(Float cosTheta).
++
++    // Reflection phase function (density of wo given wi, times Fresnel).
++    template <typename FresnelFn>
++    PBRT_CPU_GPU SampledSpectrum ConductorPhase(Vector3f wi, Vector3f wo,
++                                                FresnelFn Fr) const {
++        Vector3f wh = wi + wo;
++        if (LengthSquared(wh) == 0)
++            return SampledSpectrum(0.f);
++        wh = Normalize(wh);
++        Float c = Dot(wi, wh);
++        if (wh.z <= 0 || c <= 0)
++            return SampledSpectrum(0.f);
++        return Fr(c) * (Dwi(wi, wh) / (4 * c));
++    }
++
++    // Walk from wo (wo.z > 0) to an exit direction. Returns false when the
++    // walk is terminated (roulette or cap); *weight is f |cos wi| / pdf.
++    template <typename FresnelFn>
++    PBRT_CPU_GPU bool SampleConductor(Vector3f wo, Point2f u0, RNG &rng, FresnelFn Fr,
++                                      Vector3f *wi, SampledSpectrum *weight) const {
++        Vector3f wr = -wo;
++        Float hr = Top();
++        SampledSpectrum beta(1.f);
++        for (int order = 0; order < PunkRayMicrosurfaceMaxOrder; ++order) {
++            hr = SampleHeight(wr, hr, rng.Uniform<Float>());
++            if (IsInf(hr)) {
++                if (wr.z <= 0)
++                    return false;
++                *wi = wr;
++                *weight = beta;
++                return true;
++            }
++            if (IsNaN(hr))
++                return false;
++            Point2f u = order == 0 ? u0 : Point2f(rng.Uniform<Float>(), rng.Uniform<Float>());
++            Vector3f wiDir = -wr;
++            Vector3f wm = SampleVNDF(wiDir, u);
++            beta *= Fr(Dot(wiDir, wm));
++            wr = Reflect(wiDir, wm);
++            if (!Roulette(order, &beta, rng))
++                return false;
++        }
++        return false;
++    }
++
++    // Orders >= 2 of f |cos wi| (wo.z, wi.z > 0), by next-event estimation.
++    template <typename FresnelFn>
++    PBRT_CPU_GPU SampledSpectrum ConductorMulti(Vector3f wo, Vector3f wi, RNG &rng,
++                                                FresnelFn Fr) const {
++        Vector3f wr = -wo;
++        Float hr = Top();
++        SampledSpectrum beta(1.f), sum(0.f);
++        for (int order = 0; order < PunkRayMicrosurfaceMaxOrder; ++order) {
++            hr = SampleHeight(wr, hr, rng.Uniform<Float>());
++            if (IsInf(hr) || IsNaN(hr))
++                break;
++            Vector3f wiDir = -wr;
++            if (order >= 1)
++                sum += beta * ConductorPhase(wiDir, wi, Fr) * G1(wi, hr);
++            Vector3f wm = SampleVNDF(wiDir, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
++            beta *= Fr(Dot(wiDir, wm));
++            wr = Reflect(wiDir, wm);
++            if (!Roulette(order, &beta, rng))
++                break;
++        }
++        return sum;
++    }
++
++    // --- Dielectric ------------------------------------------------------
++    // eta: inside / outside index; the outside is z > 0.
++
++    PBRT_CPU_GPU Float DielectricPhase(Vector3f wi, Vector3f wo, bool wiOutside,
++                                       bool woOutside, Float eta) const {
++        Float etaRel = wiOutside ? eta : 1 / eta;
++        if (wiOutside == woOutside) {
++            Vector3f wh = wi + wo;
++            if (LengthSquared(wh) == 0)
++                return 0;
++            wh = Normalize(wh);
++            Vector3f m = wiOutside ? wh : -wh;
++            Float c = Dot(wi, wh);
++            if (m.z <= 0 || c <= 0)
++                return 0;
++            return Dwi(wiOutside ? wi : -wi, m) * FrDielectric(c, etaRel) / (4 * c);
++        }
++        Vector3f wh = -(wi + etaRel * wo);
++        if (LengthSquared(wh) == 0)
++            return 0;
++        wh = Normalize(wh);
++        if (Dot(wh, wi) < 0)
++            wh = -wh;
++        Vector3f m = wiOutside ? wh : -wh;
++        Float ci = Dot(wi, wh), co = Dot(wo, wh);
++        if (m.z <= 0 || ci <= 0 || co >= 0)
++            return 0;
++        Float denom = ci + etaRel * co;
++        if (denom == 0)
++            return 0;
++        return Sqr(etaRel) * (1 - FrDielectric(ci, etaRel)) *
++               Dwi(wiOutside ? wi : -wi, m) * (-co) / Sqr(denom);
++    }
++
++    // One bounce: pick a visible normal and reflect or refract by Fresnel.
++    PBRT_CPU_GPU Vector3f DielectricBounce(Vector3f wiDir, bool *outside, Float eta,
++                                           Point2f u, Float uc) const {
++        Float etaRel = *outside ? eta : 1 / eta;
++        Vector3f wm = *outside ? SampleVNDF(wiDir, u) : -SampleVNDF(-wiDir, u);
++        Float F = FrDielectric(Dot(wiDir, wm), etaRel);
++        if (uc < F)
++            return Reflect(wiDir, wm);
++        Vector3f wt;
++        Float etap;
++        if (!Refract(wiDir, Normal3f(wm), etaRel, &etap, &wt))
++            return Reflect(wiDir, wm);
++        *outside = !*outside;
++        return Normalize(wt);
++    }
++
++    PBRT_CPU_GPU Float DielectricHeight(Vector3f wr, Float hr, bool outside, Float U) const {
++        return outside ? SampleHeight(wr, hr, U) : -SampleHeight(-wr, -hr, U);
++    }
++
++    // Walk from wo (either side) to an exit direction; carries power, so
++    // the weight is 1 (Importance mode) and the caller scales transmission.
++    PBRT_CPU_GPU bool SampleDielectric(Vector3f wo, Float uc0, Point2f u0, RNG &rng,
++                                       Float eta, Vector3f *wi) const {
++        bool outside = wo.z > 0;
++        Vector3f wr = -wo;
++        Float hr = outside ? Top() : -Top();
++        for (int order = 0; order < PunkRayMicrosurfaceMaxOrder; ++order) {
++            hr = DielectricHeight(wr, hr, outside, rng.Uniform<Float>());
++            if (IsInf(hr)) {
++                *wi = wr;
++                return wr.z != 0;
++            }
++            if (IsNaN(hr))
++                return false;
++            Point2f u = order == 0 ? u0 : Point2f(rng.Uniform<Float>(), rng.Uniform<Float>());
++            Float uc = order == 0 ? uc0 : rng.Uniform<Float>();
++            wr = DielectricBounce(-wr, &outside, eta, u, uc);
++        }
++        return false;
++    }
++
++    // Orders >= 2 of the Importance-mode f |cos wi|.
++    PBRT_CPU_GPU Float DielectricMulti(Vector3f wo, Vector3f wi, RNG &rng, Float eta) const {
++        bool outside = wo.z > 0, exitOutside = wi.z > 0;
++        Vector3f wr = -wo;
++        Float hr = outside ? Top() : -Top();
++        Float sum = 0;
++        for (int order = 0; order < PunkRayMicrosurfaceMaxOrder; ++order) {
++            hr = DielectricHeight(wr, hr, outside, rng.Uniform<Float>());
++            if (IsInf(hr) || IsNaN(hr))
++                break;
++            Vector3f wiDir = -wr;
++            if (order >= 1) {
++                Float shadow = exitOutside ? G1(wi, hr) : G1(-wi, -hr);
++                if (shadow > 0)
++                    sum += DielectricPhase(wiDir, wi, outside, exitOutside, eta) * shadow;
++            }
++            wr = DielectricBounce(wiDir, &outside, eta,
++                                  Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()),
++                                  rng.Uniform<Float>());
++        }
++        return sum;
++    }
++
++    // Fraction of the deterministic MIS pdf given to the multiple-scattering
++    // part (any value in (0, 1) keeps the estimators unbiased; this one
++    // follows the multiple-scattering energy, which grows with roughness).
++    PBRT_CPU_GPU Float MultiPdfWeight() const {
++        return Clamp(0.5f * (ax + ay) * 0.5f, 0.02f, 0.4f);
++    }
++
++  private:
++    // Russian roulette on the walk's weight after a few bounces.
++    PBRT_CPU_GPU static bool Roulette(int order, SampledSpectrum *beta, RNG &rng) {
++        if (order < 3)
++            return true;
++        Float m = beta->MaxComponentValue();
++        if (m >= 0.5f)
++            return true;
++        Float q = 1 - 2 * m;  // survive with probability 2m
++        if (rng.Uniform<Float>() < q)
++            return false;
++        *beta /= 1 - q;
++        return true;
++    }
++
++    Float ax, ay;
++};
++
++// Seed for the stochastic parts of f(): per sample (the sampled wavelengths
++// differ between camera samples), so f() converges with spp even where wo
++// and wi repeat exactly (C0a pitfall 3).
++PBRT_CPU_GPU inline uint64_t PunkRayWalkSeed(const SampledWavelengths &lambda) {
++    return Hash(lambda[0], lambda[NSpectrumSamples - 1]);
++}
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYMICROSURFACE_H
+diff --git a/src/pbrt/util/scattering.h b/src/pbrt/util/scattering.h
+index c27d9fc..4c87f04 100644
+--- a/src/pbrt/util/scattering.h
++++ b/src/pbrt/util/scattering.h
+@@ -141,6 +141,8 @@ class TrowbridgeReitzDistribution {
+     // Punk Ray: the mean alpha (for albedo tables).
+     PBRT_CPU_GPU
+     Float MeanAlpha() const { return 0.5f * (alpha_x + alpha_y); }
++    PBRT_CPU_GPU Float AlphaX() const { return alpha_x; }
++    PBRT_CPU_GPU Float AlphaY() const { return alpha_y; }
+ 
+     PBRT_CPU_GPU
+     Float G1(Vector3f w) const { return 1 / (1 + Lambda(w)); }
+-- 
+2.43.0
+
