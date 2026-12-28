@@ -1,0 +1,296 @@
+From 0ba97d975c389cc8c9cdb6696e286b942aeb54c4 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 28 Dec 2026 22:08:48 +0100
+Subject: [PATCH] Punk Ray: no fireflies from microfacet multiple scattering
+
+The bounces >= 2 of f() came from forward sampling with chance hits: a rare
+steep first bounce (or a rare hit of a rising ray) then met the narrow peak
+of the last bounce, worth thousands on smooth surfaces. Now the direction
+before the last bounce is sampled from both ends (balance heuristic) and the
+last hit is forced and weighted by its probability. Same mean, about half
+the noise. The reflection density no longer divides by a cosine that could
+round below zero for one of the two directions only.
+
+Tests: a firefly test (median over repeats), the symmetry of the reflection
+density, and 20x the samples for reciprocity.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/punkraymicrosurface_test.cpp |  75 ++++++++++++++++++-
+ src/pbrt/util/punkraymicrosurface.h   | 103 +++++++++++++++++++-------
+ 2 files changed, 150 insertions(+), 28 deletions(-)
+
+diff --git a/src/pbrt/punkraymicrosurface_test.cpp b/src/pbrt/punkraymicrosurface_test.cpp
+index 6c7f931..cbf59dd 100644
+--- a/src/pbrt/punkraymicrosurface_test.cpp
++++ b/src/pbrt/punkraymicrosurface_test.cpp
+@@ -12,9 +12,11 @@
+ #include <pbrt/pbrt.h>
+ 
+ #include <pbrt/bxdfs.h>
++#include <pbrt/util/parallel.h>
+ #include <pbrt/util/rng.h>
+ #include <pbrt/util/sampling.h>
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ using namespace pbrt;
+@@ -161,7 +163,9 @@ TEST(PunkRayMicrosurface, Reciprocity) {
+     // Conductor: f(wo, wi) = f(wi, wo). Dielectric: the Radiance-mode f(wo, wi)
+     // equals the Importance-mode f(wi, wo) (pbrt's adjoint convention).
+     // Both are stochastic: compare means over many seeds.
+-    const int n = 20000;
++    // Glass reflection at alpha 0.8 is the noisiest ratio; n keeps the limit
++    // several standard errors away for any random sequence.
++    const int n = 400000;
+     for (Float alpha : {0.3f, 0.8f}) {
+         // bt: inside, near the refracted direction (single scattering reaches it).
+         Vector3f a = Dir(0.8f, 0.2f), b = Dir(0.35f, 2.4f), bt = Dir(-0.85f, 0.2f + Pi);
+@@ -258,3 +262,72 @@ TEST(PunkRayMicrosurface, CompensatedReciprocity) {
+                         g.f(bt, a, TransportMode::Importance)[0], 1.0, 1e-4);
+     }
+ }
++
++// The bounces >= 2 of f() are a random estimate, which light samples multiply
++// by 1 / (light pdf). A rare huge value there is a firefly in the render, far
++// from any highlight. Measures the mean square of the values above 20, as the
++// median of 16 repeats: one rare value can't decide the test.
++TEST(PunkRayMicrosurface, SmoothSurfacesHaveNoFireflies) {
++    const Float pLight = 0.5f, eta = 1.5f;
++    for (Float alpha : {0.04f, 0.1f}) {
++        PunkRayMicrosurface ms(alpha, alpha);
++        DielectricBxDF glass(eta, TrowbridgeReitzDistribution(alpha, alpha));
++        glass.SetMicrofacet(PunkRayMicrofacet::Walk, 1);
++        const int repeats = 16, n = 400000;
++        std::vector<double> metalTail(repeats), glassTail(repeats);
++        ParallelFor(0, repeats, [&](int64_t repeat) {
++            RNG rng(repeat, 11);
++            auto U2 = [&] {
++                Float a = rng.Uniform<Float>();
++                return Point2f(a, rng.Uniform<Float>());
++            };
++            auto white = [](Float) { return SampledSpectrum(1.f); };
++            for (int i = 0; i < n; ++i) {
++                Vector3f wo = SampleCosineHemisphere(U2()), wi = SampleUniformSphere(U2());
++                // Near grazing the highlight itself is this bright: leave it out.
++                if (wo.z < 0.25f || wi.z == 0)
++                    continue;
++                Vector3f up(wi.x, wi.y, std::abs(wi.z)), from = (i & 1) ? wo : -wo;
++                double m = ms.ConductorMulti(wo, up, rng, white)[0] / pLight;
++                double g = ms.DielectricMulti(from, wi, rng, eta) /
++                           (pLight + glass.PDF(from, wi, TransportMode::Radiance));
++                if (m > 20)
++                    metalTail[repeat] += m * m / n;
++                if (g > 20)
++                    glassTail[repeat] += g * g / n;
++            }
++        });
++        std::sort(metalTail.begin(), metalTail.end());
++        std::sort(glassTail.begin(), glassTail.end());
++        // Over 12 runs forward-only sampling gave 0.0036-0.23 (metal, alpha
++        // 0.04), 0.075-0.11 and 0.0070-0.035 (metal, glass, alpha 0.1); now
++        // 0, at most 0.0019, and 0.
++        EXPECT_LT(metalTail[repeats / 2], alpha < 0.05f ? 0.002 : 0.02) << alpha;
++        EXPECT_LT(glassTail[repeats / 2], 0.0035) << alpha;
++    }
++}
++
++// Reversing a reflection only swaps the projected areas: pdf(a, b) A(a) =
++// pdf(b, a) A(b). With a dot product in it, one of the two could round to 0
++// for nearly opposite grazing directions, and the balance heuristic then let
++// values of about 10^4 through.
++TEST(PunkRayMicrosurface, ReflectionPdfSymmetricNearGrazing) {
++    PunkRayMicrosurface ms(0.02f, 0.02f);
++    RNG rng(5);
++    int tested = 0;
++    for (int i = 0; i < 200000; ++i) {
++        // b nearly opposite to a, both within about a degree of the horizon.
++        Float za = 0.02f * rng.Uniform<Float>(), dz = 5e-4f * rng.Uniform<Float>();
++        Float dphi = 1e-3f * (rng.Uniform<Float>() - 0.5f);
++        Vector3f a = Normalize(Vector3f(1, 0, za));
++        Vector3f b = Normalize(Vector3f(-std::cos(dphi), std::sin(dphi), dz - za));
++        Float ab = ms.ReflectionPdf(a, b) * ms.ProjectedArea(a);
++        Float ba = ms.ReflectionPdf(b, a) * ms.ProjectedArea(b);
++        ASSERT_EQ(ab > 0, ba > 0) << a << " " << b;
++        if (ab > 0) {
++            ++tested;
++            ASSERT_NEAR(ab / ba, 1, 1e-4) << a << " " << b;
++        }
++    }
++    EXPECT_GT(tested, 100000);
++}
+diff --git a/src/pbrt/util/punkraymicrosurface.h b/src/pbrt/util/punkraymicrosurface.h
+index dc602ab..bd2e5a2 100644
+--- a/src/pbrt/util/punkraymicrosurface.h
++++ b/src/pbrt/util/punkraymicrosurface.h
+@@ -123,6 +123,26 @@ class PunkRayMicrosurface {
+         return InvC1(C1(hr) / std::pow(1 - U, 1 / L));
+     }
+ 
++    // SampleHeight for a ray that is made to hit; *pHit is the probability
++    // that it would (0 when it can't). Accurate for the small probabilities
++    // of rising rays.
++    PBRT_CPU_GPU Float ForcedHeight(Vector3f wr, Float hr, Float u, Float *pHit) const {
++        *pHit = 0;
++        Float c = C1(hr);
++        if (wr.z > 0.9999f || c <= 0)
++            return hr;
++        *pHit = 1;
++        if (wr.z < -0.9999f)
++            return InvC1(u * c);
++        if (std::abs(wr.z) < 1e-4f)
++            return hr;
++        Float L = Lambda(wr);
++        if (wr.z > 0)
++            *pHit = -std::expm1(L * std::log(c));
++        // u in [0, 1): 1 - u pHit stays positive.
++        return InvC1(c * std::exp(-std::log1p(-std::min(u, OneMinusEpsilon) * *pHit) / L));
++    }
++
+     // Visible projected area of the microsurface from w (any w).
+     PBRT_CPU_GPU Float ProjectedArea(Vector3f w) const {
+         if (w.z > 0.9999f)
+@@ -177,18 +197,23 @@ class PunkRayMicrosurface {
+     // --- Conductor -------------------------------------------------------
+     // Fresnel: functor SampledSpectrum(Float cosTheta).
+ 
++    // Density of reflecting wi into wo: Dwi(wi, wh) / (4 Dot(wi, wh)), where
++    // the cosine (|wi + wo| / 2 for both directions) cancels. Computed as a
++    // dot product it can round below 0 for one of the two directions only.
++    PBRT_CPU_GPU Float ReflectionPdf(Vector3f wi, Vector3f wo) const {
++        Vector3f wh = wi + wo;
++        if (wh.z <= 0)
++            return 0;
++        Float pa = ProjectedArea(wi);
++        return pa > 0 ? D(Normalize(wh)) / (4 * pa) : 0;
++    }
++
+     // Reflection phase function (density of wo given wi, times Fresnel).
+     template <typename FresnelFn>
+     PBRT_CPU_GPU SampledSpectrum ConductorPhase(Vector3f wi, Vector3f wo,
+                                                 FresnelFn Fr) const {
+-        Vector3f wh = wi + wo;
+-        if (LengthSquared(wh) == 0)
+-            return SampledSpectrum(0.f);
+-        wh = Normalize(wh);
+-        Float c = Dot(wi, wh);
+-        if (wh.z <= 0 || c <= 0)
+-            return SampledSpectrum(0.f);
+-        return Fr(c) * (Dwi(wi, wh) / (4 * c));
++        Float pdf = ReflectionPdf(wi, wo);
++        return pdf > 0 ? Fr(Length(wi + wo) / 2) * pdf : SampledSpectrum(0.f);
+     }
+ 
+     // Walk from wo (wo.z > 0) to an exit direction. Returns false when the
+@@ -222,22 +247,40 @@ class PunkRayMicrosurface {
+     }
+ 
+     // Orders >= 2 of f |cos wi| (wo.z, wi.z > 0), by next-event estimation.
++    // At every bounce the walk tries to finish with one more. The direction w
++    // in between is sampled both ways: forward (the walk's own bounce, density
++    // pF) and backward from wi (density pB). Balance heuristic: both count
++    // pE pF / (pF + pB), pE the last bounce's phase function. The hit after w
++    // is forced and weighted by its probability. Sampling only forward with
++    // chance hits is unbiased too, but leaves fireflies on smooth surfaces: a
++    // rare steep first bounce, or a rare hit of a rising ray, then meets the
++    // narrow peak of pE (about 1 / alpha^2).
+     template <typename FresnelFn>
+     PBRT_CPU_GPU SampledSpectrum ConductorMulti(Vector3f wo, Vector3f wi, RNG &rng,
+                                                 FresnelFn Fr) const {
+         Vector3f wr = -wo;
+         Float hr = Top();
+         SampledSpectrum beta(1.f), sum(0.f);
++        // Finish through w from the bounce at height hr that arrived along -wiDir.
++        auto connect = [&](Vector3f wiDir, Vector3f w, Float u) {
++            Float pHit, pF = ReflectionPdf(wiDir, w);
++            Float h = ForcedHeight(w, hr, u, &pHit);
++            if (pF <= 0 || pHit <= 0)
++                return;
++            Float c = pHit * G1(wi, h) / (pF + ReflectionPdf(wi, -w));
++            sum += beta * ConductorPhase(wiDir, w, Fr) * ConductorPhase(-w, wi, Fr) * c;
++        };
+         for (int order = 0; order < PunkRayMicrosurfaceMaxOrder; ++order) {
+             hr = SampleHeight(wr, hr, rng.Uniform<Float>());
+             if (IsInf(hr) || IsNaN(hr))
+                 break;
+             Vector3f wiDir = -wr;
+-            if (order >= 1)
+-                sum += beta * ConductorPhase(wiDir, wi, Fr) * G1(wi, hr);
+-            Vector3f wm = SampleVNDF(wiDir, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+-            beta *= Fr(Dot(wiDir, wm));
++            Vector3f wm = SampleVNDF(wi, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
++            connect(wiDir, -Reflect(wi, wm), rng.Uniform<Float>());
++            wm = SampleVNDF(wiDir, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+             wr = Reflect(wiDir, wm);
++            connect(wiDir, wr, rng.Uniform<Float>());
++            beta *= Fr(Dot(wiDir, wm));
+             if (!Roulette(order, &beta, rng))
+                 break;
+         }
+@@ -251,15 +294,8 @@ class PunkRayMicrosurface {
+                                        bool woOutside, Float eta) const {
+         Float etaRel = wiOutside ? eta : 1 / eta;
+         if (wiOutside == woOutside) {
+-            Vector3f wh = wi + wo;
+-            if (LengthSquared(wh) == 0)
+-                return 0;
+-            wh = Normalize(wh);
+-            Vector3f m = wiOutside ? wh : -wh;
+-            Float c = Dot(wi, wh);
+-            if (m.z <= 0 || c <= 0)
+-                return 0;
+-            return Dwi(wiOutside ? wi : -wi, m) * FrDielectric(c, etaRel) / (4 * c);
++            Float pdf = wiOutside ? ReflectionPdf(wi, wo) : ReflectionPdf(-wi, -wo);
++            return pdf > 0 ? pdf * FrDielectric(Length(wi + wo) / 2, etaRel) : 0;
+         }
+         Vector3f wh = -(wi + etaRel * wo);
+         if (LengthSquared(wh) == 0)
+@@ -320,25 +356,38 @@ class PunkRayMicrosurface {
+         return false;
+     }
+ 
+-    // Orders >= 2 of the Importance-mode f |cos wi|.
++    // Orders >= 2 of the Importance-mode f |cos wi| (see ConductorMulti).
+     PBRT_CPU_GPU Float DielectricMulti(Vector3f wo, Vector3f wi, RNG &rng, Float eta) const {
+         bool outside = wo.z > 0, exitOutside = wi.z > 0;
+         Vector3f wr = -wo;
+         Float hr = outside ? Top() : -Top();
+         Float sum = 0;
++        // Finish through w, which leaves the bounce at height hr on side wOutside.
++        auto connect = [&](Vector3f wiDir, bool wiOutside, Vector3f w, bool wOutside,
++                           Float u) {
++            Float pHit, h = wOutside ? ForcedHeight(w, hr, u, &pHit)
++                                     : -ForcedHeight(-w, -hr, u, &pHit);
++            Float pF = DielectricPhase(wiDir, w, wiOutside, wOutside, eta);
++            if (pF <= 0 || pHit <= 0)
++                return;
++            Float shadow = exitOutside ? G1(wi, h) : G1(-wi, -h);
++            sum += pHit * shadow * DielectricPhase(-w, wi, wOutside, exitOutside, eta) * pF /
++                   (pF + DielectricPhase(wi, -w, exitOutside, wOutside, eta));
++        };
+         for (int order = 0; order < PunkRayMicrosurfaceMaxOrder; ++order) {
+             hr = DielectricHeight(wr, hr, outside, rng.Uniform<Float>());
+             if (IsInf(hr) || IsNaN(hr))
+                 break;
+             Vector3f wiDir = -wr;
+-            if (order >= 1) {
+-                Float shadow = exitOutside ? G1(wi, hr) : G1(-wi, -hr);
+-                if (shadow > 0)
+-                    sum += DielectricPhase(wiDir, wi, outside, exitOutside, eta) * shadow;
+-            }
++            bool wasOutside = outside, wOutside = exitOutside;
++            Vector3f wb = DielectricBounce(wi, &wOutside, eta,
++                                           Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()),
++                                           rng.Uniform<Float>());
++            connect(wiDir, wasOutside, -wb, wOutside, rng.Uniform<Float>());
+             wr = DielectricBounce(wiDir, &outside, eta,
+                                   Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()),
+                                   rng.Uniform<Float>());
++            connect(wiDir, wasOutside, wr, outside, rng.Uniform<Float>());
+         }
+         return sum;
+     }
+-- 
+2.43.0
+
