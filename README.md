@@ -213,8 +213,8 @@ the rest with `punkray:lightgroupOther`. The groups sum to the beauty, so a grou
 scaled in comp to change that light's intensity exactly; a colour tint in comp is an RGB
 approximation of re-rendering with a coloured light (the render is spectral). With denoising
 on, every color AOV (light-path and light-group) is denoised too, with the beauty's albedo and
-normal guides, so an edge only an AOV shows (an emitter's rim in a glow AOV) comes out softer;
-denoised groups sum to the denoised beauty only approximately. Data AOVs (P, N, albedo, uv,
+normal guides; lamps and backgrounds seen directly stay as rendered in them too, so the denoised
+groups sum closely to the denoised beauty (each group's bounced light is still denoised on its own). Data AOVs (P, N, albedo, uv,
 depth, ids) stay raw.
 The render var `punkray:limitLoss` (raw) is the light that the limits per bounce type (`pbrt:maxDiffuse`
 and so on) removed: the beauty plus it is the render without limits. Asking for it costs what that

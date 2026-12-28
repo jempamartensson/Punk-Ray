@@ -1,0 +1,35 @@
+From 8f4fd9dfa79e64556fbbc977494961a5a6cb084b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 28 Dec 2026 15:05:41 +0100
+Subject: [PATCH 230/230] Punk Ray: an AOV that turns black no longer keeps the picture
+ before
+
+Tiles that are all zero aren't sent to the display, which is taken to start
+at zero. The delegate makes an AOV anew when its first tile of a render
+arrives, so one that was black everywhere (a light group whose light was
+switched off, hidden or out of view) stayed as it was, and the groups no
+longer summed to the color. Each AOV's first tile is always sent now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/util/display.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/pbrt/util/display.cpp b/src/pbrt/util/display.cpp
+index c4fb843..7d1d3d0 100644
+--- a/src/pbrt/util/display.cpp
++++ b/src/pbrt/util/display.cpp
+@@ -325,6 +325,10 @@ DisplayItem::ImageChannelBuffer::ImageChannelBuffer(const std::string &channelNa
+         channelName == "instanceId")
+         zeroHash = ~zeroHash;
+     tileHashes.assign(nTiles, zeroHash);
++    // The delegate makes an AOV anew when its first tile of a render arrives: one
++    // that is black everywhere sent none, and kept the image of the render before.
++    if (channelName.compare(0, 4, "aov:") == 0 && nTiles > 0)
++        tileHashes[0] = ~zeroHash;
+ }
+ 
+ void DisplayItem::ImageChannelBuffer::SetTileBounds(int x, int y, int width, int height) {
+-- 
+2.43.0
+
