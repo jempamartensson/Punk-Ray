@@ -1,0 +1,630 @@
+From a6f701bf3c2267dfa857644fe3c278d409fdbec8 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Mon, 28 Dec 2026 09:06:28 +0100
+Subject: [PATCH 228/228] Punk Ray: the denoiser leaves lamps and backgrounds seen
+ directly alone
+
+Lamps and backgrounds the camera sees directly, or through mirrors and clear
+glass, are taken out before OpenImageDenoise and added back as rendered: small
+bright lamps came out at 0.3 to 2.6 times their brightness and spread over their
+neighbours. Where that light is noisy and even (a background out of focus) it is
+denoised on its own, within its standard error. The emission and background AOVs
+follow the same rule. All integrators record it (volpath, wavefront, GPU).
+
+Pictures without the denoiser are unchanged.
+
+Tests: DenoiseKeepsLamps; RemoteErrors left pixel jitter off for the tests after
+it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp       |  14 ++++
+ src/pbrt/film.cpp                  | 120 +++++++++++++++++++++++++++--
+ src/pbrt/film.h                    |  45 +++++++++++
+ src/pbrt/punkrayapi_test.cpp       |  82 ++++++++++++++++++++
+ src/pbrt/wavefront/camera.cpp      |   2 +
+ src/pbrt/wavefront/film.cpp        |   7 ++
+ src/pbrt/wavefront/integrator.cpp  |   9 +++
+ src/pbrt/wavefront/integrator.h    |   2 +
+ src/pbrt/wavefront/media.cpp       |   2 +
+ src/pbrt/wavefront/subsurface.cpp  |   2 +
+ src/pbrt/wavefront/surfscatter.cpp |   2 +
+ 11 files changed, 280 insertions(+), 7 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index f677e0b..697955b 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -429,6 +429,7 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+         b = SampledSpectrum(0.f);
+     // PERFPLAN P11: light-group AOV sums.
+     SampledSpectrum groupSums[PunkRayGroupAovs::kMax];
++    SampledSpectrum seen(0.f);  // light seen directly, for the denoiser
+     if (cameraRay) {
+         // Double check that the ray's direction is normalized.
+         DCHECK_GT(Length(cameraRay->ray.d), .999f);
+@@ -456,6 +457,9 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+             if (nGroups > 0)
+                 visibleSurface.punkrayGroups = groupSums;
+         }
++        const bool wantSeen = lpeFilm && lpeFilm->WritesDenoiseAux();
++        if (wantSeen)
++            visibleSurface.punkraySeen = &seen;
+         L = cameraRay->weight * Li(cameraRay->ray, lambda, sampler, scratchBuffer,
+                                    initializeVisibleSurface ? &visibleSurface : nullptr);
+         if (initializeVisibleSurface)
+@@ -475,6 +479,10 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+                     groupSums[i] *= cameraRay->weight;
+             }
+         }
++        if (wantSeen) {
++            visibleSurface.punkraySeen = &seen;
++            seen *= cameraRay->weight;
++        }
+         // Punk Ray (GPUPLAN L15.2): punkray:nan counts the samples dropped here.
+         if (L.HasNaNs() || IsInf(L.y(lambda)))
+             visibleSurface.punkrayBadSample = true;
+@@ -1329,6 +1337,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     // contribution is depth - lpeSkip: a subsurface walk's exit isn't a vertex
+     // of its own (its light is the entry's direct light, as in Cycles).
+     SampledSpectrum *lpe = visibleSurf ? visibleSurf->punkrayLpe : nullptr;
++    // Lamps and backgrounds seen directly, or through mirrors and clear glass.
++    SampledSpectrum *seen = visibleSurf ? visibleSurf->punkraySeen : nullptr;
+     // PERFPLAN P11: and the light-group AOVs (group: the contribution's
+     // light's PunkRayLightGroup, 0 for emission that isn't a light).
+     SampledSpectrum *lpeGroups = visibleSurf ? visibleSurf->punkrayGroups : nullptr;
+@@ -1631,6 +1641,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         c = beta * Le / PunkRayMisAverage((r_u + r_l * p_l), lambda);
+                     }
+                     L += c;
++                    if (seen && !anyNonSpecularBounces)
++                        *seen += c * keep;
+                     gBackground += c.Average();
+                     lpeAdd(c, PunkRayLightGroup(light), true);
+                 }
+@@ -1707,6 +1719,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 c = beta * Le / PunkRayMisAverage((r_u + r_l), lambda);
+             }
+             L += c;
++            if (seen && !anyNonSpecularBounces)
++                *seen += c * keep;
+             gLe = c.Average();
+             lpeAdd(c, PunkRayLightGroup(Light(isect.areaLight)));
+         }
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index a80597e..a3c490d 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -862,6 +862,11 @@ PBRT_CPU_GPU void RGBFilm::AddSplat(Point2f p, SampledSpectrum L, const SampledW
+ // (OIDN's choice; a GPU when it supports one), falling back to the CPU.
+ // PERFPLAN P11 follow-up: the color AOVs (light-path and light-group) too, one
+ // filter each with the same guides; the other AOVs are copied as they are.
++// Lamps and backgrounds seen directly (or through mirrors and clear glass) are
++// taken out first and added back as rendered: the denoiser changed the
++// brightness of small bright lamps by 0.3 to 2.6 times and spread them over
++// their neighbours. Only where that light is noisy and even around a pixel (a
++// background out of focus) is it denoised too, on its own.
+ void RGBFilm::Denoise(Float splatScale) {
+     if (!denoise)
+         return;
+@@ -870,11 +875,18 @@ void RGBFilm::Denoise(Float splatScale) {
+     const Point2i res(pixelBounds.Diagonal());
+     const size_t n = size_t(res.x) * res.y, bytes = 3 * n * sizeof(float);
+     std::vector<float> color(3 * n), albedo(3 * n), normal(3 * n), out(3 * n);
++    std::vector<float> seen(3 * n), seenOut;
++    std::vector<float> seenY(n), seenNoise(n);  // luminance, its standard error
+     // The color AOVs' offsets in a pixel's PunkRayAovComponents() floats.
+     std::vector<int> colorAovs;
++    std::vector<char> seenAov;  // only light seen directly
+     for (int i = 0, o = 0; i < nAovs; o += aovOut[i++])
+-        if (aovKind[i] == AovLpe || aovKind[i] == AovLightGroup)
++        if (aovKind[i] == AovLpe || aovKind[i] == AovLightGroup) {
+             colorAovs.push_back(o);
++            seenAov.push_back(aovKind[i] == AovLpe &&
++                              !(aovMask[i] & ~((1u << PunkRayLpeEmission) |
++                                               (1u << PunkRayLpeBackground))));
++        }
+     const int stride = aovOutStride;
+     const size_t aovBytes = colorAovs.empty() ? 0 : stride * n * sizeof(float);
+     std::vector<float> aovIn(colorAovs.empty() ? 0 : stride * n), aovOutBuf;
+@@ -887,8 +899,16 @@ void RGBFilm::Denoise(Float splatScale) {
+                 const size_t pi = size_t(y) * res.x + x, i = 3 * pi;
+                 RGB c = film->GetPixelRGB(p, splatScale), a = film->GetPixelAlbedo(p);
+                 Normal3f nn = film->GetPixelNormal(p);
++                RGB s = film->GetPixelSeen(p);
++                if (!IsFinite(s.r) || !IsFinite(s.g) || !IsFinite(s.b))
++                    s = RGB(0, 0, 0);
++                seenY[pi] = std::max<Float>(
++                    luminance.r * s.r + luminance.g * s.g + luminance.b * s.b, 0);
++                seenNoise[pi] =
++                    seenY[pi] > 0 ? std::min<Float>(film->GetPixelSeenNoise(p), seenY[pi]) : 0;
+                 for (int k = 0; k < 3; ++k) {
+-                    color[i + k] = IsFinite(c[k]) ? std::max<Float>(c[k], 0) : 0.f;
++                    seen[i + k] = s[k];
++                    color[i + k] = IsFinite(c[k]) ? std::max<Float>(c[k] - s[k], 0) : 0.f;
+                     albedo[i + k] = a[k];
+                     normal[i + k] = nn[k];
+                 }
+@@ -903,6 +923,41 @@ void RGBFilm::Denoise(Float splatScale) {
+     });
+     if (!colorAovs.empty())
+         aovOutBuf = aovIn;  // the other AOVs stay as they are
++    // How much of the denoised seen light to use: none up to a median noise of
++    // 1% over 5 x 5 pixels, all of it from 2%; and less where the brightest of
++    // 7 x 7 pixels is over 5 times their mean, none from 10 times (lamps).
++    std::vector<float> soft(n);
++    auto around = [&](int x, int y, int r, auto f) {
++        for (int j = std::max(y - r, 0); j <= std::min(y + r, res.y - 1); ++j)
++            for (int i = std::max(x - r, 0); i <= std::min(x + r, res.x - 1); ++i)
++                f(size_t(j) * res.x + i);
++    };
++    ParallelFor(0, res.y, [&](int64_t y0, int64_t y1) {
++        for (int y = y0; y < y1; ++y)
++            for (int x = 0; x < res.x; ++x) {
++                float v[25];
++                int m = 0;
++                around(x, y, 2, [&](size_t i) {
++                    v[m++] = seenY[i] > 0 ? seenNoise[i] / seenY[i] : 0;
++                });
++                std::nth_element(v, v + m / 2, v + m);
++                const float noisy = Clamp(v[m / 2] / .01f - 1, 0, 1);
++                if (noisy == 0)
++                    continue;
++                double sum = 0;
++                float most = 0;
++                int k = 0;
++                around(x, y, 3, [&](size_t i) {
++                    sum += seenY[i];
++                    most = std::max(most, seenY[i]);
++                    ++k;
++                });
++                if (sum > 0)
++                    soft[size_t(y) * res.x + x] = noisy * Clamp(2 - most * k / (5 * sum), 0, 1);
++            }
++    });
++    const bool anySoft =
++        std::any_of(soft.begin(), soft.end(), [](float w) { return w > 0; });
+ 
+     auto start = std::chrono::steady_clock::now();
+     const char *env = PunkRayGetenv("OIDN_DEVICE");
+@@ -942,6 +997,16 @@ void RGBFilm::Denoise(Float splatScale) {
+             oidnReadBuffer(bufs[3], 0, bytes, out.data());
+         else
+             *error = msg ? msg : "filter error";
++        if (ok && anySoft) {
++            oidnWriteBuffer(bufs[0], 0, bytes, seen.data());
++            oidnExecuteFilter(filter);
++            ok = oidnGetDeviceError(device, &msg) == OIDN_ERROR_NONE;
++            seenOut.resize(3 * n);
++            if (ok)
++                oidnReadBuffer(bufs[3], 0, bytes, seenOut.data());
++            else
++                *error = msg ? msg : "filter error";
++        }
+         oidnReleaseFilter(filter);
+         // The color AOVs: each a float3 image in the interleaved AOV buffers.
+         if (ok && !colorAovs.empty()) {
+@@ -950,7 +1015,10 @@ void RGBFilm::Denoise(Float splatScale) {
+             oidnWriteBuffer(in, 0, aovBytes, aovIn.data());
+             oidnWriteBuffer(outAov, 0, aovBytes, aovIn.data());
+             const size_t pixelStride = stride * sizeof(float);
+-            for (int o : colorAovs) {
++            for (size_t a = 0; a < colorAovs.size(); ++a) {
++                if (seenAov[a] && !anySoft)
++                    continue;
++                const int o = colorAovs[a];
+                 OIDNFilter f = oidnNewFilter(device, "RT");
+                 oidnSetFilterImage(f, "color", in, OIDN_FORMAT_FLOAT3, res.x, res.y,
+                                    o * sizeof(float), pixelStride, 0);
+@@ -991,6 +1059,33 @@ void RGBFilm::Denoise(Float splatScale) {
+         Warning("OpenImageDenoise: %s. The image stays noisy.", error);
+         return;
+     }
++    ParallelFor(0, res.y, [&](int64_t y0, int64_t y1) {
++        for (int y = y0; y < y1; ++y)
++            for (int x = 0; x < res.x; ++x) {
++                const size_t p = size_t(y) * res.x + x;
++                float w = soft[p];
++                if (w > 0) {
++                    // No further from the rendered light than its standard error
++                    // (the largest of 3 x 3 pixels).
++                    float limit = 0;
++                    around(x, y, 1, [&](size_t i) { limit = std::max(limit, seenNoise[i]); });
++                    const float *d = &seenOut[3 * p];
++                    const float moved = std::abs(luminance.r * d[0] + luminance.g * d[1] +
++                                                 luminance.b * d[2] - seenY[p]);
++                    if (moved > limit)
++                        w *= limit / moved;
++                }
++                for (int k = 0; k < 3; ++k) {
++                    const float s = seen[3 * p + k];
++                    out[3 * p + k] += w > 0 ? Lerp(w, s, seenOut[3 * p + k]) : s;
++                }
++                for (size_t a = 0; a < colorAovs.size(); ++a)
++                    for (int k = 0; seenAov[a] && k < 3; ++k) {
++                        const size_t i = stride * p + colorAovs[a] + k;
++                        aovOutBuf[i] = w > 0 ? Lerp(w, aovIn[i], aovOutBuf[i]) : aovIn[i];
++                    }
++            }
++    });
+     // Readers check denoisedValid (a display update may be running): hide the
+     // old values while the buffers are written.
+     __atomic_store_n(&denoisedValid, false, __ATOMIC_RELEASE);
+@@ -1060,15 +1155,23 @@ void RGBFilm::WriteImage(ImageMetadata metadata, Float splatScale) {
+         const Point2i res(pixelBounds.Diagonal());
+         Image alb(PixelFormat::Float, res, {"R", "G", "B"});
+         Image nrm(PixelFormat::Float, res, {"R", "G", "B"});
++        Image seen(PixelFormat::Float, res, {"R", "G", "B"});  // light seen directly
++        Image noise(PixelFormat::Float, res, {"R", "G", "B"});  // its standard error
+         for (Point2i p : pixelBounds) {
+             const Point2i q(p - pixelBounds.pMin);
+             RGB a = GetPixelAlbedo(p);
+             Normal3f n = GetPixelNormal(p);
+             alb.SetChannels(q, {a.r, a.g, a.b});
+             nrm.SetChannels(q, {n.x, n.y, n.z});
++            const Float e = GetPixelSeenNoise(p);
++            const RGB s = GetPixelSeen(p);
++            seen.SetChannels(q, {s.r, s.g, s.b});
++            noise.SetChannels(q, {e, e, e});
+         }
+         alb.Write(filename + ".albedo.pfm");
+         nrm.Write(filename + ".normal.pfm");
++        seen.Write(filename + ".seen.pfm");
++        noise.Write(filename + ".seennoise.pfm");
+     }
+ }
+ 
+@@ -1316,12 +1419,12 @@ struct PunkRayCheckpointReader {
+ 
+ // The film layout as a string: equal strings mean the raw arrays line up.
+ static std::string PunkRayFilmLayout(Bounds2i b, size_t pixelSize, bool depth, bool ids,
+-                                     bool alpha, bool aux, int nAovs, int aovStride,
++                                     bool alpha, int aux, int nAovs, int aovStride,
+                                      const char (*aovName)[96]) {
+     std::string s = StringPrintf("bounds %d %d %d %d pixel %d depth %d ids %d alpha %d "
+                                  "aux %d aovs %d stride %d",
+                                  b.pMin.x, b.pMin.y, b.pMax.x, b.pMax.y, int(pixelSize),
+-                                 int(depth), int(ids), int(alpha), int(aux), nAovs,
++                                 int(depth), int(ids), int(alpha), aux, nAovs,
+                                  aovStride);
+     for (int i = 0; i < nAovs; ++i)
+         s += std::string(" ") + aovName[i];
+@@ -1333,7 +1436,8 @@ bool RGBFilm::PunkRaySaveCheckpoint(const std::string &path,
+     PunkRayCheckpointWriter w;
+     w.bytes.append(kPunkRayCheckpointMagic, sizeof(kPunkRayCheckpointMagic));
+     w.PutString(PunkRayFilmLayout(pixelBounds, sizeof(Pixel), writeDepth, writeIds,
+-                                  writeAlpha, writeDenoiseAux, nAovs, aovStride, aovName) +
++                                  writeAlpha, writeDenoiseAux ? int(sizeof(AuxPixel)) : 0,
++                                  nAovs, aovStride, aovName) +
+                 (punkrayAdaptive ? " adaptive" : ""));
+     w.PutString(punkrayLimits ? punkrayLimits->sceneHash : std::string());
+     w.Put(int32_t(state.samples));
+@@ -1383,7 +1487,8 @@ bool RGBFilm::PunkRayLoadCheckpoint(const std::string &path, PunkRayCheckpointSt
+     }
+     const std::string layout = r.GetString();
+     if (layout != PunkRayFilmLayout(pixelBounds, sizeof(Pixel), writeDepth, writeIds,
+-                                    writeAlpha, writeDenoiseAux, nAovs, aovStride, aovName) +
++                                    writeAlpha, writeDenoiseAux ? int(sizeof(AuxPixel)) : 0,
++                                  nAovs, aovStride, aovName) +
+                       (punkrayAdaptive ? " adaptive" : "")) {
+         *why = "the image size, AOVs or film settings changed";
+         return false;
+@@ -1501,6 +1606,7 @@ void RGBFilm::PunkRayMergeHalves(const RGBFilm &half) {
+             for (int c = 0; c < 3; ++c) {
+                 merge(aux[p].albedoSum[c], half.aux[p].albedoSum[c]);
+                 merge(aux[p].normalSum[c], half.aux[p].normalSum[c]);
++                merge(aux[p].seenSum[c], half.aux[p].seenSum[c]);
+             }
+         for (int i = 0; i < nAovs; ++i) {
+             // The statistics over all samples stay sums.
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 8a64ecf..608862f 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -262,6 +262,10 @@ class VisibleSurface {
+     // PERFPLAN P11: the sample's light-group AOV sums
+     // (RGBFilm::PunkRayGroups().n spectra), when the film asks for them.
+     SampledSpectrum *punkrayGroups = nullptr;
++    // The sample's light from lamps and backgrounds seen directly or through
++    // mirrors and clear glass only, when the film denoises (the integrator's
++    // own storage).
++    SampledSpectrum *punkraySeen = nullptr;
+     bool set = false;
+ };
+ 
+@@ -377,6 +381,13 @@ PBRT_CPU_GPU inline void PunkRayLpeAdd(SampledSpectrum *b, int kind,
+ // it after the shadow rays were traced is their light, filed by the pending
+ // shadow ray's classification (nee*), so the aggregates need no changes.
+ // vertex indices are depth - skip (see VolPathIntegrator::Li).
++// Per path of the wavefront integrators: VisibleSurface::punkraySeen, and
++// whether the path has only met mirrors and clear glass so far.
++struct PunkRaySeenState {
++    SampledSpectrum L;
++    bool direct;
++};
++
+ struct PunkRayLpeState {
+     SampledSpectrum bucket[PunkRayLpeBuckets];
+     SampledSpectrum accounted, share, neeShare;
+@@ -593,6 +604,19 @@ class RGBFilm : public FilmBase {
+                 a.albedoSum[c] += weight * Clamp(albedo[c], 0, 1);
+                 a.normalSum[c] += weight * n[c];
+             }
++            // Light seen directly, and the spread of its samples (unweighted).
++            a.n += 1;
++            if (visibleSurface && visibleSurface->punkraySeen && !badSample) {
++                RGB seen = sensor->ToSensorRGB(*visibleSurface->punkraySeen, lambda) * clampScale;
++                if (!IsNaN(seen.r) && !IsNaN(seen.g) && !IsNaN(seen.b)) {
++                    for (int c = 0; c < 3; ++c)
++                        a.seenSum[c] += weight * seen[c];
++                    RGB out = outputRGBFromSensorRGB * seen;
++                    Float y = luminance.r * out.r + luminance.g * out.g + luminance.b * out.b;
++                    a.seenY += y;
++                    a.seenY2 += y * y;
++                }
++            }
+         }
+         // Punk Ray (GPUPLAN L15.1): first-hit AOVs, filter-weighted means
+         // (escaped samples add 0). P, N and Ng in world space. L15.2: the
+@@ -931,6 +955,23 @@ class RGBFilm : public FilmBase {
+         writeDenoiseAux = true;
+         cameraFromRender = camFromRender;
+         aux = Array2D<AuxPixel>(pixelBounds, alloc);
++        luminance = colorSpace->LuminanceVector();
++    }
++    // Light seen directly, output RGB, and the standard error of its luminance
++    // from the samples' spread (infinite with fewer than two).
++    RGB GetPixelSeen(Point2i p) const {
++        Float w = pixels[p].weightSum;
++        const AuxPixel &a = aux[p];
++        return w == 0 ? RGB(0, 0, 0)
++                      : outputRGBFromSensorRGB *
++                            RGB(a.seenSum[0] / w, a.seenSum[1] / w, a.seenSum[2] / w);
++    }
++    Float GetPixelSeenNoise(Point2i p) const {
++        const AuxPixel &a = aux[p];
++        if (a.n < 2)
++            return Infinity;
++        const double m = a.seenY / a.n, v = std::max(0., a.seenY2 / a.n - m * m);
++        return Float(std::sqrt(v / (a.n - 1)));
+     }
+ 
+     // Punk Ray: camera-space z of the nearest first hit (+inf where nothing was hit).
+@@ -1037,6 +1078,10 @@ class RGBFilm : public FilmBase {
+     struct AuxPixel {
+         float albedoSum[3] = {0.f, 0.f, 0.f};
+         float normalSum[3] = {0.f, 0.f, 0.f};
++        // Light seen directly (VisibleSurface::punkraySeen): sensor RGB, and its
++        // luminance's sum, squares and the samples.
++        float seenSum[3] = {0.f, 0.f, 0.f};
++        float seenY = 0.f, seenY2 = 0.f, n = 0.f;
+     };
+ 
+     // RGBFilm Private Members
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index c8643fc..0f73085 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -772,6 +772,7 @@ TEST(PunkRayAPI, RemoteErrors) {
+     }
+     st = replay(clean);
+     EXPECT_TRUE(st.ok) << st.message;
++    Options->disablePixelJitter = false;  // the stream set it
+     st = replay(clean.substr(0, clean.size() - 3));
+     EXPECT_FALSE(st.ok);
+     EXPECT_NE(std::string::npos, st.message.find("inside a record")) << st.message;
+@@ -3539,6 +3540,87 @@ Shape "sphere" "float radius" 0.6
+         unsetenv("PUNKRAY_OIDN_DEVICE");
+ }
+ 
++// The denoiser leaves lamps the camera sees as they were rendered, also through
++// clear glass: a small bright lamp in the dark kept 0.3 to 2.6 times its
++// brightness and lit the pixels around it.
++TEST(PunkRayAPI, DenoiseKeepsLamps) {
++    const char *oidnWas = getenv("PUNKRAY_OIDN_DEVICE");
++    const std::string oidnSaved = oidnWas ? oidnWas : "";
++    setenv("PUNKRAY_OIDN_DEVICE", "cpu", 1);
++    const std::string dir =
++        (std::filesystem::temp_directory_path() / StringPrintf("punkray_lamps_%d", getpid()))
++            .string();
++    std::filesystem::create_directories(dir);
++    Options->imageFile.clear();  // (an earlier test's)
++    for (bool denoise : {false, true}) {
++        api::SceneOptions opts;
++        opts.device = Options->useGPU ? "gpu" : "cpu";
++        api::Status st;
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        st = ts.Update(StringPrintf(R"(
++Film "rgb" "integer xresolution" 96 "integer yresolution" 64 "string filename" "%s/%d.pfm"
++  "bool punkraydenoise" %s "float maxcomponentvalue" 1e30 "bool savefp16" false
++Sampler "zsobol" "integer pixelsamples" 64
++Integrator "volpath" "integer maxdepth" 8
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  0 -1 6 1]
++Camera "perspective" "float fov" 40
++WorldBegin
++AttributeBegin
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  -1.2 1.4 0 1]
++AreaLightSource "diffuse" "rgb L" [900 700 450]
++Shape "sphere" "float radius" 0.04
++AttributeEnd
++AttributeBegin
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  1.2 1.4 0 1]
++AreaLightSource "diffuse" "rgb L" [900 700 450]
++Shape "sphere" "float radius" 0.04
++AttributeEnd
++AttributeBegin
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  1.2 1.4 0 1]
++Material "dielectric" "float eta" 1.5
++Shape "sphere" "float radius" 0.3
++AttributeEnd
++Material "diffuse" "rgb reflectance" [0.3 0.3 0.3]
++Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
++  "point3 P" [-4 0 -4  4 0 -4  4 0 4  -4 0 4]
++)",
++                                           dir.c_str(), int(denoise),
++                                           denoise ? "true" : "false"));
++        ASSERT_TRUE(st.ok) << st.message;
++        ASSERT_TRUE(scene->Commit().ok);
++        ASSERT_TRUE(scene->Render(nullptr).ok);
++        EXPECT_TRUE(scene->Wait().ok);
++    }
++    const Image a = Image::Read(dir + "/0.pfm").image, b = Image::Read(dir + "/1.pfm").image;
++    ASSERT_EQ(a.Resolution(), b.Resolution());
++    double sum[2] = {0, 0};
++    int lamps = 0;
++    for (int y = 0; y < a.Resolution().y; ++y)
++        for (int x = 0; x < a.Resolution().x; ++x) {
++            const Float p = a.GetChannels({x, y}).Average(), q = b.GetChannels({x, y}).Average();
++            // Not the floor: the denoiser removes the glass's fireflies there.
++            if (y < 30) {
++                sum[0] += p;
++                sum[1] += q;
++            }
++            if (p > 50) {
++                ++lamps;
++                EXPECT_NEAR(q / p, 1, .1) << x << " " << y;
++            }
++        }
++    EXPECT_GT(lamps, 1);
++    EXPECT_NEAR(sum[1] / sum[0], 1, .01);
++    printf("DenoiseKeepsLamps: lamps' light %.4f, denoised %+.3f%%\n", sum[0],
++           100 * (sum[1] / sum[0] - 1));
++    std::filesystem::remove_all(dir);
++    if (oidnWas)
++        setenv("PUNKRAY_OIDN_DEVICE", oidnSaved.c_str(), 1);
++    else
++        unsetenv("PUNKRAY_OIDN_DEVICE");
++}
++
+ TEST(PunkRayAPI, RecoverableErrors) {
+     for (bool wavefront : {false, true}) {
+         if (wavefront && Options->useGPU)
+diff --git a/src/pbrt/wavefront/camera.cpp b/src/pbrt/wavefront/camera.cpp
+index 02dc781..f1f42dd 100644
+--- a/src/pbrt/wavefront/camera.cpp
++++ b/src/pbrt/wavefront/camera.cpp
+@@ -72,6 +72,8 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+ 
+             // Initialize remainder of _PixelSampleState_ for ray
+             pixelSampleState.L[pixelIndex] = SampledSpectrum(0.f);
++            if (punkraySeen)  // Punk Ray
++                punkraySeen[pixelIndex] = {SampledSpectrum(0.f), true};
+             if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                 punkrayLpe[pixelIndex].Reset();
+                 if (SampledSpectrum *g = PunkRayGroupSums(pixelIndex))  // PERFPLAN P11
+diff --git a/src/pbrt/wavefront/film.cpp b/src/pbrt/wavefront/film.cpp
+index 0c291e8..35017e6 100644
+--- a/src/pbrt/wavefront/film.cpp
++++ b/src/pbrt/wavefront/film.cpp
+@@ -62,6 +62,13 @@ void WavefrontPathIntegrator::UpdateFilm(int items) {
+                             visibleSurface.punkrayGroups = groups;
+                         }
+                     }
++                    // Punk Ray: light seen directly, for the denoiser
++                    SampledSpectrum seen;
++                    if (punkraySeen) {
++                        seen = punkraySeen[pixelIndex].L *
++                               SampledSpectrum(pixelSampleState.cameraRayWeight[pixelIndex]);
++                        visibleSurface.punkraySeen = &seen;
++                    }
+                     // Punk Ray (GPUPLAN L10.2)
+                     if (punkrayOcclusion && punkrayOcclusion[pixelIndex].set == 2)
+                         visibleSurface.punkrayOcclusion = punkrayOcclusion[pixelIndex].value;
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 7736ba0..7568ce4 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -350,6 +350,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     };
+     pixelSampleState = SOA<PixelSampleState>(maxQueueSize, queueAlloc);
+     punkrayQueueLap("pixel state");
++    if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->WritesDenoiseAux())
++        punkraySeen = queueAlloc.allocate_object<PunkRaySeenState>(maxQueueSize);
+     // Punk Ray (GPUPLAN L15.3): light-path AOVs.
+     if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsLpe())
+     {
+@@ -493,6 +495,7 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+     if (newQueueSize > punkrayQueueCapacity ||
+         (punkrayLog && newQueueSize != maxQueueSize) ||
+         newFilm.UsesVisibleSurface() != initializeVisibleSurface ||
++        (newRgbFilm && newRgbFilm->WritesDenoiseAux()) != (punkraySeen != nullptr) ||
+         newLpe != (punkrayLpe != nullptr) || newOc != (punkrayOcclusion != nullptr) ||
+         (newLpe && newRgbFilm->PunkRayGroups().n != punkrayGroupAovs.n))
+         return false;
+@@ -1027,6 +1030,9 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
+                         c = w.beta * Le / PunkRayMisAverage(w.r_u + r_l, w.lambda);
+                     }
+                     L += c;
++                    if (punkraySeen && punkraySeen[w.pixelIndex].direct)  // Punk Ray
++                        punkraySeen[w.pixelIndex].L +=
++                            punkrayLimitLoss ? c * punkrayLpe[w.pixelIndex].keep : c;
+                     if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                         PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+                         s.Add(w.depth - s.skip, true, c, PunkRayLightGroup(light),
+@@ -1103,6 +1109,9 @@ void WavefrontPathIntegrator::PunkRayEmissiveHits() {
+ 
+             PBRT_DBG("Added L %f %f %f %f for pixel index %d\n", L[0], L[1], L[2], L[3],
+                      w.pixelIndex);
++            if (punkraySeen && punkraySeen[w.pixelIndex].direct)  // Punk Ray
++                punkraySeen[w.pixelIndex].L +=
++                    punkrayLimitLoss ? L * punkrayLpe[w.pixelIndex].keep : L;
+             if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                 PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+                 s.Add(w.depth - s.skip, false, L, PunkRayLightGroup(w.areaLight),
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 43ea63f..4b0b046 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -291,6 +291,8 @@ class WavefrontPathIntegrator {
+     // Punk Ray (GPUPLAN L15.3): light-path state per pixel sample, when the
+     // film has light-path AOVs (else nullptr).
+     PunkRayLpeState *punkrayLpe = nullptr;
++    // Light seen directly, when the film has the denoiser's guides (else nullptr).
++    PunkRaySeenState *punkraySeen = nullptr;
+     // PERFPLAN P11: the film's light-group AOVs and their sums per pixel
+     // sample (punkrayGroupAovs.n spectra each; nullptr without any).
+     PunkRayGroupAovs punkrayGroupAovs;
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 218860f..08654eb 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -473,6 +473,8 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+             Ray ray(w.p, phaseSample->wi, w.time, w.medium);
+             bool specularBounce = false;
+             bool anyNonSpecularBounces = true;
++            if (punkraySeen)  // Punk Ray
++                punkraySeen[w.pixelIndex].direct = false;
+ 
+             // Spawn indirect ray.
+             // Punk Ray (W16): a subsurface walk step doesn't count as a bounce.
+diff --git a/src/pbrt/wavefront/subsurface.cpp b/src/pbrt/wavefront/subsurface.cpp
+index ce8d074..633ca6a 100644
+--- a/src/pbrt/wavefront/subsurface.cpp
++++ b/src/pbrt/wavefront/subsurface.cpp
+@@ -126,6 +126,8 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
+                         // || rather than | is intentional, to avoid the read if
+                         // possible...
+                         bool anyNonSpecularBounces = true;
++                        if (punkraySeen)  // Punk Ray
++                            punkraySeen[w.pixelIndex].direct = false;
+ 
+                         LightSampleContext ctx(intr.pi, intr.n, intr.ns);
+                         if (punkrayBounces)  // Punk Ray (PERFPLAN P13)
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index b8c5580..9834989 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -489,6 +489,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                         }
+                         bool anyNonSpecularBounces =
+                             !bsdfSample->IsSpecular() || w.anyNonSpecularBounces;
++                        if (punkraySeen && anyNonSpecularBounces)  // Punk Ray
++                            punkraySeen[w.pixelIndex].direct = false;
+                         // NOTE: slightly different than context below. Problem?
+                         LightSampleContext ctx(w.pi, w.n, ns);
+                         ctx.time = w.time;              // Punk Ray (W12)
+-- 
+2.43.0
+

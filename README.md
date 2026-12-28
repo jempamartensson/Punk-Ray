@@ -121,7 +121,8 @@ AMD GPU, next to `pbrt`; `PUNKRAY_GPU_BACKEND=cuda|hip` allows only one; wavefro
 GPU), `pbrt:gpuDevice` (-1: automatic, prefers a discrete GPU),
 `pbrt:denoise` (OpenImageDenoise on the finished image, with albedo and normal from the first
 hit; default off; the viewport shows the noisy image while it refines; refraction through
-glass gets blurred, since the guides come from the glass surface),
+glass gets blurred, since the guides come from the glass surface; lamps and backgrounds seen
+directly or through mirrors and clear glass stay as rendered, except where they are noisy and even),
 `pbrt:splatIntensity` (multiplies Gaussian splat radiance, default 1).
 
 Adaptive sampling: with `pbrt:adaptiveSampling` (default off) the samples go where the noise is.
