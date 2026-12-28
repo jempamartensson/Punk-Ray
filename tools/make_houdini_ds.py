@@ -151,6 +151,10 @@ SETTINGS = [
     ('pbrt:materialPreview', 'Material Preview', 'bool', False, None, 'Materials',
      "Render materials' UsdPreviewSurface (e.g. the preview a Karma Material Builder writes) "
      'instead of their MaterialX / Karma graph, to compare.'),
+    ('pbrt:energyConservation', 'Energy-Conserving Rough Surfaces', 'bool', True, None, 'Materials',
+     'Rough glass and metal keep the light that bounces more than once inside the rough '
+     'surface. Off: they lose it and render darker, the look before this setting existed; for '
+     'shows in progress.'),
     ('pbrt:threads', 'Threads', 'int', 0, (0, 256), 'System',
      'Render threads (0 = all but two cores).'),
     ('pbrt:exportPath', 'Export .pbrt Scene To', 'file', '', None, 'System',

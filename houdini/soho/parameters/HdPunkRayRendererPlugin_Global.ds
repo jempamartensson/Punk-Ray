@@ -1168,6 +1168,31 @@
     }
 
     parm {
+        name    "xn__pbrtenergyConservation_control_vpb"
+        label   "Energy-Conserving Rough Surfaces"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__pbrtenergyConservation_ucb"
+        label   "Energy-Conserving Rough Surfaces"
+        type    toggle
+        size    1
+        default { 1 }
+        help    "Rough glass and metal keep the light that bounces more than once inside the rough surface. Off: they lose it and render darker, the look before this setting existed; for shows in progress."
+        parmtag { "spare_category" "Materials" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__pbrtenergyConservation_control_vpb == block } { xn__pbrtenergyConservation_control_vpb == none }"
+    }
+
+    parm {
         name    "xn__pbrtthreads_control_y6a"
         label   "Threads"
         type    string

@@ -1959,8 +1959,19 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::GetDesc() const
 {
     const bool preview =
         _delegate && _delegate->GetSetting<bool>(HdPunkRaySettingsTokens->materialPreview, false);
-    std::lock_guard<std::mutex> l(_mutex);
-    return preview ? _previewDesc : _desc;
+    // CLOSUREPLAN C0b: pbrt's rough lobes with single scattering only, as before patch 231.
+    // (punkraylayered isn't concerned: its metal lobe has its own compensation.)
+    const bool single = _delegate && !_delegate->GetSetting<bool>(
+                                         HdPunkRaySettingsTokens->energyConservation, true);
+    HdPunkRayMaterialDesc desc;
+    {
+        std::lock_guard<std::mutex> l(_mutex);
+        desc = preview ? _previewDesc : _desc;
+    }
+    if (single && (desc.type == "conductor" || desc.type == "dielectric" ||
+                   desc.type == "coateddiffuse" || desc.type == "coatedconductor"))
+        desc.otherParams += " \"string punkraymicrofacet\" \"single\"";
+    return desc;
 }
 
 void HdPunkRayMaterial::_BuildDisplacement(HdMaterialNetworkMap const &map,

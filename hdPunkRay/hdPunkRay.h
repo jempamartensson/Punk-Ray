@@ -92,6 +92,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((volumeQuantizeTolerance, "pbrt:volumeQuantizeTolerance")) \
     ((exportPath, "pbrt:exportPath"))           \
     ((materialPreview, "pbrt:materialPreview")) \
+    ((energyConservation, "pbrt:energyConservation")) \
     ((displacement, "pbrt:displacement"))       \
     ((dicingRate, "pbrt:dicingRate"))           \
     ((dicingMaxTriangles, "pbrt:dicingMaxTriangles")) \

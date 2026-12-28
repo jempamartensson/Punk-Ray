@@ -595,6 +595,18 @@
     }
 
     parm {
+        name    "xn__pbrtenergyConservation_ucb"
+        label   "Energy-Conserving Rough Surfaces"
+        type    toggle
+        size    1
+        default { 1 }
+        help    "Rough glass and metal keep the light that bounces more than once inside the rough surface. Off: they lose it and render darker, the look before this setting existed; for shows in progress."
+        parmtag { "spare_category" "Materials" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+    }
+
+    parm {
         name    "xn__pbrtthreads_xta"
         label   "Threads"
         type    integer

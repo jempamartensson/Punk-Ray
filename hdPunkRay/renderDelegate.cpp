@@ -314,6 +314,8 @@ void HdPunkRayRenderDelegate::_Init()
         HdPunkRaySettingsTokens->freezeDicing, VtValue(false));
     add("Material Preview (UsdPreviewSurface instead of MaterialX / Karma graphs)",
         HdPunkRaySettingsTokens->materialPreview, VtValue(false));
+    add("Energy-Conserving Rough Surfaces (off: rough glass and metal as before patch 231)",
+        HdPunkRaySettingsTokens->energyConservation, VtValue(true));
     // GPUPLAN H4: gpu runs punkray-cuda (NVIDIA) or punkray-hip (AMD) --gpu (wavefront
     // integrator; falls back to the CPU, with one warning, without either and its GPU).
     add("Device (cpu, gpu)", HdPunkRaySettingsTokens->device, VtValue(std::string("cpu")));
@@ -515,11 +517,13 @@ void HdPunkRayRenderDelegate::SetRenderSetting(TfToken const &key, VtValue const
     static const bool debug = HdPunkRay_HasEnv("DEBUG");
     if (debug)
         fprintf(stderr, "hdPunkRay: setting %s = %s\n", k.GetText(), TfStringify(value).c_str());
-    const bool preview = k == HdPunkRaySettingsTokens->materialPreview;
-    const bool before = preview && GetSetting<bool>(k, false);
+    // Settings that change what HdPunkRayMaterial::GetDesc returns, with their defaults.
+    const bool energy = k == HdPunkRaySettingsTokens->energyConservation;
+    const bool inDesc = energy || k == HdPunkRaySettingsTokens->materialPreview;
+    const bool before = inDesc && GetSetting<bool>(k, energy);
     HdRenderDelegate::SetRenderSetting(k, value);
-    // Materials hold both versions (HdPunkRayMaterial::GetDesc): write the scene again.
-    if (preview && before != GetSetting<bool>(k, false))
+    // Materials hold every version (HdPunkRayMaterial::GetDesc): write the scene again.
+    if (inDesc && before != GetSetting<bool>(k, energy))
         _renderParam->Edit();
 }
 
