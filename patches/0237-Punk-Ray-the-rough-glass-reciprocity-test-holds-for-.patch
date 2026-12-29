@@ -1,0 +1,43 @@
+From 104746a327222091d3dad3daad74655537f6de37 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 16:49:41 +0100
+Subject: [PATCH] Punk Ray: the rough glass reciprocity test holds for any
+ random sequence
+
+f of rough glass comes from random walks with rare large values: 13 of 100 seeds had
+more bins past 3 standard errors than the test allowed (found in the NVIDIA build,
+whose host code rounds differently). The limit is wider for this case; an error of
+3% still fails it by far.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YLSy2pKUVijM5we5L
+---
+ src/pbrt/punkraygonio_test.cpp | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/pbrt/punkraygonio_test.cpp b/src/pbrt/punkraygonio_test.cpp
+index 666097c..5052937 100644
+--- a/src/pbrt/punkraygonio_test.cpp
++++ b/src/pbrt/punkraygonio_test.cpp
+@@ -176,9 +176,15 @@ TEST(PunkRayGonio, RoughDielectric) {
+     ExpectConsistent(r);
+     for (const PunkRayGonioAngle &a : r.angles)
+         ExpectAlbedo(a, 1, 1e-4);
+-    // Across the interface too, where f alone changes by eta^2.
+-    for (int k = 0; k < 3; ++k)
+-        ExpectAgree(r.reciprocity[k], "reciprocity", k);
++    // Across the interface too, where f alone changes by eta^2. f comes from random walks
++    // here, with rare large values: over 600 seeds up to 4 of 64 bins pass 3 standard errors
++    // and the worst is 6.7. An error of 3% puts 28 or more past 3.
++    for (int k = 0; k < 3; ++k) {
++        const PunkRayGonioCompare &c = r.reciprocity[k];
++        EXPECT_GT(c.bins, 0) << "reciprocity " << k;
++        EXPECT_LE(c.beyond3, c.bins / 8) << "reciprocity " << k;
++        EXPECT_LT(c.maxZ, 12) << "reciprocity " << k;
++    }
+ }
+ 
+ // Many bounces between a sharp coat and a sharp metal: f and pdf overflowed in
+-- 
+2.43.0
+
