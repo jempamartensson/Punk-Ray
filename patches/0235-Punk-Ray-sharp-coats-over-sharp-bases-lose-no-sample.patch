@@ -1,0 +1,72 @@
+From 48c586a332b10b56c94d79994da10da9ab4dbe48 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 13:15:14 +0100
+Subject: [PATCH] Punk Ray: sharp coats over sharp bases lose no samples
+
+LayeredBxDF::Sample_f multiplies f and the pdf by a lobe density per bounce.
+With sharp lobes both overflowed after some bounces and the sample was lost:
+up to 10% of them at grazing angles for a coat of alpha 0.02 over a metal of
+0.05. Both are now scaled by the same power of two when they get extreme;
+only their ratio is used. All other samples keep their bits.
+
+Test: PunkRayGonio.SharpCoatLosesNothing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/bxdfs.h               |  9 +++++++++
+ src/pbrt/punkraygonio_test.cpp | 19 +++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index b7bb4de..45263c4 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -1034,6 +1034,15 @@ class LayeredBxDF {
+ 
+         for (int depth = 0; depth < maxDepth; ++depth) {
+             // Follow random walk through layers to sample layered BSDF
++            // Punk Ray (CLOSUREPLAN C0.2): each bounce multiplies f and pdf by a lobe's
++            // density, in the hundreds or more for sharp ones: after some bounces both
++            // were infinite and the sample lost. Only f / pdf matters (the pdf is
++            // proportional): both by the same power of two, which is exact.
++            if (pdf > 0x1p32f || pdf < 0x1p-32f) {
++                const Float scale = pdf > 1 ? 0x1p-32f : 0x1p32f;
++                f *= scale;
++                pdf *= scale;
++            }
+             // Possibly terminate layered BSDF sampling with Russian Roulette
+             Float rrBeta = f.MaxComponentValue() / pdf;
+             if (depth > 3 && rrBeta < 0.25f) {
+diff --git a/src/pbrt/punkraygonio_test.cpp b/src/pbrt/punkraygonio_test.cpp
+index 40725e2..666097c 100644
+--- a/src/pbrt/punkraygonio_test.cpp
++++ b/src/pbrt/punkraygonio_test.cpp
+@@ -181,6 +181,25 @@ TEST(PunkRayGonio, RoughDielectric) {
+         ExpectAgree(r.reciprocity[k], "reciprocity", k);
+ }
+ 
++// Many bounces between a sharp coat and a sharp metal: f and pdf overflowed in
++// LayeredBxDF::Sample_f and up to a tenth of the samples were lost.
++TEST(PunkRayGonio, SharpCoatLosesNothing) {
++    for (const char *coat : {".02", ".05"}) {
++        PunkRayGonioResult r = Measure(
++            std::string("Material \"coatedconductor\" \"spectrum reflectance\" "
++                        "[300 1 1100 1] \"float conductor.roughness\" .05 "
++                        "\"bool remaproughness\" false \"float thickness\" 1e-6 "
++                        "\"integer maxdepth\" 1000 \"float interface.roughness\" ") +
++                coat,
++            Quick({1, 0.5f, 0.2f}));
++        for (const PunkRayGonioAngle &a : r.angles) {
++            EXPECT_EQ(0, a.sample.bad);
++            // .9999 per bounce off the metal, a few of them.
++            EXPECT_NEAR(a.sample.albedo[4].mean, .999, .001) << coat << " " << a.mu;
++        }
++    }
++}
++
+ // MixMaterial chooses by the hit's position: the tool must see both.
+ TEST(PunkRayGonio, Mix) {
+     PunkRayGonioResult r = Measure(
+-- 
+2.43.0
+
