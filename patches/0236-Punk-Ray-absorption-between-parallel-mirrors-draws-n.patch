@@ -1,0 +1,70 @@
+From 15d80a570a9535863d9d2070fdf0b486c25886dd Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 13:40:39 +0100
+Subject: [PATCH] Punk Ray: absorption between parallel mirrors draws new
+ random numbers
+
+The wavefront integrator (CPU and GPU), its path recorder and BDPT seeded the
+medium's random numbers from the ray's origin, length and direction only. A ray
+going straight up and down between two parallel smooth surfaces repeats itself
+exactly and drew the same numbers on every trip: an absorbing coat (optical
+depth 0.5) over a mirror was 0.9% too bright seen straight on, 11 standard
+errors. The depth is now part of the seed. Noise in media changes, means don't.
+
+Found by tests/closure/slab.py (CLOSUREPLAN C0.2).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp         | 4 +++-
+ src/pbrt/wavefront/media.cpp         | 4 +++-
+ src/pbrt/wavefront/punkrayrecord.cpp | 4 +++-
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 6f89e6d..1374a93 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -2908,7 +2908,9 @@ int RandomWalk(const Integrator &integrator, SampledWavelengths &lambda,
+         if (ray.medium) {
+             // Sample participating medium for _RandomWalk()_ ray
+             Float tMax = si ? si->tHit : Infinity;
+-            RNG rng(Hash(ray.o, tMax), Hash(ray.d));
++            // Punk Ray (CLOSUREPLAN C0.2): with the depth. Between parallel mirrors a ray
++            // repeats itself exactly and would draw the same numbers each time.
++            RNG rng(Hash(ray.o, tMax), Hash(ray.d, bounces));
+             Float u = sampler.Get1D();
+             SampledSpectrum T_maj = SampleT_maj(
+                 ray, tMax, u, rng, lambda,
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 08654eb..cfbe629 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -44,7 +44,9 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+             SampledSpectrum r_u = w.r_u;
+             SampledSpectrum r_l = w.r_l;
+             SampledSpectrum L(0.f);
+-            RNG rng(Hash(ray.o, tMax), Hash(ray.d));
++            // Punk Ray (CLOSUREPLAN C0.2): with the depth. Between parallel mirrors a ray
++            // repeats itself exactly and would draw the same numbers each time.
++            RNG rng(Hash(ray.o, tMax), Hash(ray.d, w.depth));
+ 
+             PBRT_DBG("Lambdas %f %f %f %f\n", lambda[0], lambda[1], lambda[2], lambda[3]);
+             PBRT_DBG("Medium sample beta %f %f %f %f r_u %f %f %f %f r_l %f %f "
+diff --git a/src/pbrt/wavefront/punkrayrecord.cpp b/src/pbrt/wavefront/punkrayrecord.cpp
+index c6c424a..89bf685 100644
+--- a/src/pbrt/wavefront/punkrayrecord.cpp
++++ b/src/pbrt/wavefront/punkrayrecord.cpp
+@@ -213,7 +213,9 @@ void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
+             const Ray ray = w.ray;
+             const SampledWavelengths lambda = w.lambda;
+             SampledSpectrum beta = w.beta, r_u = w.r_u;
+-            RNG rng(Hash(ray.o, w.tMax), Hash(ray.d));
++            // Punk Ray (CLOSUREPLAN C0.2): with the depth. Between parallel mirrors a ray
++            // repeats itself exactly and would draw the same numbers each time.
++            RNG rng(Hash(ray.o, w.tMax), Hash(ray.d, w.depth));
+             const Float uDist = rng.Uniform<Float>();
+             Float uMode = rng.Uniform<Float>();
+             bool ended = false;
+-- 
+2.43.0
+
