@@ -1,0 +1,96 @@
+From 34557734cb5ca5e5e6c0fd11212bbc0f25412fb5 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 11:17:12 +0100
+Subject: [PATCH] Punk Ray: level bounces inside a rough surface are no longer
+ NaN
+
+A bounce that ran exactly level (z = 0 after rounding) had an infinite
+Lambda, and the projected area became 0 * Inf. Seen once in 400000
+evaluations of rough glass in the NVIDIA build's unit tests, whose host code
+rounds without FMA. The area is now written without Lambda, and Lambda
+itself without cancellation.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/punkraymicrosurface_test.cpp | 27 +++++++++++++++++++++++++++
+ src/pbrt/util/punkraymicrosurface.h   | 16 ++++++++++++----
+ 2 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/src/pbrt/punkraymicrosurface_test.cpp b/src/pbrt/punkraymicrosurface_test.cpp
+index cbf59dd..73338c7 100644
+--- a/src/pbrt/punkraymicrosurface_test.cpp
++++ b/src/pbrt/punkraymicrosurface_test.cpp
+@@ -331,3 +331,30 @@ TEST(PunkRayMicrosurface, ReflectionPdfSymmetricNearGrazing) {
+     }
+     EXPECT_GT(tested, 100000);
+ }
++
++// Bounces can run exactly level (z = 0 or -0 after rounding). Lambda is
++// infinite there; the projected area isn't, and no estimate may be NaN.
++TEST(PunkRayMicrosurface, LevelDirectionsStayFinite) {
++    for (Float alpha : {0.02f, 0.3f, 0.8f}) {
++        PunkRayMicrosurface ms(alpha, alpha);
++        for (int i = 0; i < 64; ++i) {
++            Float phi = 2 * Pi * (i + 0.5f) / 64;
++            for (Float z : {0.f, -0.f, 1e-30f, -1e-30f, 1e-20f, -1e-20f, 1e-7f, -1e-7f}) {
++                Vector3f level(std::cos(phi), std::sin(phi), z);
++                EXPECT_NEAR(ms.ProjectedArea(level), alpha / 2, 1e-3f * alpha) << z;
++                Vector3f up = Dir(0.35f, 2.4f);
++                EXPECT_FALSE(IsNaN(ms.LambdaUp(level))) << z;
++                EXPECT_TRUE(IsFinite(ms.ReflectionPdf(level, up))) << z;
++                EXPECT_TRUE(IsFinite(ms.ReflectionPdf(up, level))) << z;
++                for (bool in : {false, true})
++                    for (bool out : {false, true}) {
++                        EXPECT_TRUE(IsFinite(ms.DielectricPhase(level, up, in, out, 1.5f)));
++                        EXPECT_TRUE(IsFinite(ms.DielectricPhase(up, level, in, out, 1.5f)));
++                    }
++                Float pHit;
++                EXPECT_TRUE(IsFinite(ms.ForcedHeight(level, 0.2f, 0.5f, &pHit))) << z;
++                EXPECT_TRUE(IsFinite(pHit)) << z;
++            }
++        }
++    }
++}
+diff --git a/src/pbrt/util/punkraymicrosurface.h b/src/pbrt/util/punkraymicrosurface.h
+index bd2e5a2..a20e9d8 100644
+--- a/src/pbrt/util/punkraymicrosurface.h
++++ b/src/pbrt/util/punkraymicrosurface.h
+@@ -86,7 +86,11 @@ class PunkRayMicrosurface {
+         Float s2 = Sqr(w.x * ax) + Sqr(w.y * ay);
+         if (z2 <= 0)
+             return Inf;
+-        return (std::sqrt(1 + s2 / z2) - 1) / 2;
++        // (sqrt(1 + x) - 1) / 2, exact for small x too.
++        Float x = s2 / z2;
++        if (IsInf(x))
++            return Inf;
++        return x / (2 * (std::sqrt(1 + x) + 1));
+     }
+     // Signed Lambda: L(-w) = -1 - L(w).
+     PBRT_CPU_GPU Float Lambda(Vector3f w) const {
+@@ -143,15 +147,19 @@ class PunkRayMicrosurface {
+         return InvC1(c * std::exp(-std::log1p(-std::min(u, OneMinusEpsilon) * *pHit) / L));
+     }
+ 
+-    // Visible projected area of the microsurface from w (any w).
++    // Visible projected area of the microsurface from w (any w): w.z (1 + L(w))
++    // above the horizon, |w.z| L(-w) below, both (w.z + sqrt(w.z^2 + s2)) / 2.
++    // Written without Lambda, which is infinite for w.z = 0 (0 * Inf: NaN).
+     PBRT_CPU_GPU Float ProjectedArea(Vector3f w) const {
+         if (w.z > 0.9999f)
+             return 1;
+         if (w.z < -0.9999f)
+             return 0;
++        Float s2 = Sqr(w.x * ax) + Sqr(w.y * ay);
++        Float r = std::sqrt(Sqr(w.z) + s2);
+         if (w.z >= 0)
+-            return w.z * (1 + LambdaUp(w));
+-        return -w.z * LambdaUp(w);  // |w.z| L(-w)
++            return (w.z + r) / 2;
++        return s2 / (2 * (r - w.z));
+     }
+ 
+     // Density of visible normals wm seen from wi (any wi).
+-- 
+2.43.0
+
