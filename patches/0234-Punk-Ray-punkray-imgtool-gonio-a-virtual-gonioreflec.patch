@@ -1,0 +1,1116 @@
+From fe6aaab32b4b7e78148f58f15a8c4a3f45dd3a38 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 12:37:54 +0100
+Subject: [PATCH] Punk Ray: punkray-imgtool gonio, a virtual gonioreflectometer
+
+Measures how much energy a scene's material sends into each direction bin
+(CLOSUREPLAN 3d.2-3d.3, step C0.1): from Sample_f, and on its own from f()
+integrated over the bins. The material is made and evaluated as in a render,
+at one point or over a uv patch. JSON output: energy per bin and wavelength
+band, albedo, delta parts, standard errors from independent batches, the
+agreement of the two methods, the pdf against the directions drawn (where the
+pdf is exact), and reciprocity as f*(wo, wi) = f(wi, wo), which includes the
+eta^2 factor of transmission.
+
+SurfaceInteraction::GetBSDF is split after ComputeDifferentials
+(PunkRayBSDFHere), renders are bit-identical.
+
+Tests (PunkRayGonio.*): Lambertian, bands, smooth and rough conductor and
+dielectric, mix, bins.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                 |   3 +
+ src/pbrt/cmd/imgtool.cpp       | 126 ++++++++
+ src/pbrt/interaction.cpp       |   4 +
+ src/pbrt/interaction.h         |   4 +
+ src/pbrt/punkraygonio.cpp      | 535 +++++++++++++++++++++++++++++++++
+ src/pbrt/punkraygonio.h        | 103 +++++++
+ src/pbrt/punkraygonio_test.cpp | 203 +++++++++++++
+ 7 files changed, 978 insertions(+)
+ create mode 100644 src/pbrt/punkraygonio.cpp
+ create mode 100644 src/pbrt/punkraygonio.h
+ create mode 100644 src/pbrt/punkraygonio_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 97d40e2..918122b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -683,6 +683,7 @@ set (PBRT_SOURCE
+   src/pbrt/punkraybuilder.cpp
+   src/pbrt/punkraytrace.cpp
+   src/pbrt/punkrayremote.cpp
++  src/pbrt/punkraygonio.cpp
+   src/pbrt/punkraylimits.cpp
+   src/pbrt/punkrayadaptive.cpp
+   src/pbrt/punkraypaths.cpp
+@@ -724,6 +725,7 @@ set (PBRT_SOURCE_HEADERS
+   src/pbrt/punkraytext.h
+   src/pbrt/punkraytrace.h
+   src/pbrt/punkrayremote.h
++  src/pbrt/punkraygonio.h
+   src/pbrt/punkraypaths.h
+   src/pbrt/punkraybounces.h
+   src/pbrt/ray.h
+@@ -1463,6 +1465,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/parser_test.cpp
+   src/pbrt/punkrayadaptive_test.cpp
+   src/pbrt/punkrayapi_test.cpp
++  src/pbrt/punkraygonio_test.cpp
+   src/pbrt/punkraymicrosurface_test.cpp
+   src/pbrt/samplers_test.cpp
+   src/pbrt/shapes_test.cpp
+diff --git a/src/pbrt/cmd/imgtool.cpp b/src/pbrt/cmd/imgtool.cpp
+index e357115..76d3f62 100644
+--- a/src/pbrt/cmd/imgtool.cpp
++++ b/src/pbrt/cmd/imgtool.cpp
+@@ -5,9 +5,12 @@
+ // See NOTICE in the Punk Ray repository for the list of changes.
+ 
+ #include <pbrt/pbrt.h>
++#include <pbrt/punkraygonio.h>
++#include <pbrt/scene.h>
+ 
+ #include <pbrt/filters.h>
+ #include <pbrt/options.h>
++#include <pbrt/parser.h>
+ #ifdef PBRT_BUILD_GPU_RENDERER
+ #ifdef PBRT_GPU_OPTIX
+ #include <pbrt/gpu/optix/denoiser.h>
+@@ -168,6 +171,29 @@ static std::map<std::string, CommandUsage> commandUsage = {
+     --outfile <name>   Filename to use for the scaled image.
+ )")}},
+ #endif  // PBRT_BUILD_GPU_RENDERER
++    {"gonio",
++     {"gonio [options] <scene.pbrt>",
++      "Measure where a scene's material sends light: energy per direction bin,\n"
++      "    albedo and standard errors, as JSON (Punk Ray).",
++      std::string(R"(
++    --material <name>  Named material, or "#n" for the n-th unnamed one. Not needed
++                       if the scene has only one.
++    --outfile <name>   JSON file (default: standard output).
++    --mu <list>        Cosines of the incoming direction, separated by commas;
++                       negative from below. Default: 1,0.8,0.5,0.2,0.1
++    --samples <n>      Per direction and method. Default: 1048576
++    --batches <n>      Independent batches for the standard errors. Default: 64
++    --seed <n>         Default: 0
++    --from <method>    "sample" (Sample_f), "f" (f() integrated) or "both" (default).
++    --lambda <min,max> Wavelengths in nm. Default: 400,700
++    --bands <n>        Bands of equal width over them. Default: 4
++    --uv <u,v>         Point on the surface. Default: 0.5,0.5
++    --patch <du,dv>    Average over a patch of this size (flakes, masks). Default: 0,0
++    --phi <deg>        Azimuth of the incoming direction. Default: 0
++    --full             All eight sectors, for anisotropic materials.
++    --mode <mode>      "energy" (default) or "radiance" (transmission x 1/eta^2).
++    --no-reciprocity   Skip the reciprocity test.
++)")}},
+     {"error",
+      {"error [options] <filename prefix>",
+       "Compute the average error of a set of images with respect to a\n"
+@@ -2475,6 +2501,104 @@ int scale_optix(std::vector<std::string> args) {
+ }
+ #endif  // PBRT_BUILD_GPU_RENDERER
+ 
++// Punk Ray (CLOSUREPLAN 3d.3)
++int gonio(std::vector<std::string> args) {
++    std::string scene, material, outfile, mu, from = "both", lambda, uv, patch;
++    std::string mode = "energy";
++    PunkRayGonioOptions opt;
++    int samples = opt.samples, seed = 0;
++    bool noReciprocity = false;
++
++    auto onError = [](const std::string &err) {
++        usage("gonio", "%s", err.c_str());
++        exit(1);
++    };
++    // Numbers separated by commas; n: how many there must be (0: any, at least one).
++    auto floats = [&](const std::string &name, const std::string &s, size_t n) {
++        std::vector<Float> v;
++        for (const std::string &part : SplitString(s, ',')) {
++            Float f;
++            if (!Atof(part, &f))
++                onError("--" + name + ": \"" + s + "\" isn't a list of numbers.");
++            v.push_back(f);
++        }
++        if (v.empty() || (n > 0 && v.size() != n))
++            onError("--" + name + ": wrong number of values.");
++        return v;
++    };
++
++    for (auto iter = args.begin(); iter != args.end(); ++iter) {
++        if (ParseArg(&iter, args.end(), "material", &material, onError) ||
++            ParseArg(&iter, args.end(), "outfile", &outfile, onError) ||
++            ParseArg(&iter, args.end(), "mu", &mu, onError) ||
++            ParseArg(&iter, args.end(), "samples", &samples, onError) ||
++            ParseArg(&iter, args.end(), "batches", &opt.batches, onError) ||
++            ParseArg(&iter, args.end(), "seed", &seed, onError) ||
++            ParseArg(&iter, args.end(), "from", &from, onError) ||
++            ParseArg(&iter, args.end(), "lambda", &lambda, onError) ||
++            ParseArg(&iter, args.end(), "bands", &opt.bands, onError) ||
++            ParseArg(&iter, args.end(), "uv", &uv, onError) ||
++            ParseArg(&iter, args.end(), "patch", &patch, onError) ||
++            ParseArg(&iter, args.end(), "phi", &opt.phi, onError) ||
++            ParseArg(&iter, args.end(), "full", &opt.full, onError) ||
++            ParseArg(&iter, args.end(), "mode", &mode, onError) ||
++            ParseArg(&iter, args.end(), "no-reciprocity", &noReciprocity, onError)) {
++            // success
++        } else if (scene.empty() && (*iter)[0] != '-') {
++            scene = *iter;
++        } else
++            usage("gonio", "%s: unknown argument", iter->c_str());
++    }
++
++    if (scene.empty())
++        usage("gonio", "Must provide a scene file.");
++    if (from != "sample" && from != "f" && from != "both")
++        usage("gonio", "--from must be \"sample\", \"f\" or \"both\".");
++    if (mode != "energy" && mode != "radiance")
++        usage("gonio", "--mode must be \"energy\" or \"radiance\".");
++    opt.samples = samples;
++    opt.seed = seed;
++    opt.fromSample = from != "f";
++    opt.fromF = from != "sample";
++    opt.reciprocity = !noReciprocity;
++    opt.mode = mode == "energy" ? TransportMode::Importance : TransportMode::Radiance;
++    if (!mu.empty())
++        opt.mu = floats("mu", mu, 0);
++    for (Float m : opt.mu)
++        if (m == 0 || std::abs(m) > 1)
++            usage("gonio", "--mu: values must be in [-1, 1] and not 0.");
++    if (!lambda.empty()) {
++        std::vector<Float> v = floats("lambda", lambda, 2);
++        opt.lambdaMin = v[0];
++        opt.lambdaMax = v[1];
++    }
++    if (opt.lambdaMin < Lambda_min || opt.lambdaMax > Lambda_max ||
++        opt.lambdaMin >= opt.lambdaMax)
++        usage("gonio", "--lambda: must be increasing and between %d and %d.",
++              int(Lambda_min), int(Lambda_max));
++    if (opt.batches < 2 || opt.bands < 1 || samples < opt.batches)
++        usage("gonio", "At least 2 batches, 1 band and a sample per batch are needed.");
++    if (!uv.empty()) {
++        std::vector<Float> v = floats("uv", uv, 2);
++        opt.uv = Point2f(v[0], v[1]);
++    }
++    if (!patch.empty()) {
++        std::vector<Float> v = floats("patch", patch, 2);
++        opt.patch = Vector2f(v[0], v[1]);
++    }
++
++    BasicScene basicScene;
++    BasicSceneBuilder builder(&basicScene);
++    ParseFiles(&builder, pstd::span<const std::string>(&scene, 1));
++    Material m = PunkRayGonioMaterial(basicScene, &material);
++    std::string json = PunkRayGonio(m, opt).ToJSON(scene, material);
++    if (outfile.empty())
++        fputs(json.c_str(), stdout);
++    else if (!WriteFileContents(outfile, json))
++        return 1;
++    return 0;
++}
++
+ int main(int argc, char *argv[]) {
+     // Punk Ray: when run by the Hydra delegate, end with its process (as punkray
+     // does): a stopped session left a sky's conversion running.
+@@ -2523,6 +2647,8 @@ int main(int argc, char *argv[]) {
+         return error(args);
+     else if (cmd == "falsecolor")
+         return falsecolor(args);
++    else if (cmd == "gonio")
++        return gonio(args);
+     else if (cmd == "help" || cmd == "-help" || cmd == "--help" || cmd == "-h")
+         help(args);
+     else if (cmd == "info")
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index 0bed9a4..362d76e 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -163,7 +163,11 @@ BSDF SurfaceInteraction::GetBSDF(const RayDifferential &ray, SampledWavelengths
+                                  Sampler sampler) {
+     // Estimate $(u,v)$ and position differentials at intersection point
+     ComputeDifferentials(ray, camera, sampler.SamplesPerPixel());
++    return PunkRayBSDFHere(lambda, scratchBuffer, sampler);
++}
+ 
++BSDF SurfaceInteraction::PunkRayBSDFHere(SampledWavelengths &lambda,
++                                         ScratchBuffer &scratchBuffer, Sampler sampler) {
+     // Resolve _MixMaterial_ if necessary
+     while (material.Is<MixMaterial>()) {
+         MixMaterial *mix = material.Cast<MixMaterial>();
+diff --git a/src/pbrt/interaction.h b/src/pbrt/interaction.h
+index 2c32c29..c2ccda7 100644
+--- a/src/pbrt/interaction.h
++++ b/src/pbrt/interaction.h
+@@ -248,6 +248,10 @@ class SurfaceInteraction : public Interaction {
+ 
+     BSDF GetBSDF(const RayDifferential &ray, SampledWavelengths &lambda, Camera camera,
+                  ScratchBuffer &scratchBuffer, Sampler sampler);
++    // Punk Ray (CLOSUREPLAN 3d.3): the same with the texture differentials as they are
++    // (no ray or camera). The sampler is only used by the forceDiffuse option.
++    BSDF PunkRayBSDFHere(SampledWavelengths &lambda, ScratchBuffer &scratchBuffer,
++                         Sampler sampler);
+     BSSRDF GetBSSRDF(const RayDifferential &ray, SampledWavelengths &lambda,
+                      Camera camera, ScratchBuffer &scratchBuffer);
+ 
+diff --git a/src/pbrt/punkraygonio.cpp b/src/pbrt/punkraygonio.cpp
+new file mode 100644
+index 0000000..5637b65
+--- /dev/null
++++ b/src/pbrt/punkraygonio.cpp
+@@ -0,0 +1,535 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (CLOSUREPLAN 3d.2-3d.3), see punkraygonio.h.
++
++#include <pbrt/punkraygonio.h>
++
++#include <pbrt/bsdf.h>
++#include <pbrt/interaction.h>
++#include <pbrt/materials.h>
++#include <pbrt/samplers.h>
++#include <pbrt/scene.h>
++#include <pbrt/util/error.h>
++#include <pbrt/util/hash.h>
++#include <pbrt/util/math.h>
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/print.h>
++#include <pbrt/util/rng.h>
++#include <pbrt/util/sampling.h>
++#include <pbrt/util/spectrum.h>
++
++#include <algorithm>
++#include <cmath>
++#include <map>
++
++namespace pbrt {
++
++int PunkRayGonioBin(Vector3f wo, Vector3f wi, Float phiO, bool full) {
++    const int sectors = PunkRayGonioSectors(full);
++    int ring = Clamp(int(PunkRayGonioRings * (1 - Sqr(wi.z))), 0, PunkRayGonioRings - 1);
++    Float phi = std::atan2(wi.y, wi.x) - phiO;
++    phi -= 2 * Pi * std::floor(phi / (2 * Pi));  // [0, 2 pi)
++    if (!full && phi > Pi)
++        phi = 2 * Pi - phi;
++    int sector = Clamp(int(phi * (4 / Pi)), 0, sectors - 1);
++    int side = wo.z * wi.z > 0 ? 0 : 1;
++    return (side * PunkRayGonioRings + ring) * sectors + sector;
++}
++
++namespace {
++
++// One batch's sums, already divided by its number of samples.
++struct Batch {
++    explicit Batch(int bands, int bins)
++        : e(bands * bins), dR(bands), dT(bands), hits(bins), pdf(bins) {}
++    std::vector<double> e, dR, dT, hits, pdf;
++    int64_t bad = 0;
++    bool pdfProportional = false;
++};
++
++struct Meter {
++    Material material;
++    const PunkRayGonioOptions &opt;
++
++    Vector3f Wo(Float mu) const {
++        Float s = SafeSqrt(1 - Sqr(mu)), phi = Radians(opt.phi);
++        return Vector3f(s * std::cos(phi), s * std::sin(phi), mu);
++    }
++
++    // The BSDF as a render makes it for a hit seen from wo, at a random point of the
++    // patch. The position moves a little even without one: MixMaterial chooses by a
++    // hash of it.
++    BSDF At(Vector3f wo, RNG &rng, SampledWavelengths &lambda, ScratchBuffer &scratch,
++            Normal3f *ns) const {
++        Point2f uv(opt.uv.x + (rng.Uniform<Float>() - 0.5f) * opt.patch.x,
++                   opt.uv.y + (rng.Uniform<Float>() - 0.5f) * opt.patch.y);
++        Point3f p(uv.x + 1e-4f * (rng.Uniform<Float>() - 0.5f),
++                  uv.y + 1e-4f * (rng.Uniform<Float>() - 0.5f), 0);
++        SurfaceInteraction isect(Point3fi(p), uv, wo, Vector3f(1, 0, 0),
++                                 Vector3f(0, 1, 0), Normal3f(0, 0, 0), Normal3f(0, 0, 0),
++                                 0.f, false);
++        isect.material = material;
++        BSDF bsdf = isect.PunkRayBSDFHere(lambda, scratch, nullptr);
++        *ns = isect.shading.n;
++        return bsdf;
++    }
++
++    // Adds v, at the wavelengths of lambda, to the bands: each entry then estimates the
++    // mean over the band.
++    bool Add(double *bands, int stride, const SampledSpectrum &v,
++             const SampledWavelengths &lambda, double scale) const {
++        const Float range = opt.lambdaMax - opt.lambdaMin;
++        for (int i = 0; i < NSpectrumSamples; ++i)
++            if (!std::isfinite(v[i]) || v[i] < 0)
++                return false;
++        SampledSpectrum pdf = lambda.PDF();
++        for (int i = 0; i < NSpectrumSamples; ++i) {
++            if (pdf[i] == 0)
++                continue;
++            int b = Clamp(int((lambda[i] - opt.lambdaMin) / range * opt.bands), 0,
++                          opt.bands - 1);
++            bands[b * stride] +=
++                scale * v[i] * opt.bands / (NSpectrumSamples * double(pdf[i]) * range);
++        }
++        return true;
++    }
++
++    SampledWavelengths Lambda(int64_t i, int64_t n, RNG &rng) const {
++        Float u = std::min<Float>((i + rng.Uniform<Float>()) / n, OneMinusEpsilon);
++        return SampledWavelengths::SampleUniform(u, opt.lambdaMin, opt.lambdaMax);
++    }
++
++    void FromSample(Float mu, RNG &rng, int64_t n, Batch *batch) const {
++        ScratchBuffer scratch(4096);
++        const Vector3f wo = Wo(mu);
++        const int bins = PunkRayGonioBins(opt.full);
++        for (int64_t i = 0; i < n; ++i) {
++            scratch.Reset();
++            SampledWavelengths lambda = Lambda(i, n, rng);
++            Normal3f ns;
++            BSDF bsdf = At(wo, rng, lambda, scratch, &ns);
++            if (!bsdf)
++                continue;
++            Float uc = rng.Uniform<Float>();
++            Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++            pstd::optional<BSDFSample> bs = bsdf.Sample_f(wo, uc, u, opt.mode);
++            if (!bs || bs->pdf == 0)
++                continue;
++            batch->pdfProportional |= bs->pdfIsProportional;
++            // f first: after a long walk both can be so small that 1 / pdf is infinite.
++            SampledSpectrum w = bs->f * AbsDot(bs->wi, ns) / bs->pdf;
++            bool ok;
++            if (bs->IsSpecular())
++                ok = Add(wo.z * bs->wi.z > 0 ? batch->dR.data() : batch->dT.data(), 1, w,
++                         lambda, 1. / n);
++            else {
++                int bin = PunkRayGonioBin(wo, bs->wi, Radians(opt.phi), opt.full);
++                batch->hits[bin] += 1. / n;
++                ok = Add(&batch->e[bin], bins, w, lambda, 1. / n);
++            }
++            if (!ok)
++                ++batch->bad;
++        }
++    }
++
++    void FromF(Float mu, RNG &rng, int64_t n, Batch *batch) const {
++        ScratchBuffer scratch(4096);
++        const Vector3f wo = Wo(mu);
++        const int sectors = PunkRayGonioSectors(opt.full);
++        const int bins = PunkRayGonioBins(opt.full);
++        // A grid of g x g cells in each bin, uniform in cos^2 and phi: that is
++        // uniform in projected solid angle, of which each bin has the same.
++        const int g = std::max<int>(1, std::lround(std::sqrt(double(n) / bins)));
++        const double area = Pi / (PunkRayGonioRings * sectors);
++        for (int bin = 0; bin < bins; ++bin) {
++            const int side = bin / (PunkRayGonioRings * sectors);
++            const int ring = bin / sectors % PunkRayGonioRings, sector = bin % sectors;
++            const uint32_t perm = rng.Uniform<uint32_t>();
++            for (int c = 0; c < g * g; ++c) {
++                scratch.Reset();
++                SampledWavelengths lambda =
++                    Lambda(PermutationElement(c, g * g, perm), g * g, rng);
++                Normal3f ns;
++                BSDF bsdf = At(wo, rng, lambda, scratch, &ns);
++                if (!bsdf)
++                    continue;
++                Float cos2 =
++                    1 - (ring + (c / g + rng.Uniform<Float>()) / g) / PunkRayGonioRings;
++                Float cosI = SafeSqrt(cos2), sinI = SafeSqrt(1 - cos2);
++                if (cosI == 0)
++                    continue;
++                Float phi = (sector + (c % g + rng.Uniform<Float>()) / g) * (Pi / 4);
++                // A mirrored bin is two bins: one of them at random.
++                if (!opt.full && rng.Uniform<Float>() < 0.5f)
++                    phi = -phi;
++                phi += Radians(opt.phi);
++                Vector3f wi(sinI * std::cos(phi), sinI * std::sin(phi),
++                            (side == 0) == (wo.z > 0) ? cosI : -cosI);
++                const double w = area * AbsDot(wi, ns) / cosI / (g * g);
++                if (!Add(&batch->e[bin], bins, bsdf.f(wo, wi, opt.mode), lambda, w))
++                    ++batch->bad;
++                Float pdf = bsdf.PDF(wo, wi, opt.mode);
++                if (std::isfinite(pdf))
++                    batch->pdf[bin] += pdf * area / cosI / (g * g);
++            }
++        }
++    }
++};
++
++using Values = std::vector<PunkRayGonioValue>;
++
++// Mean and standard error over the batches of get(batch).
++template <typename F>
++PunkRayGonioValue Over(const std::vector<Batch> &batches, F get) {
++    const int n = batches.size();
++    double sum = 0, sum2 = 0;
++    for (const Batch &b : batches)
++        sum += get(b);
++    const double mean = sum / n;
++    for (const Batch &b : batches)
++        sum2 += Sqr(get(b) - mean);
++    return {mean, n > 1 ? std::sqrt(sum2 / (double(n) * (n - 1))) : 0};
++}
++
++double Mean(const std::vector<double> &v, int start, int stride, int n) {
++    double sum = 0;
++    for (int i = 0; i < n; ++i)
++        sum += v[start + i * stride];
++    return sum / n;
++}
++
++PunkRayGonioMeasure Summarize(const std::vector<Batch> &batches, int bands, int bins) {
++    PunkRayGonioMeasure m;
++    for (const Batch &b : batches)
++        m.bad += b.bad;
++    for (int band = 0; band <= bands; ++band) {
++        // The last one is the mean of all, from the batches: bands are correlated.
++        const int first = band < bands ? band : 0, count = band < bands ? 1 : bands;
++        auto bin = [&](const Batch &b, int j) {
++            return Mean(b.e, first * bins + j, bins, count);
++        };
++        auto dR = [&](const Batch &b) { return Mean(b.dR, first, 1, count); };
++        auto dT = [&](const Batch &b) { return Mean(b.dT, first, 1, count); };
++        for (int j = 0; j < bins; ++j)
++            m.bin.push_back(Over(batches, [&](const Batch &b) { return bin(b, j); }));
++        m.deltaReflection.push_back(Over(batches, dR));
++        m.deltaTransmission.push_back(Over(batches, dT));
++        m.albedo.push_back(Over(batches, [&](const Batch &b) {
++            double sum = dR(b) + dT(b);
++            for (int j = 0; j < bins; ++j)
++                sum += bin(b, j);
++            return sum;
++        }));
++    }
++    return m;
++}
++
++PunkRayGonioCompare Compare(const PunkRayGonioValue *a, const PunkRayGonioValue *b, int n) {
++    PunkRayGonioCompare c;
++    double total = 0;
++    for (int i = 0; i < n; ++i)
++        total += std::max(std::abs(a[i].mean), std::abs(b[i].mean));
++    for (int i = 0; i < n; ++i) {
++        const double big = std::max(std::abs(a[i].mean), std::abs(b[i].mean));
++        // Too little energy to have a usable standard error.
++        if (big == 0 || big < 1e-4 * total)
++            continue;
++        ++c.bins;
++        // Exact results have none: rounding is no difference.
++        const double se = std::hypot(std::hypot(a[i].se, b[i].se), 1e-6 * big);
++        const double z = std::abs(a[i].mean - b[i].mean) / se;
++        c.maxZ = std::max(c.maxZ, z);
++        if (z > 3)
++            ++c.beyond3;
++    }
++    return c;
++}
++
++}  // namespace
++
++PunkRayGonioResult PunkRayGonio(Material material, const PunkRayGonioOptions &options) {
++    PunkRayGonioResult result;
++    result.options = options;
++    const PunkRayGonioOptions &opt = result.options;
++    CHECK_GT(opt.batches, 1);
++    CHECK_GT(opt.bands, 0);
++    CHECK_LT(opt.lambdaMin, opt.lambdaMax);
++    const int bins = PunkRayGonioBins(opt.full);
++    const int64_t perBatch = std::max<int64_t>(1, opt.samples / opt.batches);
++    Meter meter{material, opt};
++
++    // Runs fn(rng, batch) for every batch, each with its own random numbers.
++    auto run = [&](uint64_t method, uint64_t index, auto fn) {
++        std::vector<Batch> batches(opt.batches, Batch(opt.bands, bins));
++        ParallelFor(0, opt.batches, [&](int64_t b) {
++            RNG rng(Hash(opt.seed, method, index, uint64_t(b)));
++            fn(rng, &batches[b]);
++        });
++        return batches;
++    };
++
++    for (size_t a = 0; a < opt.mu.size(); ++a) {
++        PunkRayGonioAngle angle;
++        angle.mu = opt.mu[a];
++        std::vector<Batch> bs, bf;
++        if (opt.fromSample) {
++            bs = run(1, a, [&](RNG &rng, Batch *batch) {
++                meter.FromSample(angle.mu, rng, perBatch, batch);
++            });
++            angle.sample = Summarize(bs, opt.bands, bins);
++        }
++        if (opt.fromF) {
++            bf = run(2, a, [&](RNG &rng, Batch *batch) {
++                meter.FromF(angle.mu, rng, perBatch, batch);
++            });
++            angle.f = Summarize(bf, opt.bands, bins);
++        }
++        if (opt.fromSample && opt.fromF) {
++            const int mean = opt.bands * bins;
++            angle.compare = Compare(&angle.sample.bin[mean], &angle.f.bin[mean], bins);
++            angle.pdfExact = std::none_of(bs.begin(), bs.end(), [](const Batch &b) {
++                return b.pdfProportional;
++            });
++            if (angle.pdfExact) {
++                Values hits, pdf;
++                for (int j = 0; j < bins; ++j) {
++                    hits.push_back(Over(bs, [&](const Batch &b) { return b.hits[j]; }));
++                    pdf.push_back(Over(bf, [&](const Batch &b) { return b.pdf[j]; }));
++                }
++                angle.pdf = Compare(hits.data(), pdf.data(), bins);
++            }
++        }
++        result.angles.push_back(angle);
++    }
++
++    if (opt.reciprocity) {
++        constexpr int R = PunkRayGonioRings;
++        struct Pairs {
++            double ab[3][R * R] = {}, ba[3][R * R] = {};
++        };
++        std::vector<Pairs> pairs(opt.batches);
++        ParallelFor(0, opt.batches, [&](int64_t b) {
++            RNG rng(Hash(opt.seed, uint64_t(3), uint64_t(0), uint64_t(b)));
++            ScratchBuffer scratch(4096);
++            for (int64_t i = 0; i < perBatch; ++i) {
++                const int kind = i % 3;
++                const double n = (perBatch - kind + 2) / 3;
++                auto direction = [&](Float side) {
++                    Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++                    Vector3f w = SampleCosineHemisphere(u);
++                    return Vector3f(w.x, w.y, side * w.z);
++                };
++                Vector3f wo = direction(kind == 2 ? -1 : 1);
++                Vector3f wi = direction(kind == 0 ? 1 : -1);
++                if (wo.z == 0 || wi.z == 0)
++                    continue;
++                auto f = [&](Vector3f a, Vector3f b, TransportMode mode) {
++                    scratch.Reset();
++                    SampledWavelengths lambda = meter.Lambda(0, 1, rng);
++                    Normal3f ns;
++                    BSDF bsdf = meter.At(a, rng, lambda, scratch, &ns);
++                    double sum[1] = {0};
++                    if (bsdf) {
++                        SampledSpectrum v = bsdf.f(a, b, mode);
++                        SampledSpectrum pdf = lambda.PDF();
++                        for (int k = 0; k < NSpectrumSamples; ++k)
++                            if (pdf[k] > 0 && std::isfinite(v[k]))
++                                sum[0] += v[k] * (AbsDot(b, ns) / AbsCosTheta(b)) /
++                                          (NSpectrumSamples * double(pdf[k]) *
++                                           (opt.lambdaMax - opt.lambdaMin));
++                    }
++                    return sum[0];
++                };
++                auto ring = [](Vector3f w) {
++                    return Clamp(int(R * (1 - Sqr(w.z))), 0, R - 1);
++                };
++                const int cell = ring(wo) * R + ring(wi);
++                // By definition f*(wo, wi) = f(wi, wo): this holds across an
++                // interface too, where f alone changes by eta^2.
++                pairs[b].ab[kind][cell] += Pi * f(wo, wi, TransportMode::Importance) / n;
++                pairs[b].ba[kind][cell] += Pi * f(wi, wo, TransportMode::Radiance) / n;
++            }
++        });
++        for (int kind = 0; kind < 3; ++kind) {
++            auto over = [&](auto get) {
++                double sum = 0, sum2 = 0;
++                for (const Pairs &p : pairs)
++                    sum += get(p);
++                const double mean = sum / opt.batches;
++                for (const Pairs &p : pairs)
++                    sum2 += Sqr(get(p) - mean);
++                return PunkRayGonioValue{
++                    mean, std::sqrt(sum2 / (double(opt.batches) * (opt.batches - 1)))};
++            };
++            auto total = [&](const Pairs &p) {
++                double sum = 0;
++                for (int c = 0; c < R * R; ++c)
++                    sum += p.ab[kind][c];
++                return sum;
++            };
++            const double all = over(total).mean;
++            result.hemispherical[kind] = over(total);
++            PunkRayGonioCompare &cmp = result.reciprocity[kind];
++            for (int c = 0; c < R * R && all > 0; ++c) {
++                // The two are measured at the same directions: their difference has
++                // less noise than either.
++                const double m = over([&](const Pairs &p) { return p.ab[kind][c]; }).mean;
++                PunkRayGonioValue d = over(
++                    [&](const Pairs &p) { return p.ab[kind][c] - p.ba[kind][c]; });
++                if (std::max(m, m - d.mean) < 1e-4 * all)
++                    continue;
++                result.asymmetry[kind] += std::abs(d.mean) / all;
++                ++cmp.bins;
++                const double z = std::abs(d.mean) / std::hypot(d.se, 1e-6 * m);
++                cmp.maxZ = std::max(cmp.maxZ, z);
++                cmp.beyond3 += z > 3;
++            }
++        }
++    }
++    return result;
++}
++
++Material PunkRayGonioMaterial(BasicScene &scene, std::string *name) {
++    NamedTextures textures = scene.CreateTextures();
++    std::map<std::string, Material> named;
++    std::vector<Material> unnamed;
++    scene.CreateMaterials(textures, &named, &unnamed);
++
++    // The builder's own default material is always first among the unnamed ones.
++    std::string known;
++    for (const auto &m : named)
++        known += (known.empty() ? "" : ", ") + m.first;
++    for (size_t i = 1; i < unnamed.size(); ++i)
++        known += (known.empty() ? "" : ", ") + StringPrintf("#%d", int(i));
++    if (name->empty()) {
++        if (named.size() + unnamed.size() != 2)
++            ErrorExit("Say which material with --material. This scene has: %s", known);
++        *name = named.empty() ? "#1" : named.begin()->first;
++    }
++    if (auto iter = named.find(*name); iter != named.end())
++        return iter->second;
++    if ((*name)[0] == '#') {
++        int i = std::atoi(name->c_str() + 1);
++        if (i >= 0 && i < int(unnamed.size()))
++            return unnamed[i];
++    }
++    ErrorExit("%s: no such material. This scene has: %s", *name, known);
++}
++
++namespace {
++
++std::string Quote(const std::string &s) {
++    std::string out = "\"";
++    for (char c : s) {
++        if (c == '"' || c == '\\')
++            out += '\\';
++        if ((unsigned char)c >= 32)
++            out += c;
++    }
++    return out + "\"";
++}
++
++std::string Num(double v) {
++    char buf[64];
++    snprintf(buf, sizeof(buf), "%.7g", v);
++    return std::isfinite(v) ? buf : "null";
++}
++
++template <typename F>
++std::string List(int n, F item) {
++    std::string s = "[";
++    for (int i = 0; i < n; ++i)
++        s += (i ? ", " : "") + item(i);
++    return s + "]";
++}
++
++// "name": [means], "nameSe": [standard errors]
++std::string Pair(const std::string &name, const PunkRayGonioValue *v, int n) {
++    return Quote(name) + ": " + List(n, [&](int i) { return Num(v[i].mean); }) + ", " +
++           Quote(name + "Se") + ": " + List(n, [&](int i) { return Num(v[i].se); });
++}
++
++std::string ToString(const PunkRayGonioCompare &c) {
++    return "{\"bins\": " + std::to_string(c.bins) +
++           ", \"beyond3\": " + std::to_string(c.beyond3) + ", \"maxZ\": " + Num(c.maxZ) +
++           "}";
++}
++
++std::string ToString(const PunkRayGonioMeasure &m, int bands, int bins, bool delta) {
++    std::string s = "{" + Pair("albedo", m.albedo.data(), bands + 1);
++    if (delta) {
++        s += ",\n      " + Pair("deltaReflection", m.deltaReflection.data(), bands + 1);
++        s += ",\n      " + Pair("deltaTransmission", m.deltaTransmission.data(), bands + 1);
++        s += ",\n      \"deltaShare\": " + List(bands + 1, [&](int b) {
++                 double d = m.deltaReflection[b].mean + m.deltaTransmission[b].mean;
++                 return Num(m.albedo[b].mean > 0 ? d / m.albedo[b].mean : 0);
++             });
++    }
++    s += ",\n      \"badSamples\": " + std::to_string(m.bad);
++    for (int se = 0; se < 2; ++se) {
++        s += se ? ",\n      \"binsSe\": " : ",\n      \"bins\": ";
++        s += List(bands + 1, [&](int b) {
++            return "\n        " + List(bins, [&](int j) {
++                       const PunkRayGonioValue &v = m.bin[b * bins + j];
++                       return Num(se ? v.se : v.mean);
++                   });
++        });
++    }
++    return s + "}";
++}
++
++}  // namespace
++
++std::string PunkRayGonioResult::ToJSON(const std::string &scene,
++                                       const std::string &material) const {
++    const PunkRayGonioOptions &o = options;
++    const int bins = PunkRayGonioBins(o.full);
++    std::string s = "{\n  \"tool\": \"punkray gonio\", \"version\": 1,\n";
++    s += "  \"scene\": " + Quote(scene) + ", \"material\": " + Quote(material) + ",\n";
++    s += "  \"samples\": " + std::to_string(o.samples) +
++         ", \"batches\": " + std::to_string(o.batches) +
++         ", \"seed\": " + std::to_string(o.seed) + ", \"mode\": " +
++         (o.mode == TransportMode::Importance ? "\"energy\"" : "\"radiance\"") + ",\n";
++    s += "  \"uv\": [" + Num(o.uv.x) + ", " + Num(o.uv.y) + "], \"patch\": [" +
++         Num(o.patch.x) + ", " + Num(o.patch.y) + "], \"phi\": " + Num(o.phi) + ",\n";
++    // One more entry than bands everywhere: the mean over all of them.
++    s += "  \"bands\": " + List(o.bands, [&](int b) {
++             double w = (o.lambdaMax - o.lambdaMin) / o.bands;
++             return "[" + Num(o.lambdaMin + b * w) + ", " + Num(o.lambdaMin + (b + 1) * w) +
++                    "]";
++         }) + ", \"lastEntry\": \"mean of the bands\",\n";
++    s += "  \"layout\": {\"order\": [\"side\", \"ring\", \"sector\"], \"sides\": "
++         "[\"reflection\", \"transmission\"], \"rings\": " +
++         std::to_string(PunkRayGonioRings) +
++         ", \"sectors\": " + std::to_string(PunkRayGonioSectors(o.full)) +
++         ", \"mirrored\": " + (o.full ? "false" : "true") + "},\n";
++    s += "  \"angles\": " + List(angles.size(), [&](int i) {
++             const PunkRayGonioAngle &a = angles[i];
++             std::string t = "\n    {\"mu\": " + Num(a.mu);
++             if (o.fromSample)
++                 t += ",\n     \"sample\": " + ToString(a.sample, o.bands, bins, true);
++             if (o.fromF)
++                 t += ",\n     \"f\": " + ToString(a.f, o.bands, bins, false);
++             if (o.fromSample && o.fromF) {
++                 t += ",\n     \"sampleVsF\": " + ToString(a.compare);
++                 t += ",\n     \"pdf\": " +
++                      (a.pdfExact ? ToString(a.pdf) : std::string("\"proportional\""));
++             }
++             return t + "}";
++         });
++    if (o.reciprocity) {
++        const char *names[3] = {"reflection", "transmission", "reflectionBelow"};
++        s += ",\n  \"reciprocity\": {";
++        for (int k = 0; k < 3; ++k)
++            s += std::string(k ? "," : "") + "\n    " + Quote(names[k]) +
++                 ": {\"energy\": " + Num(hemispherical[k].mean) +
++                 ", \"energySe\": " + Num(hemispherical[k].se) +
++                 ", \"asymmetry\": " + Num(asymmetry[k]) +
++                 ", \"pairs\": " + ToString(reciprocity[k]) + "}";
++        s += "}";
++    }
++    return s + "\n}\n";
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/punkraygonio.h b/src/pbrt/punkraygonio.h
+new file mode 100644
+index 0000000..282d88b
+--- /dev/null
++++ b/src/pbrt/punkraygonio.h
+@@ -0,0 +1,103 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (CLOSUREPLAN 3d.2-3d.3): a virtual gonioreflectometer. For light arriving
++// from wo it measures how much of its energy a scene's material sends into each
++// direction bin, from Sample_f and, independently, from f().
++
++#ifndef PBRT_PUNKRAYGONIO_H
++#define PBRT_PUNKRAYGONIO_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/base/bxdf.h>
++#include <pbrt/base/material.h>
++#include <pbrt/util/vecmath.h>
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++struct PunkRayGonioOptions {
++    // Cosines of wo against the surface; negative: from below.
++    std::vector<Float> mu = {1, 0.8f, 0.5f, 0.2f, 0.1f};
++    Float phi = 0;  // wo's azimuth in degrees (from dpdu)
++    int64_t samples = 1 << 20;  // per wo and method
++    int batches = 64;           // independent ones: the standard errors' source
++    uint64_t seed = 0;
++    bool fromSample = true, fromF = true, reciprocity = true;
++    // Eight sectors around instead of four mirrored ones (anisotropic materials).
++    bool full = false;
++    Float lambdaMin = 400, lambdaMax = 700;
++    int bands = 4;
++    // Point on the surface, and the size of the uv patch averaged over (flakes, masks).
++    Point2f uv = {0.5f, 0.5f};
++    Vector2f patch = {0, 0};
++    // Importance: energy (a lossless glass sums to 1). Radiance: as camera paths, with
++    // transmission scaled by 1/eta^2.
++    TransportMode mode = TransportMode::Importance;
++};
++
++struct PunkRayGonioValue {
++    double mean = 0, se = 0;
++};
++
++// Agreement of two independent measurements, over the bins with energy.
++struct PunkRayGonioCompare {
++    int bins = 0, beyond3 = 0;
++    double maxZ = 0;
++};
++
++struct PunkRayGonioMeasure {
++    // [band]; the last entry (index bands) is the mean over all bands.
++    std::vector<PunkRayGonioValue> albedo, deltaReflection, deltaTransmission;
++    // [band * nBins + bin], without the delta parts; the last band again the mean.
++    std::vector<PunkRayGonioValue> bin;
++    int64_t bad = 0;  // samples dropped as NaN, infinite or negative
++};
++
++struct PunkRayGonioAngle {
++    Float mu = 1;
++    PunkRayGonioMeasure sample, f;
++    PunkRayGonioCompare compare;  // sample against f
++    // Directions drawn against the integrated PDF(); only where the pdf is exact.
++    bool pdfExact = false;
++    PunkRayGonioCompare pdf;
++};
++
++struct PunkRayGonioResult {
++    PunkRayGonioOptions options;
++    std::vector<PunkRayGonioAngle> angles;
++    // f(wo, wi) against the adjoint f(wi, wo), cosine-weighted over pairs of rings:
++    // reflection above, transmission, reflection below.
++    PunkRayGonioCompare reciprocity[3];
++    // The difference as a share of the energy, summed over the ring pairs.
++    double asymmetry[3] = {0, 0, 0};
++    PunkRayGonioValue hemispherical[3];
++
++    std::string ToJSON(const std::string &scene, const std::string &material) const;
++};
++
++// Bins: 8 rings of equal cos^2 (0 is around the normal) x sectors of 45 degrees
++// from wo's azimuth, first on wo's side of the surface, then on the other.
++inline constexpr int PunkRayGonioRings = 8;
++inline int PunkRayGonioSectors(bool full) {
++    return full ? 8 : 4;
++}
++inline int PunkRayGonioBins(bool full) {
++    return 2 * PunkRayGonioRings * PunkRayGonioSectors(full);
++}
++int PunkRayGonioBin(Vector3f wo, Vector3f wi, Float phiO, bool full);
++
++PunkRayGonioResult PunkRayGonio(Material material, const PunkRayGonioOptions &options);
++
++// The material of a parsed scene: a named one, or "#n" for the n-th unnamed one. An
++// empty name works if the scene has one material only. ErrorExit()s otherwise.
++class BasicScene;
++Material PunkRayGonioMaterial(BasicScene &scene, std::string *name);
++
++}  // namespace pbrt
++
++#endif  // PBRT_PUNKRAYGONIO_H
+diff --git a/src/pbrt/punkraygonio_test.cpp b/src/pbrt/punkraygonio_test.cpp
+new file mode 100644
+index 0000000..40725e2
+--- /dev/null
++++ b/src/pbrt/punkraygonio_test.cpp
+@@ -0,0 +1,203 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// The gonio tool against closed forms (CLOSUREPLAN 3d.5, C0.1).
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/parser.h>
++#include <pbrt/punkraygonio.h>
++#include <pbrt/scene.h>
++#include <pbrt/util/scattering.h>
++
++#include <string>
++
++using namespace pbrt;
++
++static PunkRayGonioResult Measure(const std::string &material,
++                                  PunkRayGonioOptions opt = {},
++                                  const std::string &name = "") {
++    BasicScene scene;
++    BasicSceneBuilder builder(&scene);
++    ParseString(&builder, "WorldBegin\n" + material + "\n");
++    std::string n = name;
++    Material m = PunkRayGonioMaterial(scene, &n);
++    return PunkRayGonio(m, opt);
++}
++
++static PunkRayGonioOptions Quick(std::vector<Float> mu, int64_t samples = 1 << 17) {
++    PunkRayGonioOptions opt;
++    opt.mu = mu;
++    opt.samples = samples;
++    return opt;
++}
++
++// Both methods, all bands and the mean: equal to value within 4.5 standard errors (and
++// the given tolerance).
++static void ExpectAlbedo(const PunkRayGonioAngle &a, double value, double tolerance) {
++    for (const PunkRayGonioMeasure *m : {&a.sample, &a.f})
++        for (const PunkRayGonioValue &v : m->albedo)
++            EXPECT_NEAR(v.mean, value, 4.5 * v.se + tolerance) << "mu " << a.mu;
++}
++
++// With n comparisons some pass 3 standard errors by chance (0.27%, a bit more with 64
++// batches); a real difference gives many or a very large one.
++static void ExpectAgree(const PunkRayGonioCompare &c, const char *what, Float mu) {
++    EXPECT_GT(c.bins, 0) << what << " mu " << mu;
++    EXPECT_LE(c.beyond3, 1 + c.bins / 40) << what << " mu " << mu;
++    EXPECT_LT(c.maxZ, 5.5) << what << " mu " << mu;
++}
++
++static void ExpectConsistent(const PunkRayGonioResult &r) {
++    for (const PunkRayGonioAngle &a : r.angles) {
++        EXPECT_EQ(0, a.sample.bad + a.f.bad);
++        ExpectAgree(a.compare, "sample against f", a.mu);
++        if (a.pdfExact)
++            ExpectAgree(a.pdf, "pdf", a.mu);
++    }
++}
++
++TEST(PunkRayGonio, Bins) {
++    const Float phi = 0.7f;
++    for (bool full : {false, true}) {
++        // Uniform in projected solid angle: every bin gets the same.
++        std::vector<int> count(PunkRayGonioBins(full));
++        const int n = 256;
++        for (int i = 0; i < n; ++i)
++            for (int j = 0; j < n; ++j) {
++                Float cos2 = (i + 0.5f) / n, p = 2 * Pi * (j + 0.5f) / n + phi;
++                Float s = std::sqrt(1 - cos2);
++                Vector3f wi(s * std::cos(p), s * std::sin(p), -std::sqrt(cos2));
++                ++count[PunkRayGonioBin(Vector3f(0, 0, 1), wi, phi, full)];
++            }
++        const int half = count.size() / 2;
++        for (int b = 0; b < half; ++b) {
++            EXPECT_EQ(0, count[b]);
++            EXPECT_EQ(n * n / half, count[half + b]);
++        }
++    }
++}
++
++TEST(PunkRayGonio, Lambertian) {
++    for (bool full : {false, true}) {
++        PunkRayGonioOptions opt = Quick({1, 0.5f, 0.1f});
++        opt.full = full;
++        PunkRayGonioResult r =
++            Measure("Material \"diffuse\" \"spectrum reflectance\" [300 .5 1100 .5]", opt);
++        const int bins = PunkRayGonioBins(full);
++        ExpectConsistent(r);
++        for (const PunkRayGonioAngle &a : r.angles) {
++            ExpectAlbedo(a, 0.5, 1e-5);
++            EXPECT_TRUE(a.pdfExact);
++            for (int b = 0; b < bins; ++b) {
++                const double expected = b < bins / 2 ? 0.5 / (bins / 2) : 0;
++                const PunkRayGonioValue &s = a.sample.bin[opt.bands * bins + b];
++                // f() is constant here: no noise at all.
++                EXPECT_NEAR(s.mean, expected, 5 * s.se + 1e-7);
++                EXPECT_NEAR(a.f.bin[opt.bands * bins + b].mean, expected, 1e-6);
++            }
++        }
++        EXPECT_LT(r.asymmetry[0], 1e-5);
++        EXPECT_NEAR(r.hemispherical[0].mean, 0.5, 1e-4);
++    }
++}
++
++// Reflectance only above 550 nm: each band has its own value.
++TEST(PunkRayGonio, Bands) {
++    PunkRayGonioResult r = Measure(
++        "Material \"diffuse\" \"spectrum reflectance\" [300 .1 549.99 .1 550.01 .7 1100 "
++        ".7]",
++        Quick({0.5f}));
++    const PunkRayGonioAngle &a = r.angles[0];
++    const double expected[5] = {.1, .1, .7, .7, .4};
++    for (const PunkRayGonioMeasure *m : {&a.sample, &a.f})
++        for (int b = 0; b < 5; ++b)
++            EXPECT_NEAR(m->albedo[b].mean, expected[b], 4.5 * m->albedo[b].se + 1e-4);
++}
++
++TEST(PunkRayGonio, SmoothConductor) {
++    PunkRayGonioResult r =
++        Measure("Material \"conductor\" \"spectrum eta\" [300 .2 1100 .2] "
++                "\"spectrum k\" [300 3.9 1100 3.9] \"float roughness\" 0",
++                Quick({1, 0.5f, 0.1f}, 1 << 14));
++    for (const PunkRayGonioAngle &a : r.angles) {
++        const double F = FrComplex(a.mu, pstd::complex<Float>(.2f, 3.9f));
++        for (int b = 0; b < 5; ++b) {
++            EXPECT_NEAR(a.sample.deltaReflection[b].mean, F, 1e-5);
++            EXPECT_NEAR(a.sample.albedo[b].mean, F, 1e-5);
++            EXPECT_EQ(0, a.f.albedo[b].mean);
++        }
++    }
++}
++
++TEST(PunkRayGonio, SmoothDielectric) {
++    // From below, 0.5 and 0.1 are totally reflected.
++    PunkRayGonioResult r =
++        Measure("Material \"dielectric\" \"float eta\" 1.5 \"float roughness\" 0",
++                Quick({1, 0.5f, 0.1f, -1, -0.8f, -0.5f, -0.1f}));
++    for (const PunkRayGonioAngle &a : r.angles) {
++        const double F = FrDielectric(a.mu, 1.5f);
++        const PunkRayGonioValue &R = a.sample.deltaReflection[4],
++                                &T = a.sample.deltaTransmission[4];
++        EXPECT_NEAR(R.mean, F, 4.5 * R.se + 1e-5) << a.mu;
++        EXPECT_NEAR(T.mean, 1 - F, 4.5 * T.se + 1e-5) << a.mu;
++        EXPECT_NEAR(a.sample.albedo[4].mean, 1, 1e-5) << a.mu;
++    }
++}
++
++TEST(PunkRayGonio, RoughConductor) {
++    // "reflectance" 1 is .9999 at normal incidence.
++    const std::string metal =
++        "Material \"conductor\" \"spectrum reflectance\" [300 1 1100 1] "
++        "\"float roughness\" .3 \"bool remaproughness\" false ";
++    PunkRayGonioResult r = Measure(metal, Quick({1, 0.5f, 0.2f}, 1 << 19));
++    ExpectConsistent(r);
++    for (const PunkRayGonioAngle &a : r.angles)
++        ExpectAlbedo(a, 1, 6e-4);
++    ExpectAgree(r.reciprocity[0], "reciprocity", 0);
++
++    // The tool must see the loss of single scattering.
++    r = Measure(metal + "\"string punkraymicrofacet\" \"single\"", Quick({1, 0.2f}));
++    ExpectConsistent(r);
++    for (const PunkRayGonioAngle &a : r.angles) {
++        EXPECT_TRUE(a.pdfExact);
++        EXPECT_LT(a.sample.albedo[4].mean, .97);
++        EXPECT_LT(a.f.albedo[4].mean, .97);
++    }
++}
++
++TEST(PunkRayGonio, RoughDielectric) {
++    PunkRayGonioResult r =
++        Measure("Material \"dielectric\" \"float eta\" 1.5 \"float roughness\" .3 "
++                "\"bool remaproughness\" false",
++                Quick({1, 0.5f, 0.2f, -0.8f, -0.3f}, 1 << 19));
++    ExpectConsistent(r);
++    for (const PunkRayGonioAngle &a : r.angles)
++        ExpectAlbedo(a, 1, 1e-4);
++    // Across the interface too, where f alone changes by eta^2.
++    for (int k = 0; k < 3; ++k)
++        ExpectAgree(r.reciprocity[k], "reciprocity", k);
++}
++
++// MixMaterial chooses by the hit's position: the tool must see both.
++TEST(PunkRayGonio, Mix) {
++    PunkRayGonioResult r = Measure(
++        "MakeNamedMaterial \"a\" \"string type\" \"diffuse\" \"spectrum reflectance\" "
++        "[300 .2 1100 .2]\n"
++        "MakeNamedMaterial \"b\" \"string type\" \"diffuse\" \"spectrum reflectance\" "
++        "[300 .8 1100 .8]\n"
++        "Material \"mix\" \"string materials\" [\"a\" \"b\"] \"float amount\" .25",
++        Quick({0.5f}), "#1");
++    ExpectAlbedo(r.angles[0], .35, 1e-5);
++}
++
++TEST(PunkRayGonio, SameSeedSameNumbers) {
++    const std::string m = "Material \"dielectric\" \"float roughness\" .2";
++    PunkRayGonioOptions opt = Quick({0.5f}, 1 << 14);
++    const std::string a = Measure(m, opt).ToJSON("s", "m");
++    EXPECT_EQ(a, Measure(m, opt).ToJSON("s", "m"));
++    opt.seed = 1;
++    EXPECT_NE(a, Measure(m, opt).ToJSON("s", "m"));
++}
+-- 
+2.43.0
+
