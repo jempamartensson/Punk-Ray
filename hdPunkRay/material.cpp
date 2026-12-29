@@ -1588,7 +1588,10 @@ struct _MtlxMapper {
                        << HdPunkRay_Rgb(_Color(*base, "ior", GfVec3f(0.183f, 0.421f, 1.373f)))
                        << " \"rgb conductor.k\" "
                        << HdPunkRay_Rgb(_Color(*base, "extinction", GfVec3f(3.424f, 2.346f, 1.770f)))
-                       << " \"bool remaproughness\" false";
+                       << " \"bool remaproughness\" false"
+                       // MaterialX's layer absorbs nothing. pbrt's coat does (thickness, .01
+                       // by default) and stops after 10 bounces: together up to 24% dark.
+                       << " \"float thickness\" 1e-6 \"integer maxdepth\" 1000";
                     d.otherParams = os.str();
                 } else {
                     Map(base, d);
