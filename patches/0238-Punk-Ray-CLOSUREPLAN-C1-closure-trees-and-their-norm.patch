@@ -1,0 +1,1192 @@
+From 265cb9fbbc52e25af360a1156ac8188538e1966f Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 18:17:15 +0100
+Subject: [PATCH] Punk Ray (CLOSUREPLAN C1): closure trees and their normal
+ form
+
+A material as a tree of MaterialX's BSDF, VDF and EDF nodes with mix, add, multiply and
+layer is compiled into levels: one lobe each, with a weighted choice of what lies beneath.
+Limits are checked when it is compiled. Nothing renders with it yet (C2).
+
+A mixed base stays one base under its top, a mixed or partial top is coverage, multiply
+on a top scales its reflection only, and added tops lie on each other. Tests: the rules,
+the trees of Standard Surface and OpenPBR, and 20000 random trees against a toy light
+model with interreflection.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YLSy2pKUVijM5we5L
+---
+ CMakeLists.txt                        |   3 +
+ src/pbrt/util/punkrayclosure.cpp      | 632 ++++++++++++++++++++++++++
+ src/pbrt/util/punkrayclosure.h        | 129 ++++++
+ src/pbrt/util/punkrayclosure_test.cpp | 355 +++++++++++++++
+ 4 files changed, 1119 insertions(+)
+ create mode 100644 src/pbrt/util/punkrayclosure.cpp
+ create mode 100644 src/pbrt/util/punkrayclosure.h
+ create mode 100644 src/pbrt/util/punkrayclosure_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 918122b..a7f8b52 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -798,6 +798,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/lowdiscrepancy.cpp
+   src/pbrt/util/math.cpp
+   src/pbrt/util/memory.cpp
++  src/pbrt/util/punkrayclosure.cpp
+   src/pbrt/util/punkraygraph.cpp
+   src/pbrt/util/mesh.cpp
+   src/pbrt/util/punkraymikk.cpp
+@@ -855,6 +856,7 @@ SET (PBRT_UTIL_SOURCE_HEADERS
+   src/pbrt/util/lowdiscrepancy.h
+   src/pbrt/util/math.h
+   src/pbrt/util/memory.h
++  src/pbrt/util/punkrayclosure.h
+   src/pbrt/util/punkraygraph.h
+   src/pbrt/util/punkrayproducts.h
+   src/pbrt/util/mesh.h
+@@ -1482,6 +1484,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/util/image_test.cpp
+   src/pbrt/util/math_test.cpp
+   src/pbrt/util/mesh_test.cpp
++  src/pbrt/util/punkrayclosure_test.cpp
+   src/pbrt/util/parallel_test.cpp
+   src/pbrt/util/print_test.cpp
+   src/pbrt/util/pstd_test.cpp
+diff --git a/src/pbrt/util/punkrayclosure.cpp b/src/pbrt/util/punkrayclosure.cpp
+new file mode 100644
+index 0000000..063beec
+--- /dev/null
++++ b/src/pbrt/util/punkrayclosure.cpp
+@@ -0,0 +1,632 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/util/punkrayclosure.h>
++
++#include <pbrt/util/print.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <map>
++#include <sstream>
++#include <tuple>
++
++namespace pbrt {
++
++using P = PunkRayClosureParam;
++using T = PunkRayLobeType;
++using Limits = PunkRayClosureLimits;
++
++const std::vector<P> &PunkRayClosureParams(T type) {
++    static const P weight{P::Float, "weight", {1, 1, 1}, nullptr}, N{P::Geometry, "normal", {}, nullptr},
++        tangent{P::Geometry, "tangent", {}, nullptr}, rough0{P::Float, "roughness", {0, 0, 0}, nullptr},
++        rough2{P::Vector, "roughness", {.05f, .05f, 0}, nullptr}, grey{P::Color, "color", {.18f, .18f, .18f}, nullptr},
++        white{P::Color, "color", {1, 1, 1}, nullptr}, retro{P::Choice, "retroreflective", {0, 0, 0}, "false|true"},
++        film{P::Float, "thinfilm_thickness", {0, 0, 0}, nullptr}, filmIor{P::Float, "thinfilm_ior", {1.5f, 1.5f, 1.5f}, nullptr},
++        ggx{P::Choice, "distribution", {0, 0, 0}, "ggx"}, mode{P::Choice, "scatter_mode", {0, 0, 0}, "R|T|RT"},
++        absorption{P::Vector, "absorption", {0, 0, 0}, nullptr}, g{P::Float, "anisotropy", {0, 0, 0}, nullptr};
++    static const std::vector<P> table[] = {
++        {weight, grey, rough0, N, {P::Choice, "energy_compensation", {0, 0, 0}, "false|true"}},
++        {weight, grey, rough0, N},
++        {weight, white, N},
++        {weight, {P::Color, "tint", {1, 1, 1}, nullptr}, {P::Float, "ior", {1.5f, 1.5f, 1.5f}, nullptr}, rough2, retro, film, filmIor, N, tangent, ggx, mode},
++        {weight, {P::Color, "ior", {.183f, .421f, 1.373f}, nullptr}, {P::Color, "extinction", {3.424f, 2.346f, 1.770f}, nullptr}, rough2, retro, film, filmIor, N, tangent, ggx},
++        {weight, {P::Color, "color0", {1, 1, 1}, nullptr}, {P::Color, "color82", {1, 1, 1}, nullptr}, {P::Color, "color90", {1, 1, 1}, nullptr},
++         {P::Float, "exponent", {5, 5, 5}, nullptr}, rough2, retro, film, filmIor, N, tangent, ggx, mode},
++        {weight, grey, {P::Color, "radius", {1, 1, 1}, nullptr}, g, N},
++        {weight, white, {P::Float, "roughness", {.3f, .3f, .3f}, nullptr}, N, {P::Choice, "mode", {0, 0, 0}, "conty_kulla|zeltner"}},
++        {{P::Color, "tint_R", {1, 1, 1}, nullptr}, {P::Color, "tint_TT", {1, 1, 1}, nullptr}, {P::Color, "tint_TRT", {1, 1, 1}, nullptr},
++         {P::Float, "ior", {1.55f, 1.55f, 1.55f}, nullptr}, {P::Vector, "roughness_R", {.1f, .1f, 0}, nullptr},
++         {P::Vector, "roughness_TT", {.05f, .05f, 0}, nullptr}, {P::Vector, "roughness_TRT", {.2f, .2f, 0}, nullptr},
++         {P::Float, "cuticle_angle", {.5f, .5f, .5f}, nullptr}, {P::Vector, "absorption_coefficient", {0, 0, 0}, nullptr}, N,
++         {P::Geometry, "curve_direction", {}, nullptr}},
++        {absorption},
++        {absorption, {P::Vector, "scattering", {0, 0, 0}, nullptr}, g},
++        {white},
++        {white, N, {P::Float, "inner_angle", {60, 60, 60}, nullptr}, {P::Float, "outer_angle", {0, 0, 0}, nullptr}},
++        {{P::Color, "color0", {1, 1, 1}, nullptr}, {P::Color, "color90", {1, 1, 1}, nullptr}, {P::Float, "exponent", {5, 5, 5}, nullptr}},
++    };
++    return table[int(type)];
++}
++
++int PunkRayClosureParamIndex(T type, const std::string &name) {
++    const auto &p = PunkRayClosureParams(type);
++    for (size_t i = 0; i < p.size(); ++i)
++        if (name == p[i].name)
++            return int(i);
++    return -1;
++}
++
++namespace {
++
++struct Failure { std::string what; };
++
++enum class Kind { None, Lobe, Mix, Add, Multiply, Layer };
++enum class Family { Bsdf, Vdf, Edf, Any };
++
++struct Node {
++    Kind kind = Kind::None;
++    Family family = Family::Any;
++    int lobe = -1, a = -1, b = -1;  // mix: fg, bg; layer: top, base; multiply: in1; a schlick edf's base
++    int input = -1;  // mix, multiply's in2, a medium's thickness
++};
++
++const std::map<std::string, T> &LobeNames() {
++    static const std::map<std::string, T> m = {
++        {"oren_nayar_diffuse", T::OrenNayar}, {"burley_diffuse", T::Burley}, {"translucent", T::Translucent},
++        {"dielectric", T::Dielectric}, {"conductor", T::Conductor}, {"generalized_schlick", T::GeneralizedSchlick},
++        {"subsurface", T::Subsurface}, {"sheen", T::Sheen}, {"chiang_hair", T::Hair}, {"absorption", T::Absorption},
++        {"anisotropic", T::Anisotropic}, {"uniform", T::UniformEdf}, {"conical", T::ConicalEdf},
++        {"generalized_schlick_edf", T::SchlickEdf}};
++    return m;
++}
++
++using Product = std::vector<int16_t>;
++struct Choice { Product weight; int level; int filter = -1; };
++
++// What lies under a node: nothing at all, or choices (shared by all lobes above them) and media.
++struct Below {
++    std::vector<Choice> choices, media;
++    // Whether the tree has something here, even if constant weights leave no choices: what add and multiply mean
++    // must not depend on values, or a weight of 0 and a texture that is 0 would differ.
++    bool any = false;
++    int first = -1;  // in the program, once a level uses them
++    int firstMedium = -1;
++};
++
++class Compiler {
++  public:
++    Compiler(PunkRayClosure &c, int nTextures, std::vector<std::string> *warnings)
++        : c(c), nTextures(nTextures), warnings(warnings) {}
++
++    void Run(const std::string &text) {
++        int bsdf = -1, edf = -1;
++        bool out = false;
++        std::stringstream ss(text);
++        for (std::string s; std::getline(ss, s, ';');) {
++            std::vector<std::string> w;
++            std::stringstream words(s);
++            for (std::string x; words >> x;) w.push_back(x);
++            if (w.empty())
++                continue;
++            if (out)
++                throw Failure{"something follows \"out\": " + s};
++            if (w[0] == "out") {
++                out = true;
++                for (size_t i = 1; i < w.size(); ++i) {
++                    auto [key, value] = KeyValue(w[i]);
++                    if (key == "bsdf")
++                        bsdf = Find(value, Family::Bsdf);
++                    else if (key == "edf")
++                        edf = Find(value, Family::Edf);
++                    else
++                        throw Failure{"out has bsdf= and edf=, not " + key};
++                }
++            } else
++                Statement(w);
++        }
++        if (!out)
++            throw Failure{"no \"out\" statement"};
++        if (bsdf >= 0) {
++            Below nothing;
++            Commit(Lower(bsdf, nothing, {}, -1), &c.surface, &c.nSurface);
++        }
++        if (edf >= 0)
++            Commit(Emission(edf), &c.emission, &c.nEmission);
++        for (int i = 0; i < c.nSurface; ++i)
++            c.depth = std::max<int>(c.depth, depth[c.choices[c.surface + i].level]);
++    }
++
++  private:
++    void Warn(const std::string &s) {
++        if (warnings && std::find(warnings->begin(), warnings->end(), s) == warnings->end())
++            warnings->push_back(s);
++    }
++
++    static std::pair<std::string, std::string> KeyValue(const std::string &s) {
++        size_t e = s.find('=');
++        if (e == std::string::npos || e == 0 || e + 1 == s.size())
++            throw Failure{"not key=value: " + s};
++        return {s.substr(0, e), s.substr(e + 1)};
++    }
++
++    int Find(const std::string &name, Family want) {
++        if (name == "none") {
++            nodes.push_back({});
++            return int(nodes.size()) - 1;
++        }
++        auto i = byName.find(name);
++        if (i == byName.end())
++            throw Failure{"no node " + name + " so far"};
++        Family f = nodes[i->second].family;
++        if (want != Family::Any && f != want && f != Family::Any)
++            throw Failure{name + " is of the wrong kind here"};
++        return i->second;
++    }
++
++    int Input(const std::string &s, bool color, int most = 3) {
++        PunkRayClosureInput in;
++        in.color = color;
++        if (s[0] == '$') {
++            char *end;
++            long t = std::strtol(s.c_str() + 1, &end, 10);
++            if (end == s.c_str() + 1 || *end || t < 0 || t >= nTextures)
++                throw Failure{"no such input: " + s};
++            in.texture = int16_t(t);
++        } else {
++            int n = 0;
++            const char *p = s.c_str();
++            for (;;) {
++                char *end;
++                float v = std::strtof(p, &end);
++                if (end == p || n == most || !std::isfinite(v))
++                    throw Failure{"not a value: " + s};
++                in.v[n++] = v;
++                if (!*end)
++                    break;
++                if (*end != ',')
++                    throw Failure{"not a value: " + s};
++                p = end + 1;
++            }
++            if (n == 1)
++                in.v[1] = in.v[2] = in.v[0];
++        }
++        return Add(in);
++    }
++
++    int Add(const PunkRayClosureInput &in) {
++        auto key = std::make_tuple(in.texture, in.v[0], in.v[1], in.v[2], in.color);
++        auto [i, isNew] = inputs.insert({key, int(c.inputs.size())});
++        if (isNew) {
++            Check(c.inputs.size() + 1, Limits::Inputs, "inputs");
++            c.inputs.push_back(in);
++        }
++        return i->second;
++    }
++
++    static void Check(size_t n, int most, const char *what) {
++        if (n > size_t(most))
++            throw Failure{StringPrintf("more than %d %s", most, what)};
++    }
++
++    void Statement(const std::vector<std::string> &w) {
++        if (w.size() < 3 || w[1] != "=")
++            throw Failure{"not \"name = node ...\": " + w[0]};
++        const std::string &name = w[0], &type = w[2];
++        if (name == "none" || name == "out" || byName.count(name))
++            throw Failure{"the name " + name + " is taken"};
++        std::map<std::string, std::string> args;
++        for (size_t i = 3; i < w.size(); ++i)
++            if (!args.insert(KeyValue(w[i])).second)
++                throw Failure{name + ": given twice: " + w[i]};
++        auto take = [&](const char *key) {
++            auto i = args.find(key);
++            std::string v = i == args.end() ? "" : i->second;
++            if (i != args.end())
++                args.erase(i);
++            return v;
++        };
++        // (An unconnected BSDF is the empty one, as in MaterialX.)
++        auto node = [&](const char *key, Family f) {
++            std::string v = take(key);
++            return Find(v.empty() ? "none" : v, f);
++        };
++        auto same = [&](int a, int b) {
++            Family fa = nodes[a].family, fb = nodes[b].family;
++            if (fa != Family::Any && fb != Family::Any && fa != fb)
++                throw Failure{name + " combines different kinds"};
++            return fa != Family::Any ? fa : fb;
++        };
++        auto value = [&](const char *key, const char *def, bool color, int most) {
++            std::string v = take(key);
++            return Input(v.empty() ? def : v, color, most);
++        };
++
++        Node n;
++        if (type == "mix") {
++            n.kind = Kind::Mix;
++            n.a = node("fg", Family::Any), n.b = node("bg", Family::Any);
++            n.family = same(n.a, n.b);
++            n.input = value("mix", "0", false, 1);
++        } else if (type == "add") {
++            n.kind = Kind::Add;
++            n.a = node("in1", Family::Any), n.b = node("in2", Family::Any);
++            n.family = same(n.a, n.b);
++        } else if (type == "multiply") {
++            n.kind = Kind::Multiply;
++            n.a = node("in1", Family::Any);
++            n.family = nodes[n.a].family;
++            n.input = value("in2", "1", true, 3);
++        } else if (type == "layer") {
++            n.kind = Kind::Layer;
++            n.a = node("top", Family::Bsdf), n.b = node("base", Family::Any);
++            n.family = Family::Bsdf;
++            if (nodes[n.b].family == Family::Edf)
++                throw Failure{name + ": light can't be the base of a layer"};
++            if (nodes[n.b].family == Family::Vdf)
++                n.input = value("thickness", "1", false, 1);
++        } else if (auto t = LobeNames().find(type); t != LobeNames().end()) {
++            n.kind = Kind::Lobe;
++            n.family = t->second < T::Absorption ? Family::Bsdf : t->second < T::UniformEdf ? Family::Vdf : Family::Edf;
++            if (t->second == T::SchlickEdf)
++                n.a = node("base", Family::Edf);
++            PunkRayClosureLobe lobe;
++            lobe.type = t->second;
++            std::fill(std::begin(lobe.in), std::end(lobe.in), int16_t(-1));
++            const auto &params = PunkRayClosureParams(lobe.type);
++            for (size_t i = 0; i < params.size(); ++i) {
++                const P &p = params[i];
++                std::string v = take(p.name);
++                if (p.kind == P::Geometry) {
++                    if (!v.empty() && v[0] != '$')
++                        throw Failure{name + ": " + p.name + " must be an input"};
++                    if (!v.empty())
++                        lobe.in[i] = Input(v, false);
++                } else if (v.empty()) {
++                    PunkRayClosureInput in;
++                    std::copy(p.value, p.value + 3, in.v);
++                    in.color = p.kind == P::Color;
++                    lobe.in[i] = Add(in);
++                } else if (p.kind == P::Choice) {
++                    std::stringstream ss(p.choices);
++                    int k = 0, found = -1;
++                    for (std::string x; std::getline(ss, x, '|'); ++k)
++                        if (x == v)
++                            found = k;
++                    if (found < 0)
++                        throw Failure{name + ": " + p.name + " is one of " + p.choices};
++                    lobe.in[i] = Input(std::to_string(found), false);
++                } else
++                    lobe.in[i] = Input(v, p.kind == P::Color, p.kind == P::Float ? 1 : 3);
++            }
++            n.lobe = int(c.lobes.size());
++            c.lobes.push_back(lobe);
++            c.names.push_back(name);
++        } else
++            throw Failure{"no such node type: " + type};
++        if (!args.empty())
++            throw Failure{name + " has no " + args.begin()->first};
++        nodes.push_back(n);
++        byName[name] = int(nodes.size()) - 1;
++    }
++
++    // Lobe parameters.
++    int In(int lobe, const char *name) const {
++        int i = PunkRayClosureParamIndex(c.lobes[lobe].type, name);
++        return i < 0 ? -1 : c.lobes[lobe].in[i];
++    }
++    int Mode(int lobe) const { int i = In(lobe, "scatter_mode"); return i < 0 ? 0 : int(c.inputs[i].v[0]); }
++
++    // Whether light can get through to what lies below.
++    bool Transmits(int lobe) const {
++        T t = c.lobes[lobe].type;
++        return t == T::Dielectric || t == T::GeneralizedSchlick || t == T::Sheen;
++    }
++    bool NodeTransmits(int i) const {
++        const Node &n = nodes[i];
++        switch (n.kind) {
++        case Kind::None: return true;
++        case Kind::Lobe: return Transmits(n.lobe);
++        case Kind::Mix: return NodeTransmits(n.a) || NodeTransmits(n.b);
++        case Kind::Add: return NodeTransmits(n.a) && NodeTransmits(n.b);
++        case Kind::Multiply: return NodeTransmits(n.a);
++        case Kind::Layer: return NodeTransmits(n.a) && (nodes[n.b].family == Family::Vdf || NodeTransmits(n.b));
++        }
++        return false;
++    }
++
++    // The first dielectric surface of a layer's top, or -1.
++    int Surface(int i) const {
++        const Node &n = nodes[i];
++        if (n.kind == Kind::Lobe)
++            return c.lobes[n.lobe].type == T::Dielectric && Mode(n.lobe) != 1 ? n.lobe : -1;
++        if (n.kind == Kind::None)
++            return -1;
++        // (Of a layer the lowest one: what is below touches that.)
++        int first = n.kind == Kind::Layer && nodes[n.b].family != Family::Vdf ? n.b : n.a;
++        int second = first == n.a ? n.b : n.a;
++        int s = Surface(first);
++        return s < 0 && second >= 0 && nodes[second].family != Family::Vdf ? Surface(second) : s;
++    }
++
++    // Multiplies by x (1 - x with complement); false when that is 0 for sure. With clamp, x beyond 0..1 counts as its end.
++    bool Times(Product *p, int input, bool complement, bool clamp = true) const {
++        const PunkRayClosureInput &in = c.inputs[input];
++        const float *v = in.v;
++        bool zero = in.texture < 0, one = zero;
++        for (int k = 0; k < 3; ++k) {
++            zero &= clamp ? v[k] <= 0 : v[k] == 0;
++            one &= clamp ? v[k] >= 1 : v[k] == 1;
++        }
++        if (complement ? one : zero)
++            return false;
++        if (!(complement ? zero : one))
++            p->push_back(int16_t(input << 1 | int(complement)));
++        return true;
++    }
++
++    PunkRayClosureProduct Commit(const Product &p) {
++        PunkRayClosureProduct r;
++        r.first = int16_t(c.factors.size()), r.n = int16_t(p.size());
++        Check(c.factors.size() + p.size(), Limits::Factors, "weight factors");
++        for (int16_t f : p)
++            c.factors.push_back(f);
++        return r;
++    }
++    void Commit(const std::vector<Choice> &v, int16_t *first, int16_t *n) {
++        Check(c.choices.size() + v.size(), Limits::Choices, "layer choices");
++        *first = int16_t(c.choices.size()), *n = int16_t(v.size());
++        for (const Choice &x : v) {
++            PunkRayClosureChoice y;
++            y.weight = Commit(x.weight);
++            y.level = int16_t(x.level), y.filter = int16_t(x.filter);
++            c.choices.push_back(y);
++        }
++    }
++
++    // Appends b, each weight times w.
++    static void Append(std::vector<Choice> *a, const std::vector<Choice> &b, const Product &w) {
++        for (const Choice &x : b) {
++            a->push_back(x);
++            a->back().weight.insert(a->back().weight.begin(), w.begin(), w.end());
++        }
++        // (Far over the limit is as wrong as just over it, and shared nodes could double it many times.)
++        Check(a->size(), Limits::Choices, "layer choices");
++    }
++
++    int Level(int lobe, Below &below, const Product &tint, int surface) {
++        const T type = c.lobes[lobe].type;
++        PunkRayClosureLevel l;
++        l.lobe = int16_t(lobe);
++        l.tint = Commit(tint);
++        int d = 1;
++        if (Transmits(lobe)) {
++            if (type == T::Dielectric && Mode(lobe) == 1 && surface >= 0 && In(lobe, "ior") == In(surface, "ior")) {
++                l.open = true;
++                d = 0;
++            }
++            if (below.first < 0) {
++                int16_t first, n;
++                Commit(below.choices, &first, &n);
++                below.first = first;
++                Check(below.media.size(), Limits::Media, "media in one place");
++                Commit(below.media, &first, &n);
++                below.firstMedium = first;
++            }
++            l.below = int16_t(below.first), l.nBelow = int16_t(below.choices.size());
++            l.medium = int16_t(below.firstMedium), l.nMedium = int16_t(below.media.size());
++            int most = 0;
++            for (const Choice &x : below.choices)
++                most = std::max(most, depth[x.level]);
++            d += most;
++        }
++        if (d > Limits::Depth)
++            throw Failure{StringPrintf("more than %d lobes on top of each other", Limits::Depth)};
++        Check(c.levels.size() + 1, Limits::Levels, "lobes in the normal form");
++        c.levels.push_back(l);
++        depth.push_back(d);
++        return int(c.levels.size()) - 1;
++    }
++
++    // Node i with below under it, as choices of levels. tint: on what it reflects; surface: the dielectric right above.
++    std::vector<Choice> Lower(int i, Below &below, const Product &tint, int surface) {
++        const Node n = nodes[i];
++        std::vector<Choice> r;
++        const bool onTop = below.any;
++        switch (n.kind) {
++        case Kind::None:
++            return below.choices;
++        case Kind::Lobe: {
++            if (c.lobes[n.lobe].type == T::Hair && (onTop || inLayer))
++                throw Failure{c.names[n.lobe] + ": hair can't be layered"};
++            Product w, bare;
++            int weight = In(n.lobe, "weight");
++            if (weight < 0 || Times(&w, weight, false))
++                r.push_back({w, Level(n.lobe, below, tint, surface)});
++            if (weight >= 0 && onTop && Times(&bare, weight, true))
++                Append(&r, below.choices, bare);
++            else if (onTop && !Transmits(n.lobe))
++                Warn("no light gets through " + c.names[n.lobe] + " to what lies below it");
++            return r;
++        }
++        case Kind::Mix: {
++            Product fg, bg;
++            if (Times(&fg, n.input, false))
++                Append(&r, Lower(n.a, below, tint, surface), fg);
++            if (Times(&bg, n.input, true))
++                Append(&r, Lower(n.b, below, tint, surface), bg);
++            return r;
++        }
++        case Kind::Multiply: {
++            if (onTop && NodeTransmits(n.a)) {
++                Product t = tint;
++                if (!Times(&t, n.input, false))
++                    t.push_back(int16_t(n.input << 1));  // (black: it still covers the base)
++                return Lower(n.a, below, t, surface);
++            }
++            Product w;
++            if (Times(&w, n.input, false))
++                Append(&r, Lower(n.a, below, tint, surface), w);
++            return r;
++        }
++        case Kind::Add: {
++            if (onTop && NodeTransmits(n.a) && NodeTransmits(n.b)) {
++                Below second;
++                second.choices = Lower(n.b, below, tint, surface);
++                second.any = true;
++                return Lower(n.a, second, tint, surface);
++            }
++            Below nothing;
++            if (onTop)
++                Warn("an add with an opaque part hides what lies below it");
++            r = Lower(n.a, onTop ? nothing : below, tint, surface);
++            Append(&r, Lower(n.b, onTop ? nothing : below, tint, surface), {});
++            return r;
++        }
++        case Kind::Layer: {
++            if (nodes[n.b].family == Family::Vdf) {
++                Below with;
++                with.choices = below.choices, with.any = below.any;
++                Product thickness;
++                if (Times(&thickness, n.input, false, false))
++                    Append(&with.media, Media(n.b), thickness);
++                if (!below.media.empty()) {
++                    Warn("two media without a surface between them are mixed");
++                    Append(&with.media, below.media, {});
++                }
++                return Lower(n.a, with, tint, surface);
++            }
++            const bool outer = inLayer;
++            inLayer = true;
++            int s = Surface(n.a);
++            Below base;
++            base.choices = Lower(n.b, below, {}, s >= 0 ? s : surface);
++            base.any = below.any || nodes[n.b].kind != Kind::None;
++            r = Lower(n.a, base, tint, surface);
++            inLayer = outer;
++            return r;
++        }
++        }
++        return r;
++    }
++
++    std::vector<Choice> Media(int i) {
++        const Node n = nodes[i];
++        std::vector<Choice> r;
++        Product w, w2;
++        switch (n.kind) {
++        case Kind::None:
++        case Kind::Layer: break;
++        case Kind::Lobe: r.push_back({{}, n.lobe}); break;
++        case Kind::Mix:
++            if (Times(&w, n.input, false)) Append(&r, Media(n.a), w);
++            if (Times(&w2, n.input, true)) Append(&r, Media(n.b), w2);
++            break;
++        case Kind::Add: r = Media(n.a); Append(&r, Media(n.b), {}); break;
++        case Kind::Multiply: if (Times(&w, n.input, false, false)) Append(&r, Media(n.a), w); break;
++        }
++        return r;
++    }
++
++    std::vector<Choice> Emission(int i) {
++        const Node n = nodes[i];
++        std::vector<Choice> r;
++        Product w, w2;
++        switch (n.kind) {
++        case Kind::None:
++        case Kind::Layer: break;
++        case Kind::Lobe:
++            if (c.lobes[n.lobe].type != T::SchlickEdf) {
++                r.push_back({{}, n.lobe});
++                break;
++            }
++            r = Emission(n.a);
++            for (Choice &x : r) {
++                if (x.filter >= 0)
++                    throw Failure{c.names[n.lobe] + ": a generalized_schlick_edf over another"};
++                x.filter = n.lobe;
++            }
++            break;
++        case Kind::Mix:
++            if (Times(&w, n.input, false)) Append(&r, Emission(n.a), w);
++            if (Times(&w2, n.input, true)) Append(&r, Emission(n.b), w2);
++            break;
++        case Kind::Add: r = Emission(n.a); Append(&r, Emission(n.b), {}); break;
++        case Kind::Multiply: if (Times(&w, n.input, false, false)) Append(&r, Emission(n.a), w); break;
++        }
++        return r;
++    }
++
++    PunkRayClosure &c;
++    int nTextures;
++    std::vector<std::string> *warnings;
++    std::vector<Node> nodes;
++    std::map<std::string, int> byName;
++    std::map<std::tuple<int16_t, float, float, float, bool>, int> inputs;
++    std::vector<int> depth;  // of each level
++    bool inLayer = false;
++};
++
++}  // namespace
++
++bool PunkRayClosure::Compile(const std::string &text, int nTextures, std::string *error, std::vector<std::string> *warnings) {
++    auto clear = [&] {
++        inputs.clear(), lobes.clear(), levels.clear(), choices.clear(), factors.clear(), names.clear();
++        surface = nSurface = emission = nEmission = depth = 0;
++    };
++    clear();
++    try {
++        Compiler(*this, nTextures, warnings).Run(text);
++        return true;
++    } catch (const Failure &f) {
++        clear();
++        if (error)
++            *error = f.what;
++        return false;
++    }
++}
++
++std::string PunkRayClosure::ToString() const {
++    auto product = [&](PunkRayClosureProduct p) {
++        std::string s;
++        for (int i = p.first; i < p.first + p.n; ++i) {
++            const PunkRayClosureInput &in = inputs[factors[i] >> 1];
++            s += (factors[i] & 1) ? "~" : "";
++            if (in.texture >= 0)
++                s += "$" + std::to_string(in.texture);
++            else {
++                char b[64];
++                if (in.v[0] == in.v[1] && in.v[1] == in.v[2])
++                    snprintf(b, sizeof(b), "%g", in.v[0]);
++                else
++                    snprintf(b, sizeof(b), "(%g,%g,%g)", in.v[0], in.v[1], in.v[2]);
++                s += b;
++            }
++            s += " ";
++        }
++        return s;
++    };
++    auto list = [&](auto &self, int first, int n) -> std::string {
++        std::string s;
++        for (int i = first; i < first + n; ++i) {
++            const PunkRayClosureLevel &l = levels[choices[i].level];
++            s += (i > first ? " + " : "") + product(choices[i].weight) + "[" + names[l.lobe] + (l.open ? " open" : "");
++            if (l.tint.n)
++                s += " tint " + product(l.tint), s.pop_back();
++            for (int k = l.medium; k < l.medium + l.nMedium; ++k)
++                s += " ~~ " + product(choices[k].weight) + names[choices[k].level];
++            if (l.nBelow)
++                s += " / " + self(self, l.below, l.nBelow);
++            s += "]";
++        }
++        return s;
++    };
++    std::string s = list(list, surface, nSurface);
++    for (int i = emission; i < emission + nEmission; ++i)
++        s += (i > emission ? " + " : " emits ") + product(choices[i].weight) + names[choices[i].level] +
++             (choices[i].filter >= 0 ? " through " + names[choices[i].filter] : "");
++    return s;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkrayclosure.h b/src/pbrt/util/punkrayclosure.h
+new file mode 100644
+index 0000000..005be74
+--- /dev/null
++++ b/src/pbrt/util/punkrayclosure.h
+@@ -0,0 +1,129 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray: closure trees (CLOSUREPLAN C1). A material as a tree of MaterialX's physically based nodes is compiled
++// into a normal form that a random walk can follow: a weighted choice of levels, where each level is one lobe with
++// a weighted choice of levels beneath it. Nothing here scatters light; that is C2.
++//
++// Text, statements separated by ';', a node only refers to nodes before it:
++//     coat = dielectric ior=1.5 roughness=.1,.1 weight=$0;  base = oren_nayar_diffuse color=$1;
++//     m = layer top=coat base=base;  out bsdf=m edf=e
++// The names and defaults are MaterialX's (without _bsdf, _edf, _vdf where that is unique). "$n" is input n of the
++// material, a texture evaluated at each shading point; other values are constants. "none" is the empty BSDF.
++//
++// What the combinators mean:
++//  - mix at the surface or in the top of a layer: coverage, patches of the one beside patches of the other. Light
++//    that enters through a patch leaves through the same patch.
++//  - mix in the base of a layer: one finely mixed base under one top. Light the top sends back down chooses again.
++//    (Not the sum of two layered stacks: that is 4% off for metal flakes in pigment, reference R18.)
++//  - a lobe's weight w: the lobe covers w of what is below it, and 1 - w is bare. With nothing below: black there.
++//  - multiply(A, c): scales A. In the top of a layer it scales what A reflects, not the base seen through it.
++//  - add(A, B) with something below: A over B over it, when both let light through. Otherwise the sum of both.
++//  - layer(A, vdf): the medium below A, down to the next lobe. "thickness" scales its coefficients, which are
++//    otherwise optical depths between two lobes.
++//  - a dielectric with scatter_mode T right under one with the same ior is the same surface: light that got through
++//    leaves downwards ("open").
++
++#ifndef PBRT_UTIL_PUNKRAYCLOSURE_H
++#define PBRT_UTIL_PUNKRAYCLOSURE_H
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/math.h>
++#include <pbrt/util/pstd.h>
++#include <pbrt/util/spectrum.h>
++
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++enum class PunkRayLobeType : uint8_t {
++    OrenNayar, Burley, Translucent, Dielectric, Conductor, GeneralizedSchlick, Subsurface, Sheen, Hair,  // BSDFs
++    Absorption, Anisotropic,                                                                             // VDFs
++    UniformEdf, ConicalEdf, SchlickEdf,                                                                  // EDFs
++};
++
++// The most one material may have; the walk of C2 keeps its state in arrays of these sizes.
++struct PunkRayClosureLimits {
++    static constexpr int Depth = 8;  // lobes on top of each other
++    static constexpr int Levels = 32, Choices = 64, Factors = 256, Inputs = 128, Media = 16, Params = 13;
++};
++
++// A parameter: a constant, or input number texture of the material.
++struct PunkRayClosureInput {
++    float v[3] = {0, 0, 0};
++    int16_t texture = -1;
++    bool color = false;  // v is a colour (else a float or a plain vector)
++};
++
++struct PunkRayClosureLobe {
++    PunkRayLobeType type;
++    // Inputs in the order of PunkRayClosureParams(type); -1: the geometry's own normal or tangent.
++    int16_t in[PunkRayClosureLimits::Params];
++};
++
++// A product of inputs x, or 1 - x with the low bit set: (input << 1) | complement.
++struct PunkRayClosureProduct { int16_t first = 0, n = 0; };
++
++struct PunkRayClosureChoice {
++    PunkRayClosureProduct weight;
++    int16_t level = -1;  // or a lobe, for media and emission
++    int16_t filter = -1;  // emission: the generalized_schlick_edf in front of it
++};
++
++struct PunkRayClosureLevel {
++    int16_t lobe = -1;
++    int16_t below = 0, nBelow = 0;  // choices[]: what light that passes the lobe meets; none: nothing (black)
++    int16_t medium = 0, nMedium = 0;  // choices[]: the media between them, whose coefficients add up
++    PunkRayClosureProduct tint;  // on what the lobe reflects
++    bool open = false;  // light goes on downwards: glass, whose surface is the level above
++};
++
++class PunkRayClosure {
++  public:
++    PunkRayClosure(Allocator alloc = {}) : inputs(alloc), lobes(alloc), levels(alloc), choices(alloc), factors(alloc) {}
++
++    // False and a message when the text is wrong or too large; *warnings gets one line for each part without effect.
++    bool Compile(const std::string &text, int nTextures, std::string *error, std::vector<std::string> *warnings = nullptr);
++    // The normal form, for people and tests: "$0 [coat / base] + ~$0 [base]", ~x = 1 - x.
++    std::string ToString() const;
++
++    // value(i): input i at the shading point as a SampledSpectrum. Weights are clamped to 0..1 as in MaterialX;
++    // those of media and emission aren't.
++    template <typename F>
++    PBRT_CPU_GPU SampledSpectrum Product(PunkRayClosureProduct p, bool clamp, F value) const {
++        SampledSpectrum r(1.f);
++        for (int i = p.first; i < p.first + p.n; ++i) {
++            SampledSpectrum x = value(factors[i] >> 1);
++            if (clamp)
++                for (int k = 0; k < NSpectrumSamples; ++k)
++                    x[k] = x[k] >= 0 ? std::min<Float>(x[k], 1) : 0;  // (NaN: 0)
++            r *= (factors[i] & 1) ? SampledSpectrum(1.f) - x : x;
++        }
++        return r;
++    }
++
++    pstd::vector<PunkRayClosureInput> inputs;
++    pstd::vector<PunkRayClosureLobe> lobes;
++    pstd::vector<PunkRayClosureLevel> levels;
++    pstd::vector<PunkRayClosureChoice> choices;
++    pstd::vector<int16_t> factors;
++    int16_t surface = 0, nSurface = 0;  // choices[]: the material seen from above
++    int16_t emission = 0, nEmission = 0;  // choices[]
++    int16_t depth = 0;
++    std::vector<std::string> names;  // of the lobes (host only)
++};
++
++struct PunkRayClosureParam {
++    enum Kind { Float, Color, Vector, Geometry, Choice } kind;
++    const char *name;
++    float value[3];
++    const char *choices;  // kind Choice: "R|T|RT", stored as its number
++};
++// A lobe type's parameters: MaterialX 1.39's names and defaults.
++const std::vector<PunkRayClosureParam> &PunkRayClosureParams(PunkRayLobeType type);
++int PunkRayClosureParamIndex(PunkRayLobeType type, const std::string &name);  // -1: no such
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYCLOSURE_H
+diff --git a/src/pbrt/util/punkrayclosure_test.cpp b/src/pbrt/util/punkrayclosure_test.cpp
+new file mode 100644
+index 0000000..3233849
+--- /dev/null
++++ b/src/pbrt/util/punkrayclosure_test.cpp
+@@ -0,0 +1,355 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <gtest/gtest.h>
++
++#include <pbrt/util/punkrayclosure.h>
++#include <pbrt/util/rng.h>
++
++#include <cmath>
++#include <functional>
++#include <map>
++#include <memory>
++
++using namespace pbrt;
++
++static std::string Form(const std::string &text, int inputs = 8, std::vector<std::string> *warnings = nullptr) {
++    PunkRayClosure c;
++    std::string error;
++    return c.Compile(text, inputs, &error, warnings) ? c.ToString() : "error: " + error;
++}
++
++// Some lobes: a, b, c opaque; t, u, s let light through.
++static const std::string Lobes =
++    "a = oren_nayar_diffuse; b = conductor; c = burley_diffuse color=1,0,0; t = dielectric; u = dielectric ior=1.33; s = sheen; "
++    "v = absorption absorption=.1,.2,.3; w = anisotropic scattering=1; ";
++
++TEST(PunkRayClosure, Rules) {
++    auto f = [](const std::string &s, const char *out = "x") { return Form(Lobes + s + "; out bsdf=" + out); };
++    EXPECT_EQ("[a]", f("x = mix fg=a bg=b mix=1"));
++    EXPECT_EQ("$0 [a] + ~$0 [b]", f("x = mix fg=a bg=b mix=$0"));
++    EXPECT_EQ("[a] + [b]", f("x = add in1=a in2=b"));
++    EXPECT_EQ("(1,0.5,0) [a]", f("x = multiply in1=a in2=1,.5,0"));
++    EXPECT_EQ("[t / [a]]", f("x = layer top=t base=a"));
++    // A mixed base stays together under its top; a mixed top is coverage.
++    EXPECT_EQ("[t / $0 [a] + ~$0 [b]]", f("m = mix fg=a bg=b mix=$0; x = layer top=t base=m"));
++    EXPECT_EQ("$0 [t / [a]] + ~$0 [u / [a]]", f("m = mix fg=t bg=u mix=$0; x = layer top=m base=a"));
++    // Partial coats.
++    EXPECT_EQ("$0 [t / [a]] + ~$0 [a]", f("m = mix fg=t bg=none mix=$0; x = layer top=m base=a"));
++    EXPECT_EQ("$1 [k / [a]] + ~$1 [a]", f("k = dielectric weight=$1; x = layer top=k base=a"));
++    EXPECT_EQ("$1 [k]", f("k = dielectric weight=$1", "k"));
++    // Scaling: the base under a coat, but only the coat's reflection.
++    EXPECT_EQ("[t / $2 [a]]", f("m = multiply in1=a in2=$2; x = layer top=t base=m"));
++    EXPECT_EQ("[t tint $2 / [a]]", f("m = multiply in1=t in2=$2; x = layer top=m base=a"));
++    EXPECT_EQ("[t tint 0 / [a]]", f("m = multiply in1=t in2=0; x = layer top=m base=a"));
++    EXPECT_EQ("$2 [t / [a]]", f("m = layer top=t base=a; x = multiply in1=m in2=$2"));
++    // Added tops lie on each other; the base isn't counted twice.
++    EXPECT_EQ("[t / [s / [a]]]", f("m = add in1=t in2=s; x = layer top=m base=a"));
++    EXPECT_EQ("[t] + [b]", f("m = add in1=t in2=b; x = layer top=m base=a"));
++    // Layers of layers, whichever way they are grouped.
++    EXPECT_EQ("[u / [t / [a]]]", f("m = layer top=t base=a; x = layer top=u base=m"));
++    EXPECT_EQ("[u / [t / [a]]]", f("m = layer top=u base=t; x = layer top=m base=a"));
++    // Media.
++    EXPECT_EQ("[t ~~ v / [a]]", f("m = layer top=t base=v; x = layer top=m base=a"));
++    EXPECT_EQ("[t ~~ $3 $0 v ~~ $3 ~$0 w / [a]]", f("n = mix fg=v bg=w mix=$0; m = layer top=t base=n thickness=$3; x = layer top=m base=a"));
++    EXPECT_EQ("$0 [t ~~ v / [a]] + ~$0 [a]", f("m = layer top=t base=v; n = mix fg=m bg=none mix=$0; x = layer top=n base=a"));
++    // Nothing gets through an opaque lobe.
++    std::vector<std::string> warnings;
++    EXPECT_EQ("[a]", Form(Lobes + "x = layer top=a base=b; out bsdf=x", 0, &warnings));
++    ASSERT_EQ(1u, warnings.size());
++    EXPECT_EQ("no light gets through a to what lies below it", warnings[0]);
++}
++
++TEST(PunkRayClosure, Glass) {
++    // MaterialX's glass is a reflecting layer over a transmitting one: one surface.
++    EXPECT_EQ("[r / [t open]]", Form("r = dielectric ior=$0; t = dielectric ior=$0 scatter_mode=T; x = layer top=r base=t; out bsdf=x"));
++    EXPECT_EQ("[r / [t]]", Form("r = dielectric ior=1.4; t = dielectric ior=1.5 scatter_mode=T; x = layer top=r base=t; out bsdf=x"));
++    EXPECT_EQ("[t]", Form("t = dielectric scatter_mode=T; out bsdf=t"));
++    // Through a sheen and a mix, with the glass's inside.
++    EXPECT_EQ("[r / $0 [t open ~~ v] + ~$0 [a]]",
++              Form("r = dielectric; t = dielectric scatter_mode=T; v = absorption absorption=1; i = layer top=t base=v; a = oren_nayar_diffuse; "
++                   "m = mix fg=i bg=a mix=$0; x = layer top=r base=m; out bsdf=x"));
++}
++
++TEST(PunkRayClosure, Emission) {
++    EXPECT_EQ(" emits [e]", " emits [" + Form("e = uniform color=2; out edf=e").substr(7) + "]");
++    EXPECT_EQ("[a] emits $0 3 e through g + ~$0 e",
++              Form("a = oren_nayar_diffuse; e = uniform; m = multiply in1=e in2=3; g = generalized_schlick_edf base=m; "
++                   "x = mix fg=g bg=e mix=$0; out bsdf=a edf=x"));
++}
++
++TEST(PunkRayClosure, Errors) {
++    auto bad = [](const std::string &s, const char *what) {
++        std::string f = Form(s);
++        EXPECT_NE(std::string::npos, f.find(what)) << s << " -> " << f;
++    };
++    bad("a = conductor", "no \"out\"");
++    bad("x = layer top=a base=b; out bsdf=x", "no node a");
++    bad("a = conductor colour=1; out bsdf=a", "a has no colour");
++    bad("a = conductor roughness=x; out bsdf=a", "not a value");
++    bad("a = conductor roughness=1,2,3,4; out bsdf=a", "not a value");
++    bad("a = sheen roughness=nan; out bsdf=a", "not a value");
++    bad("a = conductor weight=$8; out bsdf=a", "no such input");
++    bad("a = conductor; a = sheen; out bsdf=a", "is taken");
++    bad("a = dielectric scatter_mode=X; out bsdf=a", "one of R|T|RT");
++    bad("a = conductor; e = uniform; x = mix fg=a bg=e; out bsdf=x", "different kinds");
++    bad("e = uniform; out bsdf=e", "wrong kind");
++    bad("a = conductor; e = uniform; x = layer top=a base=e; out bsdf=x", "can't be the base");
++    bad("h = chiang_hair; t = dielectric; x = layer top=t base=h; out bsdf=x", "hair can't be layered");
++    bad("a = conductor weight=1 weight=2; out bsdf=a", "given twice");
++    bad("a = glitter; out bsdf=a", "no such node type");
++    EXPECT_EQ("[h]", Form("h = chiang_hair; out bsdf=h"));
++}
++
++TEST(PunkRayClosure, Bounds) {
++    auto stack = [](int n) {
++        std::string s = "x0 = conductor; ";
++        for (int i = 1; i < n; ++i) {
++            std::string k = std::to_string(i);
++            s += "t" + k + " = dielectric; x" + k + " = layer top=t" + k + " base=x" + std::to_string(i - 1) + "; ";
++        }
++        return s + "out bsdf=x" + std::to_string(n - 1);
++    };
++    PunkRayClosure c;
++    std::string error;
++    ASSERT_TRUE(c.Compile(stack(8), 0, &error)) << error;
++    EXPECT_EQ(8, c.depth);
++    EXPECT_FALSE(c.Compile(stack(9), 0, &error));
++    EXPECT_EQ("more than 8 lobes on top of each other", error);
++    EXPECT_EQ(0u, c.levels.size());
++    // A node shared 60 times over is 2^60 choices: refused at once, not after a while.
++    std::string s = "x0 = conductor; ";
++    for (int i = 1; i < 60; ++i) {
++        std::string k = std::to_string(i), j = std::to_string(i - 1);
++        s += "x" + k + " = mix fg=x" + j + " bg=x" + j + " mix=$0; ";
++    }
++    EXPECT_FALSE(c.Compile(s + "out bsdf=x59", 1, &error));
++}
++
++// The layer trees of MaterialX 1.39's own graphs, everything textured.
++static const std::string StandardSurface =
++    "diffuse = oren_nayar_diffuse weight=$0 color=$1; trans = translucent color=$2; sss = subsurface color=$2; "
++    "sel = mix fg=trans bg=sss mix=$3; ssm = mix fg=sel bg=diffuse mix=$4; sheen = sheen weight=$5; sheenl = layer top=sheen base=ssm; "
++    "tr = dielectric scatter_mode=T tint=$6; trm = mix fg=tr bg=sheenl mix=$7; spec = dielectric weight=$8 tint=$9; specl = layer top=spec base=trm; "
++    "metal = conductor; metm = mix fg=metal bg=specl mix=$10; att = multiply in1=metm in2=$11; coat = dielectric weight=$12 ior=1.4; "
++    "coatl = layer top=coat base=att; em = uniform color=$13; emt = multiply in1=em in2=$14; emc = generalized_schlick_edf base=emt; "
++    "emm = mix fg=emc bg=em mix=$12; out bsdf=coatl edf=emm";
++static const std::string OpenPbr =
++    "twr = oren_nayar_diffuse color=$0; twt = translucent color=$0; tw = mix fg=twr bg=twt mix=$1; sss = subsurface color=$0; "
++    "diffuse = oren_nayar_diffuse weight=$2 color=$3; sel = mix fg=tw bg=sss mix=$4; opaque = mix fg=sel bg=diffuse mix=$5; "
++    "tr = dielectric scatter_mode=T ior=$6; vol = anisotropic absorption=$7; trv = layer top=tr base=vol; sub = mix fg=trv bg=opaque mix=$8; "
++    "refl = dielectric ior=$6; refltf = dielectric ior=$6 thinfilm_thickness=$9; reflm = mix fg=refltf bg=refl mix=$10; diel = layer top=reflm base=sub; "
++    "metal = generalized_schlick weight=$11; metaltf = generalized_schlick weight=$11 thinfilm_thickness=$9; metalm = mix fg=metaltf bg=metal mix=$10; "
++    "base = mix fg=metalm bg=diel mix=$12; dark = multiply in1=base in2=$13; att = multiply in1=dark in2=$14; coat = dielectric weight=$15 ior=1.6; "
++    "coatl = layer top=coat base=att; fuzz = sheen weight=$16; fuzzl = layer top=fuzz base=coatl; out bsdf=fuzzl";
++
++TEST(PunkRayClosure, SurfaceGraphs) {
++    PunkRayClosure c;
++    std::string error;
++    std::vector<std::string> warnings;
++    ASSERT_TRUE(c.Compile(StandardSurface, 15, &error, &warnings)) << error;
++    EXPECT_EQ(0u, warnings.size());
++    EXPECT_EQ(4, c.depth);  // coat, specular, sheen, diffuse
++    EXPECT_EQ(2, c.nEmission);
++    printf("standard_surface: %d levels, %d choices, %d factors, %d inputs\n", int(c.levels.size()), int(c.choices.size()), int(c.factors.size()), int(c.inputs.size()));
++    ASSERT_TRUE(c.Compile(OpenPbr, 17, &error, &warnings)) << error;
++    EXPECT_EQ(0u, warnings.size());
++    EXPECT_EQ(4, c.depth);  // fuzz, coat, specular, base
++    printf("open_pbr_surface: %d levels, %d choices, %d factors, %d inputs\n", int(c.levels.size()), int(c.choices.size()), int(c.factors.size()), int(c.inputs.size()));
++    // Glass is found below both of OpenPBR's specular lobes.
++    int open = 0;
++    for (const PunkRayClosureLevel &l : c.levels)
++        open += l.open;
++    EXPECT_GT(open, 0);
++}
++
++// A toy light model, where every lobe is three numbers: what it reflects from above and from below, and what gets
++// through twice. Interreflection makes it nonlinear, as real layers are.
++namespace {
++struct Toy {
++    double r, t = 0, ri = 0;
++    double Over(double below, double tint, double medium) const { return tint * r + t * medium * below / (1 - ri * medium * below); }
++};
++
++struct Tree {
++    enum { None, Lobe, Mix, Multiply, Add, Layer, Medium } kind = None;
++    std::unique_ptr<Tree> a, b;
++    std::string name;
++    Toy toy{0};
++    double x = 1;  // weight, mix, factor, or optical depth of a medium above
++    bool Transmits() const {
++        switch (kind) {
++        case None: return true;
++        case Lobe: return toy.t > 0;
++        case Mix: return a->Transmits() || b->Transmits();
++        case Multiply: case Medium: return a->Transmits();
++        default: return a->Transmits() && b->Transmits();
++        }
++    }
++    // Reflectance with something under it (below, seen through a medium), or nothing (any = false).
++    double Value(double below, bool any, double tint, double medium) const {
++        switch (kind) {
++        case None: return below;
++        case Lobe: return x * toy.Over(below, tint, medium) + (1 - x) * below;
++        case Mix: return x * a->Value(below, any, tint, medium) + (1 - x) * b->Value(below, any, tint, medium);
++        case Multiply:
++            return any && a->Transmits() ? a->Value(below, any, tint * x, medium) : x * a->Value(below, any, tint, medium);
++        case Add:
++            if (any && Transmits())
++                return a->Value(b->Value(below, true, tint, medium), true, tint, 1);
++            if (any)
++                return a->Value(0, false, tint, 1) + b->Value(0, false, tint, 1);
++            return a->Value(0, false, tint, medium) + b->Value(0, false, tint, medium);
++        case Medium: return a->Value(below, any, tint, medium * std::exp(-x));
++        case Layer: {
++            double base = b->Value(below, any, 1, medium);
++            return a->Value(base, b->kind != None || any, tint, 1);
++        }
++        }
++        return 0;
++    }
++};
++
++struct Maker {
++    RNG rng;
++    std::string text;
++    std::map<std::string, Toy> toys;
++    std::vector<double> inputs;
++    int n = 0;
++    bool plain;  // only mixes, layers and weights: weights must sum to 1
++
++    double Number(std::string *s) {  // a texture, or a constant that is often 0 or 1
++        double v = rng.Uniform<Float>();
++        if (rng.Uniform<Float>() < .6f && inputs.size() < 60) {
++            *s = "$" + std::to_string(inputs.size());
++            inputs.push_back(v);
++        } else {
++            int k = rng.Uniform<uint32_t>(4);
++            v = k == 0 ? 0. : k == 1 ? 1. : k == 2 ? .25 : .5;
++            char b[32];
++            snprintf(b, sizeof(b), "%g", v);
++            *s = b;
++        }
++        return v;
++    }
++    std::unique_ptr<Tree> Make(int depth) {
++        auto t = std::make_unique<Tree>();
++        std::string s;
++        int k = depth == 0 ? 0 : rng.Uniform<uint32_t>(plain ? 5 : 9);
++        t->name = "n" + std::to_string(n++);
++        if (k <= 1) {
++            if (!plain && rng.Uniform<uint32_t>(12) == 0) {
++                t->name = "none";
++                return t;
++            }
++            t->kind = Tree::Lobe;
++            bool through = rng.Uniform<uint32_t>(2);
++            t->toy.r = rng.Uniform<Float>() * (through ? .3 : .9);
++            if (through)
++                t->toy.t = .7 * rng.Uniform<Float>() + .01, t->toy.ri = .6 * rng.Uniform<Float>();
++            t->x = rng.Uniform<uint32_t>(3) ? 1 : Number(&s);
++            text += t->name + " = " + (through ? "sheen" : "conductor") + (s.empty() ? "" : " weight=" + s) + "; ";
++            toys[t->name] = t->toy;
++            return t;
++        }
++        t->a = Make(depth - 1);
++        if (k != 7 && k != 8)
++            t->b = Make(depth - 1);
++        if (k == 2) {
++            t->kind = Tree::Mix, t->x = Number(&s);
++            text += t->name + " = mix fg=" + t->a->name + " bg=" + t->b->name + " mix=" + s + "; ";
++        } else if (k <= 5) {
++            t->kind = Tree::Layer;
++            text += t->name + " = layer top=" + t->a->name + " base=" + t->b->name + "; ";
++        } else if (k == 6) {
++            t->kind = Tree::Add;
++            text += t->name + " = add in1=" + t->a->name + " in2=" + t->b->name + "; ";
++        } else if (k == 7) {
++            t->kind = Tree::Multiply, t->x = Number(&s);
++            text += t->name + " = multiply in1=" + t->a->name + " in2=" + s + "; ";
++        } else {
++            t->kind = Tree::Medium, t->x = Number(&s);
++            text += t->name + "v = absorption absorption=1; " + t->name + " = layer top=" + t->a->name + " base=" + t->name + "v thickness=" + s + "; ";
++        }
++        return t;
++    }
++};
++
++struct Compiled {
++    const PunkRayClosure &c;
++    const Maker &m;
++    double Weight(PunkRayClosureProduct p, bool clamp) const {
++        return c.Product(p, clamp, [&](int i) {
++            const PunkRayClosureInput &in = c.inputs[i];
++            return SampledSpectrum(in.texture >= 0 ? Float(m.inputs[in.texture]) : in.v[0]);
++        })[0];
++    }
++    double List(int first, int n) const {
++        double sum = 0;
++        for (int i = first; i < first + n; ++i)
++            sum += Weight(c.choices[i].weight, true) * Level(c.choices[i].level);
++        return sum;
++    }
++    double Level(int i) const {
++        const PunkRayClosureLevel &l = c.levels[i];
++        double depth = 0;
++        for (int k = l.medium; k < l.medium + l.nMedium; ++k)
++            depth += Weight(c.choices[k].weight, false);
++        return m.toys.at(c.names[l.lobe]).Over(List(l.below, l.nBelow), Weight(l.tint, true), std::exp(-depth));
++    }
++};
++}  // namespace
++
++TEST(PunkRayClosure, RandomTrees) {
++    int compiled = 0, tooLarge = 0;
++    for (int i = 0; i < 20000; ++i) {
++        Maker m;
++        m.rng.SetSequence(i), m.plain = false;
++        std::unique_ptr<Tree> t = m.Make(1 + i % 5);
++        PunkRayClosure c;
++        std::string error;
++        if (!c.Compile(m.text + "out bsdf=" + t->name, int(m.inputs.size()), &error)) {
++            ASSERT_EQ(0u, error.find("more than")) << error << "\n" << m.text;
++            ++tooLarge;
++            continue;
++        }
++        ++compiled;
++        double want = t->Value(0, false, 1, 1), got = Compiled{c, m}.List(c.surface, c.nSurface);
++        ASSERT_NEAR(want, got, 2e-5 * std::max(1., std::abs(want))) << i << ": " << m.text << "\n" << c.ToString();
++    }
++    printf("%d trees compiled, %d over the limits\n", compiled, tooLarge);
++    EXPECT_GT(compiled, 15000);
++}
++
++// With mixes, layers and weights alone, each point of a surface is one of the choices: they sum to 1, or to less where a
++// partial lobe has nothing below it.
++TEST(PunkRayClosure, WeightsSum) {
++    int full = 0;
++    for (int i = 0; i < 5000; ++i) {
++        Maker m;
++        m.rng.SetSequence(i), m.plain = true;
++        std::unique_ptr<Tree> t = m.Make(1 + i % 5);
++        std::function<bool(const Tree &)> partial = [&](const Tree &x) {
++            return x.kind == Tree::Lobe ? x.x != 1 : partial(*x.a) || partial(*x.b);
++        };
++        PunkRayClosure c;
++        std::string error;
++        if (!c.Compile(m.text + "out bsdf=" + t->name, int(m.inputs.size()), &error))
++            continue;
++        Compiled e{c, m};
++        auto check = [&](int first, int n) {
++            double sum = 0;
++            for (int k = first; k < first + n; ++k)
++                sum += e.Weight(c.choices[k].weight, true);
++            EXPECT_LE(sum, 1 + 1e-5) << m.text;
++            if (n && !partial(*t)) {
++                EXPECT_NEAR(1, sum, 1e-5) << m.text;
++                ++full;
++            }
++        };
++        check(c.surface, c.nSurface);
++        for (const PunkRayClosureLevel &l : c.levels)
++            check(l.below, l.nBelow);
++    }
++    EXPECT_GT(full, 1000);
++}
+-- 
+2.43.0
+
