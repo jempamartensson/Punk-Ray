@@ -1,0 +1,1326 @@
+From 51787767b076f41ff08105612d9514f2eaf46c06 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 19:17:17 +0100
+Subject: [PATCH] Punk Ray (CLOSUREPLAN C2): light in closure trees, one random
+ walk through all layers
+
+Material "punkrayclosure" ("string closure", inputs as "texture input<n>"), in CPU builds.
+The walk carries its path of layer choices, media scatter between lobes, and f() connects
+each vertex to the light through every lobe above it with weights that sum to 1. PDF() is
+the same walk with densities. IORs and metals are taken relative to what borders on them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YLSy2pKUVijM5we5L
+---
+ CMakeLists.txt                       |   3 +
+ src/pbrt/base/bxdf.h                 |   7 +-
+ src/pbrt/base/material.h             |   4 +
+ src/pbrt/bxdfs.h                     |   4 +
+ src/pbrt/materials.cpp               | 210 +++++++++
+ src/pbrt/materials.h                 |  51 +++
+ src/pbrt/punkrayclosurebxdf.cpp      | 621 +++++++++++++++++++++++++++
+ src/pbrt/punkrayclosurebxdf.h        |  82 ++++
+ src/pbrt/punkrayclosurebxdf_test.cpp | 195 +++++++++
+ 9 files changed, 1176 insertions(+), 1 deletion(-)
+ create mode 100644 src/pbrt/punkrayclosurebxdf.cpp
+ create mode 100644 src/pbrt/punkrayclosurebxdf.h
+ create mode 100644 src/pbrt/punkrayclosurebxdf_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a7f8b52..1562ea8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -684,6 +684,7 @@ set (PBRT_SOURCE
+   src/pbrt/punkraytrace.cpp
+   src/pbrt/punkrayremote.cpp
+   src/pbrt/punkraygonio.cpp
++  src/pbrt/punkrayclosurebxdf.cpp
+   src/pbrt/punkraylimits.cpp
+   src/pbrt/punkrayadaptive.cpp
+   src/pbrt/punkraypaths.cpp
+@@ -726,6 +727,7 @@ set (PBRT_SOURCE_HEADERS
+   src/pbrt/punkraytrace.h
+   src/pbrt/punkrayremote.h
+   src/pbrt/punkraygonio.h
++  src/pbrt/punkrayclosurebxdf.h
+   src/pbrt/punkraypaths.h
+   src/pbrt/punkraybounces.h
+   src/pbrt/ray.h
+@@ -1467,6 +1469,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/parser_test.cpp
+   src/pbrt/punkrayadaptive_test.cpp
+   src/pbrt/punkrayapi_test.cpp
++  src/pbrt/punkrayclosurebxdf_test.cpp
+   src/pbrt/punkraygonio_test.cpp
+   src/pbrt/punkraymicrosurface_test.cpp
+   src/pbrt/samplers_test.cpp
+diff --git a/src/pbrt/base/bxdf.h b/src/pbrt/base/bxdf.h
+index c633a03..ae68649 100644
+--- a/src/pbrt/base/bxdf.h
++++ b/src/pbrt/base/bxdf.h
+@@ -164,13 +164,18 @@ class NormalizedFresnelBxDF;
+ class CoatedDiffuseBxDF;
+ class CoatedConductorBxDF;
+ class PunkRayLayeredBxDF;
++class PunkRayClosureBxDF;
+ 
+ // BxDF Definition
+ class BxDF
+     : public TaggedPointer<DiffuseTransmissionBxDF, DiffuseBxDF, CoatedDiffuseBxDF,
+                            CoatedConductorBxDF, DielectricBxDF, ThinDielectricBxDF,
+                            HairBxDF, MeasuredBxDF, ConductorBxDF, NormalizedFresnelBxDF,
+-                           PunkRayLayeredBxDF> {
++                           PunkRayLayeredBxDF
++#ifndef PBRT_BUILD_GPU_RENDERER  // (CLOSUREPLAN C2: the CPU's builds until C5)
++                           , PunkRayClosureBxDF
++#endif
++                           > {
+   public:
+     // BxDF Interface
+     PBRT_CPU_GPU inline BxDFFlags Flags() const;
+diff --git a/src/pbrt/base/material.h b/src/pbrt/base/material.h
+index b6f5c10..9adb8fc 100644
+--- a/src/pbrt/base/material.h
++++ b/src/pbrt/base/material.h
+@@ -34,6 +34,7 @@ class SubsurfaceMaterial;
+ class ThinDielectricMaterial;
+ class MixMaterial;
+ class PunkRayLayeredMaterial;
++class PunkRayClosureMaterial;
+ 
+ // Material Definition
+ class Material
+@@ -42,6 +43,9 @@ class Material
+           DielectricMaterial, DiffuseMaterial, DiffuseTransmissionMaterial, HairMaterial,
+           MeasuredMaterial, SubsurfaceMaterial, ThinDielectricMaterial, MixMaterial,
+           PunkRayLayeredMaterial
++#ifndef PBRT_BUILD_GPU_RENDERER  // (CLOSUREPLAN C2: the CPU's builds until C5)
++          , PunkRayClosureMaterial
++#endif
+ 
+           > {
+   public:
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index 45263c4..beba304 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -2128,6 +2128,10 @@ PBRT_CPU_GPU inline SampledSpectrum BxDF::f(Vector3f wo, Vector3f wi, TransportM
+     return Dispatch(f);
+ }
+ 
++}  // namespace pbrt
++#include <pbrt/punkrayclosurebxdf.h>
++namespace pbrt {
++
+ // Punk Ray (GPUPLAN L15.3): the part of f from diffuse lobes. BxDFs with
+ // only diffuse lobes give f, those without any give 0; PunkRayLayeredBxDF
+ // splits its own. CoatedDiffuseBxDF (stochastic, not written by Punk Ray)
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 655e6a8..eb780b4 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -870,6 +870,212 @@ PunkRayMicrofacet PunkRayMicrofacetFromString(const std::string &s, const FileLo
+     ErrorExit(loc, "%s: unknown \"punkraymicrofacet\" (single, walk, compensated).", s);
+ }
+ 
++#ifndef PBRT_BUILD_GPU_RENDERER
++// PunkRayClosureMaterial Method Definitions
++PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDictionary &parameters,
++                                                       const PunkRayNormalMap *normalMap, const FileLoc *loc,
++                                                       Allocator alloc) {
++    PunkRayClosureMaterial *m = alloc.new_object<PunkRayClosureMaterial>(alloc);
++    m->normalMap = normalMap;
++    m->displacement = parameters.GetFloatTextureOrNull("displacement", alloc);
++    m->nSamples = std::max(1, parameters.GetOneInt("nsamples", 1));
++
++    std::string error;
++    std::vector<std::string> warnings;
++    PunkRayClosure &c = m->closure;
++    if (!c.Compile(parameters.GetOneString("closure", ""), PunkRayClosureLimits::Inputs, &error, &warnings))
++        ErrorExit(loc, "punkrayclosure: %s", error);
++    for (const std::string &w : warnings)
++        Warning(loc, "punkrayclosure: %s", w);
++    if (c.nEmission > 0)
++        Warning(loc, "punkrayclosure: emission isn't supported yet and is left out.");
++
++    // What isn't a reflectance or a share must not be fitted as one. And what the walk can't do yet.
++    std::vector<bool> unbounded(c.inputs.size(), false);
++    for (size_t i = 0; i < c.lobes.size(); ++i) {
++        const PunkRayClosureLobe &l = c.lobes[i];
++        const auto &params = PunkRayClosureParams(l.type);
++        const char *name = c.names[i].c_str();
++        if (l.type == PunkRayLobeType::GeneralizedSchlick || l.type == PunkRayLobeType::Subsurface ||
++            l.type == PunkRayLobeType::Sheen || l.type == PunkRayLobeType::Hair)
++            ErrorExit(loc, "punkrayclosure: %s: this kind of lobe isn't supported yet.", name);
++        for (size_t k = 0; k < params.size(); ++k) {
++            const std::string p = params[k].name;
++            if (l.in[k] < 0)
++                continue;
++            if (p == "ior" || p == "extinction" || p == "absorption" || p == "scattering")
++                unbounded[l.in[k]] = true;
++            const PunkRayClosureInput &in = c.inputs[l.in[k]];
++            const bool set = in.texture >= 0 || in.v[0] != 0;
++            if (params[k].kind == PunkRayClosureParam::Geometry || (p == "retroreflective" && set) ||
++                (p == "thinfilm_thickness" && set && l.type == PunkRayLobeType::Conductor))
++                Warning(loc, "punkrayclosure: %s: %s isn't supported yet and is left out.", name, p);
++        }
++    }
++
++    const RGBColorSpace *cs = ((const ParameterDictionary &)parameters).ColorSpace();
++    for (size_t i = 0; i < c.inputs.size(); ++i) {
++        const PunkRayClosureInput &in = c.inputs[i];
++        Input r;
++        if (in.texture >= 0) {
++            const std::string name = "input" + std::to_string(in.texture);
++            const bool isFloat = !in.color;
++            const SpectrumType type = unbounded[i] ? SpectrumType::Unbounded : SpectrumType::Albedo;
++            if (isFloat)
++                r.value = parameters.GetFloatTextureOrNull(name, alloc);
++            if (!r.value)
++                r.spectrum = parameters.GetSpectrumTextureOrNull(name, type, alloc);
++            if (!r.value && !r.spectrum)
++                r.value = parameters.GetFloatTextureOrNull(name, alloc);
++            if (!r.value && !r.spectrum)
++                ErrorExit(loc, "punkrayclosure: $%d is used, but there is no \"%s\".", int(in.texture), name);
++        } else if (in.v[0] == in.v[1] && in.v[1] == in.v[2])
++            r.constant = alloc.new_object<ConstantSpectrum>(in.v[0]);
++        else {
++            // (Negative parts have no meaning in any of these.)
++            RGB rgb(std::max(in.v[0], 0.f), std::max(in.v[1], 0.f), std::max(in.v[2], 0.f));
++            if (unbounded[i] || std::max({rgb.r, rgb.g, rgb.b}) > 1)
++                r.constant = alloc.new_object<RGBUnboundedSpectrum>(*cs, rgb);
++            else
++                r.constant = alloc.new_object<RGBAlbedoSpectrum>(*cs, rgb);
++        }
++        m->inputs.push_back(r);
++    }
++    return m;
++}
++
++template <typename TextureEvaluator>
++PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, const MaterialEvalContext &ctx,
++                                                   SampledWavelengths &lambda) const {
++    using Limits = PunkRayClosureLimits;
++    PunkRayClosureBxDF b;
++    b.closure = &closure;
++    b.lambda = lambda;
++    b.iorAbove = ctx.punkrayEtaOuter;
++    b.nSamples = nSamples;
++    // Per sample and place: the hits of one path choose on their own.
++    b.seed = Hash(PunkRayWalkSeed(lambda), ctx.p, ctx.wo);
++
++    // Each input is evaluated when something first needs it.
++    SampledSpectrum known[Limits::Inputs];
++    bool have[Limits::Inputs] = {};
++    auto value = [&](int i) {
++        if (!have[i]) {
++            have[i] = true;
++            const Input &in = inputs[i];
++            known[i] = in.constant ? in.constant.Sample(lambda)
++                       : in.value  ? SampledSpectrum(texEval(in.value, ctx))
++                                   : texEval(in.spectrum, ctx, lambda);
++        }
++        return known[i];
++    };
++
++    // One of the surface's levels, by weight.
++    SampledSpectrum w[Limits::Choices];
++    Float sum = 0;
++    for (int i = 0; i < closure.nSurface; ++i) {
++        w[i] = closure.Product(closure.choices[closure.surface + i].weight, true, value);
++        sum += w[i].Average();
++    }
++    if (!(sum > 0))
++        return b;
++    Float u = RNG(Hash(b.seed, 4)).Uniform<Float>() * sum;
++    int pick = -1;
++    for (int i = 0; i < closure.nSurface; ++i) {
++        Float a = w[i].Average();
++        if (a <= 0)
++            continue;
++        pick = i;
++        if (u < a)
++            break;
++        u -= a;
++    }
++    b.root = closure.choices[closure.surface + pick].level;
++    b.rootWeight = w[pick] * (sum / w[pick].Average());
++
++    // What it reaches: a level has a higher number than those beneath it.
++    bool reach[Limits::Levels] = {};
++    reach[b.root] = true;
++    for (int l = b.root; l >= 0; --l) {
++        if (!reach[l])
++            continue;
++        const PunkRayClosureLevel &lev = closure.levels[l];
++        const PunkRayClosureLobe &lobe = closure.lobes[lev.lobe];
++        PunkRayClosureBxDF::Lobe &o = b.lobes[l];
++        o.type = lobe.type;
++        o.a = o.b = SampledSpectrum(0.f);
++        o.tint = SampledSpectrum(1.f);
++        o.ax = o.ay = o.x = o.y = 0;
++        o.z = 1.5f;
++        o.mode = 0;
++        // (By place in PunkRayClosureParams' table.)
++        auto in = [&](int k) { return value(lobe.in[k]); };
++        auto alpha = [&](int k) {
++            const PunkRayClosureInput &c = closure.inputs[lobe.in[k]];
++            o.ax = c.texture < 0 ? c.v[0] : in(k)[0];
++            o.ay = c.texture < 0 ? c.v[1] : o.ax;
++            o.ax = Clamp(o.ax, 0, 1), o.ay = Clamp(o.ay, 0, 1);
++        };
++        switch (lobe.type) {
++        case PunkRayLobeType::Dielectric:  // weight tint ior roughness retro film filmIor N T distribution mode
++            o.tint = ClampZero(in(1));
++            o.x = std::max<Float>(in(2)[0], 1e-2f);
++            alpha(3);
++            o.y = std::max<Float>(in(5)[0], 0);
++            o.z = in(6)[0];
++            o.mode = int(closure.inputs[lobe.in[10]].v[0]);
++            break;
++        case PunkRayLobeType::Conductor:  // weight ior extinction roughness ...
++            o.a = ClampZero(in(1));
++            o.b = ClampZero(in(2));
++            alpha(3);
++            break;
++        case PunkRayLobeType::Translucent:  // weight color
++            o.a = Clamp(in(1), 0, 1);
++            break;
++        default:  // weight color roughness
++            o.a = Clamp(in(1), 0, 1);
++            o.x = Clamp(in(2)[0], 0, 1);
++        }
++        b.tint[l] = closure.Product(lev.tint, true, value);
++
++        SampledSpectrum sa(0.f), ss(0.f);
++        Float g = 0;
++        for (int i = lev.medium; i < lev.medium + lev.nMedium; ++i) {
++            const PunkRayClosureLobe &v = closure.lobes[closure.choices[i].level];
++            SampledSpectrum share = ClampZero(closure.Product(closure.choices[i].weight, false, value));
++            sa += share * ClampZero(value(v.in[0]));
++            if (v.type == PunkRayLobeType::Anisotropic) {
++                SampledSpectrum s = share * ClampZero(value(v.in[1]));
++                ss += s;
++                g += s.Average() * value(v.in[2])[0];
++            }
++        }
++        b.sigma_a[l] = sa, b.sigma_s[l] = ss;
++        b.g[l] = ss ? Clamp(g / ss.Average(), -.99f, .99f) : 0;
++
++        for (int i = lev.below; i < lev.below + lev.nBelow; ++i) {
++            b.weight[i] = closure.Product(closure.choices[i].weight, true, value);
++            if (b.weight[i])
++                reach[closure.choices[i].level] = true;
++        }
++    }
++    b.Finish();
++    return b;
++}
++
++template PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(BasicTextureEvaluator, const MaterialEvalContext &ctx,
++                                                            SampledWavelengths &lambda) const;
++template PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(UniversalTextureEvaluator, const MaterialEvalContext &ctx,
++                                                            SampledWavelengths &lambda) const;
++template PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(PunkRayGraphTextureEvaluator, const MaterialEvalContext &ctx,
++                                                            SampledWavelengths &lambda) const;
++
++std::string PunkRayClosureMaterial::ToString() const {
++    return StringPrintf("[ PunkRayClosureMaterial closure: %s ]", closure.ToString());
++}
++#endif  // PBRT_BUILD_GPU_RENDERER
++
+ Material Material::Create(const std::string &name,
+                           const TextureParameterDictionary &parameters, Image *normalMapImage,
+                           /*const */ std::map<std::string, Material> &namedMaterials,
+@@ -889,6 +1095,10 @@ Material Material::Create(const std::string &name,
+         material = CoatedDiffuseMaterial::Create(parameters, normalMap, loc, alloc);
+     else if (name == "punkraylayered")
+         material = PunkRayLayeredMaterial::Create(parameters, normalMap, loc, alloc);
++#ifndef PBRT_BUILD_GPU_RENDERER
++    else if (name == "punkrayclosure")
++        material = PunkRayClosureMaterial::Create(parameters, normalMap, loc, alloc);
++#endif
+     else if (name == "coatedconductor")
+         material = CoatedConductorMaterial::Create(parameters, normalMap, loc, alloc);
+     else if (name == "diffusetransmission")
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index 59f9559..7b55f7f 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -1039,6 +1039,57 @@ class PunkRayLayeredMaterial {
+     bool remapRoughness;
+ };
+ 
++#ifndef PBRT_BUILD_GPU_RENDERER
++// PunkRayClosureMaterial Definition (CLOSUREPLAN C2)
++// A closure tree, "string closure" in the text of util/punkrayclosure.h; its $n is "texture input<n>" (or a constant
++// "float input<n>" / "rgb input<n>"). Two-sided where no light gets through.
++class PunkRayClosureMaterial {
++  public:
++    using BxDF = PunkRayClosureBxDF;
++    using BSSRDF = void;
++
++    static const char *Name() { return "PunkRayClosureMaterial"; }
++
++    // An input of the tree: one of these.
++    struct Input {
++        Spectrum constant;
++        SpectrumTexture spectrum;
++        FloatTexture value;
++    };
++
++    template <typename TextureEvaluator>
++    PBRT_CPU_GPU bool CanEvaluateTextures(TextureEvaluator texEval) const {
++        for (const Input &i : inputs)
++            if ((i.value && !texEval.CanEvaluate({i.value}, {})) || (i.spectrum && !texEval.CanEvaluate({}, {i.spectrum})))
++                return false;
++        return true;
++    }
++    template <typename TextureEvaluator>
++    PunkRayClosureBxDF GetBxDF(TextureEvaluator texEval, const MaterialEvalContext &ctx, SampledWavelengths &lambda) const;
++
++    FloatTexture GetDisplacement() const { return displacement; }
++    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
++
++    static PunkRayClosureMaterial *Create(const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap,
++                                          const FileLoc *loc, Allocator alloc);
++
++    template <typename TextureEvaluator>
++    void GetBSSRDF(TextureEvaluator texEval, const MaterialEvalContext &ctx, SampledWavelengths &lambda) const {}
++    static constexpr bool HasSubsurfaceScattering() { return false; }
++
++    std::string ToString() const;
++
++    PunkRayClosureMaterial(Allocator alloc) : closure(alloc), inputs(alloc) {}
++
++  private:
++    PunkRayClosure closure;
++    pstd::vector<Input> inputs;
++    FloatTexture displacement;
++    const PunkRayNormalMap *normalMap = nullptr;
++    int nSamples = 1;
++};
++#endif  // PBRT_BUILD_GPU_RENDERER
++
+ // CoatedConductorMaterial Definition
+ class CoatedConductorMaterial {
+   public:
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+new file mode 100644
+index 0000000..0e83597
+--- /dev/null
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -0,0 +1,621 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/bxdfs.h>
++
++#include <pbrt/util/print.h>
++#include <pbrt/util/rng.h>
++
++namespace pbrt {
++
++using T = PunkRayLobeType;
++
++namespace {
++
++constexpr Float Certain = Infinity;  // the "density" of a direction there is no choice about
++
++// p's share against q (power heuristic).
++Float Share(Float p, Float q) {
++    if (p == Certain)
++        return 1;
++    if (q == Certain || p == 0)
++        return 0;
++    // (Relative to the larger one: the squares of sharp lobes overflow.)
++    return p > q ? 1 / (1 + Sqr(q / p)) : Sqr(p / q) / (1 + Sqr(p / q));
++}
++
++// The BxDF of a level where the walk is.
++class LobeBxDF {
++  public:
++    LobeBxDF() : diffuse() {}
++    // outside: the IOR of what surrounds the material.
++    LobeBxDF(const PunkRayClosureBxDF::Lobe &l, Float iorAbove, Float outside, uint64_t seed, const SampledWavelengths &lambda,
++             bool regularize)
++        : diffuse() {
++        TrowbridgeReitzDistribution d(l.ax, l.ay);
++        if (regularize)
++            d.Regularize();
++        switch (l.type) {
++        case T::Translucent:
++            // A sheet with its coat above and the outside below. Its colour is a share of energy, from either side;
++            // radiance changes with the IOR squared, as at any border.
++            kind = Kind::Translucent;
++            density = Sqr(iorAbove / outside);
++            translucent = DiffuseTransmissionBxDF(SampledSpectrum(0.f), l.a);
++            break;
++        case T::Dielectric: {
++            kind = Kind::Dielectric;
++            Float eta = l.x / iorAbove;
++            dielectric = DielectricBxDF(eta, d);
++            if (l.y > 0) {
++                SampledSpectrum nm;
++                for (int i = 0; i < NSpectrumSamples; ++i)
++                    nm[i] = lambda[i];
++                dielectric.SetFilm(1, l.y, l.z, nm);
++            }
++            dielectric.SetMicrofacet(PunkRayMicrofacet::Walk, seed);
++            delta = eta == 1 || d.EffectivelySmooth();
++            break;
++        }
++        case T::Conductor:
++            kind = Kind::Conductor;
++            conductor = ConductorBxDF(d, l.a / iorAbove, l.b / iorAbove);
++            conductor.SetMicrofacet(PunkRayMicrofacet::Walk, seed);
++            delta = d.EffectivelySmooth();
++            break;
++        default:
++            diffuse = DiffuseBxDF(l.a, l.x, l.type == T::Burley);
++        }
++    }
++
++    bool Delta() const { return delta; }
++
++    template <typename F>
++    auto With(F &&func) const {
++        switch (kind) {
++        case Kind::Translucent: return func(translucent);
++        case Kind::Dielectric: return func(dielectric);
++        case Kind::Conductor: return func(conductor);
++        default: return func(diffuse);
++        }
++    }
++    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
++        SampledSpectrum r = With([&](const auto &b) { return b.f(wo, wi, mode); });
++        return r * Radiance(wo, wi, mode);
++    }
++    Float PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags flags = BxDFReflTransFlags::All) const {
++        return With([&](const auto &b) { return b.PDF(wo, wi, mode, flags); });
++    }
++    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode,
++                                      BxDFReflTransFlags flags = BxDFReflTransFlags::All) const {
++        Float uc = rng.Uniform<Float>();
++        Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++        pstd::optional<BSDFSample> bs =
++            With([&](const auto &b) { return b.Sample_f(wo, uc, u, mode, flags); });
++        if (!bs || !bs->f || !(bs->pdf > 0) || bs->wi.z == 0)
++            return {};
++        bs->f *= Radiance(wo, bs->wi, mode);
++        return bs;
++    }
++
++  private:
++    Float Radiance(Vector3f wo, Vector3f wi, TransportMode mode) const {
++        if (density == 1 || mode != TransportMode::Radiance || SameHemisphere(wo, wi))
++            return 1;
++        return wo.z > 0 ? density : 1 / density;
++    }
++
++    Float density = 1;
++    enum class Kind { Diffuse, Translucent, Dielectric, Conductor } kind = Kind::Diffuse;
++    bool delta = false;
++    union {
++        DiffuseBxDF diffuse;
++        DiffuseTransmissionBxDF translucent;
++        DielectricBxDF dielectric;
++        ConductorBxDF conductor;
++    };
++};
++
++}  // namespace
++
++// The levels a walk is in, and its rules.
++struct PunkRayClosureBxDF::Walk {
++    const PunkRayClosureBxDF &b;
++    RNG &rng;
++    const PunkRayClosureLevel *levels;
++    const PunkRayClosureChoice *choices;
++    int k = 0;  // the lobe the light is at
++    int level[Limits::Depth];
++    LobeBxDF lobe[Limits::Depth];
++    Float ior[Limits::Depth + 1];  // above each
++
++    Walk(const PunkRayClosureBxDF &b, RNG &rng)
++        : b(b), rng(rng), levels(b.closure->levels.data()), choices(b.closure->choices.data()) {
++        ior[0] = b.iorAbove;
++        Enter(0, b.root);
++    }
++
++    const PunkRayClosureLevel &Level() const { return levels[level[k]]; }
++    const Lobe &Inputs() const { return b.lobes[level[k]]; }
++
++    void Enter(int at, int l) {
++        k = at;
++        level[k] = l;
++        const Lobe &in = b.lobes[l];
++        lobe[k] = LobeBxDF(in, ior[k], b.iorAbove, b.seed, b.lambda, b.regularize);
++        ior[k + 1] = in.type == T::Dielectric ? in.x : in.type == T::Translucent ? b.iorAbove : ior[k];
++    }
++
++    // The light goes on below lobe k: one of the levels there (false: none, or out through glass). The weight over
++    // the probability goes to *beta.
++    bool Choose(SampledSpectrum *beta, bool *out) {
++        const PunkRayClosureLevel &l = Level();
++        *out = false;
++        if (l.nBelow == 0) {
++            *out = Exits(level[k]);
++            return false;
++        }
++        Float sum = 0;
++        for (int i = l.below; i < l.below + l.nBelow; ++i)
++            sum += b.weight[i].Average();
++        if (!(sum > 0))
++            return false;
++        Float u = rng.Uniform<Float>() * sum;
++        int i = l.below, last = -1;
++        for (; i < l.below + l.nBelow; ++i) {
++            Float w = b.weight[i].Average();
++            if (w <= 0)
++                continue;
++            last = i;
++            if (u < w)
++                break;
++            u -= w;
++        }
++        if (i == l.below + l.nBelow)
++            i = last;  // (rounding)
++        *beta *= b.weight[i] * (sum / b.weight[i].Average());
++        const int next = choices[i].level;
++        if (levels[next].open) {
++            *beta *= b.lobes[next].tint;
++            *out = true;
++            return false;
++        }
++        Enter(k + 1, next);
++        return true;
++    }
++
++    // Light going down from level l with none beneath leaves, but for a coat over nothing (black). (From an opaque lobe
++    // only light that came from below goes down: paint seen from inside the glass it is on.)
++    bool Exits(int l) const {
++        return levels[l].nBelow == 0 && !(b.lobes[l].type == T::Dielectric && b.lobes[l].mode == 0);
++    }
++
++    // What of the light that lobe k sends downwards leaves right away, without another lobe.
++    SampledSpectrum Out(bool density) const {
++        const PunkRayClosureLevel &l = Level();
++        if (l.nBelow == 0)
++            return Exits(level[k]) ? (density ? SampledSpectrum(1.f) : Inputs().tint) : SampledSpectrum(0.f);
++        SampledSpectrum r(0.f);
++        Float sum = 0;
++        for (int i = l.below; i < l.below + l.nBelow; ++i) {
++            sum += b.weight[i].Average();
++            if (levels[choices[i].level].open)
++                r += density ? SampledSpectrum(b.weight[i].Average()) : b.weight[i] * b.lobes[choices[i].level].tint;
++        }
++        return density && sum > 0 ? r / sum : r;
++    }
++
++    // From below into the material: which of its patches is it. (Light inside glass meets the surface's lower side.)
++    bool EnterBelow(SampledSpectrum *beta) {
++        for (;;) {
++            bool out;
++            if (!Choose(beta, &out)) {
++                // (Light through a sheet's lower side: the tint of a leaf counts on leaving and on coming in.)
++                if (out && Level().nBelow == 0 && Inputs().type == T::Dielectric)
++                    *beta *= Inputs().tint;
++                return out || !Transmits(level[k]);
++            }
++        }
++    }
++    bool Transmits(int l) const { return b.lobes[l].type == T::Dielectric; }
++
++    bool Medium() const { return bool(b.sigma_a[level[k]]) || bool(b.sigma_s[level[k]]); }
++    // Through part dz of the medium under lobe k.
++    SampledSpectrum Tr(Float dz, Vector3f w, bool density) const {
++        if (!Medium() || dz <= 0)
++            return SampledSpectrum(1.f);
++        const SampledSpectrum &s = b.sigma_s[level[k]];
++        if (density && !s)
++            return SampledSpectrum(1.f);  // (absorption changes no density)
++        SampledSpectrum t = Exp(-(b.sigma_a[level[k]] + s) * (dz / std::abs(w.z)));
++        return density ? SampledSpectrum(t.Average()) : t;
++    }
++    // Goes from height *z (0: right under lobe k, 1: at the level beneath) along w. True: scattered on the way.
++    // Each wavelength's own free path, one of them drawn (balance heuristic).
++    bool Travel(Float *z, Vector3f w, SampledSpectrum *beta) {
++        const Float dist = w.z < 0 ? 1 - *z : *z;
++        const int l = level[k];
++        if (!b.sigma_s[l]) {
++            *beta *= Tr(dist, w, false);
++            return false;
++        }
++        const SampledSpectrum st = b.sigma_a[l] + b.sigma_s[l];
++        int c = std::min<int>(rng.Uniform<Float>() * NSpectrumSamples, NSpectrumSamples - 1);
++        Float d = st[c] > 0 ? -std::log(1 - rng.Uniform<Float>()) / st[c] * std::abs(w.z) : Infinity;
++        const bool scatters = d < dist;
++        if (!scatters)
++            d = dist;
++        SampledSpectrum t = Exp(-st * (d / std::abs(w.z)));
++        Float pdf = scatters ? (st * t).Average() : t.Average();
++        if (!(pdf > 0)) {
++            *beta = SampledSpectrum(0.f);
++            return false;
++        }
++        *beta *= (scatters ? b.sigma_s[l] * t : t) / pdf;
++        *z += w.z < 0 ? d : -d;
++        return scatters;
++    }
++
++    // How much smaller radiance is for its medium's IOR alone, before the light meets lobe k.
++    Float Inside(Vector3f w, TransportMode mode) const {
++        return mode == TransportMode::Radiance ? Sqr(ior[w.z < 0 ? k : k + 1] / b.iorAbove) : 1;
++    }
++
++    // Colour of what lobe k reflects upwards.
++    SampledSpectrum ReflectTint() const {
++        return Inputs().type == T::Dielectric || Inputs().type == T::Conductor ? b.tint[level[k]] * Inputs().tint
++                                                                              : b.tint[level[k]];
++    }
++};
++
++void PunkRayClosureBxDF::Finish() {
++    flags = BxDFFlags::Unset;
++    exits = false;
++    if (root < 0)
++        return;
++    bool reach[Limits::Levels] = {};
++    reach[root] = true;
++    bool smooth = false, glossy = false, diffuse = false;
++    // (What lies beneath a level is made before it: its number is lower.)
++    for (int l = root; l >= 0; --l) {
++        if (!reach[l])
++            continue;
++        const PunkRayClosureLevel &lev = closure->levels[l];
++        const Lobe &in = lobes[l];
++        if (lev.open) {
++            exits = true;
++            continue;
++        }
++        if (in.type == T::Dielectric || in.type == T::Conductor) {
++            TrowbridgeReitzDistribution d(in.ax, in.ay);
++            if (regularize)
++                d.Regularize();
++            (d.EffectivelySmooth() ? smooth : glossy) = true;
++            exits |= in.type == T::Dielectric && lev.nBelow == 0 && in.mode != 0;
++        } else
++            diffuse = true;
++        if (lev.nBelow > 0 && sigma_s[l])
++            diffuse = true;
++        for (int i = lev.below; i < lev.below + lev.nBelow; ++i)
++            if (weight[i])
++                reach[closure->choices[i].level] = true;
++        if (in.type == T::Translucent)
++            flags |= BxDFFlags::Transmission;
++    }
++    if (lobes[root].type != T::Translucent)
++        flags |= BxDFFlags::Reflection;
++    if (exits)
++        flags |= BxDFFlags::Transmission;
++    if (diffuse)
++        flags |= BxDFFlags::Diffuse;
++    if (glossy)
++        flags |= BxDFFlags::Glossy;
++    if (smooth)
++        flags |= BxDFFlags::Specular;
++}
++
++template <bool Density>
++SampledSpectrum PunkRayClosureBxDF::Estimate(Vector3f wo, Vector3f wi, TransportMode mode, RNG &rng) const {
++    // Densities need no scaling between media.
++    if (Density)
++        mode = TransportMode::Importance;
++    Walk walk(*this, rng);
++    SampledSpectrum sum(0.f), beta(1.f);
++    const SampledSpectrum one(1.f);
++
++    // The chain from wi (when above): the direction upwards under lobe j, the chain's value over its density,
++    // and the density of that direction.
++    struct Link { Vector3f up; SampledSpectrum c; Float q; };
++    Link chain[Limits::Depth];
++    int links = 0;
++    bool broken = false;
++    auto link = [&](int j) -> const Link * {
++        while (links <= j && !broken) {
++            const int n = links;
++            const Vector3f from = n ? chain[n - 1].up : wi;
++            const LobeBxDF &l = walk.lobe[n];
++            pstd::optional<BSDFSample> bs = l.Sample(from, rng, !mode, BxDFReflTransFlags::Transmission);
++            if (!bs || bs->wi.z >= 0) {
++                broken = true;
++                break;
++            }
++            Link &to = chain[n];
++            to.up = -bs->wi;
++            SampledSpectrum c = n ? chain[n - 1].c : one;
++            if (Density) {
++                if (l.Delta()) {
++                    // T times the change of solid angle, from this side to the other.
++                    Float t = (bs->f * AbsCosTheta(bs->wi)).Average();
++                    if (!mode == TransportMode::Radiance)
++                        t *= Sqr(bs->eta);
++                    c *= t * AbsCosTheta(from) / (Sqr(bs->eta) * AbsCosTheta(bs->wi));
++                } else
++                    c *= l.PDF(bs->wi, from, mode) / bs->pdf;
++            } else {
++                c *= bs->f / bs->pdf;
++                if (n)
++                    c *= AbsCosTheta(from);
++            }
++            if (n) {
++                // (Up through the whole medium under the lobe above.)
++                int at = walk.k;
++                walk.k = n - 1;
++                c *= walk.Tr(1, from, Density);
++                walk.k = at;
++            }
++            to.c = c;
++            to.q = l.Delta() ? (n ? chain[n - 1].q : Certain) : bs->pdf;
++            ++links;
++        }
++        return j < links ? &chain[j] : nullptr;
++    };
++
++    Vector3f w = -wo;
++    if (wo.z < 0 && !walk.EnterBelow(&beta))
++        return sum;
++    if (Density)
++        beta = one;
++
++    Float z = 0;
++    // Of the way up so far: the walk's part of the balance, and the density with which it took its last direction.
++    Float mis = 1, p = Certain;
++    const int most = 4096;
++    for (int depth = 0; depth < most; ++depth) {
++        const int k = walk.k;
++        const LobeBxDF &lobe = walk.lobe[k];
++        const bool above = w.z < 0;  // light comes from above
++        const Vector3f o = -w;
++
++        if (!lobe.Delta()) {
++            if (wi.z > 0) {
++                const SampledSpectrum tinted = above && !Density ? walk.ReflectTint() : one;
++                if (k == 0) {
++                    SampledSpectrum v = Density ? SampledSpectrum(lobe.PDF(o, wi, mode)) : lobe.f(o, wi, mode);
++                    if (v) {
++                        Float own = above ? 1 : mis * Share(p, lobe.PDF(wi, o, !mode, BxDFReflTransFlags::Transmission));
++                        sum += beta * v * tinted * own;
++                    }
++                } else if (const Link *up = link(k - 1)) {
++                    SampledSpectrum v = Density ? SampledSpectrum(lobe.PDF(o, up->up, mode))
++                                                : lobe.f(o, up->up, mode) * AbsCosTheta(up->up);
++                    if (v) {
++                        Float own = Share(up->q, lobe.PDF(o, up->up, mode));
++                        if (!above)
++                            own *= mis * Share(p, lobe.PDF(up->up, o, !mode, BxDFReflTransFlags::Transmission));
++                        walk.k = k - 1;
++                        v *= walk.Tr(1, up->up, Density);
++                        walk.k = k;
++                        sum += beta * v * tinted * up->c * own;
++                    }
++                }
++            } else if (SampledSpectrum out = walk.Out(Density); out) {
++                SampledSpectrum v = Density ? SampledSpectrum(lobe.PDF(o, wi, mode)) : lobe.f(o, wi, mode);
++                if (walk.Level().nBelow > 0)
++                    out *= walk.Tr(1, wi, Density);
++                sum += beta * v * out;
++            }
++        }
++
++        // Nothing but this lobe: that was all.
++        if (k == 0 && walk.Level().nBelow == 0)
++            break;
++
++        pstd::optional<BSDFSample> bs = lobe.Sample(o, rng, mode);
++        if (!bs)
++            break;
++        const bool up = bs->wi.z > 0;
++        if (!Density) {
++            beta *= bs->f * (AbsCosTheta(bs->wi) / bs->pdf);
++            if (above && up)
++                beta *= walk.ReflectTint();
++        }
++        if (up) {
++            if (k == 0)
++                break;
++            if (above) {
++                mis = 1;
++                p = lobe.Delta() ? Certain : bs->pdf;
++            } else if (!lobe.Delta()) {
++                mis *= Share(p, lobe.PDF(bs->wi, o, !mode, BxDFReflTransFlags::Transmission));
++                p = bs->pdf;
++            }
++            walk.k = k - 1;
++            z = 1;
++        } else {
++            if (walk.Level().nBelow == 0)
++                break;
++            z = 0;
++        }
++        w = bs->wi;
++
++        // Through the medium, to the lobe above or beneath.
++        bool lost = false;
++        for (;;) {
++            SampledSpectrum t(1.f);
++            if (!walk.Travel(&z, w, &t)) {
++                if (!Density)
++                    beta *= t;
++                break;
++            }
++            if (!Density)
++                beta *= t;
++            const HGPhaseFunction phase(g[walk.level[walk.k]]);
++            if (wi.z > 0) {
++                if (const Link *l = link(walk.k)) {
++                    Float v = phase.p(-w, l->up);
++                    sum += beta * v * walk.Tr(z, l->up, Density) * l->c * Share(l->q, v);
++                }
++            } else if (SampledSpectrum out = walk.Out(Density); out && walk.Level().nBelow > 0)
++                sum += beta * out * walk.Tr(1 - z, wi, Density) * phase.p(-w, wi) / (Density ? 1 : AbsCosTheta(wi));
++            pstd::optional<PhaseFunctionSample> ps =
++                phase.Sample_p(-w, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
++            if (!ps || ps->pdf == 0 || ps->wi.z == 0 || !beta || ++depth >= most) {
++                lost = true;
++                break;
++            }
++            beta *= ps->p / ps->pdf;
++            w = ps->wi;
++            mis = 1;
++            p = ps->pdf;
++        }
++        if (lost)
++            break;
++        if (w.z < 0) {
++            // (The lobes above stay, and with them the chain.)
++            bool out;
++            SampledSpectrum t(1.f);
++            links = std::min(links, walk.k + 1);
++            if (broken && links == walk.k + 1)
++                broken = false;
++            if (!walk.Choose(&t, &out))
++                break;
++            if (!Density)
++                beta *= t;
++        }
++
++        // (Radiance is smaller inside by the IOR squared: that is no loss.)
++        Float most1 = beta.MaxComponentValue() * walk.Inside(w, mode);
++        if (!(most1 > 0))
++            break;
++        if (!Density && depth > 3 && most1 < .25f) {
++            if (rng.Uniform<Float>() >= most1)
++                break;
++            beta /= most1;
++        }
++    }
++    return sum;
++}
++
++SampledSpectrum PunkRayClosureBxDF::f(Vector3f wo, Vector3f wi, TransportMode mode) const {
++    if (root < 0 || wo.z == 0 || wi.z == 0)
++        return SampledSpectrum(0.f);
++    if (!exits && wo.z < 0)
++        wo = -wo, wi = -wi;
++    RNG rng(Hash(seed, wo, 1), Hash(wi));
++    // (Without layers the estimate is exact.)
++    const int n = closure->levels[root].nBelow > 0 ? nSamples : 1;
++    SampledSpectrum sum(0.f);
++    for (int i = 0; i < n; ++i)
++        sum += Estimate<false>(wo, wi, mode, rng);
++    return sum * rootWeight / n;
++}
++
++Float PunkRayClosureBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags sampleFlags) const {
++    if (root < 0 || wo.z == 0 || wi.z == 0)
++        return 0;
++    if (!(sampleFlags & (SameHemisphere(wo, wi) ? BxDFReflTransFlags::Reflection : BxDFReflTransFlags::Transmission)))
++        return 0;
++    if (!exits && wo.z < 0)
++        wo = -wo, wi = -wi;
++    RNG rng(Hash(seed, wo, 2), Hash(wi));
++    Float pdf = Estimate<true>(wo, wi, mode, rng)[0];
++    if (!(pdf >= 0) || IsInf(pdf))
++        pdf = 0;
++    // An estimate can miss: never 0 where there may be light.
++    return closure->levels[root].nBelow > 0 ? Lerp(.9f, 1 / (4 * Pi), pdf) : pdf;
++}
++
++pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo, Float uc, Point2f u, TransportMode mode,
++                                                        BxDFReflTransFlags sampleFlags) const {
++    if (root < 0 || wo.z == 0)
++        return {};
++    const bool flip = !exits && wo.z < 0;
++    if (flip)
++        wo = -wo;
++    RNG rng(Hash(seed, wo, 3), Hash(uc, u));
++    Walk walk(*this, rng);
++    SampledSpectrum beta = rootWeight;
++    if (wo.z < 0 && !walk.EnterBelow(&beta))
++        return {};
++    Vector3f w = -wo;
++    bool specular = true;
++    for (int depth = 0; depth < 4096; ++depth) {
++        const LobeBxDF &lobe = walk.lobe[walk.k];
++        const bool above = w.z < 0;
++        pstd::optional<BSDFSample> bs = lobe.Sample(-w, rng, mode);
++        if (!bs)
++            return {};
++        specular &= bs->IsSpecular();
++        beta *= bs->f * (AbsCosTheta(bs->wi) / bs->pdf);
++        w = bs->wi;
++        bool leaves = false;
++        Float z = 0;
++        if (w.z > 0) {
++            if (above)
++                beta *= walk.ReflectTint();
++            leaves = walk.k == 0;
++            if (!leaves) {
++                --walk.k;
++                z = 1;
++            }
++        } else if (walk.Level().nBelow == 0) {
++            if (!walk.Exits(walk.level[walk.k]))
++                return {};
++            if (walk.Inputs().type == T::Dielectric)
++                beta *= walk.Inputs().tint;
++            leaves = true;
++        }
++        if (!leaves) {
++            while (walk.Travel(&z, w, &beta)) {
++                pstd::optional<PhaseFunctionSample> ps = HGPhaseFunction(g[walk.level[walk.k]])
++                    .Sample_p(-w, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
++                if (!ps || ps->pdf == 0 || ps->wi.z == 0 || !beta || ++depth > 4096)
++                    return {};
++                beta *= ps->p / ps->pdf;
++                w = ps->wi;
++                specular = false;
++            }
++            bool out = false;
++            if (w.z < 0 && !walk.Choose(&beta, &out)) {
++                if (!out)
++                    return {};
++                leaves = true;
++            }
++        }
++        if (leaves) {
++            const bool reflected = SameHemisphere(wo, w);
++            if (!(sampleFlags & (reflected ? BxDFReflTransFlags::Reflection : BxDFReflTransFlags::Transmission)) || !beta)
++                return {};
++            const Float below = walk.ior[walk.k + 1];
++            const Float eta = reflected ? 1 : wo.z > 0 ? below / iorAbove : iorAbove / below;
++            BxDFFlags fl = (reflected ? BxDFFlags::Reflection : BxDFFlags::Transmission) |
++                           (specular ? BxDFFlags::Specular : BxDFFlags::Glossy);
++            return BSDFSample(beta / AbsCosTheta(w), flip ? -w : w, 1, fl, eta, true);
++        }
++        Float most = beta.MaxComponentValue() * walk.Inside(w, mode);
++        if (!(most > 0))
++            return {};
++        if (depth > 3 && most < .25f) {
++            if (rng.Uniform<Float>() >= most)
++                return {};
++            beta /= most;
++        }
++    }
++    return {};
++}
++
++std::string PunkRayClosureBxDF::ToString() const {
++    return StringPrintf("[ PunkRayClosureBxDF closure: %s root: %d ]", closure ? closure->ToString() : "", root);
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/punkrayclosurebxdf.h b/src/pbrt/punkrayclosurebxdf.h
+new file mode 100644
+index 0000000..6be30fd
+--- /dev/null
++++ b/src/pbrt/punkrayclosurebxdf.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (CLOSUREPLAN C2): light in a compiled closure tree (util/punkrayclosure.h). Included by bxdfs.h.
++//
++// One random walk through all lobes and the media between them (position-free, Guo et al. 2018). The walk keeps its
++// path of levels: going down it chooses a level beneath by weight, each time anew; going up it passes the ones it
++// came through. f() connects each vertex to wi through every lobe above it, with a chain of transmissions sampled from
++// wi. For a path that leaves by passing levels j..0, any number of the upper ones can be the chain's and the rest the
++// walk's: each passage has a balance a = q^2 / (p^2 + q^2) (chain's density q, walk's p, both known along the path), and
++// "chain from here up" has the weight a times the product of (1 - a) of the passages below: a telescoping sum, 1.
++//
++// PDF() is the same walk with every f |cos| replaced by its density: an estimate of the sampler's real density. It only
++// weighs light samples against BSDF samples (pdfIsProportional), so an estimate adds no bias.
++//
++// Tints (a lobe's and a level's) colour what a lobe reflects upwards; a transmitting surface's lobe tint what leaves
++// through it. Light inside keeps its energy at each bounce.
++
++#ifndef PBRT_PUNKRAYCLOSUREBXDF_H
++#define PBRT_PUNKRAYCLOSUREBXDF_H
++
++#include <pbrt/util/punkrayclosure.h>
++
++namespace pbrt {
++
++class PunkRayClosureBxDF {
++  public:
++    using Limits = PunkRayClosureLimits;
++
++    // One lobe with its inputs at the shading point. a: colour or IOR; b: extinction.
++    struct Lobe {
++        PunkRayLobeType type;
++        SampledSpectrum a, b, tint;  // tint: of the lobe itself
++        Float ax, ay, x, y, z;  // x: roughness or ior; y, z: film thickness and ior
++        int mode;  // scatter_mode: 0 R, 1 T, 2 RT
++    };
++
++    PunkRayClosureBxDF() = default;
++
++    PBRT_CPU_GPU BxDFFlags Flags() const { return flags; }
++    PBRT_CPU_GPU SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const;
++    PBRT_CPU_GPU pstd::optional<BSDFSample> Sample_f(Vector3f wo, Float uc, Point2f u, TransportMode mode,
++                                                     BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const;
++    PBRT_CPU_GPU Float PDF(Vector3f wo, Vector3f wi, TransportMode mode,
++                           BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const;
++    PBRT_CPU_GPU void Regularize() {
++        regularize = true;
++        Finish();
++    }
++    PBRT_CPU_GPU static constexpr const char *Name() { return "PunkRayClosureBxDF"; }
++    std::string ToString() const;
++
++    // Once the fields below are set: what flags say, whether light gets through.
++    PBRT_CPU_GPU void Finish();
++
++    const PunkRayClosure *closure = nullptr;
++    int root = -1;  // the level chosen among the surface's; its weight over the probability:
++    SampledSpectrum rootWeight;
++    uint64_t seed = 0;
++    Float iorAbove = 1;
++    SampledWavelengths lambda;
++    int nSamples = 1;
++    // Set for what the root reaches only.
++    Lobe lobes[Limits::Levels];  // of each level
++    SampledSpectrum tint[Limits::Levels];  // of each level
++    SampledSpectrum sigma_a[Limits::Levels], sigma_s[Limits::Levels];  // the medium under each level
++    Float g[Limits::Levels];
++    SampledSpectrum weight[Limits::Choices];
++
++  private:
++    struct Walk;
++    template <bool Density>
++    PBRT_CPU_GPU SampledSpectrum Estimate(Vector3f wo, Vector3f wi, TransportMode mode, RNG &rng) const;
++
++    BxDFFlags flags = BxDFFlags::Unset;
++    bool exits = false;  // light can leave below: glass, else a stack seen alike from both sides
++    bool regularize = false;
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_PUNKRAYCLOSUREBXDF_H
+diff --git a/src/pbrt/punkrayclosurebxdf_test.cpp b/src/pbrt/punkrayclosurebxdf_test.cpp
+new file mode 100644
+index 0000000..7e092c1
+--- /dev/null
++++ b/src/pbrt/punkrayclosurebxdf_test.cpp
+@@ -0,0 +1,195 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Light in closure trees (CLOSUREPLAN C2). Against real surfaces: tests/closure/closures.py; in renders: mis.py.
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++
++#ifndef PBRT_BUILD_GPU_RENDERER
++
++#include <pbrt/bxdfs.h>
++#include <pbrt/materials.h>
++#include <pbrt/parser.h>
++#include <pbrt/punkraygonio.h>
++#include <pbrt/scene.h>
++#include <pbrt/textures.h>
++#include <pbrt/util/sampling.h>
++
++#include <string>
++
++using namespace pbrt;
++
++struct ClosureScene {
++    ClosureScene(const std::string &closure, const std::string &more = "") : builder(&scene) {
++        ParseString(&builder, "WorldBegin\nMaterial \"punkrayclosure\" \"string closure\" \"" + closure + "\" " + more + "\n");
++        std::string name;
++        material = PunkRayGonioMaterial(scene, &name);
++    }
++    BasicScene scene;
++    BasicSceneBuilder builder;
++    Material material;
++};
++
++static PunkRayGonioResult Measure(const std::string &closure, std::vector<Float> mu, int64_t samples = 1 << 17,
++                                  const std::string &more = "", TransportMode mode = TransportMode::Importance) {
++    ClosureScene s(closure, more);
++    PunkRayGonioOptions opt;
++    opt.mu = mu;
++    opt.samples = samples;
++    opt.bands = 1;
++    opt.mode = mode;
++    return PunkRayGonio(s.material, opt);
++}
++
++// (Rough: f of a sharp lobe seen through another is right on average, but its noise has a tail too long for this test.)
++static const std::string Glass = "r = dielectric roughness=.6,.6; t = dielectric scatter_mode=T roughness=.6,.6; ";
++// Nothing in these absorbs.
++static const std::string Lossless[] = {
++    "x = oren_nayar_diffuse color=1; out bsdf=x",
++    "x = dielectric scatter_mode=RT roughness=.4,.4; out bsdf=x",
++    "x = translucent color=1; out bsdf=x",
++    "b = oren_nayar_diffuse color=1; t = dielectric roughness=.3,.3; x = layer top=t base=b; out bsdf=x",
++    "b = conductor ior=0 extinction=8 roughness=.4,.4; l = dielectric roughness=.3,.3; w = dielectric ior=1.33 roughness=.25,.25; "
++    "m = layer top=l base=b; x = layer top=w base=m; out bsdf=x",
++    "b = oren_nayar_diffuse color=1; t = dielectric roughness=.3,.3 weight=.5; v = anisotropic scattering=.2,.6,1 anisotropy=.5; "
++    "m = layer top=t base=v; x = layer top=m base=b; out bsdf=x",
++    Glass + "x = layer top=r base=t; out bsdf=x",
++    Glass + "g = layer top=r base=t; c = dielectric ior=1.3 roughness=.3,.3; x = layer top=c base=g; out bsdf=x",
++    // Glass, painted white on half of it: under one surface, and as patches with a lacquer of their own.
++    Glass + "p = oren_nayar_diffuse color=1; b = mix fg=t bg=p mix=.5; x = layer top=r base=b; out bsdf=x",
++    Glass + "g = layer top=r base=t; p = oren_nayar_diffuse color=1; b = mix fg=g bg=p mix=.5; c = dielectric ior=1.3 roughness=.3,.3; "
++            "x = layer top=c base=b; out bsdf=x",
++    // A leaf: light goes through coat and leaf, and back in from behind.
++    "d = translucent color=1; c = dielectric ior=1.4 roughness=.3,.3; x = layer top=c base=d; out bsdf=x",
++};
++
++TEST(PunkRayClosureBxDF, Lossless) {
++    int i = 0;
++    for (const std::string &text : Lossless) {
++        SCOPED_TRACE(std::to_string(i) + ": " + text);
++        // (Glass seen through a coat: f's noise takes that many samples to settle.)
++        PunkRayGonioResult r = Measure(text, {1, .5f, .2f, -.3f, -.9f}, i == 7 ? 1 << 22 : 1 << 17);
++        for (const PunkRayGonioAngle &a : r.angles) {
++            const PunkRayGonioValue &s = a.sample.albedo.back(), &f = a.f.albedo.back();
++            // (The walk's ends: Russian roulette alone, so 1 up to its noise.)
++            EXPECT_NEAR(1, s.mean, 4.5 * s.se + 1e-4) << "sampled, mu " << a.mu;
++            EXPECT_NEAR(1, f.mean, 4.5 * f.se + 1e-3) << "f, mu " << a.mu;
++            EXPECT_EQ(0, a.sample.bad + a.f.bad);
++            // Of some 60 bins few are past 3 standard errors by chance; the noise of f has a long tail.
++            EXPECT_LE(a.compare.beyond3, std::max(2, a.compare.bins / 8)) << "mu " << a.mu;
++            EXPECT_LT(a.compare.maxZ, 12) << "mu " << a.mu;
++        }
++        for (int k = 0; k < 3; ++k) {
++            // (A white sheet can't pass all light both ways between two IORs and be reciprocal: its colour rules.)
++            if (k == 1 && i == 10)
++                continue;
++            const PunkRayGonioCompare &c = r.reciprocity[k];
++            EXPECT_LE(c.beyond3, std::max(2, c.bins / 8)) << "reciprocity " << k;
++            EXPECT_LT(c.maxZ, 12) << "reciprocity " << k;
++        }
++        ++i;
++    }
++}
++
++// What a camera sees of a lossless sheet that ends in the medium it began in, in a white room: white. (Glass has its
++// inside's factor 1/n^2 left, to be undone where the light leaves the object.)
++TEST(PunkRayClosureBxDF, LosslessRadiance) {
++    const Float in = 1 / Sqr(1.5f);
++    for (int i : {0, 2, 3, 4, 5, 10}) {
++        SCOPED_TRACE(Lossless[i]);
++        PunkRayGonioResult r = Measure(Lossless[i], {1, .3f, -.5f}, 1 << 17, "", TransportMode::Radiance);
++        for (const PunkRayGonioAngle &a : r.angles) {
++            EXPECT_NEAR(1, a.sample.albedo.back().mean, 4.5 * a.sample.albedo.back().se + 1e-3) << "sampled, mu " << a.mu;
++            EXPECT_NEAR(1, a.f.albedo.back().mean, 4.5 * a.f.albedo.back().se + 2e-3) << "f, mu " << a.mu;
++        }
++    }
++    for (int i : {1, 6, 7}) {
++        SCOPED_TRACE(Lossless[i]);
++        for (const PunkRayGonioAngle &a : Measure(Lossless[i], {1, .3f}, 1 << 17, "", TransportMode::Radiance).angles)
++            for (const PunkRayGonioMeasure *m : {&a.sample, &a.f}) {
++                // (All of what is reflected and 1/n^2 of the rest: from the energies.)
++                EXPECT_GT(m->albedo.back().mean, in);
++                EXPECT_LT(m->albedo.back().mean, 1);
++            }
++        PunkRayGonioResult e = Measure(Lossless[i], {-.9f}, 1 << 17), r = Measure(Lossless[i], {-.9f}, 1 << 17, "", TransportMode::Radiance);
++        EXPECT_GT(r.angles[0].sample.albedo.back().mean, e.angles[0].sample.albedo.back().mean);
++    }
++}
++
++// One lobe alone is that lobe, as pbrt's own material has it.
++TEST(PunkRayClosureBxDF, SingleLobe) {
++    ClosureScene s("x = conductor ior=.2,.2,.2 extinction=3 roughness=.3,.3; out bsdf=x");
++    RNG rng(3);
++    SampledWavelengths lambda = SampledWavelengths::SampleVisible(.4f);
++    MaterialEvalContext ctx = {};
++    ctx.punkrayEtaOuter = 1;
++    PunkRayClosureBxDF b = s.material.Cast<PunkRayClosureMaterial>()->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
++    ConductorBxDF want(TrowbridgeReitzDistribution(.3f, .3f), SampledSpectrum(.2f), SampledSpectrum(3.f));
++    want.SetMicrofacet(PunkRayMicrofacet::Walk, b.seed);
++    for (int i = 0; i < 1000; ++i) {
++        Vector3f wo = SampleUniformHemisphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
++        Vector3f wi = SampleUniformHemisphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
++        SampledSpectrum x = want.f(wo, wi, TransportMode::Radiance), y = b.f(wo, wi, TransportMode::Radiance);
++        ASSERT_NEAR(x[0], y[0], 1e-5 * (1 + x[0]));
++        ASSERT_NEAR(want.PDF(wo, wi, TransportMode::Radiance, BxDFReflTransFlags::All), b.PDF(wo, wi, TransportMode::Radiance),
++                    1e-5 * (1 + y[0]));
++    }
++}
++
++// PDF() estimates the density of Sample_f(): over all directions it sums to 1 where no sample is lost. Rough lobes
++// only know the density of their single bounces and mix in a cosine for the rest: some 10 to 20% off, which moves
++// weights between light and BSDF samples and nothing else.
++TEST(PunkRayClosureBxDF, Density) {
++    const std::string base = "b = oren_nayar_diffuse color=1; t = dielectric roughness=0,0; ";
++    const std::pair<std::string, double> cases[] = {
++        {base + "x = layer top=t base=b; out bsdf=x", .02},
++        {base + "u = dielectric ior=1.3 roughness=0,0; l = layer top=t base=b; x = layer top=u base=l; out bsdf=x", .02},
++        {base + "v = anisotropic scattering=.7 anisotropy=.5; m = layer top=t base=v; x = layer top=m base=b; out bsdf=x", .02},
++        {"d = translucent color=1; t = dielectric roughness=0,0; x = layer top=t base=d; out bsdf=x", .02},
++        {Lossless[3], .35}, {Lossless[5], .35}, {Lossless[7], .35}, {Lossless[10], .35}};
++    for (const auto &[text, tolerance] : cases) {
++        SCOPED_TRACE(text);
++        ClosureScene s(text);
++        for (Float mu : {.9f, .4f}) {
++            RNG rng(11);
++            double sum = 0, sum2 = 0, up = 0, sampledUp = 0, mirror = 0;
++            const int n = 200000;
++            for (int k = 0; k < n; ++k) {
++                SampledWavelengths lambda = SampledWavelengths::SampleVisible(rng.Uniform<Float>());
++                MaterialEvalContext ctx = {};
++                ctx.punkrayEtaOuter = 1;
++                PunkRayClosureBxDF b =
++                    s.material.Cast<PunkRayClosureMaterial>()->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
++                Vector3f wo(SafeSqrt(1 - mu * mu), 0, mu);
++                Vector3f wi = SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
++                double v = b.PDF(wo, wi, TransportMode::Radiance) * 4 * Pi;
++                sum += v, sum2 += v * v;
++                if (wi.z > 0)
++                    up += v;
++                auto bs = b.Sample_f(wo, rng.Uniform<Float>(), {rng.Uniform<Float>(), rng.Uniform<Float>()},
++                                     TransportMode::Radiance);
++                // (A mirror reflection has no density.)
++                mirror += bs && bs->IsSpecular();
++                sampledUp += bs && !bs->IsSpecular() && bs->wi.z > 0;
++            }
++            double mean = sum / n, se = std::sqrt((sum2 / n - mean * mean) / n);
++            EXPECT_NEAR(1 - .9 * mirror / n, mean, 4.5 * se + tolerance) << "mu " << mu;
++            EXPECT_NEAR(.9 * sampledUp / n + .1 * .5, up / n, 4.5 * se + tolerance) << "mu " << mu;
++        }
++    }
++}
++
++// Textures as inputs, and a mask that is 0 or 1 costs nothing against the plain stack.
++TEST(PunkRayClosureBxDF, Inputs) {
++    const std::string stack = "b = oren_nayar_diffuse color=.6; t = dielectric roughness=.3,.3; x = layer top=t base=b; out bsdf=x";
++    double want = Measure(stack, {.7f}, 1 << 18).angles[0].sample.albedo.back().mean;
++    PunkRayGonioResult r = Measure(
++        "b = oren_nayar_diffuse color=$0; t = dielectric roughness=$1 ior=$2; o = conductor; l = layer top=t base=b; x = mix fg=o bg=l mix=$3; out bsdf=x",
++        {.7f}, 1 << 18, "\"spectrum input0\" [300 .6 1100 .6] \"float input1\" .3 \"float input2\" 1.5 \"float input3\" 0");
++    const PunkRayGonioValue &got = r.angles[0].sample.albedo.back();
++    EXPECT_NEAR(want, got.mean, 6 * got.se);
++}
++
++#endif  // PBRT_BUILD_GPU_RENDERER
+-- 
+2.43.0
+
