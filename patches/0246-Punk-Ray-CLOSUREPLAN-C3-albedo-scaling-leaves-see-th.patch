@@ -1,0 +1,141 @@
+From b5befd09dfc2e6b01cbfbcc265ff673797060968 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 30 Dec 2026 10:13:48 +0100
+Subject: [PATCH 246/249] Punk Ray (CLOSUREPLAN C3): albedo scaling leaves
+ see-through materials to the walk
+
+Decided per material when it is made; weights that are a constant 0 do not count.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/materials.cpp               | 45 +++++++++++++++++++++++++++-
+ src/pbrt/materials.h                 |  2 +-
+ src/pbrt/punkrayclosurebxdf_test.cpp | 29 ++++++++++++++++++
+ 3 files changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 1d83859..80ac65f 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -871,6 +871,44 @@ PunkRayMicrofacet PunkRayMicrofacetFromString(const std::string &s, const FileLo
+ }
+ 
+ // PunkRayClosureMaterial Method Definitions
++
++// Whether light can get through the material somewhere: glass, a leaf, subsurface. (Weights that are 0 everywhere don't
++// count: Standard Surface and OpenPBR always have those lobes. A texture may be anything.)
++static bool PunkRayLetsLightThrough(const PunkRayClosure &c, const pstd::vector<PunkRayClosureMaterial::Input> &inputs) {
++    auto never = [&](const PunkRayClosureProduct &p) {
++        for (int i = p.first; i < p.first + p.n; ++i) {
++            const FloatTexture &t = inputs[c.factors[i] >> 1].value;
++            if (!t || !t.Is<FloatConstantTexture>())
++                continue;
++            const Float v = t.Cast<FloatConstantTexture>()->Evaluate({});
++            if ((c.factors[i] & 1) ? v >= 1 : !(v > 0))
++                return true;
++        }
++        return false;
++    };
++    std::vector<bool> reach(c.levels.size(), false);
++    auto choices = [&](int first, int n) {
++        for (int i = first; i < first + n; ++i)
++            if (!never(c.choices[i].weight))
++                reach[c.choices[i].level] = true;
++    };
++    choices(c.surface, c.nSurface);
++    // (What lies beneath a level has a lower number.)
++    for (int l = int(c.levels.size()) - 1; l >= 0; --l) {
++        if (!reach[l])
++            continue;
++        const PunkRayClosureLevel &lev = c.levels[l];
++        const PunkRayClosureLobe &lobe = c.lobes[lev.lobe];
++        if (lev.open || lobe.type == PunkRayLobeType::Translucent || lobe.type == PunkRayLobeType::Subsurface)
++            return true;
++        if (lev.nBelow == 0 && (lobe.type == PunkRayLobeType::Dielectric || lobe.type == PunkRayLobeType::GeneralizedSchlick) &&
++            c.inputs[lobe.in[PunkRayClosureParamIndex(lobe.type, "scatter_mode")]].v[0] != 0)
++            return true;
++        choices(lev.below, lev.nBelow);
++    }
++    return false;
++}
++
+ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDictionary &parameters,
+                                                        const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                                        Allocator alloc) {
+@@ -884,7 +922,8 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+     if (terms != "all" && terms != "one")
+         ErrorExit(loc, "punkrayclosure: \"terms\" is \"all\" or \"one\", not \"%s\".", terms);
+     m->oneTerm = terms == "one";
+-    // How light gets through the layers: followed through them, or scaled by what each lets through (C3, an approximation).
++    // How light gets through the layers: followed through them, or scaled by what each lets through (C3, an approximation;
++    // materials that light passes through are followed all the same).
+     const std::string layering = parameters.GetOneString("layering", "randomwalk");
+     if (layering != "randomwalk" && layering != "albedo")
+         ErrorExit(loc, "punkrayclosure: \"layering\" is \"randomwalk\" or \"albedo\", not \"%s\".", layering);
+@@ -950,6 +989,10 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+         }
+         m->inputs.push_back(r);
+     }
++    // Albedo scaling is for what reflects only. Decided for the material as a whole: by the hit, a texture that is 0 in
++    // places would show a seam.
++    if (m->albedo && PunkRayLetsLightThrough(c, m->inputs))
++        m->albedo = false;
+     return m;
+ }
+ 
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index 6ead727..4a75b8d 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -1087,7 +1087,7 @@ class PunkRayClosureMaterial {
+     const PunkRayNormalMap *normalMap = nullptr;
+     int nSamples = 1;
+     bool oneTerm = false;
+-    bool albedo = false;  // "layering" "albedo" (C3)
++    bool albedo = false;  // "layering" "albedo" (C3), and no light gets through
+ };
+ 
+ // CoatedConductorMaterial Definition
+diff --git a/src/pbrt/punkrayclosurebxdf_test.cpp b/src/pbrt/punkrayclosurebxdf_test.cpp
+index cb23c4e..a7efe4c 100644
+--- a/src/pbrt/punkrayclosurebxdf_test.cpp
++++ b/src/pbrt/punkrayclosurebxdf_test.cpp
+@@ -156,6 +156,35 @@ TEST(PunkRayClosureBxDF, AlbedoScaling) {
+     }
+ }
+ 
++// Where light can get through, albedo scaling gives way to the walk: the very same numbers. A lobe whose weight is 0
++// everywhere isn't there.
++TEST(PunkRayClosureBxDF, AlbedoScalingGlass) {
++    const std::string flat = "\"string layering\" \"albedo\" ";
++    const std::string part = "s = subsurface; l = translucent color=.5; p = oren_nayar_diffuse color=.5; t = dielectric roughness=.3,.3; "
++                             "a = mix fg=s bg=p mix=$0; b = mix fg=l bg=a mix=$1; x = layer top=t base=b; out bsdf=x";
++    const struct { std::string text, more; bool exact; } cases[] = {
++        {"x = dielectric scatter_mode=RT roughness=.4,.4; out bsdf=x", "", true},
++        {"x = generalized_schlick scatter_mode=RT color0=.1 roughness=.4,.4; out bsdf=x", "", true},
++        {Glass + "g = layer top=r base=t; c = dielectric ior=1.3 roughness=.3,.3; x = layer top=c base=g; out bsdf=x", "", true},
++        {Glass + "p = oren_nayar_diffuse color=1; b = mix fg=t bg=p mix=.5; x = layer top=r base=b; out bsdf=x", "", true},
++        {"d = translucent color=1; c = dielectric ior=1.4 roughness=.3,.3; x = layer top=c base=d; out bsdf=x", "", true},
++        {part, "\"float input0\" .1 \"float input1\" 0 ", true},
++        {part, "\"float input0\" 0 \"float input1\" .1 ", true},
++        {part, "\"float input0\" 0 \"float input1\" 0 ", false}};
++    for (const auto &c : cases) {
++        SCOPED_TRACE(c.text + c.more);
++        const std::vector<Float> mu = {1, .3f, -.6f};
++        const PunkRayGonioResult e = Measure(c.text, mu, 1 << 14, c.more), r = Measure(c.text, mu, 1 << 14, flat + c.more);
++        for (size_t k = 0; k < mu.size(); ++k) {
++            const double x = e.angles[k].sample.albedo.back().mean, y = r.angles[k].sample.albedo.back().mean;
++            if (c.exact)
++                EXPECT_EQ(x, y) << "mu " << mu[k];
++            else
++                EXPECT_NE(x, y) << "mu " << mu[k];
++        }
++    }
++}
++
+ // Standard Surface and OpenPBR whole, every layer partly there and white: nothing is lost.
+ extern const std::string StandardSurface, OpenPbr;
+ TEST(PunkRayClosureBxDF, SurfaceGraphs) {
+-- 
+2.43.0
+
