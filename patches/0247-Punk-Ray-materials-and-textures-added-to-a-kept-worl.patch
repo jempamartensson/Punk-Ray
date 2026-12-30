@@ -1,0 +1,92 @@
+From 996af385cc98f7903f1f90834497f42909df07e9 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 30 Dec 2026 11:08:57 +0100
+Subject: [PATCH 247/249] Punk Ray: materials and textures added to a kept
+ world survive edits
+
+An added material or texture lived in memory that its first edit freed (since
+the add/remove patch, P1.9). And an edit assigned the new object over the old
+one, so vectors kept their old memory, which is freed next: closure materials
+and closure emission textures then read freed memory (wrong images, crashes).
+Added objects now keep their memory as long as the world, and an edit makes
+the object anew in place.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/render.cpp | 10 ++++++----
+ src/pbrt/punkrayapi.cpp |  9 +++++++--
+ 2 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 2059bce..2f13a17 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -318,10 +318,12 @@ Material PunkRayMakeCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+     return made;
+ }
+ 
+-// The object `made` points to moved over old's (the same class).
++// The object `made` points to moved over old's (the same class). Made anew there, not assigned: a closure
++// material's vectors would copy into the old one's memory, which is freed next. (The old one isn't destroyed:
++// all it has is in that memory.)
+ template <typename... Ts>
+ static bool PunkRayMoveMaterial(Material old, Material made, TypePack<Ts...>) {
+-    return ((old.Is<Ts>() && (*old.Cast<Ts>() = std::move(*made.Cast<Ts>()), true)) || ...);
++    return ((old.Is<Ts>() && (new (old.Cast<Ts>()) Ts(std::move(*made.Cast<Ts>())), true)) || ...);
+ }
+ 
+ void PunkRayReplaceCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+@@ -331,11 +333,11 @@ void PunkRayReplaceCPUMaterial(PunkRayCPUWorld *world, const std::string &name,
+     CHECK(PunkRayMoveMaterial(old, made, Material::Types()));
+ }
+ 
+-// The object `made` points to moved over old's (the same class).
++// The object `made` points to moved over old's (the same class), as PunkRayMoveMaterial.
+ template <typename P, typename... Ts>
+ static bool PunkRayMoveTexture(P old, P made, TypePack<Ts...>) {
+     return ((old.template Is<Ts>() &&
+-             (*old.template Cast<Ts>() = std::move(*made.template Cast<Ts>()), true)) ||
++             (new (old.template Cast<Ts>()) Ts(std::move(*made.template Cast<Ts>())), true)) ||
+             ...);
+ }
+ 
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 657c294..447081d 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -388,6 +388,9 @@ struct Scene::Impl {
+         std::map<int64_t, LightMemory> materialMem;
+         std::map<int64_t, std::string> textureBytes;  // likewise
+         std::map<int64_t, LightMemory> textureMem;
++        // Textures and materials added to the world (P1.9): the objects themselves, which an edit
++        // only writes over. Kept as long as the world.
++        std::vector<LightMemory> addedMem;
+         // PERFPLAN P1.7: likewise for media (WorldDesc::media).
+         std::map<int64_t, std::string> mediaBytes;
+         std::map<int64_t, size_t> mediumXformAt;
+@@ -1082,6 +1085,8 @@ void Scene::Impl::FreeWorld(bool recycle) {
+     lightMem.push_back(std::move(world->samplerMem));
+     for (auto &[ord, m] : world->materialMem)
+         lightMem.push_back(std::move(m));
++    for (LightMemory &m : world->addedMem)
++        lightMem.push_back(std::move(m));
+     for (auto &[ord, m] : world->textureMem)
+         lightMem.push_back(std::move(m));
+     std::map<int64_t, std::shared_ptr<LightMemory>> shapeMem = std::move(world->shapeMem);
+@@ -2018,11 +2023,11 @@ bool Scene::Impl::LightsBuild(const WorldDesc &desc) {
+         if (mt.type.empty() || mt.type == "interface" || mt.type == "none")
+             pbrt::PunkRayAddCPUInterface(lw, MaterialName(id));
+     for (auto &[ord, m] : addedTexs) {
+-        world->textureMem[ord] = std::move(m);
++        world->addedMem.push_back(std::move(m));
+         world->textureBytes[ord] = desc.textures.at(ord);
+     }
+     for (auto &[ord, m] : addedMtls) {
+-        world->materialMem[ord] = std::move(m);
++        world->addedMem.push_back(std::move(m));
+         world->materialBytes[ord] = desc.materials.at(ord);
+     }
+     for (MadeMedium &mm : meds) {
+-- 
+2.43.0
+
