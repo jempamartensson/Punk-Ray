@@ -127,6 +127,14 @@ glass gets blurred, since the guides come from the glass surface; lamps and back
 directly or through mirrors and clear glass stay as rendered, except where they are noisy and even),
 `pbrt:splatIntensity` (multiplies Gaussian splat radiance, default 1).
 
+Material layers: `pbrt:layering` sets how light gets through the layers of MaterialX materials
+(coat, fuzz, paint, metal). `standard` (default) is the fast built-in material. `exact` follows the
+light through every layer, for OpenPBR, Standard Surface, glTF and LAMA shaders and graphs of BSDF
+nodes; a scene of 29 test materials took 2.3x (CPU) to 2.5x (AMD GPU) as long. `albedo` only dims each layer
+by those above it: a preview (1.5-2x) that can be much too bright. A material can choose for itself
+with an input `pbrt:layering`. A material the layers can't express uses the standard one, and the
+log says why.
+
 Adaptive sampling: with `pbrt:adaptiveSampling` (default off) the samples go where the noise is.
 `pbrt:pixelSamples` becomes the average over the image; every pixel gets `pbrt:adaptiveMinSamples`
 (32) and at most 4 times the average, rounded up to a power of two (no such limit with a checkpoint).
