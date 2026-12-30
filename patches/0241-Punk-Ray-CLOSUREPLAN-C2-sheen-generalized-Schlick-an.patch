@@ -1,0 +1,1195 @@
+From 419b14c69c39fbfb819591fdb6a9e480744b3898 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 19:59:03 +0100
+Subject: [PATCH] Punk Ray (CLOSUREPLAN C2): sheen, generalized Schlick and
+ films on every lobe
+
+Sheen and Schlick reflect their share and let the rest straight through, the same both ways:
+stacks stay lossless and reciprocal. Charlie's sheen is limited to what arrives (it passes 1
+near the horizon below a roughness of some .15); its albedo comes from new fine tables.
+Metals take a film. Films on rough glass follow light between the facets (they lost 1-2% at
+flat angles), and work on a base under a denser coat or one of its own IOR. The glass walk's
+functions take a Fresnel functor; today's materials render bit-identically.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YLSy2pKUVijM5we5L
+---
+ src/pbrt/bxdfs.cpp                    |   7 +
+ src/pbrt/bxdfs.h                      |  11 +-
+ src/pbrt/cmd/punkray_albedo_gen.cpp   |   2 +
+ src/pbrt/materials.cpp                |  33 ++-
+ src/pbrt/punkrayalbedo.h              |  33 +++
+ src/pbrt/punkrayapi_test.cpp          |   8 +
+ src/pbrt/punkrayclosurebxdf.cpp       | 396 +++++++++++++++++++++++---
+ src/pbrt/punkrayclosurebxdf.h         |  14 +-
+ src/pbrt/punkrayclosurebxdf_test.cpp  | 115 +++++++-
+ src/pbrt/util/punkrayclosure_test.cpp |   7 +-
+ src/pbrt/util/punkraymicrosurface.h   |  80 ++++--
+ 11 files changed, 625 insertions(+), 81 deletions(-)
+
+diff --git a/src/pbrt/bxdfs.cpp b/src/pbrt/bxdfs.cpp
+index e3961c2..dc8c14a 100644
+--- a/src/pbrt/bxdfs.cpp
++++ b/src/pbrt/bxdfs.cpp
+@@ -1729,6 +1729,13 @@ PBRT_CPU_GPU Float PunkRayDielectricRTAlbedoAvg(Float alpha, Float etaRel) {
+                 Lerp(tr, at(e0 + 1, r0), at(e0 + 1, r0 + 1)));
+ }
+ 
++PBRT_CPU_GPU Float PunkRaySheenRawAlbedo(Float cosTheta, Float alpha) {
++    return PunkRaySheenFine(PunkRayTables().sheenRaw, cosTheta, alpha);
++}
++PBRT_CPU_GPU Float PunkRaySheenLimitedAlbedo(Float cosTheta, Float alpha) {
++    return PunkRaySheenFine(PunkRayTables().sheenLimited, cosTheta, alpha);
++}
++
+ PBRT_CPU_GPU Float PunkRaySheenAlbedo(Float cosTheta, Float alpha) {
+     Float fa = Clamp(alpha, 0, 1) * (kSheenAlpha - 1);
+     Float fc = Clamp(cosTheta, 0, 1) * (kSheenCos - 1);
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index 65fccbc..a489574 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -1505,6 +1505,9 @@ PBRT_CPU_GPU Float PunkRayDielectricAlbedoInside(Float cosTheta, Float alpha, Fl
+ // on wo's side (< 1 from inside, total internal reflection included).
+ PBRT_CPU_GPU Float PunkRayDielectricRTAlbedo(Float cosTheta, Float alpha, Float etaRel);
+ PBRT_CPU_GPU Float PunkRaySheenAlbedo(Float cosTheta, Float alpha);
++// The closures' sheen: Charlie's albedo, above 1 near the horizon when sharp, and the lobe's limited to 1.
++PBRT_CPU_GPU Float PunkRaySheenRawAlbedo(Float cosTheta, Float alpha);
++PBRT_CPU_GPU Float PunkRaySheenLimitedAlbedo(Float cosTheta, Float alpha);
+ // Single-scattering albedo of GGX reflection with a Fresnel term of 1.
+ PBRT_CPU_GPU Float PunkRayGgxAlbedo(Float cosTheta, Float alpha);
+ 
+@@ -1518,9 +1521,11 @@ PBRT_CPU_GPU Float PunkRayGgxAlbedo(Float cosTheta, Float alpha);
+ // against air, so its film-side amplitude is the one that, under a film of
+ // zero thickness, gives back exactly the F82 reflectance at cosTheta, with
+ // the phase (sign) of a dielectric of F0's index (Typhoon and Belcour and
+-// Barla also take a dielectric's phase for Schlick substrates).
++// Barla also take a dielectric's phase for Schlick substrates). bare: with f82, the reflectance without
++// the film at cosTheta, where it isn't F82-tint's.
+ PBRT_CPU_GPU inline Float PunkRayThinFilmMetalR(Float cosTheta, Float lambdaNm, Float dNm,
+-                                               Float nFilm, Float a, Float b, bool f82) {
++                                               Float nFilm, Float a, Float b, bool f82,
++                                               Float bare = -1) {
+     using Complex = pstd::complex<Float>;
+     const Float c1 = Clamp(cosTheta, 0, 1), s1Sq = 1 - c1 * c1;
+     nFilm = std::max<Float>(nFilm, 1e-3f);
+@@ -1538,7 +1543,7 @@ PBRT_CPU_GPU inline Float PunkRayThinFilmMetalR(Float cosTheta, Float lambdaNm,
+         const Float muBar = 1.f / 7.f, denom = muBar * Pow<6>(1 - muBar);
+         const Float fBar = F0 + (1 - F0) * Pow<5>(1 - muBar);
+         const Float k = fBar * (1 - Clamp(b, 0, 1)) / denom;
+-        const Float sqrtF =
++        const Float sqrtF = bare >= 0 ? std::sqrt(std::min<Float>(bare, .9999f)) :
+             std::sqrt(Clamp(F0 + (1 - F0) * Pow<5>(1 - c1) - k * c1 * Pow<6>(1 - c1), 0, 1));
+         // Air-side amplitudes: F82 magnitude, the dielectric's sign; then
+         // remove the air-film interface: r13 = (r12 + r23) / (1 + r12 r23).
+diff --git a/src/pbrt/cmd/punkray_albedo_gen.cpp b/src/pbrt/cmd/punkray_albedo_gen.cpp
+index e8c7a03..188b3e2 100644
+--- a/src/pbrt/cmd/punkray_albedo_gen.cpp
++++ b/src/pbrt/cmd/punkray_albedo_gen.cpp
+@@ -46,6 +46,8 @@ int main(int argc, char *argv[]) {
+     auto t = std::make_unique<PunkRayAlbedoTables>();
+     InParallel(kAlbedoEta * kAlbedoRough, [&](int i) { PunkRayFillAlbedoEntry(t.get(), i); });
+     InParallel(kSheenAlpha, [&](int ia) { PunkRayFillSheenRow(t.get(), ia); });
++    for (bool limited : {false, true})
++        InParallel(kSheenFine, [&](int ia) { PunkRayFillSheenFineRow(t.get(), ia, limited); });
+     InParallel(kAlbedoRough, [&](int ir) { PunkRayFillGgxRow(t.get(), ir); });
+     PunkRayFillAlbedoAverages(t.get());
+ 
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 0eb5918..4d34912 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -896,7 +896,7 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+         const PunkRayClosureLobe &l = c.lobes[i];
+         const auto &params = PunkRayClosureParams(l.type);
+         const char *name = c.names[i].c_str();
+-        if (l.type == PunkRayLobeType::GeneralizedSchlick || l.type == PunkRayLobeType::Sheen || l.type == PunkRayLobeType::Hair)
++        if (l.type == PunkRayLobeType::Hair)
+             ErrorExit(loc, "punkrayclosure: %s: this kind of lobe isn't supported yet.", name);
+         for (size_t k = 0; k < params.size(); ++k) {
+             const std::string p = params[k].name;
+@@ -906,8 +906,10 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+                 unbounded[l.in[k]] = true;
+             const PunkRayClosureInput &in = c.inputs[l.in[k]];
+             const bool set = in.texture >= 0 || in.v[0] != 0;
+-            if (params[k].kind == PunkRayClosureParam::Geometry || (p == "retroreflective" && set) ||
+-                (p == "thinfilm_thickness" && set && l.type == PunkRayLobeType::Conductor))
++            if (l.type == PunkRayLobeType::GeneralizedSchlick && p == "scatter_mode" && set)
++                Warning(loc, "punkrayclosure: %s: where light passes, it is glass with the IOR that color0 gives; its other "
++                             "colors are left out.", name);
++            if (params[k].kind == PunkRayClosureParam::Geometry || (p == "retroreflective" && set))
+                 Warning(loc, "punkrayclosure: %s: %s isn't supported yet and is left out.", name, p);
+         }
+     }
+@@ -1017,7 +1019,8 @@ PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, con
+         const PunkRayClosureLobe &lobe = closure.lobes[lev.lobe];
+         PunkRayClosureBxDF::Lobe &o = b.lobes[l];
+         o.type = lobe.type;
+-        o.a = o.b = SampledSpectrum(0.f);
++        o.a = o.b = o.c = SampledSpectrum(0.f);
++        o.exponent = 5;
+         o.tint = SampledSpectrum(1.f);
+         o.ax = o.ay = o.x = o.y = 0;
+         o.z = 1.5f;
+@@ -1043,6 +1046,28 @@ PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, con
+             o.a = ClampZero(in(1));
+             o.b = ClampZero(in(2));
+             alpha(3);
++            o.y = std::max<Float>(in(5)[0], 0);
++            o.z = in(6)[0];
++            break;
++        case PunkRayLobeType::GeneralizedSchlick:  // weight color0 color82 color90 exponent roughness retro film filmIor N T distribution mode
++            o.a = Clamp(in(1), 0, 1);
++            o.b = Clamp(in(2), 0, 1);
++            o.c = Clamp(in(3), 0, 1);
++            o.exponent = std::max<Float>(in(4)[0], 0);
++            alpha(5);
++            o.y = std::max<Float>(in(7)[0], 0);
++            o.z = in(8)[0];
++            o.mode = int(closure.inputs[lobe.in[12]].v[0]);
++            if (o.mode != 0) {
++                const Float r = std::sqrt(Clamp(o.a.Average(), 0, .99f));
++                o.type = PunkRayLobeType::Dielectric;
++                o.x = (1 + r) / (1 - r) * b.iorAbove;
++            }
++            break;
++        case PunkRayLobeType::Sheen:  // weight color roughness N mode
++            o.tint = Clamp(in(1), 0, 1);
++            o.x = in(2)[0];
++            o.mode = int(closure.inputs[lobe.in[4]].v[0]);
+             break;
+         case PunkRayLobeType::Subsurface:  // (its inputs are the interior medium's)
+             o.a = SampledSpectrum(1.f);
+diff --git a/src/pbrt/punkrayalbedo.h b/src/pbrt/punkrayalbedo.h
+index 75d3b95..bfd127c 100644
+--- a/src/pbrt/punkrayalbedo.h
++++ b/src/pbrt/punkrayalbedo.h
+@@ -25,6 +25,7 @@ namespace pbrt {
+ constexpr int kAlbedoCos = 33, kAlbedoRough = 33, kAlbedoEta = 25;
+ constexpr Float kAlbedoEtaMax = 4;
+ constexpr int kSheenCos = 33, kSheenAlpha = 33;
++constexpr int kSheenFine = 65;  // of the closures' sheen, both ways
+ 
+ struct PunkRayAlbedoTables {
+     float albedo[kAlbedoEta][kAlbedoRough][kAlbedoCos];
+@@ -38,6 +39,9 @@ struct PunkRayAlbedoTables {
+     // Cosine-weighted averages (2 int E mu dmu) of rt and ggx (CLOSUREPLAN C0b).
+     float rtAvg[2][kAlbedoEta][kAlbedoRough];
+     float ggxAvg[kAlbedoRough];
++    // The closures' sheen (CLOSUREPLAN C2): Charlie's own albedo, which passes 1 near the horizon below a roughness of
++    // some .15, and that of the lobe divided by the larger of its values at wo and wi where that is above 1.
++    float sheenRaw[kSheenFine][kSheenFine], sheenLimited[kSheenFine][kSheenFine];
+ };
+ 
+ // The tables (punkrayalbedo_tables.cpp, generated).
+@@ -53,6 +57,14 @@ PBRT_CPU_GPU inline Float PunkRayAshikhminV(Float cosO, Float cosI) {
+     return 1 / (4 * (cosI + cosO - cosI * cosO) + 1e-6f);
+ }
+ 
++// The fine sheen tables: roughness .01 to 1 in even ratios, cosines even in their square root.
++PBRT_CPU_GPU inline Float PunkRaySheenFine(const float (&t)[kSheenFine][kSheenFine], Float cosTheta, Float alpha) {
++    const Float fa = std::log(Clamp(alpha, .01f, 1) * 100) / std::log(Float(100)) * (kSheenFine - 1);
++    const Float fc = std::sqrt(Clamp(cosTheta, 0, 1)) * (kSheenFine - 1);
++    const int a = Clamp(int(fa), 0, kSheenFine - 2), c = Clamp(int(fc), 0, kSheenFine - 2);
++    return Lerp(fa - a, Lerp(fc - c, Float(t[a][c]), Float(t[a][c + 1])), Lerp(fc - c, Float(t[a + 1][c]), Float(t[a + 1][c + 1])));
++}
++
+ inline Float PunkRayAlbedoEtaAt(int i) {
+     // Denser near eta 1, where the albedo changes fastest.
+     Float t = Float(i) / (kAlbedoEta - 1);
+@@ -152,6 +164,27 @@ inline void PunkRayFillSheenRow(PunkRayAlbedoTables *t, int ia) {
+     }
+ }
+ 
++// Row ia of the fine sheen tables: the raw one first, for all rows, then the limited one from it.
++inline void PunkRayFillSheenFineRow(PunkRayAlbedoTables *t, int ia, bool limited) {
++    const Float alpha = std::pow(Float(100), Float(ia) / (kSheenFine - 1) - 1);
++    constexpr int nz = 160, nf = 64;
++    for (int ic = 0; ic < kSheenFine; ++ic) {
++        const Float c = std::max<Float>(Sqr(Float(ic) / (kSheenFine - 1)), 1e-5f), so = SafeSqrt(1 - c * c);
++        const Float mo = limited ? std::max<Float>(1, PunkRaySheenFine(t->sheenRaw, c, alpha)) : 1;
++        double sum = 0;
++        for (int i = 0; i < nz; ++i) {
++            const Float x = (i + .5f) / nz, z = x * x * x, si = SafeSqrt(1 - z * z);
++            const Float m = limited ? std::max(mo, PunkRaySheenFine(t->sheenRaw, z, alpha)) : 1;
++            for (int j = 0; j < nf; ++j) {
++                const Float phi = Pi * (j + .5f) / nf;
++                const Vector3f h = Normalize(Vector3f(so + si * std::cos(phi), si * std::sin(phi), c + z));
++                sum += 2 * Pi * z * 3 * x * x * PunkRayCharlieD(alpha, h.z) * PunkRayAshikhminV(c, z) / m;
++            }
++        }
++        (limited ? t->sheenLimited : t->sheenRaw)[ia][ic] = float(sum / (nz * nf));
++    }
++}
++
+ // The white metal entries of roughness index ir (all cosines), VNDF sampled:
+ // G2 / G1 per microfacet normal.
+ inline void PunkRayFillGgxRow(PunkRayAlbedoTables *t, int ir) {
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 83beccc..a97afc2 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -4860,6 +4860,14 @@ TEST(PunkRayAPI, AlbedoTablesBuilt) {
+     for (int ia : {0, 5, kSheenAlpha - 1})
+         for (int ic = 0; ic < kSheenCos; ++ic)
+             EXPECT_TRUE(near(t->sheen[ia][ic], punkrayAlbedoTables.sheen[ia][ic]));
++    for (bool limited : {false, true})
++        for (int ia = 0; ia < kSheenFine; ++ia)
++            PunkRayFillSheenFineRow(t.get(), ia, limited);
++    for (int ia = 0; ia < kSheenFine; ++ia)
++        for (int ic = 0; ic < kSheenFine; ++ic) {
++            EXPECT_TRUE(near(t->sheenRaw[ia][ic], punkrayAlbedoTables.sheenRaw[ia][ic]));
++            EXPECT_TRUE(near(t->sheenLimited[ia][ic], punkrayAlbedoTables.sheenLimited[ia][ic]));
++        }
+     EXPECT_EQ(7 * kAlbedoCos, checked);
+     // Not all zero (a table that was never filled).
+     EXPECT_GT(PunkRayDielectricAlbedo(0.5f, 0.1f, 1.5f), 0.01f);
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index a28551d..3a606e3 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -24,13 +24,313 @@ Float Share(Float p, Float q) {
+     return p > q ? 1 / (1 + Sqr(q / p)) : Sqr(p / q) / (1 + Sqr(p / q));
+ }
+ 
++// What a film reflects between two media, from either side. All relative to the medium above: eta below, the film's
++// index and its thickness (nm).
++struct Film {
++    Float eta = 1, thickness = 0, ior = 1;
++    SampledWavelengths lambda;
++
++    SampledSpectrum Fr(Float mu, bool above) const {
++        // (No loss: from below as from above at the direction it refracts to.)
++        const Float s2 = 1 - Sqr(Clamp(mu, 0, 1));
++        const Float mu1 = SafeSqrt(1 - (above ? s2 : s2 * Sqr(eta)));
++        if (above ? s2 >= Sqr(eta) : s2 * Sqr(eta) >= 1)
++            return SampledSpectrum(1.f);
++        SampledSpectrum r;
++        for (int i = 0; i < NSpectrumSamples; ++i)
++            r[i] = PunkRayThinFilmR(mu1, lambda[i], thickness, ior, eta);
++        return r;
++    }
++};
++
++// Glass under a film: as DielectricBxDF's walk over the facets, with the film's reflectance.
++class FilmGlassBxDF {
++  public:
++    FilmGlassBxDF(const Film &film, const TrowbridgeReitzDistribution &d, uint64_t seed)
++        : film(film), d(d), plain(film.eta, d), seed(seed) {
++        plain.SetMicrofacet(PunkRayMicrofacet::Walk, seed);
++    }
++
++    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
++        if (d.EffectivelySmooth() || wo.z == 0 || wi.z == 0)
++            return SampledSpectrum(0.f);
++        const bool reflect = SameHemisphere(wo, wi);
++        const Float etap = reflect ? 1 : wo.z > 0 ? film.eta : 1 / film.eta;
++        const PunkRayMicrosurface ms(d);
++        SampledSpectrum r(0.f);
++        Vector3f wm = wi * etap + wo;
++        if (LengthSquared(wm) > 0) {
++            wm = FaceForward(Normalize(wm), Normal3f(0, 0, 1));
++            const Float o = Dot(wo, wm), i = Dot(wi, wm);
++            if (o * wo.z >= 0 && i * wi.z >= 0) {
++                const SampledSpectrum F = film.Fr(std::abs(o), wo.z > 0);
++                if (reflect)
++                    r = F * (d.D(wm) * ms.G2Reflection(wo, wi) / std::abs(4 * wi.z * wo.z));
++                else
++                    r = (SampledSpectrum(1.f) - F) *
++                        (d.D(wm) * ms.G2Transmission(wo, wi) * std::abs(i * o / (Sqr(i + o / etap) * wi.z * wo.z)));
++            }
++        }
++        RNG rng(Hash(seed, wo), Hash(wi));
++        r += ms.DielectricMulti(wo, wi, rng, film.eta, [&](Float c, bool above) { return film.Fr(c, above); }) / std::abs(wi.z);
++        return mode == TransportMode::Radiance ? r / Sqr(etap) : r;
++    }
++    // (That of the glass alone: it only weighs.)
++    Float PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags flags) const { return plain.PDF(wo, wi, mode, flags); }
++
++    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
++        if (wo.z == 0)
++            return {};
++        const bool smooth = d.EffectivelySmooth();
++        Vector3f wi(-wo.x, -wo.y, wo.z);
++        SampledSpectrum w(1.f);
++        const Float uc = rng.Uniform<Float>();
++        if (smooth) {
++            const SampledSpectrum R = film.Fr(AbsCosTheta(wo), wo.z > 0);
++            const Float pr = flags & BxDFReflTransFlags::Reflection ? R.Average() : 0;
++            const Float pt = flags & BxDFReflTransFlags::Transmission ? 1 - R.Average() : 0;
++            if (pr + pt <= 0)
++                return {};
++            Float etap;
++            if (uc < pr / (pr + pt))
++                w = R * ((pr + pt) / pr);
++            else if (Refract(wo, Normal3f(0, 0, 1), film.eta, &etap, &wi))
++                w = (SampledSpectrum(1.f) - R) * ((pr + pt) / pt);
++            else
++                return {};
++        } else {
++            const Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++            if (!PunkRayMicrosurface(d).SampleDielectric(wo, uc, u, rng, film.eta, &wi,
++                                                          [&](Float c, bool above) { return film.Fr(c, above); }, &w))
++                return {};
++        }
++        const Float pdf = smooth ? 1 : PDF(wo, wi, mode, flags);
++        if (pdf == 0 || wi.z == 0)
++            return {};
++        const bool reflect = SameHemisphere(wo, wi);
++        const Float etap = reflect ? 1 : wo.z > 0 ? film.eta : 1 / film.eta;
++        if (mode == TransportMode::Radiance)
++            w /= Sqr(etap);
++        return BSDFSample(w * pdf / AbsCosTheta(wi), wi, pdf,
++                          (reflect ? BxDFFlags::Reflection : BxDFFlags::Transmission) | (smooth ? BxDFFlags::Specular : BxDFFlags::Glossy),
++                          etap, !smooth);
++    }
++
++  private:
++    Film film;
++    TrowbridgeReitzDistribution d;
++    DielectricBxDF plain;
++    uint64_t seed;
++};
++
++// Metal and generalized Schlick: a microfacet mirror, under a film or not; and a film between two media of one IOR,
++// which bends no light. What it doesn't reflect is absorbed, or goes straight on (pass).
++class MirrorBxDF {
++  public:
++    MirrorBxDF(const PunkRayClosureBxDF::Lobe &l, const TrowbridgeReitzDistribution &d, Float iorAbove, uint64_t seed,
++               const SampledWavelengths &lambda, bool pass)
++        : d(d), schlick(l.type == T::GeneralizedSchlick), between(l.type == T::Dielectric), pass(pass), seed(seed), a(l.a), b(l.b), c(l.c), exponent(l.exponent) {
++        if (schlick) {
++            const Float mu = 1.f / 7.f;
++            dip = (a + (c - a) * std::pow(1 - mu, exponent)) * (SampledSpectrum(1.f) - b) / (mu * Pow<6>(1 - mu));
++        } else
++            a /= iorAbove, b /= iorAbove;
++        // (Relative to the medium above.)
++        film = {1, l.y * iorAbove, l.z / iorAbove, lambda};
++    }
++
++    bool Smooth() const { return d.EffectivelySmooth(); }
++
++    SampledSpectrum Fr(Float mu) const {
++        mu = Clamp(mu, 0, 1);
++        SampledSpectrum r;
++        if (between)
++            return film.Fr(mu, true);
++        if (schlick)
++            r = Clamp(a + (c - a) * (exponent == 5 ? Pow<5>(1 - mu) : std::pow(1 - mu, exponent)) - dip * (mu * Pow<6>(1 - mu)), 0, 1);
++        else if (film.thickness <= 0)
++            return FrComplex(mu, a, b);
++        if (film.thickness > 0)
++            for (int i = 0; i < NSpectrumSamples; ++i)
++                r[i] = PunkRayThinFilmMetalR(mu, film.lambda[i], film.thickness, film.ior, a[i], b[i], schlick, schlick ? r[i] : -1);
++        return r;
++    }
++
++    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode) const {
++        const Vector3f sum = wo + wi;
++        if (!SameHemisphere(wo, wi) || Smooth() || LengthSquared(sum) == 0)
++            return SampledSpectrum(0.f);
++        const Vector3f wm = Normalize(sum);
++        const Float co = AbsCosTheta(wo), ci = AbsCosTheta(wi);
++        SampledSpectrum r = d.D(wm) * Fr(AbsDot(wo, wm)) * d.G(wo, wi) / (4 * ci * co);
++        if (wo.z < 0)
++            wo = -wo, wi = -wi;
++        RNG rng(Hash(seed, wo), Hash(wi));
++        return r + PunkRayMicrosurface(d).ConductorMulti(wo, wi, rng, [&](Float x) { return Fr(x); }) / ci;
++    }
++
++    Float PDF(Vector3f wo, Vector3f wi, TransportMode, BxDFReflTransFlags flags) const {
++        const Vector3f sum = wo + wi;
++        if (!(flags & BxDFReflTransFlags::Reflection) || !SameHemisphere(wo, wi) || Smooth() || LengthSquared(sum) == 0)
++            return 0;
++        const Vector3f wm = FaceForward(Normalize(sum), Normal3f(0, 0, 1));
++        const Float w = PunkRayMicrosurface(d).MultiPdfWeight(), mu = AbsDot(wo, wm);
++        const Float pdf = (1 - w) * d.PDF(wo, wm) / (4 * mu) + w * AbsCosTheta(wi) * InvPi;
++        // (About how often light is reflected at all.)
++        return pass ? pdf * Clamp(Fr(mu).Average(), .01f, 1) : pdf;
++    }
++
++    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
++        const bool through = pass && (flags & BxDFReflTransFlags::Transmission), back = flags & BxDFReflTransFlags::Reflection;
++        if (!through && !back)
++            return {};
++        Vector3f wi(-wo.x, -wo.y, wo.z);
++        SampledSpectrum w(0.f);
++        if (Smooth())
++            w = Fr(AbsCosTheta(wo));
++        else {
++            const bool flip = wo.z < 0;
++            Vector3f out;
++            Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++            if (PunkRayMicrosurface(d).SampleConductor(flip ? -wo : wo, u, rng, [&](Float x) { return Fr(x); }, &out, &w))
++                wi = flip ? -out : out;
++            else
++                w = SampledSpectrum(0.f);
++        }
++        if (through) {
++            // (Of this one walk over the facets: it is reflected and passed on, 1 in all.)
++            const Float reflected = back ? Clamp(w.Average(), 0, 1) : 0;
++            if (!back || rng.Uniform<Float>() >= reflected)
++                return BSDFSample(ClampZero(SampledSpectrum(1.f) - w) / ((1 - reflected) * AbsCosTheta(wo)), -wo, 1,
++                                  BxDFFlags::SpecularTransmission);
++            w /= reflected;
++        }
++        if (Smooth())
++            return BSDFSample(w / AbsCosTheta(wi), wi, 1, BxDFFlags::SpecularReflection);
++        const Float pdf = PDF(wo, wi, mode, BxDFReflTransFlags::All);
++        if (pdf == 0 || wi.z == 0)
++            return {};
++        BSDFSample bs(w * pdf / AbsCosTheta(wi), wi, pdf, BxDFFlags::GlossyReflection);
++        bs.pdfIsProportional = true;
++        return bs;
++    }
++
++  private:
++    TrowbridgeReitzDistribution d;
++    bool schlick, between, pass;
++    uint64_t seed;
++    SampledSpectrum a, b, c, dip;
++    Float exponent;
++    Film film;
++};
++
++// Fibres standing on the surface: Charlie (Conty and Kulla 2017, limited to what arrives), or Zeltner et al. 2022, a
++// cosine lobe stretched and sheared (MaterialX's fits). The rest of the light goes straight on (pass).
++class SheenBxDF {
++  public:
++    SheenBxDF(Float roughness, bool zeltner, bool pass) : alpha(Clamp(roughness, .01f, 1)), zeltner(zeltner), pass(pass) {}
++
++    // The share it reflects.
++    Float R(Float mu) const {
++        mu = std::abs(mu);
++        if (!zeltner)
++            return Clamp(PunkRaySheenLimitedAlbedo(mu, alpha), 0, 1);
++        const Float y = alpha, s = y * (.0206607f + 1.58491f * y) / (.0379424f + y * (1.32227f + y));
++        const Float m = y * (-.193854f + y * (-1.14885f + y * (1.7932f - .95943f * y * y))) / (.046391f + y);
++        const Float o = y * (.000654023f + (-.0207818f + .119681f * y) * y) / (1.26264f + y * (-1.92021f + y));
++        return Clamp(std::exp(-.5f * Sqr((mu - m) / s)) / (s * std::sqrt(2 * Pi)) + o, 0, 1);
++    }
++
++    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode) const {
++        if (!SameHemisphere(wo, wi))
++            return SampledSpectrum(0.f);
++        const Float co = AbsCosTheta(wo), ci = AbsCosTheta(wi);
++        if (zeltner)
++            return SampledSpectrum(R(co) * Density(wo, wi) / ci);
++        const Vector3f wm = Normalize(wo + wi);
++        const Float most = std::max({Float(1), PunkRaySheenRawAlbedo(co, alpha), PunkRaySheenRawAlbedo(ci, alpha)});
++        return SampledSpectrum(PunkRayCharlieD(alpha, AbsCosTheta(wm)) * PunkRayAshikhminV(co, ci) / most);
++    }
++    Float PDF(Vector3f wo, Vector3f wi, TransportMode, BxDFReflTransFlags flags) const {
++        if (!(flags & BxDFReflTransFlags::Reflection) || !SameHemisphere(wo, wi))
++            return 0;
++        return (pass ? R(wo.z) : 1) * Density(wo, wi);
++    }
++
++    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
++        const bool through = pass && (flags & BxDFReflTransFlags::Transmission), back = flags & BxDFReflTransFlags::Reflection;
++        if (!through && !back)
++            return {};
++        if (through) {
++            const Float r = R(wo.z), p = back ? r : 0;
++            if (!back || rng.Uniform<Float>() >= p)
++                return BSDFSample(SampledSpectrum((1 - r) / ((1 - p) * AbsCosTheta(wo))), -wo, 1, BxDFFlags::SpecularTransmission);
++        }
++        const Vector3f o = wo.z < 0 ? -wo : wo;
++        const Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++        Vector3f wi;
++        if (zeltner) {
++            Float a, b;
++            Stretch(o.z, &a, &b);
++            const Vector3f v = SampleCosineHemisphere(u);
++            const Vector3f w = Normalize(Vector3f((v.x - v.z * b) / a, v.y / a, v.z));
++            const Vector3f x = Side(o);
++            wi = w.x * x + w.y * Vector3f(-x.y, x.x, 0) + Vector3f(0, 0, w.z);
++        } else if (rng.Uniform<Float>() < .5f)
++            wi = SampleUniformHemisphere(u);
++        else {
++            // A half vector as D cos has them.
++            const Float s = std::pow(u[0], 1 / (2 + 1 / alpha)), phi = 2 * Pi * u[1];
++            wi = Reflect(o, Vector3f(s * std::cos(phi), s * std::sin(phi), SafeSqrt(1 - s * s)));
++        }
++        if (wi.z <= 0)
++            return {};
++        if (wo.z < 0)
++            wi = -wi;
++        const Float pdf = PDF(wo, wi, mode, BxDFReflTransFlags::All);
++        if (!(pdf > 0))
++            return {};
++        return BSDFSample(f(wo, wi, mode), wi, pdf, BxDFFlags::GlossyReflection);
++    }
++
++  private:
++    // Of the directions it reflects to.
++    Float Density(Vector3f wo, Vector3f wi) const {
++        if (wo.z < 0)
++            wo = -wo, wi = -wi;
++        if (zeltner) {
++            Float a, b;
++            Stretch(wo.z, &a, &b);
++            const Vector3f x = Side(wo);
++            const Vector3f v(a * Dot(wi, x) + b * wi.z, a * Dot(wi, Vector3f(-x.y, x.x, 0)), wi.z);
++            const Float l2 = LengthSquared(v);
++            return wi.z / std::sqrt(l2) * InvPi * Sqr(a) / (l2 * std::sqrt(l2));
++        }
++        const Vector3f sum = wo + wi;
++        const Vector3f wm = Normalize(sum);
++        return .5f * Inv2Pi + .5f * PunkRayCharlieD(alpha, wm.z) * wm.z / (4 * AbsDot(wo, wm));
++    }
++    static Vector3f Side(Vector3f w) {
++        const Float s = std::sqrt(Sqr(w.x) + Sqr(w.y));
++        return s > 0 ? Vector3f(w.x / s, w.y / s, 0) : Vector3f(1, 0, 0);
++    }
++    void Stretch(Float x, Float *a, Float *b) const {
++        const Float y = alpha;
++        *a = (2.58126f * x + .813703f * y) * y / (1 + .310327f * x * x + 2.60994f * x * y);
++        *b = SafeSqrt(1 - x) * (y - 1) * y * y * y / (.0000254053f + 1.71228f * x - 1.71506f * x * y + 1.34174f * y * y);
++    }
++
++    Float alpha;
++    bool zeltner, pass;
++};
++
+ // The BxDF of a level where the walk is.
+ class LobeBxDF {
+   public:
+     LobeBxDF() : diffuse() {}
+-    // outside: the IOR of what surrounds the material.
++    // outside: the IOR of what surrounds the material. pass: there is something below.
+     LobeBxDF(const PunkRayClosureBxDF::Lobe &l, Float iorAbove, Float outside, uint64_t seed, const SampledWavelengths &lambda,
+-             bool regularize)
++             bool regularize, bool pass)
+         : diffuse() {
+         TrowbridgeReitzDistribution d(l.ax, l.ay);
+         if (regularize)
+@@ -45,39 +345,56 @@ class LobeBxDF {
+             translucent = DiffuseTransmissionBxDF(SampledSpectrum(0.f), l.a);
+             break;
+         case T::Dielectric: {
+-            kind = Kind::Dielectric;
+             Float eta = l.x / iorAbove;
+-            dielectric = DielectricBxDF(eta, d);
+             if (l.y > 0) {
+-                SampledSpectrum nm;
+-                for (int i = 0; i < NSpectrumSamples; ++i)
+-                    nm[i] = lambda[i];
+-                // (All relative to the medium above: its wavelength is shorter by its IOR.)
+-                dielectric.SetFilm(1, l.y * iorAbove, l.z / iorAbove, nm);
++                deltaR = d.EffectivelySmooth();
++                if (std::abs(eta - 1) < 1e-4f) {
++                    kind = Kind::Mirror;
++                    mirror = MirrorBxDF(l, d, iorAbove, seed, lambda, pass || l.mode != 0);
++                    deltaT = true;
++                } else {
++                    kind = Kind::FilmGlass;
++                    // (Relative to the medium above: its wavelength is shorter by its IOR.)
++                    filmGlass = FilmGlassBxDF({eta, l.y * iorAbove, l.z / iorAbove, lambda}, d, seed);
++                    deltaT = deltaR;
++                }
++                break;
+             }
++            kind = Kind::Dielectric;
++            dielectric = DielectricBxDF(eta, d);
+             dielectric.SetMicrofacet(PunkRayMicrofacet::Walk, seed);
+-            delta = eta == 1 || d.EffectivelySmooth();
++            deltaR = deltaT = eta == 1 || d.EffectivelySmooth();
+             break;
+         }
+         case T::Conductor:
+-            kind = Kind::Conductor;
+-            conductor = ConductorBxDF(d, l.a / iorAbove, l.b / iorAbove);
+-            conductor.SetMicrofacet(PunkRayMicrofacet::Walk, seed);
+-            delta = d.EffectivelySmooth();
++        case T::GeneralizedSchlick:
++            kind = Kind::Mirror;
++            mirror = MirrorBxDF(l, d, iorAbove, seed, lambda, pass && l.type == T::GeneralizedSchlick);
++            deltaR = d.EffectivelySmooth();
++            deltaT = true;
++            break;
++        case T::Sheen:
++            kind = Kind::Sheen;
++            sheen = SheenBxDF(l.x, l.mode == 1, pass);
++            deltaT = true;
+             break;
+         default:
+             diffuse = DiffuseBxDF(l.a, l.x, l.type == T::Burley);
+         }
+     }
+ 
+-    bool Delta() const { return delta; }
++    // Whether what it reflects, and what it lets through, has one direction only.
++    bool DeltaR() const { return deltaR; }
++    bool DeltaT() const { return deltaT; }
+ 
+     template <typename F>
+     auto With(F &&func) const {
+         switch (kind) {
+         case Kind::Translucent: return func(translucent);
+         case Kind::Dielectric: return func(dielectric);
+-        case Kind::Conductor: return func(conductor);
++        case Kind::Mirror: return func(mirror);
++        case Kind::FilmGlass: return func(filmGlass);
++        case Kind::Sheen: return func(sheen);
+         default: return func(diffuse);
+         }
+     }
+@@ -90,10 +407,16 @@ class LobeBxDF {
+     }
+     pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode,
+                                       BxDFReflTransFlags flags = BxDFReflTransFlags::All) const {
+-        Float uc = rng.Uniform<Float>();
+-        Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
+-        pstd::optional<BSDFSample> bs =
+-            With([&](const auto &b) { return b.Sample_f(wo, uc, u, mode, flags); });
++        pstd::optional<BSDFSample> bs = With([&](const auto &b) {
++            using B = std::decay_t<decltype(b)>;
++            if constexpr (std::is_same_v<B, MirrorBxDF> || std::is_same_v<B, SheenBxDF> || std::is_same_v<B, FilmGlassBxDF>)
++                return b.Sample(wo, rng, mode, flags);
++            else {
++                Float uc = rng.Uniform<Float>();
++                Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++                return b.Sample_f(wo, uc, u, mode, flags);
++            }
++        });
+         if (!bs || !bs->f || !(bs->pdf > 0) || bs->wi.z == 0)
+             return {};
+         bs->f *= Radiance(wo, bs->wi, mode);
+@@ -108,13 +431,15 @@ class LobeBxDF {
+     }
+ 
+     Float density = 1;
+-    enum class Kind { Diffuse, Translucent, Dielectric, Conductor } kind = Kind::Diffuse;
+-    bool delta = false;
++    enum class Kind { Diffuse, Translucent, Dielectric, FilmGlass, Mirror, Sheen } kind = Kind::Diffuse;
++    bool deltaR = false, deltaT = false;
+     union {
+         DiffuseBxDF diffuse;
+         DiffuseTransmissionBxDF translucent;
+         DielectricBxDF dielectric;
+-        ConductorBxDF conductor;
++        FilmGlassBxDF filmGlass;
++        MirrorBxDF mirror;
++        SheenBxDF sheen;
+     };
+ };
+ 
+@@ -146,7 +471,7 @@ struct PunkRayClosureBxDF::Walk {
+         k = at;
+         level[k] = l;
+         const Lobe &in = b.lobes[l];
+-        lobe[k] = LobeBxDF(in, ior[k], b.iorAbove, b.seed, b.lambda, b.regularize);
++        lobe[k] = LobeBxDF(in, ior[k], b.iorAbove, b.seed, b.lambda, b.regularize, levels[l].nBelow > 0);
+         ior[k + 1] = in.type == T::Dielectric ? in.x : Sheet(in.type) ? b.iorAbove : ior[k];
+     }
+ 
+@@ -191,10 +516,10 @@ struct PunkRayClosureBxDF::Walk {
+         return true;
+     }
+ 
+-    // Light going down from level l with none beneath leaves, but for a coat over nothing (black). (From an opaque lobe
++    // Light going down from level l with none beneath leaves, but for a coat or sheen over nothing (black). (From an opaque lobe
+     // only light that came from below goes down: paint seen from inside the glass it is on.)
+     bool Exits(int l) const {
+-        return levels[l].nBelow == 0 && !(b.lobes[l].type == T::Dielectric && b.lobes[l].mode == 0);
++        return levels[l].nBelow == 0 && !(b.lobes[l].type == T::Dielectric && b.lobes[l].mode == 0) && b.lobes[l].type != T::Sheen;
+     }
+ 
+     // What of the light that lobe k sends downwards leaves right away, without another lobe.
+@@ -224,7 +549,7 @@ struct PunkRayClosureBxDF::Walk {
+             }
+         }
+     }
+-    bool Transmits(int l) const { return b.lobes[l].type == T::Dielectric; }
++    bool Transmits(int l) const { return b.lobes[l].type == T::Dielectric || b.lobes[l].type == T::Sheen; }
+ 
+     bool Medium() const { return bool(b.sigma_a[level[k]]) || bool(b.sigma_s[level[k]]); }
+     // Through part dz of the medium under lobe k.
+@@ -269,10 +594,7 @@ struct PunkRayClosureBxDF::Walk {
+     }
+ 
+     // Colour of what lobe k reflects upwards.
+-    SampledSpectrum ReflectTint() const {
+-        return Inputs().type == T::Dielectric || Inputs().type == T::Conductor ? b.tint[level[k]] * Inputs().tint
+-                                                                              : b.tint[level[k]];
+-    }
++    SampledSpectrum ReflectTint() const { return b.tint[level[k]] * Inputs().tint; }
+ };
+ 
+ void PunkRayClosureBxDF::Finish() {
+@@ -293,7 +615,7 @@ void PunkRayClosureBxDF::Finish() {
+             exits = true;
+             continue;
+         }
+-        if (in.type == T::Dielectric || in.type == T::Conductor) {
++        if (in.type == T::Dielectric || in.type == T::Conductor || in.type == T::GeneralizedSchlick) {
+             TrowbridgeReitzDistribution d(in.ax, in.ay);
+             if (regularize)
+                 d.Regularize();
+@@ -351,7 +673,7 @@ SampledSpectrum PunkRayClosureBxDF::Estimate(Vector3f wo, Vector3f wi, Transport
+             to.up = -bs->wi;
+             SampledSpectrum c = n ? chain[n - 1].c : one;
+             if (Density) {
+-                if (l.Delta()) {
++                if (l.DeltaT()) {
+                     // T times the change of solid angle, from this side to the other.
+                     Float t = (bs->f * AbsCosTheta(bs->wi)).Average();
+                     if (!mode == TransportMode::Radiance)
+@@ -372,7 +694,7 @@ SampledSpectrum PunkRayClosureBxDF::Estimate(Vector3f wo, Vector3f wi, Transport
+                 walk.k = at;
+             }
+             to.c = c;
+-            to.q = l.Delta() ? (n ? chain[n - 1].q : Certain) : bs->pdf;
++            to.q = l.DeltaT() ? (n ? chain[n - 1].q : Certain) : bs->pdf;
+             ++links;
+         }
+         return j < links ? &chain[j] : nullptr;
+@@ -394,7 +716,7 @@ SampledSpectrum PunkRayClosureBxDF::Estimate(Vector3f wo, Vector3f wi, Transport
+         const bool above = w.z < 0;  // light comes from above
+         const Vector3f o = -w;
+ 
+-        if (!lobe.Delta()) {
++        if (above == (wi.z > 0) ? !lobe.DeltaR() : !lobe.DeltaT()) {
+             if (wi.z > 0) {
+                 const SampledSpectrum tinted = above && !Density ? walk.ReflectTint() : one;
+                 if (k == 0) {
+@@ -442,8 +764,8 @@ SampledSpectrum PunkRayClosureBxDF::Estimate(Vector3f wo, Vector3f wi, Transport
+                 break;
+             if (above) {
+                 mis = 1;
+-                p = lobe.Delta() ? Certain : bs->pdf;
+-            } else if (!lobe.Delta()) {
++                p = lobe.DeltaR() ? Certain : bs->pdf;
++            } else if (!lobe.DeltaT()) {
+                 mis *= Share(p, lobe.PDF(bs->wi, o, !mode, BxDFReflTransFlags::Transmission));
+                 p = bs->pdf;
+             }
+diff --git a/src/pbrt/punkrayclosurebxdf.h b/src/pbrt/punkrayclosurebxdf.h
+index 996f6d6..16caecb 100644
+--- a/src/pbrt/punkrayclosurebxdf.h
++++ b/src/pbrt/punkrayclosurebxdf.h
+@@ -20,6 +20,13 @@
+ // (MediumInterface; its colour, radius and anisotropy are the lobe's) and back out: a coat above acts both ways. Light
+ // from inside only meets the parts of the surface that are subsurface, as a mix of whole materials has it.
+ //
++// Sheen and generalized Schlick have no IOR to bend light with: what they don't reflect goes straight on, and light from
++// below meets the same lobe. The share is one function of the angle, the same both ways: nothing is lost, and the stack
++// stays reciprocal. Schlick: one walk over the facets gives what is reflected, W; the rest, 1 - W, passes. Sheen
++// (Charlie) reflects more than arrives when sharp and seen from the side: there it is divided by its larger albedo of
++// the two directions. Zeltner's sheen is a fit from the viewer's side, not quite reciprocal. Schlick's colours are taken
++// as seen from the medium above it.
++//
+ // Tints (a lobe's and a level's) colour what a lobe reflects upwards; a transmitting surface's lobe tint what leaves
+ // through it. Light inside keeps its energy at each bounce.
+ 
+@@ -34,12 +41,13 @@ class PunkRayClosureBxDF {
+   public:
+     using Limits = PunkRayClosureLimits;
+ 
+-    // One lobe with its inputs at the shading point. a: colour or IOR; b: extinction.
++    // One lobe with its inputs at the shading point. a: colour or IOR; b: extinction. Schlick: a, b, c: at 0, 82, 90 degrees.
+     struct Lobe {
+         PunkRayLobeType type;
+-        SampledSpectrum a, b, tint;  // tint: of the lobe itself
++        SampledSpectrum a, b, c, tint;  // tint: of the lobe itself
+         Float ax, ay, x, y, z;  // x: roughness or ior; y, z: film thickness and ior
+-        int mode;  // scatter_mode: 0 R, 1 T, 2 RT
++        Float exponent;
++        int mode;  // scatter_mode: 0 R, 1 T, 2 RT; sheen: 0 Charlie, 1 Zeltner
+     };
+ 
+     PunkRayClosureBxDF() = default;
+diff --git a/src/pbrt/punkrayclosurebxdf_test.cpp b/src/pbrt/punkrayclosurebxdf_test.cpp
+index 7fb54b8..bc109b8 100644
+--- a/src/pbrt/punkrayclosurebxdf_test.cpp
++++ b/src/pbrt/punkrayclosurebxdf_test.cpp
+@@ -17,6 +17,7 @@
+ #include <pbrt/textures.h>
+ #include <pbrt/util/sampling.h>
+ 
++#include <complex>
+ #include <string>
+ 
+ using namespace pbrt;
+@@ -63,6 +64,24 @@ static const std::string Lossless[] = {
+             "x = layer top=c base=b; out bsdf=x",
+     // A leaf: light goes through coat and leaf, and back in from behind.
+     "d = translucent color=1; c = dielectric ior=1.4 roughness=.3,.3; x = layer top=c base=d; out bsdf=x",
++    // Sheen of each kind, sharp and soft, and Schlick over paint; both under a coat, over glass and around a medium.
++    "s = sheen color=1 roughness=.05; b = oren_nayar_diffuse color=1; x = layer top=s base=b; out bsdf=x",
++    "s = sheen color=1 roughness=.4; b = oren_nayar_diffuse color=1; x = layer top=s base=b; out bsdf=x",
++    "s = sheen color=1 roughness=.3 mode=zeltner; b = oren_nayar_diffuse color=1; x = layer top=s base=b; out bsdf=x",
++    "s = generalized_schlick color0=.1,.4,.7 color82=.5,1,.8 roughness=.3,.3; b = oren_nayar_diffuse color=1; x = layer top=s base=b; out bsdf=x",
++    "s = generalized_schlick color0=.04 exponent=3 roughness=0,0; b = oren_nayar_diffuse color=1; x = layer top=s base=b; out bsdf=x",
++    "s = generalized_schlick color0=.3 thinfilm_thickness=400 roughness=.4,.4; h = sheen color=1 roughness=.3; b = oren_nayar_diffuse color=1; "
++    "v = anisotropic scattering=.2,.6,1 anisotropy=.5; c = dielectric ior=1.4 roughness=.3,.3; l = layer top=s base=v; m = layer top=l base=b; "
++    "n = layer top=c base=m; x = layer top=h base=n; out bsdf=x",
++    Glass + "g = layer top=r base=t; h = sheen color=1 roughness=.3; x = layer top=h base=g; out bsdf=x",
++    // Films on rough glass; on a base under a denser coat, and under one of its own IOR.
++    "x = dielectric scatter_mode=RT roughness=.5,.5 thinfilm_thickness=350 thinfilm_ior=1.8; out bsdf=x",
++    "b = oren_nayar_diffuse color=1; t = dielectric roughness=.4,.4 thinfilm_thickness=350; c = dielectric ior=1.7 roughness=.3,.3; "
++    "l = layer top=t base=b; x = layer top=c base=l; out bsdf=x",
++    "b = oren_nayar_diffuse color=1; t = dielectric roughness=.4,.4 thinfilm_thickness=350 thinfilm_ior=1.9; c = dielectric roughness=.3,.3; "
++    "l = layer top=t base=b; x = layer top=c base=l; out bsdf=x",
++    // A white metal in Schlick's terms.
++    "x = generalized_schlick roughness=.5,.5; out bsdf=x",
+ };
+ 
+ TEST(PunkRayClosureBxDF, Lossless) {
+@@ -75,15 +94,18 @@ TEST(PunkRayClosureBxDF, Lossless) {
+             const PunkRayGonioValue &s = a.sample.albedo.back(), &f = a.f.albedo.back();
+             // (The walk's ends: Russian roulette alone, so 1 up to its noise.)
+             EXPECT_NEAR(1, s.mean, 4.5 * s.se + 1e-4) << "sampled, mu " << a.mu;
+-            EXPECT_NEAR(1, f.mean, 4.5 * f.se + 1e-3) << "f, mu " << a.mu;
++            // (f has no part in a mirror's reflection: the smooth Schlick lobe's.)
++            const double mirror = i == 15 ? .04 + .96 * std::pow(1 - std::abs(a.mu), 3) : 0;
++            EXPECT_NEAR(1 - mirror, f.mean, 4.5 * f.se + 1e-3) << "f, mu " << a.mu;
+             EXPECT_EQ(0, a.sample.bad + a.f.bad);
+             // Of some 60 bins few are past 3 standard errors by chance; the noise of f has a long tail.
+             EXPECT_LE(a.compare.beyond3, std::max(2, a.compare.bins / 8)) << "mu " << a.mu;
+             EXPECT_LT(a.compare.maxZ, 12) << "mu " << a.mu;
+         }
+         for (int k = 0; k < 3; ++k) {
++            // (Zeltner's sheen isn't, by nature.)
+             // (A white sheet can't pass all light both ways between two IORs and be reciprocal: its colour rules.)
+-            if (k == 1 && i == 10)
++            if ((k == 1 && i == 10) || i == 13)
+                 continue;
+             const PunkRayGonioCompare &c = r.reciprocity[k];
+             EXPECT_LE(c.beyond3, std::max(2, c.bins / 8)) << "reciprocity " << k;
+@@ -93,11 +115,36 @@ TEST(PunkRayClosureBxDF, Lossless) {
+     }
+ }
+ 
++// Standard Surface and OpenPBR whole, every layer partly there and white: nothing is lost.
++extern const std::string StandardSurface, OpenPbr;
++TEST(PunkRayClosureBxDF, SurfaceGraphs) {
++    auto inputs = [](std::vector<Float> v) {
++        std::string s;
++        for (size_t i = 0; i < v.size(); ++i)
++            s += "\"float input" + std::to_string(i) + "\" " + std::to_string(v[i]) + " ";
++        return s;
++    };
++    std::string standard = StandardSurface;
++    const std::string metal = "metal = conductor";
++    standard.replace(standard.find(metal), metal.size(), metal + " ior=0 extinction=8");
++    const std::pair<std::string, std::string> cases[] = {
++        {standard, inputs({1, 1, 1, .5f, .5f, .6f, 1, .4f, .7f, 1, .3f, 1, .5f, 0, 0})},
++        {OpenPbr, inputs({1, .5f, 1, 1, .5f, .5f, 1.5f, 0, .4f, 350, .5f, 1, .3f, 1, 1, .5f, .5f})}};
++    for (const auto &[text, more] : cases) {
++        SCOPED_TRACE(text);
++        for (const PunkRayGonioAngle &a : Measure(text, {1, .5f, .15f}, 1 << 18, more).angles) {
++            const PunkRayGonioValue &s = a.sample.albedo.back();
++            EXPECT_NEAR(1, s.mean, 4.5 * s.se + 5e-4) << "sampled, mu " << a.mu;
++            EXPECT_EQ(0, a.sample.bad + a.f.bad);
++        }
++    }
++}
++
+ // What a camera sees of a lossless sheet that ends in the medium it began in, in a white room: white. (Glass has its
+ // inside's factor 1/n^2 left, to be undone where the light leaves the object.)
+ TEST(PunkRayClosureBxDF, LosslessRadiance) {
+     const Float in = 1 / Sqr(1.5f);
+-    for (int i : {0, 2, 3, 4, 5, 10}) {
++    for (int i : {0, 2, 3, 4, 5, 10, 11, 13, 14, 16, 19, 20}) {
+         SCOPED_TRACE(Lossless[i]);
+         PunkRayGonioResult r = Measure(Lossless[i], {1, .3f, -.5f}, 1 << 17, "", TransportMode::Radiance);
+         for (const PunkRayGonioAngle &a : r.angles) {
+@@ -139,10 +186,11 @@ TEST(PunkRayClosureBxDF, Subsurface) {
+ // A film under something denser than air, against the closed form with all three IORs.
+ TEST(PunkRayClosureBxDF, Film) {
+     ClosureScene s("t = dielectric scatter_mode=RT ior=1.5 roughness=0,0 thinfilm_thickness=400 thinfilm_ior=1.33; out bsdf=t");
+-    for (Float mu : {1.f, .6f, -.8f}) {
++    for (Float above : {1.2f, 1.5f, 1.8f})
++    for (Float mu : {1.f, .8f, -.9f}) {
+         SampledWavelengths lambda = SampledWavelengths::SampleVisible(.3f);
+         MaterialEvalContext ctx = {};
+-        ctx.punkrayEtaOuter = 1.2f;
++        ctx.punkrayEtaOuter = above;
+         ctx.ns = Normal3f(0, 0, 1);
+         PunkRayClosureBxDF b = s.material.Cast<PunkRayClosureMaterial>()->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
+         Vector3f wo(SafeSqrt(1 - mu * mu), 0, mu);
+@@ -155,8 +203,8 @@ TEST(PunkRayClosureBxDF, Film) {
+             if (auto bs = b.Sample_f(wo, rng.Uniform<Float>(), {rng.Uniform<Float>(), rng.Uniform<Float>()}, TransportMode::Importance))
+                 for (int k = 0; k < NSpectrumSamples; ++k)
+                     (SameHemisphere(wo, bs->wi) ? r : t)[k] += double(bs->f[k]) * AbsCosTheta(bs->wi) / (double(bs->pdf) * n);
+-        // Fresnel amplitudes with the real IORs 1.2, 1.33, 1.5.
+-        const double sine = SafeSqrt(1 - mu * mu) * (mu > 0 ? 1.2 : 1.5), n1 = 1.2, n2 = 1.33, n3 = 1.5;
++        // Fresnel amplitudes with the real IORs: above, 1.33, 1.5.
++        const double sine = SafeSqrt(1 - mu * mu) * (mu > 0 ? above : 1.5), n1 = above, n2 = 1.33, n3 = 1.5;
+         auto cosine = [&](double m) { return std::sqrt(1 - Sqr(sine / m)); };
+         const double c1 = cosine(n1), c2 = cosine(n2), c3 = cosine(n3);
+         for (int i = 0; i < NSpectrumSamples; ++i) {
+@@ -191,6 +239,53 @@ TEST(PunkRayClosureBxDF, SingleLobe) {
+     }
+ }
+ 
++// Metal: a film without thickness changes nothing, a film on it is what the closed form says, F82-tint is Schlick's
++// default form, and a sheen's albedo is the table's.
++TEST(PunkRayClosureBxDF, Mirrors) {
++    SampledWavelengths lambda = SampledWavelengths::SampleVisible(.4f);
++    MaterialEvalContext ctx = {};
++    auto reflect = [&](const std::string &text, Float mu, Float above = 1) {
++        ClosureScene s(text + "; out bsdf=x");
++        ctx.punkrayEtaOuter = above;
++        PunkRayClosureBxDF b = s.material.Cast<PunkRayClosureMaterial>()->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
++        auto bs = b.Sample_f(Vector3f(SafeSqrt(1 - mu * mu), 0, mu), .5f, {.5f, .5f}, TransportMode::Radiance);
++        return bs ? bs->f * AbsCosTheta(bs->wi) / bs->pdf : SampledSpectrum(0.f);
++    };
++    const std::string metal = "x = conductor ior=.2,.2,.2 extinction=3 roughness=0,0", schlick = "x = generalized_schlick color0=.6 color82=.5 roughness=0,0";
++    for (Float mu : {1.f, .5f, .1f}) {
++        SampledSpectrum bare = reflect(metal, mu), thin = reflect(metal + " thinfilm_thickness=.001", mu);
++        SampledSpectrum sbare = reflect(schlick, mu), sthin = reflect(schlick + " thinfilm_thickness=.001", mu);
++        // Under a medium of IOR 1.3: every index and the wavelength relative to it.
++        SampledSpectrum film = reflect(metal + " thinfilm_thickness=300 thinfilm_ior=1.6", mu, 1.3f);
++        for (int i = 0; i < NSpectrumSamples; ++i) {
++            EXPECT_NEAR(bare[i], thin[i], 1e-3);
++            EXPECT_NEAR(sbare[i], sthin[i], 1e-3);
++            const double x = 1 - mu, m = 1 / 7., dip = (.6 + .4 * std::pow(1 - m, 5)) * .5 / (m * std::pow(1 - m, 6));
++            EXPECT_NEAR(.6 + .4 * std::pow(x, 5) - dip * mu * std::pow(x, 6), sbare[i], 1e-4);
++            // Fresnel amplitudes with the real IORs, from the layers' tangential fields (admittances).
++            using C = std::complex<double>;
++            const double n1 = 1.3, sine = n1 * std::sqrt(1 - double(mu) * mu);
++            const C n2 = 1.6, n3(.2, 3);
++            auto cosine = [&](C n) { return std::sqrt(1. - sine * sine / (n * n)); };
++            const C c2 = cosine(n2), c3 = cosine(n3), delta = 2. * double(Pi) * n2 * 300. * c2 / double(lambda[i]), I(0, 1);
++            double want = 0;
++            for (bool p : {false, true}) {
++                auto y = [&](C n, C c) { return p ? n / c : n * c; };
++                const C y1 = y(n1, mu), y2 = y(n2, c2), y3 = y(n3, c3);
++                const C e = std::cos(delta) - I * std::sin(delta) * y3 / y2, h = y3 * std::cos(delta) - I * y2 * std::sin(delta);
++                want += std::norm((y1 * e - h) / (y1 * e + h)) / 2;
++            }
++            EXPECT_NEAR(want, film[i], 2e-3) << "mu " << mu << ", " << lambda[i] << " nm";
++        }
++    }
++    for (Float r : {.01f, .03f, .1f, .25f, 1.f})
++        for (Float mu : {.03f, .3f, .8f}) {
++            const PunkRayGonioValue got = Measure("x = sheen color=1 roughness=" + std::to_string(r) + "; out bsdf=x", {mu}).angles[0].sample.albedo.back();
++            EXPECT_NEAR(PunkRaySheenLimitedAlbedo(mu, r), got.mean, 4.5 * got.se + 2e-3) << "roughness " << r << ", mu " << mu;
++            EXPECT_LE(got.mean, 1.003 + 4.5 * got.se);
++        }
++}
++
+ // PDF() estimates the density of Sample_f(): over all directions it sums to 1 where no sample is lost. Rough lobes
+ // only know the density of their single bounces and mix in a cosine for the rest: some 10 to 20% off, which moves
+ // weights between light and BSDF samples and nothing else.
+@@ -201,13 +296,14 @@ TEST(PunkRayClosureBxDF, Density) {
+         {base + "u = dielectric ior=1.3 roughness=0,0; l = layer top=t base=b; x = layer top=u base=l; out bsdf=x", .02},
+         {base + "v = anisotropic scattering=.7 anisotropy=.5; m = layer top=t base=v; x = layer top=m base=b; out bsdf=x", .02},
+         {"d = translucent color=1; t = dielectric roughness=0,0; x = layer top=t base=d; out bsdf=x", .02},
++        {Lossless[11], .02}, {Lossless[12], .02}, {Lossless[13], .02}, {Lossless[15], .02}, {Lossless[14], .35},
+         {Lossless[3], .35}, {Lossless[5], .35}, {Lossless[7], .35}, {Lossless[10], .35}};
+     for (const auto &[text, tolerance] : cases) {
+         SCOPED_TRACE(text);
+         ClosureScene s(text);
+         for (Float mu : {.9f, .4f}) {
+             RNG rng(11);
+-            double sum = 0, sum2 = 0, up = 0, sampledUp = 0, mirror = 0;
++            double sum = 0, sum2 = 0, up = 0, sampled = 0, sampledUp = 0, mirror = 0;
+             const int n = 200000;
+             for (int k = 0; k < n; ++k) {
+                 SampledWavelengths lambda = SampledWavelengths::SampleVisible(rng.Uniform<Float>());
+@@ -225,10 +321,11 @@ TEST(PunkRayClosureBxDF, Density) {
+                                      TransportMode::Radiance);
+                 // (A mirror reflection has no density.)
+                 mirror += bs && bs->IsSpecular();
++                sampled += bool(bs);
+                 sampledUp += bs && !bs->IsSpecular() && bs->wi.z > 0;
+             }
+             double mean = sum / n, se = std::sqrt((sum2 / n - mean * mean) / n);
+-            EXPECT_NEAR(1 - .9 * mirror / n, mean, 4.5 * se + tolerance) << "mu " << mu;
++            EXPECT_NEAR(.1 + .9 * (sampled - mirror) / n, mean, 4.5 * se + tolerance) << "mu " << mu;
+             EXPECT_NEAR(.9 * sampledUp / n + .1 * .5, up / n, 4.5 * se + tolerance) << "mu " << mu;
+         }
+     }
+diff --git a/src/pbrt/util/punkrayclosure_test.cpp b/src/pbrt/util/punkrayclosure_test.cpp
+index 3233849..96f2ac0 100644
+--- a/src/pbrt/util/punkrayclosure_test.cpp
++++ b/src/pbrt/util/punkrayclosure_test.cpp
+@@ -126,15 +126,16 @@ TEST(PunkRayClosure, Bounds) {
+     EXPECT_FALSE(c.Compile(s + "out bsdf=x59", 1, &error));
+ }
+ 
+-// The layer trees of MaterialX 1.39's own graphs, everything textured.
+-static const std::string StandardSurface =
++// The layer trees of MaterialX 1.39's own graphs, everything textured. (punkrayclosurebxdf_test.cpp has them too.)
++extern const std::string StandardSurface, OpenPbr;
++const std::string StandardSurface =
+     "diffuse = oren_nayar_diffuse weight=$0 color=$1; trans = translucent color=$2; sss = subsurface color=$2; "
+     "sel = mix fg=trans bg=sss mix=$3; ssm = mix fg=sel bg=diffuse mix=$4; sheen = sheen weight=$5; sheenl = layer top=sheen base=ssm; "
+     "tr = dielectric scatter_mode=T tint=$6; trm = mix fg=tr bg=sheenl mix=$7; spec = dielectric weight=$8 tint=$9; specl = layer top=spec base=trm; "
+     "metal = conductor; metm = mix fg=metal bg=specl mix=$10; att = multiply in1=metm in2=$11; coat = dielectric weight=$12 ior=1.4; "
+     "coatl = layer top=coat base=att; em = uniform color=$13; emt = multiply in1=em in2=$14; emc = generalized_schlick_edf base=emt; "
+     "emm = mix fg=emc bg=em mix=$12; out bsdf=coatl edf=emm";
+-static const std::string OpenPbr =
++const std::string OpenPbr =
+     "twr = oren_nayar_diffuse color=$0; twt = translucent color=$0; tw = mix fg=twr bg=twt mix=$1; sss = subsurface color=$0; "
+     "diffuse = oren_nayar_diffuse weight=$2 color=$3; sel = mix fg=tw bg=sss mix=$4; opaque = mix fg=sel bg=diffuse mix=$5; "
+     "tr = dielectric scatter_mode=T ior=$6; vol = anisotropic absorption=$7; trv = layer top=tr base=vol; sub = mix fg=trv bg=opaque mix=$8; "
+diff --git a/src/pbrt/util/punkraymicrosurface.h b/src/pbrt/util/punkraymicrosurface.h
+index a20e9d8..366bacb 100644
+--- a/src/pbrt/util/punkraymicrosurface.h
++++ b/src/pbrt/util/punkraymicrosurface.h
+@@ -40,6 +40,8 @@
+ #include <cmath>
+ #include <limits>
+ 
++#include <type_traits>
++
+ namespace pbrt {
+ 
+ // How a rough lobe treats microfacet multiple scattering
+@@ -297,43 +299,61 @@ class PunkRayMicrosurface {
+ 
+     // --- Dielectric ------------------------------------------------------
+     // eta: inside / outside index; the outside is z > 0.
+-
+-    PBRT_CPU_GPU Float DielectricPhase(Vector3f wi, Vector3f wo, bool wiOutside,
+-                                       bool woOutside, Float eta) const {
++    // Fresnel: functor (cosTheta, from outside) to a Float, or to a SampledSpectrum (a thin film): then what a bounce
++    // chooses by the average is made up for in *beta.
++    struct Plain {
++        Float eta;
++        PBRT_CPU_GPU Float operator()(Float c, bool outside) const { return FrDielectric(c, outside ? eta : 1 / eta); }
++    };
++    PBRT_CPU_GPU static Float Mean(Float v) { return v; }
++    PBRT_CPU_GPU static Float Mean(const SampledSpectrum &v) { return v.Average(); }
++
++    PBRT_CPU_GPU Float DielectricPhase(Vector3f wi, Vector3f wo, bool wiOutside, bool woOutside, Float eta) const {
++        return DielectricPhase(wi, wo, wiOutside, woOutside, eta, Plain{eta});
++    }
++    template <typename FresnelFn, typename V = std::invoke_result_t<FresnelFn, Float, bool>>
++    PBRT_CPU_GPU V DielectricPhase(Vector3f wi, Vector3f wo, bool wiOutside, bool woOutside, Float eta, FresnelFn Fr) const {
+         Float etaRel = wiOutside ? eta : 1 / eta;
+         if (wiOutside == woOutside) {
+             Float pdf = wiOutside ? ReflectionPdf(wi, wo) : ReflectionPdf(-wi, -wo);
+-            return pdf > 0 ? pdf * FrDielectric(Length(wi + wo) / 2, etaRel) : 0;
++            return pdf > 0 ? pdf * Fr(Length(wi + wo) / 2, wiOutside) : V(0.f);
+         }
+         Vector3f wh = -(wi + etaRel * wo);
+         if (LengthSquared(wh) == 0)
+-            return 0;
++            return V(0.f);
+         wh = Normalize(wh);
+         if (Dot(wh, wi) < 0)
+             wh = -wh;
+         Vector3f m = wiOutside ? wh : -wh;
+         Float ci = Dot(wi, wh), co = Dot(wo, wh);
+         if (m.z <= 0 || ci <= 0 || co >= 0)
+-            return 0;
++            return V(0.f);
+         Float denom = ci + etaRel * co;
+         if (denom == 0)
+-            return 0;
+-        return Sqr(etaRel) * (1 - FrDielectric(ci, etaRel)) *
++            return V(0.f);
++        return Sqr(etaRel) * (V(1.f) - Fr(ci, wiOutside)) *
+                Dwi(wiOutside ? wi : -wi, m) * (-co) / Sqr(denom);
+     }
+ 
+     // One bounce: pick a visible normal and reflect or refract by Fresnel.
++    template <typename FresnelFn, typename V>
+     PBRT_CPU_GPU Vector3f DielectricBounce(Vector3f wiDir, bool *outside, Float eta,
+-                                           Point2f u, Float uc) const {
++                                           Point2f u, Float uc, FresnelFn Fr, V *beta) const {
+         Float etaRel = *outside ? eta : 1 / eta;
+         Vector3f wm = *outside ? SampleVNDF(wiDir, u) : -SampleVNDF(-wiDir, u);
+-        Float F = FrDielectric(Dot(wiDir, wm), etaRel);
+-        if (uc < F)
++        V R = Fr(Dot(wiDir, wm), *outside);
++        Float F = Mean(R);
++        if (uc < F) {
++            if constexpr (!std::is_same_v<V, Float>)
++                *beta *= R / F;
+             return Reflect(wiDir, wm);
++        }
+         Vector3f wt;
+         Float etap;
+         if (!Refract(wiDir, Normal3f(wm), etaRel, &etap, &wt))
+             return Reflect(wiDir, wm);
++        if constexpr (!std::is_same_v<V, Float>)
++            *beta *= (V(1.f) - R) / (1 - F);
+         *outside = !*outside;
+         return Normalize(wt);
+     }
+@@ -346,6 +366,12 @@ class PunkRayMicrosurface {
+     // the weight is 1 (Importance mode) and the caller scales transmission.
+     PBRT_CPU_GPU bool SampleDielectric(Vector3f wo, Float uc0, Point2f u0, RNG &rng,
+                                        Float eta, Vector3f *wi) const {
++        Float beta = 1;
++        return SampleDielectric(wo, uc0, u0, rng, eta, wi, Plain{eta}, &beta);
++    }
++    template <typename FresnelFn, typename V>
++    PBRT_CPU_GPU bool SampleDielectric(Vector3f wo, Float uc0, Point2f u0, RNG &rng, Float eta, Vector3f *wi,
++                                       FresnelFn Fr, V *beta) const {
+         bool outside = wo.z > 0;
+         Vector3f wr = -wo;
+         Float hr = outside ? Top() : -Top();
+@@ -359,28 +385,37 @@ class PunkRayMicrosurface {
+                 return false;
+             Point2f u = order == 0 ? u0 : Point2f(rng.Uniform<Float>(), rng.Uniform<Float>());
+             Float uc = order == 0 ? uc0 : rng.Uniform<Float>();
+-            wr = DielectricBounce(-wr, &outside, eta, u, uc);
++            wr = DielectricBounce(-wr, &outside, eta, u, uc, Fr, beta);
+         }
+         return false;
+     }
+ 
+     // Orders >= 2 of the Importance-mode f |cos wi| (see ConductorMulti).
+     PBRT_CPU_GPU Float DielectricMulti(Vector3f wo, Vector3f wi, RNG &rng, Float eta) const {
++        return DielectricMulti(wo, wi, rng, eta, Plain{eta});
++    }
++    template <typename FresnelFn, typename V = std::invoke_result_t<FresnelFn, Float, bool>>
++    PBRT_CPU_GPU V DielectricMulti(Vector3f wo, Vector3f wi, RNG &rng, Float eta, FresnelFn Fr) const {
++        V beta(1.f), unused(1.f);
+         bool outside = wo.z > 0, exitOutside = wi.z > 0;
+         Vector3f wr = -wo;
+         Float hr = outside ? Top() : -Top();
+-        Float sum = 0;
++        V sum(0.f);
+         // Finish through w, which leaves the bounce at height hr on side wOutside.
++        // (before: beta as the light came to it.)
+         auto connect = [&](Vector3f wiDir, bool wiOutside, Vector3f w, bool wOutside,
+-                           Float u) {
++                           Float u, const V &before) {
+             Float pHit, h = wOutside ? ForcedHeight(w, hr, u, &pHit)
+                                      : -ForcedHeight(-w, -hr, u, &pHit);
+-            Float pF = DielectricPhase(wiDir, w, wiOutside, wOutside, eta);
+-            if (pF <= 0 || pHit <= 0)
++            V pF = DielectricPhase(wiDir, w, wiOutside, wOutside, eta, Fr);
++            if (Mean(pF) <= 0 || pHit <= 0)
+                 return;
+             Float shadow = exitOutside ? G1(wi, h) : G1(-wi, -h);
+-            sum += pHit * shadow * DielectricPhase(-w, wi, wOutside, exitOutside, eta) * pF /
+-                   (pF + DielectricPhase(wi, -w, exitOutside, wOutside, eta));
++            V v = pHit * shadow * DielectricPhase(-w, wi, wOutside, exitOutside, eta, Fr) * pF /
++                  (Mean(pF) + Mean(DielectricPhase(wi, -w, exitOutside, wOutside, eta, Fr)));
++            if constexpr (!std::is_same_v<V, Float>)
++                v *= before;
++            sum += v;
+         };
+         for (int order = 0; order < PunkRayMicrosurfaceMaxOrder; ++order) {
+             hr = DielectricHeight(wr, hr, outside, rng.Uniform<Float>());
+@@ -390,12 +425,13 @@ class PunkRayMicrosurface {
+             bool wasOutside = outside, wOutside = exitOutside;
+             Vector3f wb = DielectricBounce(wi, &wOutside, eta,
+                                            Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()),
+-                                           rng.Uniform<Float>());
+-            connect(wiDir, wasOutside, -wb, wOutside, rng.Uniform<Float>());
++                                           rng.Uniform<Float>(), Fr, &unused);
++            const V before = beta;
++            connect(wiDir, wasOutside, -wb, wOutside, rng.Uniform<Float>(), before);
+             wr = DielectricBounce(wiDir, &outside, eta,
+                                   Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()),
+-                                  rng.Uniform<Float>());
+-            connect(wiDir, wasOutside, wr, outside, rng.Uniform<Float>());
++                                  rng.Uniform<Float>(), Fr, &beta);
++            connect(wiDir, wasOutside, wr, outside, rng.Uniform<Float>(), before);
+         }
+         return sum;
+     }
+-- 
+2.43.0
+
