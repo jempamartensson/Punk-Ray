@@ -2400,7 +2400,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::GetDesc() const
         // CLOSUREPLAN C6: the material's own choice, else the render setting's.
         std::string layering = _layering;
         if (layering.empty() && _delegate)
-            layering = _delegate->GetSetting<std::string>(HdPunkRaySettingsTokens->layering, "standard");
+            layering = _delegate->GetSetting<std::string>(HdPunkRaySettingsTokens->layering, "exact");
         if (!preview && (layering == "exact" || layering == "albedo")) {
             auto c = _closureDescs.find(layering);
             if (c == _closureDescs.end()) {

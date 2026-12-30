@@ -611,7 +611,7 @@
         label   "Material Layers"
         type    string
         size    1
-        default { "standard" }
+        default { "exact" }
         menu {
             "standard" "standard"
             "exact" "exact"
