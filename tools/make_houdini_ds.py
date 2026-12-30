@@ -155,6 +155,11 @@ SETTINGS = [
      'Rough glass and metal keep the light that bounces more than once inside the rough '
      'surface. Off: they lose it and render darker, the look before this setting existed; for '
      'shows in progress.'),
+    ('pbrt:layering', 'Material Layers', 'menu', 'standard', ['standard', 'exact', 'albedo'], 'Materials',
+     'How light gets through the layers of MaterialX materials (coat, fuzz, paint, metal). standard: '
+     'the fast built-in material. exact: light is followed through every layer, for all mixes and '
+     'BSDF graphs; slower. albedo: each layer is only dimmed by those above it, a fast preview that '
+     'can be much too bright. A material can choose for itself with an input pbrt:layering.'),
     ('pbrt:threads', 'Threads', 'int', 0, (0, 256), 'System',
      'Render threads (0 = all but two cores).'),
     ('pbrt:exportPath', 'Export .pbrt Scene To', 'file', '', None, 'System',

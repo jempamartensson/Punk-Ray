@@ -93,6 +93,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((exportPath, "pbrt:exportPath"))           \
     ((materialPreview, "pbrt:materialPreview")) \
     ((energyConservation, "pbrt:energyConservation")) \
+    ((layering, "pbrt:layering")) \
     ((displacement, "pbrt:displacement"))       \
     ((dicingRate, "pbrt:dicingRate"))           \
     ((dicingMaxTriangles, "pbrt:dicingMaxTriangles")) \
@@ -321,12 +322,20 @@ public:
 private:
     std::atomic<uint64_t> _textVersion{1};
     HdPunkRayMaterialDesc _Build(VtValue const &materialResource) const;
+    // The same with its surface as a tree of closures ("punkrayclosure"; CLOSUREPLAN C6): `layering`
+    // is "exact" or "albedo". What the tree can't hold stays as in `plain`.
+    HdPunkRayMaterialDesc _BuildClosure(VtValue const &materialResource, HdPunkRayMaterialDesc const &plain,
+                                     std::string const &layering) const;
     void _BuildDisplacement(HdMaterialNetworkMap const &map, HdPunkRayMaterialDesc *result) const;
 
     HdPunkRayRenderDelegate *_delegate;
     mutable std::mutex _mutex;
     HdPunkRayMaterialDesc _desc;
     HdPunkRayMaterialDesc _previewDesc;  // from the universal context (UsdPreviewSurface)
+    VtValue _resource;                // the network, for the closure versions:
+    mutable std::map<std::string, HdPunkRayMaterialDesc> _closureDescs;  // by layering, made when asked for
+    HdPunkRayWorkingSpace _space;
+    std::string _layering;            // the material's own pbrt:layering, or empty
 };
 
 // True while HdPunkRayMaterial fetches its preview network (material.cpp).
@@ -363,6 +372,12 @@ bool HdPunkRay_CompileSurfaceInput(const HdMaterialNetwork2 &net, const HdMateri
                                    const char *input, bool square, bool foldOnly,
                                    HdPunkRayRenderDelegate *delegate, HdPunkRaySurfaceGraph *graph,
                                    std::string *error);
+// A surface shader as the BSDF graph it is made of (CLOSUREPLAN C6): Standard Surface, OpenPBR, glTF,
+// LAMA's nodes ... become the pbrlib nodes in their MaterialX nodegraphs, constants worked out.
+// `surface`: the shader, then the node in its place. `walk`: for the walk through the layers, which
+// does itself what OpenPBR's graph approximates (else for albedo scaling).
+bool HdPunkRay_ExpandClosures(HdMaterialNetwork2 *net, SdfPath *surface, bool walk,
+                              HdPunkRayRenderDelegate *delegate, std::string *error);
 // An image format pbrt reads (material.cpp).
 bool HdPunkRay_SupportedImage(const std::string &path);
 bool HdPunkRay_PreviewContexts();

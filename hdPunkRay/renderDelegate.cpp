@@ -316,6 +316,8 @@ void HdPunkRayRenderDelegate::_Init()
         HdPunkRaySettingsTokens->materialPreview, VtValue(false));
     add("Energy-Conserving Rough Surfaces (off: rough glass and metal as before patch 231)",
         HdPunkRaySettingsTokens->energyConservation, VtValue(true));
+    add("Material Layers (standard, exact: light followed through every layer, albedo: fast preview)",
+        HdPunkRaySettingsTokens->layering, VtValue(std::string("standard")));
     // GPUPLAN H4: gpu runs punkray-cuda (NVIDIA) or punkray-hip (AMD) --gpu (wavefront
     // integrator; falls back to the CPU, with one warning, without either and its GPU).
     add("Device (cpu, gpu)", HdPunkRaySettingsTokens->device, VtValue(std::string("cpu")));
@@ -521,7 +523,11 @@ void HdPunkRayRenderDelegate::SetRenderSetting(TfToken const &key, VtValue const
     const bool energy = k == HdPunkRaySettingsTokens->energyConservation;
     const bool inDesc = energy || k == HdPunkRaySettingsTokens->materialPreview;
     const bool before = inDesc && GetSetting<bool>(k, energy);
+    const bool layers = k == HdPunkRaySettingsTokens->layering;
+    const std::string layering = layers ? GetSetting<std::string>(k, "standard") : std::string();
     HdRenderDelegate::SetRenderSetting(k, value);
+    if (layers && layering != GetSetting<std::string>(k, "standard"))
+        _renderParam->Edit();
     // Materials hold every version (HdPunkRayMaterial::GetDesc): write the scene again.
     if (inDesc && before != GetSetting<bool>(k, energy))
         _renderParam->Edit();

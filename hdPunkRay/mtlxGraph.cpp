@@ -1395,7 +1395,7 @@ class Compiler {
 
     // The nodedef of a nodegraph node: its category, output type and the
     // types of the inputs it sets.
-    const NodeDef &Resolve(const GNode &gn)
+    static const NodeDef &Resolve(const GNode &gn)
     {
         auto c = Lib().byCategory.find(gn.category);
         if (c == Lib().byCategory.end())
@@ -2213,7 +2213,8 @@ bool HdPunkRay_CompileSurfaceInput(const HdMaterialNetwork2 &net, const HdMateri
                                    std::string *error)
 {
     Compiler comp(net, delegate, true, foldOnly);
-    comp._emission = TfStringStartsWith(input, "emission") || TfStringStartsWith(input, "emissive");
+    comp._emission = TfStringStartsWith(input, "emission") || TfStringStartsWith(input, "emissive") ||
+                     node.nodeTypeId.GetString().find("edf") != std::string::npos;
     try {
         auto c = node.inputConnections.find(TfToken(input));
         if (c == node.inputConnections.end() || c->second.empty())
@@ -2275,6 +2276,321 @@ bool HdPunkRay_CompileNormal(const HdMaterialNetwork2 &net, const HdMaterialNode
     graph->derivs = comp.derivs;
     graph->images = comp.surfaceImages;
     graph->primvars = comp.primvars;
+    return true;
+}
+
+// ---- Surface shaders as BSDF graphs (CLOSUREPLAN C6) ------------------------
+
+namespace {
+
+bool IsClosureType(const std::string &t)
+{
+    return t == "BSDF" || t == "EDF" || t == "VDF" || t == "surfaceshader" || t == "material";
+}
+
+const NodeDef *DefOf(const HdMaterialNode2 &n)
+{
+    auto d = Lib().defs.find(n.nodeTypeId.GetString());
+    return d == Lib().defs.end() ? nullptr : &d->second;
+}
+
+VtValue ToVt(const std::string &value, const std::string &type)
+{
+    if (!IsNumeric(type))
+        return VtValue(value);
+    const V4 v = ParseValue(value, type);
+    if (type == "boolean")
+        return VtValue(v[0] != 0);
+    if (type == "integer")
+        return VtValue(int(v[0]));
+    switch (Width(type)) {
+    case 2: return VtValue(GfVec2f(v[0], v[1]));
+    case 3: return VtValue(GfVec3f(v[0], v[1], v[2]));
+    case 4: return VtValue(GfVec4f(v[0], v[1], v[2], v[3]));
+    }
+    return VtValue(v[0]);
+}
+
+// What a shader's own graph approximates and pbrt's walk through the layers does itself: a node of
+// that graph, and the input (#name) or value that takes its place. OpenPBR: IORs are against air (the
+// walk takes them relative to the layer above), a rough coat blurs what is seen through it, and
+// light caught under the coat darkens the base. Albedo scaling (previews) has only the first.
+struct Override {
+    const char *nodedef, *node, *with;
+    bool walkOnly;
+};
+const Override kOverrides[] = {
+    {"ND_open_pbr_surface_surfaceshader", "eta_s", "#specular_ior", false},
+    {"ND_open_pbr_surface_surfaceshader", "effective_specular_roughness", "#specular_roughness", true},
+    {"ND_open_pbr_surface_surfaceshader", "modulated_base_darkening", "1,1,1", true},
+};
+
+class ClosureExpander {
+  public:
+    ClosureExpander(HdMaterialNetwork2 *net, HdPunkRayRenderDelegate *delegate, bool walk)
+        : _net(*net), _delegate(delegate), _walk(walk) {}
+
+    void Run(SdfPath *surface)
+    {
+        // Nodes made from other nodes, until only pbrlib's are left.
+        std::vector<SdfPath> todo = {*surface};
+        std::set<SdfPath> seen;
+        while (!todo.empty()) {
+            SdfPath p = todo.back();
+            todo.pop_back();
+            auto it = _net.nodes.find(p);
+            if (it == _net.nodes.end())
+                Fail("missing upstream node " + p.GetString());
+            const NodeDef *def = DefOf(it->second);
+            if (def && !def->outputs.empty() && IsClosureType(def->outputs.front().type)) {
+                auto g = Lib().graphs.find(def->name);
+                if (g != Lib().graphs.end()) {
+                    const SdfPath out = Expand(p, *def, g->second);
+                    if (p == *surface)
+                        *surface = out;
+                    todo.push_back(out);
+                    continue;
+                }
+            } else
+                continue;  // (numbers and colors: the compiler expands those itself)
+            if (!seen.insert(p).second)
+                continue;
+            for (const auto &c : it->second.inputConnections)
+                if (!c.second.empty())
+                    todo.push_back(c.second.front().upstreamNode);
+        }
+        std::set<SdfPath> done;
+        Simplify(*surface, &done);
+    }
+
+  private:
+    // Puts the graph's nodes in the place of node p; the node that gives p's output.
+    SdfPath Expand(const SdfPath &p, const NodeDef &def, const NodeGraph &graph)
+    {
+        if (++_expanded > 200)
+            Fail("the surface graph is too large");
+        const HdMaterialNode2 outer = _net.nodes[p];
+        auto inner = [&](const std::string &name) { return SdfPath(p.GetString() + "__" + name); };
+        auto fromInterface = [&](const std::string &name, HdMaterialNode2 *n, const TfToken &input) {
+            auto c = outer.inputConnections.find(TfToken(name));
+            if (c != outer.inputConnections.end() && !c->second.empty()) {
+                n->inputConnections[input] = c->second;
+                return;
+            }
+            auto v = outer.parameters.find(TfToken(name));
+            if (v != outer.parameters.end()) {
+                n->parameters[input] = v->second;
+                return;
+            }
+            const Port *port = def.Input(name);
+            // (Normals and tangents: the inner node has the same default.)
+            if (port && port->geomprop.empty() && !port->value.empty())
+                n->parameters[input] = ToVt(port->value, port->type);
+        };
+        for (const GNode &gn : graph.nodes) {
+            HdMaterialNode2 n;
+            n.nodeTypeId = TfToken(Compiler::Resolve(gn).name);
+            for (const GInput &i : gn.inputs) {
+                const TfToken input(i.name);
+                const Override *o = nullptr;
+                for (const Override &k : kOverrides)
+                    if (def.name == k.nodedef && i.nodename == k.node && (_walk || !k.walkOnly))
+                        o = &k;
+                if (o && o->with[0] == '#')
+                    fromInterface(o->with + 1, &n, input);
+                else if (o)
+                    n.parameters[input] = ToVt(o->with, i.type);
+                else if (!i.nodename.empty())
+                    n.inputConnections[input] = {
+                        HdMaterialConnection2{inner(i.nodename), TfToken(i.output.empty() ? "out" : i.output)}};
+                else if (!i.interfacename.empty())
+                    fromInterface(i.interfacename, &n, input);
+                else
+                    n.parameters[input] = ToVt(i.value, i.type);
+            }
+            _net.nodes[inner(gn.name)] = n;
+        }
+        // LAMA's glass: white absorbs nothing, and light has absorptionColor after absorptionRadius
+        // (Pixar's documentation). MaterialX's graph takes the color as the absorption itself.
+        if (def.name == "ND_lama_dielectric" || def.name == "ND_lama_generalized_schlick") {
+            HdMaterialNode2 &vdf = _net.nodes[inner("interior_vdf")];
+            HdMaterialNode2 in = outer;
+            if (in.inputConnections.count(TfToken("absorptionColor")) || in.inputConnections.count(TfToken("absorptionRadius")))
+                Fail("a varying absorption on " + def.name);
+            const std::optional<V4> color = Constant(in, def, "absorptionColor"), radius = Constant(in, def, "absorptionRadius");
+            GfVec3f a(0.f);
+            for (int k = 0; color && radius && k < 3; ++k)
+                a[k] = std::max(-std::log(std::clamp((*color)[k], 1e-6f, 1.f)) / std::max((*radius)[0], 1e-6f), 0.f);
+            vdf.inputConnections.erase(TfToken("absorption"));
+            vdf.parameters[TfToken("absorption")] = VtValue(a);
+        }
+        SdfPath first;
+        for (const GOutput &o : graph.outputs) {
+            if (o.nodename.empty())
+                Fail("nodegraph of " + def.name + ": unsupported output");
+            const SdfPath to = inner(o.nodename);
+            if (first.IsEmpty())
+                first = to;
+            for (auto &kv : _net.nodes)
+                for (auto &c : kv.second.inputConnections)
+                    for (HdMaterialConnection2 &k : c.second)
+                        if (k.upstreamNode == p && (k.upstreamOutputName == TfToken(o.name) || graph.outputs.size() == 1))
+                            k = HdMaterialConnection2{to, TfToken(o.output.empty() ? "out" : o.output)};
+        }
+        _net.nodes.erase(p);
+        if (first.IsEmpty())
+            Fail("nodegraph of " + def.name + ": no output");
+        return first;
+    }
+
+    // An input that is the same everywhere.
+    std::optional<V4> Constant(const HdMaterialNode2 &n, const NodeDef &def, const char *name)
+    {
+        const Port *port = def.Input(name);
+        if (!port || !IsNumeric(port->type) || n.inputConnections.count(TfToken(name)))
+            return {};
+        auto v = n.parameters.find(TfToken(name));
+        if (v == n.parameters.end())
+            return port->geomprop.empty() ? std::optional<V4>(ParseValue(port->value, port->type)) : std::nullopt;
+        Compiler c(_net, _delegate, true, true);
+        const Val r = c.FromVtValue(v->second, port->type);
+        return r.isConst ? std::optional<V4>(r.constVal) : std::nullopt;
+    }
+
+    // The input that node n passes on unchanged, or null. (A shader's graph multiplies by weights of 1 and picks
+    // between branches. An image behind those stays an image that way, which pbrt filters; a graph's it doesn't.)
+    const char *Passes(const HdMaterialNode2 &n)
+    {
+        const NodeDef *def = DefOf(n);
+        if (!def || def->outputs.empty() || !IsNumeric(def->outputs.front().type))
+            return nullptr;
+        const std::string &c = def->category, &type = def->outputs.front().type;
+        const int width = Width(type);
+        auto all = [&](const char *name, auto test) {
+            const std::optional<V4> v = Constant(n, *def, name);
+            if (!v)
+                return false;
+            const int w = Width(def->Input(name)->type);
+            for (int k = 0; k < (w == 1 ? 1 : width); ++k)
+                if (!test((*v)[k]))
+                    return false;
+            return true;
+        };
+        auto same = [&](const char *name) {
+            const Port *p = def->Input(name);
+            return p && p->type == type ? name : nullptr;
+        };
+        auto one = [](float v) { return v == 1; };
+        auto zero = [](float v) { return v == 0; };
+        if (c == "multiply")
+            return all("in2", one) ? same("in1") : all("in1", one) ? same("in2") : nullptr;
+        if (c == "divide" || c == "power")
+            return all("in2", one) ? same("in1") : nullptr;
+        if (c == "add")
+            return all("in2", zero) ? same("in1") : all("in1", zero) ? same("in2") : nullptr;
+        if (c == "subtract")
+            return all("in2", zero) ? same("in1") : nullptr;
+        // (Reflectances and weights below 0 count as 0 in pbrt, and those over 1 as 1.)
+        if (c == "max")
+            return all("in2", [](float v) { return v <= 0; }) ? same("in1") : nullptr;
+        if (c == "clamp")
+            return all("low", [](float v) { return v <= 0; }) && all("high", [](float v) { return v >= 1; })
+                       ? same("in") : nullptr;
+        if (c == "dot")
+            return same("in");
+        if (c == "mix")
+            return all("mix", [](float v) { return v <= 0; }) ? same("bg") : all("mix", one) ? same("fg") : nullptr;
+        if (c == "ifgreater" || c == "ifgreatereq" || c == "ifequal") {
+            const std::optional<V4> a = Constant(n, *def, "value1"), b = Constant(n, *def, "value2");
+            if (!a || !b)
+                return nullptr;
+            const float x = (*a)[0], y = (*b)[0];
+            return same((c == "ifgreater" ? x > y : c == "ifgreatereq" ? x >= y : x == y) ? "in1" : "in2");
+        }
+        return nullptr;
+    }
+
+    // Whether node n is a product with 0 (an image on an emission of strength 0 must not make a light).
+    bool Vanishes(const HdMaterialNode2 &n)
+    {
+        const NodeDef *def = DefOf(n);
+        if (!def || def->category != "multiply")
+            return false;
+        for (const char *name : {"in1", "in2"})
+            if (const std::optional<V4> v = Constant(n, *def, name)) {
+                bool zero = true;
+                for (int k = 0; k < Width(def->Input(name)->type); ++k)
+                    zero &= (*v)[k] == 0;
+                if (zero)
+                    return true;
+            }
+        return false;
+    }
+
+    // Constant graphs become values, and nodes that change nothing go, from the inputs' end on.
+    void Simplify(const SdfPath &p, std::set<SdfPath> *done)
+    {
+        if (!done->insert(p).second)
+            return;
+        auto it = _net.nodes.find(p);
+        if (it == _net.nodes.end())
+            return;
+        HdMaterialNode2 &n = it->second;  // (a std::map: it stays where it is)
+        const NodeDef *def = DefOf(n);
+        std::vector<TfToken> names;
+        for (const auto &c : n.inputConnections)
+            if (!c.second.empty())
+                names.push_back(c.first);
+        for (const TfToken &name : names) {
+            Simplify(n.inputConnections[name].front().upstreamNode, done);
+            const Port *port = def ? def->Input(name.GetString()) : nullptr;
+            if (!port || !IsNumeric(port->type))
+                continue;
+            HdPunkRaySurfaceGraph g;
+            if (HdPunkRay_CompileSurfaceInput(_net, n, name.GetText(), false, true, _delegate, &g, nullptr) && g.isConst) {
+                const auto &v = g.value;
+                n.parameters[name] = g.width == 1   ? VtValue(v[0])
+                                     : g.width == 2 ? VtValue(GfVec2f(v[0], v[1]))
+                                     : g.width == 3 ? VtValue(GfVec3f(v[0], v[1], v[2]))
+                                                    : VtValue(GfVec4f(v[0], v[1], v[2], v[3]));
+                n.inputConnections.erase(name);
+                continue;
+            }
+            for (int i = 0; i < 64; ++i) {
+                auto up = _net.nodes.find(n.inputConnections[name].front().upstreamNode);
+                if (up != _net.nodes.end() && Vanishes(up->second)) {
+                    n.parameters[name] = ToVt("0", port->type);
+                    n.inputConnections.erase(name);
+                    break;
+                }
+                const char *through = up == _net.nodes.end() ? nullptr : Passes(up->second);
+                if (!through)
+                    break;
+                auto next = up->second.inputConnections.find(TfToken(through));
+                if (next == up->second.inputConnections.end() || next->second.empty())
+                    break;
+                n.inputConnections[name] = std::vector<HdMaterialConnection2>(next->second);
+            }
+        }
+    }
+
+    HdMaterialNetwork2 &_net;
+    HdPunkRayRenderDelegate *_delegate;
+    bool _walk;
+    int _expanded = 0;
+};
+
+}  // namespace
+
+bool HdPunkRay_ExpandClosures(HdMaterialNetwork2 *net, SdfPath *surface, bool walk,
+                              HdPunkRayRenderDelegate *delegate, std::string *error)
+{
+    try {
+        ClosureExpander(net, delegate, walk).Run(surface);
+    } catch (const CompileError &e) {
+        *error = e.what;
+        return false;
+    }
     return true;
 }
 

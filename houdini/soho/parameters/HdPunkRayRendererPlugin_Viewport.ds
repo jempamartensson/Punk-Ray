@@ -607,6 +607,23 @@
     }
 
     parm {
+        name    "xn__pbrtlayering_kva"
+        label   "Material Layers"
+        type    string
+        size    1
+        default { "standard" }
+        menu {
+            "standard" "standard"
+            "exact" "exact"
+            "albedo" "albedo"
+        }
+        help    "How light gets through the layers of MaterialX materials (coat, fuzz, paint, metal). standard: the fast built-in material. exact: light is followed through every layer, for all mixes and BSDF graphs; slower. albedo: each layer is only dimmed by those above it, a fast preview that can be much too bright. A material can choose for itself with an input pbrt:layering."
+        parmtag { "spare_category" "Materials" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "token" }
+    }
+
+    parm {
         name    "xn__pbrtthreads_xta"
         label   "Threads"
         type    integer
