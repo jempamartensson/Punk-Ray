@@ -1785,7 +1785,7 @@ struct _ClosureWriter {
         return c;
     }
 
-    std::string InsideIn() const { return under > 0 ? " internal_reflection=" + Number(under) : std::string(); }
+    std::string InsideIn() const { return under > 1e-4f ? " internal_reflection=" + Number(under) : std::string(); }
 
     enum class Kind { Float, Color, Vector };
 
@@ -1966,15 +1966,27 @@ struct _ClosureWriter {
         if (is("ND_layer_bsdf")) {
             const float before = under;
             // (OpenPBR's gloss is a mix with and without a thin film.)
-            const HdMaterialNode2 *gloss = b.net.Upstream(n, TfToken("top"));
-            while (_Is(gloss, "ND_layer_vdf") || _Is(gloss, "ND_mix_bsdf"))
-                gloss = b.net.Upstream(*gloss, TfToken(_Is(gloss, "ND_layer_vdf") ? "top"
-                                                       : _Float(*gloss, "mix", 0) >= 1 ? "fg" : "bg"));
+            auto lobe = [&](const char *input) {
+                const HdMaterialNode2 *l = b.net.Upstream(n, TfToken(input));
+                while (_Is(l, "ND_layer_vdf") || _Is(l, "ND_mix_bsdf"))
+                    l = b.net.Upstream(*l, TfToken(_Is(l, "ND_layer_vdf") ? "top" : _Float(*l, "mix", 0) >= 1 ? "fg" : "bg"));
+                return l;
+            };
+            const HdMaterialNode2 *gloss = lobe("top");
             if (observed && _Is(gloss, "ND_generalized_schlick_bsdf"))
                 under = 0;
             else if (observed && _Is(gloss, "ND_dielectric_bsdf"))
                 under = std::min(std::max(_Float(*gloss, "weight", 1), 0.f), 1.f) *
                         InternalReflection(std::max(_Float(*gloss, "ior", 1.5f), 1.f));
+            // Glass whose two lobes differ in roughness: closures have one border there.
+            const HdMaterialNode2 *through = lobe("base");
+            if (_Is(gloss, "ND_dielectric_bsdf") && _Is(through, "ND_dielectric_bsdf") &&
+                _String(*through, "scatter_mode", "R") == "T" && _Float(*through, "weight", 1) > 0 &&
+                !Connected(*gloss, "roughness") && !Connected(*through, "roughness")) {
+                const GfVec2f d = _Vec2(*gloss, "roughness", GfVec2f(.05f)) - _Vec2(*through, "roughness", GfVec2f(.05f));
+                if (std::abs(d[0]) + std::abs(d[1]) > 1e-3f)
+                    throw Unsupported{"a different roughness for what glass reflects and lets through"};
+            }
             const std::string base = Child(n, "base", bottom, weight);
             under = before;
             const std::string top = Child(n, "top", bottom && base == "none", weight);
@@ -2023,6 +2035,15 @@ struct _ClosureWriter {
             return "none";
         }
         const std::string mode = covers ? " scatter_mode=R" : Choice(n, "scatter_mode");
+        // Seen through a gloss, the color is weight x color (OpenPBR), not a part w of the surface.
+        if (is("ND_oren_nayar_diffuse_bsdf") && under > 0 && (Connected(n, "weight") || w != 1)) {
+            const _Builder::Val c = b.Mul(b.In(n, "color", true, _Color(n, "color", GfVec3f(.18f))),
+                                                  b.In(n, "weight", false, GfVec3f(_Float(n, "weight", 1))), true, "seen");
+            const GfVec3f v = c.c;
+            return Emit("oren_nayar_diffuse", " color=" + (c.tex.empty() ? Number(v[0]) + "," + Number(v[1]) + "," + Number(v[2])
+                                                                         : TextureInput(c.tex)) +
+                                                  In(n, "roughness", Kind::Float) + InsideIn());
+        }
         if (is("ND_oren_nayar_diffuse_bsdf"))
             return Emit("oren_nayar_diffuse", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + InsideIn());
         if (is("ND_burley_diffuse_bsdf"))
@@ -3375,6 +3396,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
     const std::string id = GetId().GetString(), type = surf->nodeTypeId.GetString();
     auto standard = [&](const std::string &why) {
         PUNKRAY_WARN("hdPunkRay: %s: rendered with the standard material, not as layers: %s", id.c_str(), why.c_str());
+        if (HdPunkRay_HasEnv("DUMP_MATERIALS"))  // (hython shows no Tf warnings)
+            fprintf(stderr, "hdPunkRay not layers %s: %s\n", id.c_str(), why.c_str());
         return plain;
     };
     if (plain.irReflectance >= 0 || !plain.reflectanceSpectrum.empty())
@@ -3385,6 +3408,15 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
     for (bool walk = layering != "albedo";; walk = true) {
         HdMaterialNetwork2 graph = net;
         SdfPath path = top;
+        // Standard Surface's MaterialX graph leaves transmission_depth and _scatter out: colored glass is the
+        // standard material's medium there, not a tint.
+        const bool filled = _Is(surf, "ND_standard_surface") && !plain.mediumName.empty() &&
+                            _Float(*surf, "transmission", 0) > 0 && _Float(*surf, "transmission_depth", 0) > 0 &&
+                            _Float(*surf, "subsurface", 0) <= 0;
+        if (filled) {
+            graph.nodes[top].parameters[TfToken("transmission_color")] = VtValue(GfVec3f(1));
+            graph.nodes[top].inputConnections.erase(TfToken("transmission_color"));
+        }
         std::string why;
         if (!HdPunkRay_ExpandClosures(&graph, &path, walk, _delegate, &why))
             return standard(why);
@@ -3404,7 +3436,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         }
         if (!walk && w.seeThrough)
             continue;
-        const bool thin = _Float(*s, "thin_walled", 0) > .5f;
+        const bool thin = _Float(*s, "thin_walled", 0) > .5f || _Float(*surf, "thin_walled", 0) > .5f;
         if (thin && w.refracts)
             return standard("clear glass with thin walls isn't supported in layers yet");
         if (w.refracts && _Float(*surf, "transmission_dispersion_scale", 0) > 0)
@@ -3419,6 +3451,12 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         if (layering == "albedo")
             d.otherParams += " \"string layering\" \"albedo\"";
         w.Interior(&b.desc);
+        if (filled && b.desc.mediumName.empty()) {
+            std::istringstream lines(plain.textures);
+            for (std::string line; std::getline(lines, line);)
+                if (TfStringStartsWith(line, "MakeNamedMedium " + HdPunkRay_Quote(plain.mediumName)))
+                    b.desc.textures += line + "\n", b.desc.mediumName = plain.mediumName;
+        }
 
         // Emission: one color, or a texture made from the EDFs.
         const HdMaterialNode2 *edf = b.net.Upstream(*s, TfToken("edf"));
@@ -3461,8 +3499,11 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         for (auto const &pv : o.desc.surfacePrimvars)
             if (std::find(d.surfacePrimvars.begin(), d.surfacePrimvars.end(), pv) == d.surfacePrimvars.end())
                 d.surfacePrimvars.push_back(pv);
-        for (const std::string &note : w.notes)
+        for (const std::string &note : w.notes) {
             PUNKRAY_WARN("hdPunkRay: %s: layers: %s", id.c_str(), note.c_str());
+            if (HdPunkRay_HasEnv("DUMP_MATERIALS"))
+                fprintf(stderr, "hdPunkRay layers note %s: %s\n", id.c_str(), note.c_str());
+        }
         _BuildDisplacement(map, &d);
         d.volumeParams = plain.volumeParams;
         d.densityField = plain.densityField;

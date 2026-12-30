@@ -87,6 +87,7 @@ CASES = {
                     shader('sharp', 'ND_dielectric_bsdf', f('ior', 1.4), v2('roughness', .05, .05)),
                     shader('two', 'ND_mix_bsdf', link('token', 'fg', 'sharp'), link('token', 'bg', 'broad'), f('mix', .3)),
                     shader('l', 'ND_layer_bsdf', link('token', 'top', 'two'), link('token', 'base', 'flesh'))),
+    'op_weight': shader('s', OP, c('base_color', .8, .8, .8), f('base_weight', .35)),
     'g_mix_half': bsdfs('m', DIFF, GOLD, shader('m', 'ND_mix_bsdf', link('token', 'fg', 'gold'), link('token', 'bg', 'diff'), f('mix', .5))),
 }
 
