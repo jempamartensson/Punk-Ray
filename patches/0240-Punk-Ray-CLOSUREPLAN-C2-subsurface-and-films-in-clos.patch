@@ -1,0 +1,302 @@
+From 1258d5871d3881b7c448ce32d1fe52828ae0ef75 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 19:33:41 +0100
+Subject: [PATCH] Punk Ray (CLOSUREPLAN C2): subsurface and films in closure
+ trees
+
+Subsurface is a sheet that passes all light to the shape's interior medium and back out
+through the coats above. Films under a coat are taken relative to it (base IORs below the
+coat's too). Tests: lossless stacks from both sides, camera mode, densities, film.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YLSy2pKUVijM5we5L
+---
+ src/pbrt/bxdfs.h                     |  2 +-
+ src/pbrt/materials.cpp               | 25 +++++++++++--
+ src/pbrt/punkrayclosurebxdf.cpp      | 26 ++++++++-----
+ src/pbrt/punkrayclosurebxdf.h        | 10 ++++-
+ src/pbrt/punkrayclosurebxdf_test.cpp | 55 +++++++++++++++++++++++++++-
+ 5 files changed, 102 insertions(+), 16 deletions(-)
+
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index beba304..65fccbc 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -247,7 +247,7 @@ PBRT_CPU_GPU inline Float PunkRayThinFilmR(Float cosTheta, Float lambdaNm, Float
+                                           Float nFilm, Float nSub) {
+     const Float c1 = Clamp(cosTheta, 0, 1), s1Sq = 1 - c1 * c1;
+     nFilm = std::max<Float>(nFilm, 1e-3f);
+-    nSub = std::max<Float>(nSub, 1);
++    nSub = std::max<Float>(nSub, 1e-3f);  // (below 1: under a denser coat; total reflection then gives 1)
+     const Float s2Sq = s1Sq / Sqr(nFilm);
+     if (s2Sq >= 1)
+         return 1;  // total internal reflection at the film (film index < 1)
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index eb780b4..0eb5918 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -896,8 +896,7 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+         const PunkRayClosureLobe &l = c.lobes[i];
+         const auto &params = PunkRayClosureParams(l.type);
+         const char *name = c.names[i].c_str();
+-        if (l.type == PunkRayLobeType::GeneralizedSchlick || l.type == PunkRayLobeType::Subsurface ||
+-            l.type == PunkRayLobeType::Sheen || l.type == PunkRayLobeType::Hair)
++        if (l.type == PunkRayLobeType::GeneralizedSchlick || l.type == PunkRayLobeType::Sheen || l.type == PunkRayLobeType::Hair)
+             ErrorExit(loc, "punkrayclosure: %s: this kind of lobe isn't supported yet.", name);
+         for (size_t k = 0; k < params.size(); ++k) {
+             const std::string p = params[k].name;
+@@ -970,11 +969,26 @@ PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, con
+         return known[i];
+     };
+ 
++    // Which levels have subsurface beneath them. Light from inside only meets those (PunkRayClosureBxDF).
++    for (int l = 0; l < int(closure.levels.size()); ++l) {
++        const PunkRayClosureLevel &lev = closure.levels[l];
++        b.inside[l] = closure.lobes[lev.lobe].type == PunkRayLobeType::Subsurface;
++        for (int i = lev.below; i < lev.below + lev.nBelow; ++i)
++            b.inside[l] |= b.inside[closure.choices[i].level];
++    }
++    bool inside = false;
++    if (Dot(ctx.wo, ctx.ns) < 0)
++        for (int i = 0; i < closure.nSurface; ++i)
++            inside |= b.inside[closure.choices[closure.surface + i].level];
++
+     // One of the surface's levels, by weight.
+     SampledSpectrum w[Limits::Choices];
+     Float sum = 0;
+     for (int i = 0; i < closure.nSurface; ++i) {
+-        w[i] = closure.Product(closure.choices[closure.surface + i].weight, true, value);
++        if (inside && !b.inside[closure.choices[closure.surface + i].level])
++            w[i] = SampledSpectrum(0.f);
++        else
++            w[i] = closure.Product(closure.choices[closure.surface + i].weight, true, value);
+         sum += w[i].Average();
+     }
+     if (!(sum > 0))
+@@ -991,7 +1005,7 @@ PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, con
+         u -= a;
+     }
+     b.root = closure.choices[closure.surface + pick].level;
+-    b.rootWeight = w[pick] * (sum / w[pick].Average());
++    b.rootWeight = inside ? SampledSpectrum(1.f) : w[pick] * (sum / w[pick].Average());
+ 
+     // What it reaches: a level has a higher number than those beneath it.
+     bool reach[Limits::Levels] = {};
+@@ -1030,6 +1044,9 @@ PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, con
+             o.b = ClampZero(in(2));
+             alpha(3);
+             break;
++        case PunkRayLobeType::Subsurface:  // (its inputs are the interior medium's)
++            o.a = SampledSpectrum(1.f);
++            break;
+         case PunkRayLobeType::Translucent:  // weight color
+             o.a = Clamp(in(1), 0, 1);
+             break;
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index 0e83597..a28551d 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -37,6 +37,7 @@ class LobeBxDF {
+             d.Regularize();
+         switch (l.type) {
+         case T::Translucent:
++        case T::Subsurface:
+             // A sheet with its coat above and the outside below. Its colour is a share of energy, from either side;
+             // radiance changes with the IOR squared, as at any border.
+             kind = Kind::Translucent;
+@@ -51,7 +52,8 @@ class LobeBxDF {
+                 SampledSpectrum nm;
+                 for (int i = 0; i < NSpectrumSamples; ++i)
+                     nm[i] = lambda[i];
+-                dielectric.SetFilm(1, l.y, l.z, nm);
++                // (All relative to the medium above: its wavelength is shorter by its IOR.)
++                dielectric.SetFilm(1, l.y * iorAbove, l.z / iorAbove, nm);
+             }
+             dielectric.SetMicrofacet(PunkRayMicrofacet::Walk, seed);
+             delta = eta == 1 || d.EffectivelySmooth();
+@@ -135,6 +137,8 @@ struct PunkRayClosureBxDF::Walk {
+         Enter(0, b.root);
+     }
+ 
++    static bool Sheet(T t) { return t == T::Translucent || t == T::Subsurface; }
++
+     const PunkRayClosureLevel &Level() const { return levels[level[k]]; }
+     const Lobe &Inputs() const { return b.lobes[level[k]]; }
+ 
+@@ -143,27 +147,29 @@ struct PunkRayClosureBxDF::Walk {
+         level[k] = l;
+         const Lobe &in = b.lobes[l];
+         lobe[k] = LobeBxDF(in, ior[k], b.iorAbove, b.seed, b.lambda, b.regularize);
+-        ior[k + 1] = in.type == T::Dielectric ? in.x : in.type == T::Translucent ? b.iorAbove : ior[k];
++        ior[k + 1] = in.type == T::Dielectric ? in.x : Sheet(in.type) ? b.iorAbove : ior[k];
+     }
+ 
+     // The light goes on below lobe k: one of the levels there (false: none, or out through glass). The weight over
+     // the probability goes to *beta.
+-    bool Choose(SampledSpectrum *beta, bool *out) {
++    // inside: only levels with subsurface, none of their weights.
++    bool Choose(SampledSpectrum *beta, bool *out, bool inside = false) {
+         const PunkRayClosureLevel &l = Level();
+         *out = false;
+         if (l.nBelow == 0) {
+             *out = Exits(level[k]);
+             return false;
+         }
++        auto share = [&](int i) { return inside && !b.inside[choices[i].level] ? 0 : b.weight[i].Average(); };
+         Float sum = 0;
+         for (int i = l.below; i < l.below + l.nBelow; ++i)
+-            sum += b.weight[i].Average();
++            sum += share(i);
+         if (!(sum > 0))
+             return false;
+         Float u = rng.Uniform<Float>() * sum;
+         int i = l.below, last = -1;
+         for (; i < l.below + l.nBelow; ++i) {
+-            Float w = b.weight[i].Average();
++            Float w = share(i);
+             if (w <= 0)
+                 continue;
+             last = i;
+@@ -173,7 +179,8 @@ struct PunkRayClosureBxDF::Walk {
+         }
+         if (i == l.below + l.nBelow)
+             i = last;  // (rounding)
+-        *beta *= b.weight[i] * (sum / b.weight[i].Average());
++        if (!inside)
++            *beta *= b.weight[i] * (sum / b.weight[i].Average());
+         const int next = choices[i].level;
+         if (levels[next].open) {
+             *beta *= b.lobes[next].tint;
+@@ -209,7 +216,7 @@ struct PunkRayClosureBxDF::Walk {
+     bool EnterBelow(SampledSpectrum *beta) {
+         for (;;) {
+             bool out;
+-            if (!Choose(beta, &out)) {
++            if (!Choose(beta, &out, b.inside[b.root])) {
+                 // (Light through a sheet's lower side: the tint of a leaf counts on leaving and on coming in.)
+                 if (out && Level().nBelow == 0 && Inputs().type == T::Dielectric)
+                     *beta *= Inputs().tint;
+@@ -299,10 +306,11 @@ void PunkRayClosureBxDF::Finish() {
+         for (int i = lev.below; i < lev.below + lev.nBelow; ++i)
+             if (weight[i])
+                 reach[closure->choices[i].level] = true;
+-        if (in.type == T::Translucent)
++        exits |= in.type == T::Subsurface;
++        if (Walk::Sheet(in.type))
+             flags |= BxDFFlags::Transmission;
+     }
+-    if (lobes[root].type != T::Translucent)
++    if (!Walk::Sheet(lobes[root].type))
+         flags |= BxDFFlags::Reflection;
+     if (exits)
+         flags |= BxDFFlags::Transmission;
+diff --git a/src/pbrt/punkrayclosurebxdf.h b/src/pbrt/punkrayclosurebxdf.h
+index 6be30fd..996f6d6 100644
+--- a/src/pbrt/punkrayclosurebxdf.h
++++ b/src/pbrt/punkrayclosurebxdf.h
+@@ -13,6 +13,13 @@
+ // PDF() is the same walk with every f |cos| replaced by its density: an estimate of the sampler's real density. It only
+ // weighs light samples against BSDF samples (pdfIsProportional), so an estimate adds no bias.
+ //
++// Without glass or subsurface a material looks the same from both sides: a leaf (translucent) has its coat on the side
++// the viewer is on, and light leaves the other side past no coat, as punkraylayered's thin walls.
++//
++// Subsurface: the lobe is a sheet that lets all light through, spread evenly, into the interior medium the shape has
++// (MediumInterface; its colour, radius and anisotropy are the lobe's) and back out: a coat above acts both ways. Light
++// from inside only meets the parts of the surface that are subsurface, as a mix of whole materials has it.
++//
+ // Tints (a lobe's and a level's) colour what a lobe reflects upwards; a transmitting surface's lobe tint what leaves
+ // through it. Light inside keeps its energy at each bounce.
+ 
+@@ -66,6 +73,7 @@ class PunkRayClosureBxDF {
+     SampledSpectrum sigma_a[Limits::Levels], sigma_s[Limits::Levels];  // the medium under each level
+     Float g[Limits::Levels];
+     SampledSpectrum weight[Limits::Choices];
++    bool inside[Limits::Levels] = {};  // subsurface at or beneath this level
+ 
+   private:
+     struct Walk;
+@@ -73,7 +81,7 @@ class PunkRayClosureBxDF {
+     PBRT_CPU_GPU SampledSpectrum Estimate(Vector3f wo, Vector3f wi, TransportMode mode, RNG &rng) const;
+ 
+     BxDFFlags flags = BxDFFlags::Unset;
+-    bool exits = false;  // light can leave below: glass, else a stack seen alike from both sides
++    bool exits = false;  // there is an inside (glass, subsurface); else a stack seen alike from both sides
+     bool regularize = false;
+ };
+ 
+diff --git a/src/pbrt/punkrayclosurebxdf_test.cpp b/src/pbrt/punkrayclosurebxdf_test.cpp
+index 7e092c1..7fb54b8 100644
+--- a/src/pbrt/punkrayclosurebxdf_test.cpp
++++ b/src/pbrt/punkrayclosurebxdf_test.cpp
+@@ -118,13 +118,66 @@ TEST(PunkRayClosureBxDF, LosslessRadiance) {
+     }
+ }
+ 
++// Half skin, half white paint, under a lacquer: light from inside leaves through the skin's part alone, and loses nothing.
++TEST(PunkRayClosureBxDF, Subsurface) {
++    for (const char *mix : {"b = mix fg=s bg=p mix=.5; x = layer top=t base=b", "l = layer top=t base=s; m = layer top=t base=p; x = mix fg=l bg=m mix=.5"}) {
++        SCOPED_TRACE(mix);
++        for (TransportMode mode : {TransportMode::Importance, TransportMode::Radiance}) {
++            PunkRayGonioResult r = Measure(std::string("s = subsurface; p = oren_nayar_diffuse color=1; t = dielectric ior=1.4 roughness=.3,.3; ") + mix + "; out bsdf=x",
++                                           {1, .4f, -.4f, -.9f}, 1 << 17, "", mode);
++            for (const PunkRayGonioAngle &a : r.angles) {
++                EXPECT_NEAR(1, a.sample.albedo.back().mean, 4.5 * a.sample.albedo.back().se + 1e-3) << "sampled, mu " << a.mu;
++                EXPECT_NEAR(1, a.f.albedo.back().mean, 4.5 * a.f.albedo.back().se + 2e-3) << "f, mu " << a.mu;
++            }
++        }
++        // (Paint inside would be seen as a black part.)
++        PunkRayGonioResult dark = Measure(std::string("s = subsurface; p = oren_nayar_diffuse color=0; t = dielectric ior=1.4 roughness=.3,.3; ") + mix + "; out bsdf=x", {-.9f});
++        EXPECT_GT(dark.angles[0].sample.albedo.back().mean, mix[0] == 'l' ? .99 : .6);
++    }
++}
++
++// A film under something denser than air, against the closed form with all three IORs.
++TEST(PunkRayClosureBxDF, Film) {
++    ClosureScene s("t = dielectric scatter_mode=RT ior=1.5 roughness=0,0 thinfilm_thickness=400 thinfilm_ior=1.33; out bsdf=t");
++    for (Float mu : {1.f, .6f, -.8f}) {
++        SampledWavelengths lambda = SampledWavelengths::SampleVisible(.3f);
++        MaterialEvalContext ctx = {};
++        ctx.punkrayEtaOuter = 1.2f;
++        ctx.ns = Normal3f(0, 0, 1);
++        PunkRayClosureBxDF b = s.material.Cast<PunkRayClosureMaterial>()->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
++        Vector3f wo(SafeSqrt(1 - mu * mu), 0, mu);
++        // (Sums in double: 200000 small floats lose digits.)
++        // Average weight of the reflected samples: the film's R, whose phase goes with the wavelength in vacuum.
++        double r[NSpectrumSamples] = {}, t[NSpectrumSamples] = {};
++        RNG rng(5);
++        const int n = 200000;
++        for (int i = 0; i < n; ++i)
++            if (auto bs = b.Sample_f(wo, rng.Uniform<Float>(), {rng.Uniform<Float>(), rng.Uniform<Float>()}, TransportMode::Importance))
++                for (int k = 0; k < NSpectrumSamples; ++k)
++                    (SameHemisphere(wo, bs->wi) ? r : t)[k] += double(bs->f[k]) * AbsCosTheta(bs->wi) / (double(bs->pdf) * n);
++        // Fresnel amplitudes with the real IORs 1.2, 1.33, 1.5.
++        const double sine = SafeSqrt(1 - mu * mu) * (mu > 0 ? 1.2 : 1.5), n1 = 1.2, n2 = 1.33, n3 = 1.5;
++        auto cosine = [&](double m) { return std::sqrt(1 - Sqr(sine / m)); };
++        const double c1 = cosine(n1), c2 = cosine(n2), c3 = cosine(n3);
++        for (int i = 0; i < NSpectrumSamples; ++i) {
++            const double phase = 4 * Pi * n2 * 400 * c2 / lambda[i];
++            auto film = [&](double a, double c) {
++                return (a * a + c * c + 2 * a * c * std::cos(phase)) / (1 + a * a * c * c + 2 * a * c * std::cos(phase));
++            };
++            const double want = (film((n1 * c1 - n2 * c2) / (n1 * c1 + n2 * c2), (n2 * c2 - n3 * c3) / (n2 * c2 + n3 * c3)) +
++                                 film((n2 * c1 - n1 * c2) / (n2 * c1 + n1 * c2), (n3 * c2 - n2 * c3) / (n3 * c2 + n2 * c3))) / 2;
++            EXPECT_NEAR(want, r[i], .03 * want + 1e-5) << "mu " << mu << ", " << lambda[i] << " nm";
++            EXPECT_NEAR(1, r[i] + t[i], .002);
++        }
++    }
++}
++
+ // One lobe alone is that lobe, as pbrt's own material has it.
+ TEST(PunkRayClosureBxDF, SingleLobe) {
+     ClosureScene s("x = conductor ior=.2,.2,.2 extinction=3 roughness=.3,.3; out bsdf=x");
+     RNG rng(3);
+     SampledWavelengths lambda = SampledWavelengths::SampleVisible(.4f);
+     MaterialEvalContext ctx = {};
+-    ctx.punkrayEtaOuter = 1;
+     PunkRayClosureBxDF b = s.material.Cast<PunkRayClosureMaterial>()->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
+     ConductorBxDF want(TrowbridgeReitzDistribution(.3f, .3f), SampledSpectrum(.2f), SampledSpectrum(3.f));
+     want.SetMicrofacet(PunkRayMicrofacet::Walk, b.seed);
+-- 
+2.43.0
+
