@@ -1,0 +1,934 @@
+From 7f87d676352bea6e2c6ac7dd900ef2b54dbdcd7c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Tue, 29 Dec 2026 22:11:50 +0100
+Subject: [PATCH] Punk Ray (CLOSUREPLAN C5): closure trees on the GPU
+
+"punkrayclosure" and "punkrayclosureemission" in GPU builds. Closures have material kernels of their own and are called by
+type there; the BxDF calls that all kernels share know nothing of them, so those kernels are unchanged. Emission goes through
+the kernels for emission graphs. A kernel keeps the tree's values on its stack: GPU builds take 16 levels, 40 choices, 48
+inputs and 6 lobes on top of each other (CPU: 32, 64, 128, 8).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YLSy2pKUVijM5we5L
+---
+ CMakeLists.txt                     |   1 +
+ src/pbrt/base/bxdf.h               |   2 -
+ src/pbrt/base/material.h           |   2 -
+ src/pbrt/base/texture.h            |   4 --
+ src/pbrt/bsdf.h                    |  31 +++++++--
+ src/pbrt/bxdfs.h                   |  38 ++++++++--
+ src/pbrt/lights.cpp                |   2 -
+ src/pbrt/lights.h                  |   5 +-
+ src/pbrt/materials.cpp             |  13 ++--
+ src/pbrt/materials.h               |  12 ++--
+ src/pbrt/punkrayclosurebxdf.cpp    | 108 ++++++++++++++---------------
+ src/pbrt/textures.cpp              |  22 +++---
+ src/pbrt/textures.h                |  15 ++--
+ src/pbrt/util/punkrayclosure.h     |  11 ++-
+ src/pbrt/wavefront/surfscatter.cpp |  27 ++++++--
+ 15 files changed, 181 insertions(+), 112 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1562ea8..39156b8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -941,6 +941,7 @@ if (PBRT_CUDA_ENABLED OR PBRT_HIP_ENABLED OR PBRT_SYCL_ENABLED)
+    src/pbrt/bsdf.cpp
+    src/pbrt/bssrdf.cpp
+    src/pbrt/bxdfs.cpp
++   src/pbrt/punkrayclosurebxdf.cpp
+    src/pbrt/cameras.cpp
+    src/pbrt/film.cpp
+    src/pbrt/filters.cpp
+diff --git a/src/pbrt/base/bxdf.h b/src/pbrt/base/bxdf.h
+index ae68649..dca46f2 100644
+--- a/src/pbrt/base/bxdf.h
++++ b/src/pbrt/base/bxdf.h
+@@ -172,9 +172,7 @@ class BxDF
+                            CoatedConductorBxDF, DielectricBxDF, ThinDielectricBxDF,
+                            HairBxDF, MeasuredBxDF, ConductorBxDF, NormalizedFresnelBxDF,
+                            PunkRayLayeredBxDF
+-#ifndef PBRT_BUILD_GPU_RENDERER  // (CLOSUREPLAN C2: the CPU's builds until C5)
+                            , PunkRayClosureBxDF
+-#endif
+                            > {
+   public:
+     // BxDF Interface
+diff --git a/src/pbrt/base/material.h b/src/pbrt/base/material.h
+index 9adb8fc..5a53d62 100644
+--- a/src/pbrt/base/material.h
++++ b/src/pbrt/base/material.h
+@@ -43,9 +43,7 @@ class Material
+           DielectricMaterial, DiffuseMaterial, DiffuseTransmissionMaterial, HairMaterial,
+           MeasuredMaterial, SubsurfaceMaterial, ThinDielectricMaterial, MixMaterial,
+           PunkRayLayeredMaterial
+-#ifndef PBRT_BUILD_GPU_RENDERER  // (CLOSUREPLAN C2: the CPU's builds until C5)
+           , PunkRayClosureMaterial
+-#endif
+ 
+           > {
+   public:
+diff --git a/src/pbrt/base/texture.h b/src/pbrt/base/texture.h
+index dd3b43f..35ddb56 100644
+--- a/src/pbrt/base/texture.h
++++ b/src/pbrt/base/texture.h
+@@ -76,9 +76,7 @@ class SpectrumPunkRayPrimvarTexture;
+ class SpectrumPunkRayPointReadTexture;
+ class SpectrumPunkRayVolumeSampleTexture;
+ class SpectrumPunkRayGraphTexture;
+-#ifndef PBRT_BUILD_GPU_RENDERER
+ class SpectrumPunkRayClosureEmissionTexture;
+-#endif
+ class SpectrumPtexTexture;
+ class GPUSpectrumPtexTexture;
+ class SpectrumScaledTexture;
+@@ -92,9 +90,7 @@ class SpectrumTexture
+           SpectrumDotsTexture, SpectrumPtexTexture, GPUSpectrumPtexTexture,
+           SpectrumPunkRayPrimvarTexture, SpectrumPunkRayPointReadTexture,
+           SpectrumPunkRayVolumeSampleTexture, SpectrumPunkRayGraphTexture
+-#ifndef PBRT_BUILD_GPU_RENDERER
+           , SpectrumPunkRayClosureEmissionTexture
+-#endif
+ 
+           > {
+   public:
+diff --git a/src/pbrt/bsdf.h b/src/pbrt/bsdf.h
+index 70446db..cd82305 100644
+--- a/src/pbrt/bsdf.h
++++ b/src/pbrt/bsdf.h
+@@ -102,11 +102,7 @@ class BSDF {
+     // Punk Ray: a sample's flags say whether it is diffuse (closures: f is an estimate, and its split another one).
+     PBRT_CPU_GPU
+     bool PunkRaySampleHasShare() const {
+-#ifndef PBRT_BUILD_GPU_RENDERER
+         return bxdf.Is<PunkRayClosureBxDF>();
+-#else
+-        return false;
+-#endif
+     }
+ 
+     // Punk Ray (GPUPLAN L15.3): the diffuse lobes' part of f.
+@@ -225,6 +221,33 @@ class BSDF {
+     PBRT_CPU_GPU
+     void Regularize() { bxdf.Regularize(); }
+ 
++    // Punk Ray (CLOSUREPLAN C5): the calls above by type, for BxDFs that only their own kernel has.
++    template <typename BxDF>
++    PBRT_CPU_GPU SampledSpectrum PunkRayDiffuseF(Vector3f woRender, Vector3f wiRender) const {
++        Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
++        if (wo.z == 0 || PunkRayBlocked(wiRender))
++            return {};
++        return bxdf.Cast<BxDF>()->PunkRayDiffuseF(wo, wi, TransportMode::Radiance);
++    }
++    template <typename BxDF>
++    PBRT_CPU_GPU SampledSpectrum PunkRayRho(Vector3f woRender, pstd::span<const Float> uc,
++                                            pstd::span<const Point2f> u) const {
++        const Vector3f wo = PunkRayLocalWo(woRender);
++        SampledSpectrum r(0.f);
++        if (wo.z == 0)
++            return r;
++        for (size_t i = 0; i < uc.size(); ++i) {
++            pstd::optional<BSDFSample> bs = bxdf.Cast<BxDF>()->Sample_f(wo, uc[i], u[i], TransportMode::Radiance);
++            if (bs && bs->pdf > 0)
++                r += bs->f * AbsCosTheta(bs->wi) / bs->pdf;
++        }
++        return r / uc.size();
++    }
++    template <typename BxDF>
++    PBRT_CPU_GPU void PunkRayRegularize() {
++        bxdf.Cast<BxDF>()->Regularize();
++    }
++
+   private:
+     // BSDF Private Members
+     BxDF bxdf;
+diff --git a/src/pbrt/bxdfs.h b/src/pbrt/bxdfs.h
+index 83d933b..eb556a1 100644
+--- a/src/pbrt/bxdfs.h
++++ b/src/pbrt/bxdfs.h
+@@ -2128,8 +2128,23 @@ class PunkRayLayeredBxDF {
+     bool sheenOnTop;
+ };
+ 
++// Closure trees (CLOSUREPLAN C5): far more code and stack than the others. On the GPU only their own material kernel
++// has them, through BSDF's calls by type; the calls below, which every kernel shares, know nothing of them.
++#ifdef PBRT_IS_GPU_CODE
++template <typename Ptr>
++constexpr bool PunkRayOwnKernelOnly = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<Ptr>>, PunkRayClosureBxDF>;
++#else
++template <typename Ptr>
++constexpr bool PunkRayOwnKernelOnly = false;
++#endif
++
+ PBRT_CPU_GPU inline SampledSpectrum BxDF::f(Vector3f wo, Vector3f wi, TransportMode mode) const {
+-    auto f = [&](auto ptr) -> SampledSpectrum { return ptr->f(wo, wi, mode); };
++    auto f = [&](auto ptr) -> SampledSpectrum {
++        if constexpr (PunkRayOwnKernelOnly<decltype(ptr)>)
++            return SampledSpectrum(0.f);
++        else
++            return ptr->f(wo, wi, mode);
++    };
+     return Dispatch(f);
+ }
+ 
+@@ -2149,10 +2164,10 @@ PBRT_CPU_GPU inline SampledSpectrum BxDF::PunkRayDiffuseF(Vector3f wo, Vector3f
+             return ptr->PunkRayDiffuseF(wo, wi, mode);
+         else if constexpr (std::is_same_v<T, CoatedDiffuseBxDF>)
+             return ptr->f(wo, wi, mode);
+-#ifndef PBRT_BUILD_GPU_RENDERER
++        else if constexpr (PunkRayOwnKernelOnly<T *>)
++            return SampledSpectrum(0.f);
+         else if constexpr (std::is_same_v<T, PunkRayClosureBxDF>)
+             return ptr->PunkRayDiffuseF(wo, wi, mode);
+-#endif
+         else
+             return IsDiffuse(ptr->Flags()) ? ptr->f(wo, wi, mode) : SampledSpectrum(0.f);
+     };
+@@ -2163,14 +2178,22 @@ PBRT_CPU_GPU inline pstd::optional<BSDFSample> BxDF::Sample_f(Vector3f wo, Float
+                                                  TransportMode mode,
+                                                  BxDFReflTransFlags sampleFlags) const {
+     auto sample_f = [&](auto ptr) -> pstd::optional<BSDFSample> {
+-        return ptr->Sample_f(wo, uc, u, mode, sampleFlags);
++        if constexpr (PunkRayOwnKernelOnly<decltype(ptr)>)
++            return {};
++        else
++            return ptr->Sample_f(wo, uc, u, mode, sampleFlags);
+     };
+     return Dispatch(sample_f);
+ }
+ 
+ PBRT_CPU_GPU inline Float BxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode,
+                        BxDFReflTransFlags sampleFlags) const {
+-    auto pdf = [&](auto ptr) { return ptr->PDF(wo, wi, mode, sampleFlags); };
++    auto pdf = [&](auto ptr) -> Float {
++        if constexpr (PunkRayOwnKernelOnly<decltype(ptr)>)
++            return 0;
++        else
++            return ptr->PDF(wo, wi, mode, sampleFlags);
++    };
+     return Dispatch(pdf);
+ }
+ 
+@@ -2180,7 +2203,10 @@ PBRT_CPU_GPU inline BxDFFlags BxDF::Flags() const {
+ }
+ 
+ PBRT_CPU_GPU inline void BxDF::Regularize() {
+-    auto regularize = [&](auto ptr) { ptr->Regularize(); };
++    auto regularize = [&](auto ptr) {
++        if constexpr (!PunkRayOwnKernelOnly<decltype(ptr)>)
++            ptr->Regularize();
++    };
+     return Dispatch(regularize);
+ }
+ 
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 4d25d90..5c7a721 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -1191,14 +1191,12 @@ static int PunkRayTextureTexels(SpectrumTexture tex, int depth = 0) {
+         return std::max(PunkRayTextureTexels(m->PunkRayTexture(0), depth + 1),
+                         PunkRayTextureTexels(m->PunkRayTexture(1), depth + 1));
+     }
+-#ifndef PBRT_BUILD_GPU_RENDERER
+     if (const auto *c = tex.CastOrNullptr<SpectrumPunkRayClosureEmissionTexture>()) {
+         int n = 0;
+         for (const auto &in : c->Inputs())
+             n = std::max(n, PunkRayTextureTexels(in.spectrumLight, depth + 1));
+         return n;
+     }
+-#endif
+     return 0;
+ }
+ 
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 799d46f..1269047 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -706,7 +706,10 @@ class DiffuseAreaLight : public LightBase {
+             ctx.uv = uv;
+             if (pv)
+                 ctx.punkrayPrimvars = *pv;
+-            Le = scale * ClampZero(texEval(punkrayLTex, ctx, lambda));
++            const SpectrumPunkRayClosureEmissionTexture *closure = nullptr;
++            if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>)
++                closure = punkrayLTex.CastOrNullptr<SpectrumPunkRayClosureEmissionTexture>();
++            Le = scale * ClampZero(closure ? closure->PunkRayFrom(ctx, lambda, n, w) : texEval(punkrayLTex, ctx, lambda));
+         } else if (image) {
+             // Return _DiffuseAreaLight_ emission using image
+             RGB rgb;
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index a933290..6b06e5a 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -870,11 +870,11 @@ PunkRayMicrofacet PunkRayMicrofacetFromString(const std::string &s, const FileLo
+     ErrorExit(loc, "%s: unknown \"punkraymicrofacet\" (single, walk, compensated).", s);
+ }
+ 
+-#ifndef PBRT_BUILD_GPU_RENDERER
+ // PunkRayClosureMaterial Method Definitions
+ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDictionary &parameters,
+                                                        const PunkRayNormalMap *normalMap, const FileLoc *loc,
+                                                        Allocator alloc) {
++    PunkRayInitDielectricAlbedo();  // (GPU runs: the sheen tables, too)
+     PunkRayClosureMaterial *m = alloc.new_object<PunkRayClosureMaterial>(alloc);
+     m->normalMap = normalMap;
+     m->displacement = parameters.GetFloatTextureOrNull("displacement", alloc);
+@@ -949,7 +949,7 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+ }
+ 
+ template <typename TextureEvaluator>
+-PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, const MaterialEvalContext &ctx,
++PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, const MaterialEvalContext &ctx,
+                                                    SampledWavelengths &lambda) const {
+     using Limits = PunkRayClosureLimits;
+     PunkRayClosureBxDF b;
+@@ -1115,17 +1115,16 @@ PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator texEval, con
+     return b;
+ }
+ 
+-template PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(BasicTextureEvaluator, const MaterialEvalContext &ctx,
++template PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(BasicTextureEvaluator, const MaterialEvalContext &ctx,
+                                                             SampledWavelengths &lambda) const;
+-template PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(UniversalTextureEvaluator, const MaterialEvalContext &ctx,
++template PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(UniversalTextureEvaluator, const MaterialEvalContext &ctx,
+                                                             SampledWavelengths &lambda) const;
+-template PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(PunkRayGraphTextureEvaluator, const MaterialEvalContext &ctx,
++template PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(PunkRayGraphTextureEvaluator, const MaterialEvalContext &ctx,
+                                                             SampledWavelengths &lambda) const;
+ 
+ std::string PunkRayClosureMaterial::ToString() const {
+     return StringPrintf("[ PunkRayClosureMaterial closure: %s ]", closure.ToString());
+ }
+-#endif  // PBRT_BUILD_GPU_RENDERER
+ 
+ Material Material::Create(const std::string &name,
+                           const TextureParameterDictionary &parameters, Image *normalMapImage,
+@@ -1146,10 +1145,8 @@ Material Material::Create(const std::string &name,
+         material = CoatedDiffuseMaterial::Create(parameters, normalMap, loc, alloc);
+     else if (name == "punkraylayered")
+         material = PunkRayLayeredMaterial::Create(parameters, normalMap, loc, alloc);
+-#ifndef PBRT_BUILD_GPU_RENDERER
+     else if (name == "punkrayclosure")
+         material = PunkRayClosureMaterial::Create(parameters, normalMap, loc, alloc);
+-#endif
+     else if (name == "coatedconductor")
+         material = CoatedConductorMaterial::Create(parameters, normalMap, loc, alloc);
+     else if (name == "diffusetransmission")
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index 3f1703d..bb8e94a 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -1039,7 +1039,6 @@ class PunkRayLayeredMaterial {
+     bool remapRoughness;
+ };
+ 
+-#ifndef PBRT_BUILD_GPU_RENDERER
+ // PunkRayClosureMaterial Definition (CLOSUREPLAN C2)
+ // A closure tree, "string closure" in the text of util/punkrayclosure.h; its $n is "texture input<n>" (or a constant
+ // "float input<n>" / "rgb input<n>"). Two-sided where no light gets through.
+@@ -1065,17 +1064,17 @@ class PunkRayClosureMaterial {
+         return true;
+     }
+     template <typename TextureEvaluator>
+-    PunkRayClosureBxDF GetBxDF(TextureEvaluator texEval, const MaterialEvalContext &ctx, SampledWavelengths &lambda) const;
++    PBRT_CPU_GPU PunkRayClosureBxDF GetBxDF(TextureEvaluator texEval, const MaterialEvalContext &ctx, SampledWavelengths &lambda) const;
+ 
+-    FloatTexture GetDisplacement() const { return displacement; }
+-    const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
++    PBRT_CPU_GPU FloatTexture GetDisplacement() const { return displacement; }
++    PBRT_CPU_GPU const PunkRayNormalMap *GetNormalMap() const { return normalMap; }
+ 
+     static PunkRayClosureMaterial *Create(const TextureParameterDictionary &parameters, const PunkRayNormalMap *normalMap,
+                                           const FileLoc *loc, Allocator alloc);
+ 
+     template <typename TextureEvaluator>
+-    void GetBSSRDF(TextureEvaluator texEval, const MaterialEvalContext &ctx, SampledWavelengths &lambda) const {}
+-    static constexpr bool HasSubsurfaceScattering() { return false; }
++    PBRT_CPU_GPU void GetBSSRDF(TextureEvaluator texEval, const MaterialEvalContext &ctx, SampledWavelengths &lambda) const {}
++    PBRT_CPU_GPU static constexpr bool HasSubsurfaceScattering() { return false; }
+ 
+     std::string ToString() const;
+ 
+@@ -1089,7 +1088,6 @@ class PunkRayClosureMaterial {
+     int nSamples = 1;
+     bool oneTerm = false;
+ };
+-#endif  // PBRT_BUILD_GPU_RENDERER
+ 
+ // CoatedConductorMaterial Definition
+ class CoatedConductorMaterial {
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index 4f8e783..f3324ee 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -15,7 +15,7 @@ namespace {
+ constexpr Float Certain = Infinity;  // the "density" of a direction there is no choice about
+ 
+ // p's share against q (power heuristic).
+-Float Share(Float p, Float q) {
++PBRT_CPU_GPU Float Share(Float p, Float q) {
+     if (p == Certain)
+         return 1;
+     if (q == Certain || p == 0)
+@@ -30,7 +30,7 @@ struct Film {
+     Float eta = 1, thickness = 0, ior = 1;
+     SampledWavelengths lambda;
+ 
+-    SampledSpectrum Fr(Float mu, bool above) const {
++    PBRT_CPU_GPU SampledSpectrum Fr(Float mu, bool above) const {
+         // (No loss: from below as from above at the direction it refracts to.)
+         const Float s2 = 1 - Sqr(Clamp(mu, 0, 1));
+         const Float mu1 = SafeSqrt(1 - (above ? s2 : s2 * Sqr(eta)));
+@@ -46,12 +46,12 @@ struct Film {
+ // Glass under a film: as DielectricBxDF's walk over the facets, with the film's reflectance.
+ class FilmGlassBxDF {
+   public:
+-    FilmGlassBxDF(const Film &film, const TrowbridgeReitzDistribution &d, uint64_t seed)
++    PBRT_CPU_GPU FilmGlassBxDF(const Film &film, const TrowbridgeReitzDistribution &d, uint64_t seed)
+         : film(film), d(d), plain(film.eta, d), seed(seed) {
+         plain.SetMicrofacet(PunkRayMicrofacet::Walk, seed);
+     }
+ 
+-    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
++    PBRT_CPU_GPU SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
+         if (d.EffectivelySmooth() || wo.z == 0 || wi.z == 0)
+             return SampledSpectrum(0.f);
+         const bool reflect = SameHemisphere(wo, wi);
+@@ -76,9 +76,9 @@ class FilmGlassBxDF {
+         return mode == TransportMode::Radiance ? r / Sqr(etap) : r;
+     }
+     // (That of the glass alone: it only weighs.)
+-    Float PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags flags) const { return plain.PDF(wo, wi, mode, flags); }
++    PBRT_CPU_GPU Float PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags flags) const { return plain.PDF(wo, wi, mode, flags); }
+ 
+-    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
++    PBRT_CPU_GPU pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
+         if (wo.z == 0)
+             return {};
+         const bool smooth = d.EffectivelySmooth();
+@@ -127,7 +127,7 @@ class FilmGlassBxDF {
+ // which bends no light. What it doesn't reflect is absorbed, or goes straight on (pass).
+ class MirrorBxDF {
+   public:
+-    MirrorBxDF(const PunkRayClosureBxDF::Lobe &l, const TrowbridgeReitzDistribution &d, Float iorAbove, uint64_t seed,
++    PBRT_CPU_GPU MirrorBxDF(const PunkRayClosureBxDF::Lobe &l, const TrowbridgeReitzDistribution &d, Float iorAbove, uint64_t seed,
+                const SampledWavelengths &lambda, bool pass)
+         : d(d), schlick(l.type == T::GeneralizedSchlick), between(l.type == T::Dielectric), pass(pass), seed(seed), a(l.a), b(l.b), c(l.c), exponent(l.exponent) {
+         if (schlick) {
+@@ -139,9 +139,9 @@ class MirrorBxDF {
+         film = {1, l.y * iorAbove, l.z / iorAbove, lambda};
+     }
+ 
+-    bool Smooth() const { return d.EffectivelySmooth(); }
++    PBRT_CPU_GPU bool Smooth() const { return d.EffectivelySmooth(); }
+ 
+-    SampledSpectrum Fr(Float mu) const {
++    PBRT_CPU_GPU SampledSpectrum Fr(Float mu) const {
+         mu = Clamp(mu, 0, 1);
+         SampledSpectrum r;
+         if (between)
+@@ -156,7 +156,7 @@ class MirrorBxDF {
+         return r;
+     }
+ 
+-    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode) const {
++    PBRT_CPU_GPU SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode) const {
+         const Vector3f sum = wo + wi;
+         if (!SameHemisphere(wo, wi) || Smooth() || LengthSquared(sum) == 0)
+             return SampledSpectrum(0.f);
+@@ -169,7 +169,7 @@ class MirrorBxDF {
+         return r + PunkRayMicrosurface(d).ConductorMulti(wo, wi, rng, [&](Float x) { return Fr(x); }) / ci;
+     }
+ 
+-    Float PDF(Vector3f wo, Vector3f wi, TransportMode, BxDFReflTransFlags flags) const {
++    PBRT_CPU_GPU Float PDF(Vector3f wo, Vector3f wi, TransportMode, BxDFReflTransFlags flags) const {
+         const Vector3f sum = wo + wi;
+         if (!(flags & BxDFReflTransFlags::Reflection) || !SameHemisphere(wo, wi) || Smooth() || LengthSquared(sum) == 0)
+             return 0;
+@@ -180,7 +180,7 @@ class MirrorBxDF {
+         return pass ? pdf * Clamp(Fr(mu).Average(), .01f, 1) : pdf;
+     }
+ 
+-    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
++    PBRT_CPU_GPU pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
+         const bool through = pass && (flags & BxDFReflTransFlags::Transmission), back = flags & BxDFReflTransFlags::Reflection;
+         if (!through && !back)
+             return {};
+@@ -228,10 +228,10 @@ class MirrorBxDF {
+ // cosine lobe stretched and sheared (MaterialX's fits). The rest of the light goes straight on (pass).
+ class SheenBxDF {
+   public:
+-    SheenBxDF(Float roughness, bool zeltner, bool pass) : alpha(Clamp(roughness, .01f, 1)), zeltner(zeltner), pass(pass) {}
++    PBRT_CPU_GPU SheenBxDF(Float roughness, bool zeltner, bool pass) : alpha(Clamp(roughness, .01f, 1)), zeltner(zeltner), pass(pass) {}
+ 
+     // The share it reflects.
+-    Float R(Float mu) const {
++    PBRT_CPU_GPU Float R(Float mu) const {
+         mu = std::abs(mu);
+         if (!zeltner)
+             return Clamp(PunkRaySheenLimitedAlbedo(mu, alpha), 0, 1);
+@@ -241,7 +241,7 @@ class SheenBxDF {
+         return Clamp(std::exp(-.5f * Sqr((mu - m) / s)) / (s * std::sqrt(2 * Pi)) + o, 0, 1);
+     }
+ 
+-    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode) const {
++    PBRT_CPU_GPU SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode) const {
+         if (!SameHemisphere(wo, wi))
+             return SampledSpectrum(0.f);
+         const Float co = AbsCosTheta(wo), ci = AbsCosTheta(wi);
+@@ -251,13 +251,13 @@ class SheenBxDF {
+         const Float most = std::max({Float(1), PunkRaySheenRawAlbedo(co, alpha), PunkRaySheenRawAlbedo(ci, alpha)});
+         return SampledSpectrum(PunkRayCharlieD(alpha, AbsCosTheta(wm)) * PunkRayAshikhminV(co, ci) / most);
+     }
+-    Float PDF(Vector3f wo, Vector3f wi, TransportMode, BxDFReflTransFlags flags) const {
++    PBRT_CPU_GPU Float PDF(Vector3f wo, Vector3f wi, TransportMode, BxDFReflTransFlags flags) const {
+         if (!(flags & BxDFReflTransFlags::Reflection) || !SameHemisphere(wo, wi))
+             return 0;
+         return (pass ? R(wo.z) : 1) * Density(wo, wi);
+     }
+ 
+-    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
++    PBRT_CPU_GPU pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode, BxDFReflTransFlags flags) const {
+         const bool through = pass && (flags & BxDFReflTransFlags::Transmission), back = flags & BxDFReflTransFlags::Reflection;
+         if (!through && !back)
+             return {};
+@@ -295,7 +295,7 @@ class SheenBxDF {
+ 
+   private:
+     // Of the directions it reflects to.
+-    Float Density(Vector3f wo, Vector3f wi) const {
++    PBRT_CPU_GPU Float Density(Vector3f wo, Vector3f wi) const {
+         if (wo.z < 0)
+             wo = -wo, wi = -wi;
+         if (zeltner) {
+@@ -310,11 +310,11 @@ class SheenBxDF {
+         const Vector3f wm = Normalize(sum);
+         return .5f * Inv2Pi + .5f * PunkRayCharlieD(alpha, wm.z) * wm.z / (4 * AbsDot(wo, wm));
+     }
+-    static Vector3f Side(Vector3f w) {
++    PBRT_CPU_GPU static Vector3f Side(Vector3f w) {
+         const Float s = std::sqrt(Sqr(w.x) + Sqr(w.y));
+         return s > 0 ? Vector3f(w.x / s, w.y / s, 0) : Vector3f(1, 0, 0);
+     }
+-    void Stretch(Float x, Float *a, Float *b) const {
++    PBRT_CPU_GPU void Stretch(Float x, Float *a, Float *b) const {
+         const Float y = alpha;
+         *a = (2.58126f * x + .813703f * y) * y / (1 + .310327f * x * x + 2.60994f * x * y);
+         *b = SafeSqrt(1 - x) * (y - 1) * y * y * y / (.0000254053f + 1.71228f * x - 1.71506f * x * y + 1.34174f * y * y);
+@@ -334,9 +334,9 @@ class LobeBxDF {
+         Point2f u;
+     };
+ 
+-    LobeBxDF() : diffuse() {}
++    PBRT_CPU_GPU LobeBxDF() : diffuse() {}
+     // outside: the IOR of what surrounds the material. pass: there is something below.
+-    LobeBxDF(const PunkRayClosureBxDF::Lobe &l, Float iorAbove, Float outside, uint64_t seed, const SampledWavelengths &lambda,
++    PBRT_CPU_GPU LobeBxDF(const PunkRayClosureBxDF::Lobe &l, Float iorAbove, Float outside, uint64_t seed, const SampledWavelengths &lambda,
+              bool regularize, bool pass)
+         : diffuse() {
+         TrowbridgeReitzDistribution d(l.ax, l.ay);
+@@ -390,14 +390,14 @@ class LobeBxDF {
+         }
+     }
+ 
+-    bool Soft() const { return kind == Kind::Diffuse || kind == Kind::Translucent; }
++    PBRT_CPU_GPU bool Soft() const { return kind == Kind::Diffuse || kind == Kind::Translucent; }
+ 
+     // Whether what it reflects, and what it lets through, has one direction only.
+-    bool DeltaR() const { return deltaR; }
+-    bool DeltaT() const { return deltaT; }
++    PBRT_CPU_GPU bool DeltaR() const { return deltaR; }
++    PBRT_CPU_GPU bool DeltaT() const { return deltaT; }
+ 
+     template <typename F>
+-    auto With(F &&func) const {
++    PBRT_CPU_GPU auto With(F &&func) const {
+         switch (kind) {
+         case Kind::Translucent: return func(translucent);
+         case Kind::Dielectric: return func(dielectric);
+@@ -407,14 +407,14 @@ class LobeBxDF {
+         default: return func(diffuse);
+         }
+     }
+-    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
++    PBRT_CPU_GPU SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
+         SampledSpectrum r = With([&](const auto &b) { return b.f(wo, wi, mode); });
+         return r * Radiance(wo, wi, mode);
+     }
+-    Float PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags flags = BxDFReflTransFlags::All) const {
++    PBRT_CPU_GPU Float PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags flags = BxDFReflTransFlags::All) const {
+         return With([&](const auto &b) { return b.PDF(wo, wi, mode, flags); });
+     }
+-    pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode,
++    PBRT_CPU_GPU pstd::optional<BSDFSample> Sample(Vector3f wo, RNG &rng, TransportMode mode,
+                                       BxDFReflTransFlags flags = BxDFReflTransFlags::All, Even *even = nullptr,
+                                       bool last = false) const {
+         pstd::optional<BSDFSample> bs = With([&](const auto &b) {
+@@ -438,7 +438,7 @@ class LobeBxDF {
+     }
+ 
+   private:
+-    Float Radiance(Vector3f wo, Vector3f wi, TransportMode mode) const {
++    PBRT_CPU_GPU Float Radiance(Vector3f wo, Vector3f wi, TransportMode mode) const {
+         if (density == 1 || mode != TransportMode::Radiance || SameHemisphere(wo, wi))
+             return 1;
+         return wo.z > 0 ? density : 1 / density;
+@@ -470,18 +470,18 @@ struct PunkRayClosureBxDF::Walk {
+     LobeBxDF lobe[Limits::Depth];
+     Float ior[Limits::Depth + 1];  // above each
+ 
+-    Walk(const PunkRayClosureBxDF &b, int root, RNG &rng)
++    PBRT_CPU_GPU Walk(const PunkRayClosureBxDF &b, int root, RNG &rng)
+         : b(b), rng(rng), levels(b.closure->levels.data()), choices(b.closure->choices.data()) {
+         ior[0] = b.iorAbove;
+         Enter(0, root);
+     }
+ 
+-    static bool Sheet(T t) { return t == T::Translucent || t == T::Subsurface; }
++    PBRT_CPU_GPU static bool Sheet(T t) { return t == T::Translucent || t == T::Subsurface; }
+ 
+-    const PunkRayClosureLevel &Level() const { return levels[level[k]]; }
+-    const Lobe &Inputs() const { return b.lobes[level[k]]; }
++    PBRT_CPU_GPU const PunkRayClosureLevel &Level() const { return levels[level[k]]; }
++    PBRT_CPU_GPU const Lobe &Inputs() const { return b.lobes[level[k]]; }
+ 
+-    void Enter(int at, int l) {
++    PBRT_CPU_GPU void Enter(int at, int l) {
+         k = at;
+         level[k] = l;
+         const Lobe &in = b.lobes[l];
+@@ -492,7 +492,7 @@ struct PunkRayClosureBxDF::Walk {
+     // The light goes on below lobe k: one of the levels there (false: none, or out through glass). The weight over
+     // the probability goes to *beta.
+     // inside: only levels with subsurface, none of their weights.
+-    bool Choose(SampledSpectrum *beta, bool *out, bool inside = false) {
++    PBRT_CPU_GPU bool Choose(SampledSpectrum *beta, bool *out, bool inside = false) {
+         const PunkRayClosureLevel &l = Level();
+         *out = false;
+         if (l.nBelow == 0) {
+@@ -532,12 +532,12 @@ struct PunkRayClosureBxDF::Walk {
+ 
+     // Light going down from level l with none beneath leaves, but for a coat or sheen over nothing (black). (From an opaque lobe
+     // only light that came from below goes down: paint seen from inside the glass it is on.)
+-    bool Exits(int l) const {
++    PBRT_CPU_GPU bool Exits(int l) const {
+         return levels[l].nBelow == 0 && !(b.lobes[l].type == T::Dielectric && b.lobes[l].mode == 0) && b.lobes[l].type != T::Sheen;
+     }
+ 
+     // What of the light that lobe k sends downwards leaves right away, without another lobe.
+-    SampledSpectrum Out(bool density) const {
++    PBRT_CPU_GPU SampledSpectrum Out(bool density) const {
+         const PunkRayClosureLevel &l = Level();
+         if (l.nBelow == 0)
+             return Exits(level[k]) ? (density ? SampledSpectrum(1.f) : Inputs().tint) : SampledSpectrum(0.f);
+@@ -552,7 +552,7 @@ struct PunkRayClosureBxDF::Walk {
+     }
+ 
+     // From below into the material: which of its patches is it. (Light inside glass meets the surface's lower side.)
+-    bool EnterBelow(SampledSpectrum *beta) {
++    PBRT_CPU_GPU bool EnterBelow(SampledSpectrum *beta) {
+         for (;;) {
+             bool out;
+             if (!Choose(beta, &out, b.inside[level[0]])) {
+@@ -563,11 +563,11 @@ struct PunkRayClosureBxDF::Walk {
+             }
+         }
+     }
+-    bool Transmits(int l) const { return b.lobes[l].type == T::Dielectric || b.lobes[l].type == T::Sheen; }
++    PBRT_CPU_GPU bool Transmits(int l) const { return b.lobes[l].type == T::Dielectric || b.lobes[l].type == T::Sheen; }
+ 
+-    bool Medium() const { return bool(b.sigma_a[level[k]]) || bool(b.sigma_s[level[k]]); }
++    PBRT_CPU_GPU bool Medium() const { return bool(b.sigma_a[level[k]]) || bool(b.sigma_s[level[k]]); }
+     // Through part dz of the medium under lobe k.
+-    SampledSpectrum Tr(Float dz, Vector3f w, bool density) const {
++    PBRT_CPU_GPU SampledSpectrum Tr(Float dz, Vector3f w, bool density) const {
+         if (!Medium() || dz <= 0)
+             return SampledSpectrum(1.f);
+         const SampledSpectrum &s = b.sigma_s[level[k]];
+@@ -578,7 +578,7 @@ struct PunkRayClosureBxDF::Walk {
+     }
+     // Goes from height *z (0: right under lobe k, 1: at the level beneath) along w. True: scattered on the way.
+     // Each wavelength's own free path, one of them drawn (balance heuristic).
+-    bool Travel(Float *z, Vector3f w, SampledSpectrum *beta) {
++    PBRT_CPU_GPU bool Travel(Float *z, Vector3f w, SampledSpectrum *beta) {
+         const Float dist = w.z < 0 ? 1 - *z : *z;
+         const int l = level[k];
+         if (!b.sigma_s[l]) {
+@@ -603,21 +603,21 @@ struct PunkRayClosureBxDF::Walk {
+     }
+ 
+     // How much smaller radiance is for its medium's IOR alone, before the light meets lobe k.
+-    Float Inside(Vector3f w, TransportMode mode) const {
++    PBRT_CPU_GPU Float Inside(Vector3f w, TransportMode mode) const {
+         return mode == TransportMode::Radiance ? Sqr(ior[w.z < 0 ? k : k + 1] / b.iorAbove) : 1;
+     }
+ 
+     // Colour of what lobe k reflects upwards.
+-    SampledSpectrum ReflectTint() const { return b.tint[level[k]] * Inputs().tint; }
++    PBRT_CPU_GPU SampledSpectrum ReflectTint() const { return b.tint[level[k]] * Inputs().tint; }
+ };
+ 
+ // A direction for a walk's seed. The compiler may round it differently from call to call; f and its diffuse part must
+ // still take the same walk.
+-static Point3i Key(Vector3f w) {
+-    return Point3i(int(std::lround(w.x * 4096)), int(std::lround(w.y * 4096)), int(std::lround(w.z * 4096)));
++PBRT_CPU_GPU static Point3i Key(Vector3f w) {
++    return Point3i(int(std::floor(w.x * 4096 + .5f)), int(std::floor(w.y * 4096 + .5f)), int(std::floor(w.z * 4096 + .5f)));
+ }
+ 
+-void PunkRayClosureBxDF::Finish() {
++PBRT_CPU_GPU void PunkRayClosureBxDF::Finish() {
+     flags = BxDFFlags::Unset;
+     total = 0;
+     bool reach[Limits::Levels] = {};
+@@ -676,7 +676,7 @@ void PunkRayClosureBxDF::Finish() {
+ }
+ 
+ template <bool Density>
+-SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo, Vector3f wi, TransportMode mode, RNG &rng,
++PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo, Vector3f wi, TransportMode mode, RNG &rng,
+                                              SampledSpectrum *diffuse) const {
+     // Densities need no scaling between media.
+     if (Density)
+@@ -877,7 +877,7 @@ SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo, Vector3f wi,
+     return sum;
+ }
+ 
+-SampledSpectrum PunkRayClosureBxDF::Sum(Vector3f wo, Vector3f wi, TransportMode mode, SampledSpectrum *diffuse) const {
++PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Sum(Vector3f wo, Vector3f wi, TransportMode mode, SampledSpectrum *diffuse) const {
+     SampledSpectrum sum(0.f);
+     if (diffuse)
+         *diffuse = sum;
+@@ -901,17 +901,17 @@ SampledSpectrum PunkRayClosureBxDF::Sum(Vector3f wo, Vector3f wi, TransportMode
+     return sum;
+ }
+ 
+-SampledSpectrum PunkRayClosureBxDF::f(Vector3f wo, Vector3f wi, TransportMode mode) const {
++PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::f(Vector3f wo, Vector3f wi, TransportMode mode) const {
+     return Sum(wo, wi, mode, nullptr);
+ }
+ 
+-SampledSpectrum PunkRayClosureBxDF::PunkRayDiffuseF(Vector3f wo, Vector3f wi, TransportMode mode) const {
++PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::PunkRayDiffuseF(Vector3f wo, Vector3f wi, TransportMode mode) const {
+     SampledSpectrum diffuse;
+     Sum(wo, wi, mode, &diffuse);
+     return diffuse;
+ }
+ 
+-Float PunkRayClosureBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags sampleFlags) const {
++PBRT_CPU_GPU Float PunkRayClosureBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags sampleFlags) const {
+     if (total <= 0 || wo.z == 0 || wi.z == 0)
+         return 0;
+     if (!(sampleFlags & (SameHemisphere(wo, wi) ? BxDFReflTransFlags::Reflection : BxDFReflTransFlags::Transmission)))
+@@ -933,7 +933,7 @@ Float PunkRayClosureBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDF
+     return sum;
+ }
+ 
+-pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo, Float uc, Point2f u, TransportMode mode,
++PBRT_CPU_GPU pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                                         BxDFReflTransFlags sampleFlags) const {
+     if (total <= 0 || wo.z == 0)
+         return {};
+diff --git a/src/pbrt/textures.cpp b/src/pbrt/textures.cpp
+index 9a2037d..d32f270 100644
+--- a/src/pbrt/textures.cpp
++++ b/src/pbrt/textures.cpp
+@@ -1920,7 +1920,6 @@ std::string SpectrumPunkRayGraphTexture::ToString() const {
+                         shader.graph.codeLength);
+ }
+ 
+-#ifndef PBRT_BUILD_GPU_RENDERER
+ SpectrumPunkRayClosureEmissionTexture *SpectrumPunkRayClosureEmissionTexture::Create(
+     const Transform &renderFromTexture, const TextureParameterDictionary &parameters, const FileLoc *loc, Allocator alloc) {
+     SpectrumPunkRayClosureEmissionTexture *t = alloc.new_object<SpectrumPunkRayClosureEmissionTexture>(alloc);
+@@ -1963,7 +1962,7 @@ SpectrumPunkRayClosureEmissionTexture *SpectrumPunkRayClosureEmissionTexture::Cr
+ }
+ 
+ template <typename TextureEvaluator>
+-SampledSpectrum SpectrumPunkRayClosureEmissionTexture::PunkRayEvaluate(TextureEvaluator texEval, const TextureEvalContext &ctx,
++PBRT_CPU_GPU SampledSpectrum SpectrumPunkRayClosureEmissionTexture::PunkRayEvaluate(TextureEvaluator texEval, const TextureEvalContext &ctx,
+                                                                        const SampledWavelengths &lambda, Normal3f n,
+                                                                        Vector3f wo) const {
+     auto value = [&](int i) {
+@@ -2026,15 +2025,20 @@ SampledSpectrum SpectrumPunkRayClosureEmissionTexture::PunkRayEvaluate(TextureEv
+     return sum;
+ }
+ 
+-SampledSpectrum SpectrumPunkRayClosureEmissionTexture::Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const {
++PBRT_CPU_GPU SampledSpectrum SpectrumPunkRayClosureEmissionTexture::PunkRayFrom(const TextureEvalContext &ctx,
++                                                                                const SampledWavelengths &lambda, Normal3f n,
++                                                                                Vector3f wo) const {
++    return PunkRayEvaluate(PunkRayGraphTextureEvaluator(n, wo), ctx, lambda, n, wo);
++}
++
++SampledSpectrum SpectrumPunkRayClosureEmissionTexture::PunkRayMean(const TextureEvalContext &ctx,
++                                                                   const SampledWavelengths &lambda) const {
+     return PunkRayEvaluate(UniversalTextureEvaluator(), ctx, lambda, ctx.n, Vector3f(0, 0, 0));
+ }
+ 
+ std::string SpectrumPunkRayClosureEmissionTexture::ToString() const {
+     return StringPrintf("[ SpectrumPunkRayClosureEmissionTexture closure: %s ]", closure.ToString());
+ }
+-#endif  // PBRT_BUILD_GPU_RENDERER
+-
+ // Punk Ray shading lookups (GPUPLAN L12)
+ PunkRayShadePosition PunkRayShadePosition::Create(const Transform &renderFromTexture,
+                                                   const TextureParameterDictionary &parameters,
+@@ -2395,11 +2399,7 @@ SpectrumTexture SpectrumTexture::Create(const std::string &name,
+         tex = SpectrumPunkRayGraphTexture::Create(renderFromTexture, parameters,
+                                                   spectrumType, loc, alloc);
+     else if (name == "punkrayclosureemission")
+-#ifndef PBRT_BUILD_GPU_RENDERER
+         tex = SpectrumPunkRayClosureEmissionTexture::Create(renderFromTexture, parameters, loc, alloc);
+-#else
+-        ErrorExit(loc, "%s: closure trees render on the CPU only so far.", name);
+-#endif
+     else
+         ErrorExit(loc, "%s: spectrum texture type unknown.", name);
+ 
+@@ -2443,7 +2443,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRayGraphTextureEvaluator::operator()(
+     if (const SpectrumPunkRayGraphTexture *t =
+             tex.CastOrNullptr<SpectrumPunkRayGraphTexture>())
+         return t->PunkRayEvaluate(ctx, ns, lambda, wo, dpdu, rayType);
+-#ifndef PBRT_BUILD_GPU_RENDERER
++#ifndef PBRT_IS_GPU_CODE
+     if (const SpectrumPunkRayClosureEmissionTexture *t =
+             tex.CastOrNullptr<SpectrumPunkRayClosureEmissionTexture>())
+         return t->PunkRayEvaluate(*this, ctx, lambda, ns, wo);
+@@ -2476,7 +2476,7 @@ bool PunkRayHasGraph(FloatTexture tex) {
+ bool PunkRayHasGraph(SpectrumTexture tex) {
+     if (!tex)
+         return false;
+-    if (tex.Is<SpectrumPunkRayGraphTexture>())
++    if (tex.Is<SpectrumPunkRayGraphTexture>() || tex.Is<SpectrumPunkRayClosureEmissionTexture>())
+         return true;
+     auto graph = [](auto t) { return PunkRayHasGraph(t); };
+     if (const SpectrumScaledTexture *t = tex.CastOrNullptr<SpectrumScaledTexture>())
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index c4a11a7..7f3776b 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1403,7 +1403,6 @@ class SpectrumPunkRayGraphTexture {
+     SpectrumType spectrumType;
+ };
+ 
+-#ifndef PBRT_BUILD_GPU_RENDERER
+ // What a closure tree emits (CLOSUREPLAN C4): "punkrayclosureemission", with the "closure" and "input<i>" of the material
+ // "punkrayclosure", for an area light's "punkrayltexture". It takes light's direction from the evaluator; without one it
+ // is the mean over the directions, by the cosine: what light sampling needs.
+@@ -1411,10 +1410,19 @@ class SpectrumPunkRayClosureEmissionTexture {
+   public:
+     SpectrumPunkRayClosureEmissionTexture(Allocator alloc) : closure(alloc), inputs(alloc) {}
+ 
+-    SampledSpectrum Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const;
++    // (On the GPU 0, as node graphs: only the kernels for emission graphs have it, through PunkRayFrom.)
++    PBRT_CPU_GPU SampledSpectrum Evaluate(TextureEvalContext ctx, SampledWavelengths lambda) const {
++#ifdef PBRT_IS_GPU_CODE
++        return SampledSpectrum(0.f);
++#else
++        return PunkRayMean(ctx, lambda);
++#endif
++    }
++    PBRT_CPU_GPU SampledSpectrum PunkRayFrom(const TextureEvalContext &ctx, const SampledWavelengths &lambda, Normal3f n, Vector3f wo) const;
++    SampledSpectrum PunkRayMean(const TextureEvalContext &ctx, const SampledWavelengths &lambda) const;
+     // wo: to the viewer; 0: none.
+     template <typename TextureEvaluator>
+-    SampledSpectrum PunkRayEvaluate(TextureEvaluator texEval, const TextureEvalContext &ctx, const SampledWavelengths &lambda,
++    PBRT_CPU_GPU SampledSpectrum PunkRayEvaluate(TextureEvaluator texEval, const TextureEvalContext &ctx, const SampledWavelengths &lambda,
+                                     Normal3f n, Vector3f wo) const;
+ 
+     static SpectrumPunkRayClosureEmissionTexture *Create(const Transform &renderFromTexture,
+@@ -1435,7 +1443,6 @@ class SpectrumPunkRayClosureEmissionTexture {
+     pstd::vector<Input> inputs;
+     Spectrum white;  // the working space's, as a light of 1
+ };
+-#endif
+ 
+ // SpectrumImageTexture Definition
+ class SpectrumImageTexture : public ImageTextureBase {
+diff --git a/src/pbrt/util/punkrayclosure.h b/src/pbrt/util/punkrayclosure.h
+index 005be74..8d83a21 100644
+--- a/src/pbrt/util/punkrayclosure.h
++++ b/src/pbrt/util/punkrayclosure.h
+@@ -44,9 +44,16 @@ enum class PunkRayLobeType : uint8_t {
+ };
+ 
+ // The most one material may have; the walk of C2 keeps its state in arrays of these sizes.
++// GPU builds: a kernel keeps them on its stack. (Standard Surface and OpenPBR whole: 11 levels, 25 choices, 25 inputs, depth 4.)
+ struct PunkRayClosureLimits {
+-    static constexpr int Depth = 8;  // lobes on top of each other
+-    static constexpr int Levels = 32, Choices = 64, Factors = 256, Inputs = 128, Media = 16, Params = 13;
++#ifdef PBRT_BUILD_GPU_RENDERER
++    static constexpr int Depth = 6;  // lobes on top of each other
++    static constexpr int Levels = 16, Choices = 40, Inputs = 48;
++#else
++    static constexpr int Depth = 8;
++    static constexpr int Levels = 32, Choices = 64, Inputs = 128;
++#endif
++    static constexpr int Factors = 256, Media = 16, Params = 13;
+ };
+ 
+ // A parameter: a constant, or input number texture of the material.
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 7e131ee..1abc133 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -271,9 +271,22 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             if (lambda.SecondaryTerminated())
+                 pixelSampleState.lambda[w.pixelIndex] = lambda;
+ 
++            // Punk Ray (CLOSUREPLAN C5): the calls all kernels share don't know closure trees on the GPU.
++            constexpr bool OwnKernel = std::is_same_v<ConcreteBxDF, PunkRayClosureBxDF>;
++            auto diffuseF = [&](Vector3f wi) {
++                if constexpr (OwnKernel)
++                    return bsdf.PunkRayDiffuseF<ConcreteBxDF>(woBsdf, wi);
++                else
++                    return bsdf.PunkRayDiffuseF(woBsdf, wi);
++            };
++
+             // Regularize BSDF, if appropriate
+-            if (regularize && w.anyNonSpecularBounces)
+-                bsdf.Regularize();
++            if (regularize && w.anyNonSpecularBounces) {
++                if constexpr (OwnKernel)
++                    bsdf.PunkRayRegularize<ConcreteBxDF>();
++                else
++                    bsdf.Regularize();
++            }
+ 
+             // Initialize _VisibleSurface_ at first intersection if necessary
+             if (w.depth == 0 && initializeVisibleSurface) {
+@@ -306,7 +319,11 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     Point2f(0.756135, 0.731258), Point2f(0.516165, 0.152852),
+                     Point2f(0.180888, 0.214174), Point2f(0.898579, 0.503897)};
+ 
+-                SampledSpectrum albedo = bsdf.rho(woBsdf, ucRho, uRho);
++                SampledSpectrum albedo;
++                if constexpr (OwnKernel)
++                    albedo = bsdf.PunkRayRho<ConcreteBxDF>(woBsdf, ucRho, uRho);
++                else
++                    albedo = bsdf.rho(woBsdf, ucRho, uRho);
+ 
+                 pixelSampleState.visibleSurface[w.pixelIndex] =
+                     VisibleSurface(isect, albedo, lambda);
+@@ -386,7 +403,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                              : bounces && PunkRayBounceNeedsShare(*bsdfSample, bounces->state))
+                     share = bsdf.PunkRaySampleHasShare()
+                                 ? SampledSpectrum(bsdfSample->IsDiffuse() ? 1.f : 0.f)
+-                                : PunkRayLpeDiffuseShare(bsdf.PunkRayDiffuseF(woBsdf, wi),
++                                : PunkRayLpeDiffuseShare(diffuseF(wi),
+                                                          bsdf.f<ConcreteBxDF>(woBsdf, wi));
+                 if (lpeFirst) {
+                     lpeS->kind = bsdfSample->IsTransmission() ? PunkRayLpeKindTransmission
+@@ -581,7 +598,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                                             ? PunkRayLpeKindTransmission
+                                             : PunkRayLpeKindReflection;
+                         lpeS->neeShare =
+-                            PunkRayLpeDiffuseShare(bsdf.PunkRayDiffuseF(woBsdf, wi), f);
++                            PunkRayLpeDiffuseShare(diffuseF(wi), f);
+                     } else {
+                         lpeS->neeKind = lpeS->kind;
+                         lpeS->neeShare = lpeS->share;
+-- 
+2.43.0
+
