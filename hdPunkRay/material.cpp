@@ -1742,7 +1742,8 @@ struct _MtlxMapper {
 
 struct _ClosureWriter {
     _Builder &b;
-    std::string text = {}, params = {};
+    std::string text = {};
+    std::vector<std::string> inputTextures = {};  // $0, $1, ...
     bool seeThrough = false;  // light can get in: glass, a leaf, subsurface
     bool refracts = false;
     std::vector<std::string> notes = {};
@@ -1789,7 +1790,7 @@ struct _ClosureWriter {
 
     enum class Kind { Float, Color, Vector };
 
-    int count = 0, nInputs = 0;
+    int count = 0;
     std::map<std::string, std::string> done = {}, textures = {};
 
     void Note(const std::string &s) {
@@ -1805,9 +1806,26 @@ struct _ClosureWriter {
     }
 
     std::string TextureInput(const std::string &tex) {
-        const std::string name = "input" + std::to_string(nInputs);
-        params += " \"texture " + name + "\" " + HdPunkRay_Quote(tex);
-        return "$" + std::to_string(nInputs++);
+        inputTextures.push_back(tex);
+        return "$" + std::to_string(inputTextures.size() - 1);
+    }
+
+    // The closure's text and its textures. Only those the text names: a weight that went into the color, say, is left
+    // over, and pbrt stops at a parameter that nothing uses.
+    std::string Closure(const std::string &out) const {
+        const std::string all = text + out;
+        std::string s = " \"string closure\" " + HdPunkRay_Quote(all);
+        for (size_t i = 0; i < inputTextures.size(); ++i) {
+            const std::string name = std::to_string(i), ref = "$" + name;
+            for (size_t p = all.find(ref); p != std::string::npos; p = all.find(ref, p + 1)) {
+                const size_t end = p + ref.size();
+                if (end < all.size() && all[end] >= '0' && all[end] <= '9')
+                    continue;  // $1 in $12
+                s += " \"texture input" + name + "\" " + HdPunkRay_Quote(inputTextures[i]);
+                break;
+            }
+        }
+        return s;
     }
 
     // GGX alphas. A roughness image without anisotropy stays an image, squared.
@@ -3447,7 +3465,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         d.writeReflectance = false;
         d.baseColor = plain.baseColor;
         d.uvPrimvar = plain.uvPrimvar;
-        d.otherParams = " \"string closure\" " + HdPunkRay_Quote(w.text + "out bsdf=" + root) + w.params;
+        d.otherParams = w.Closure("out bsdf=" + root);
         if (layering == "albedo")
             d.otherParams += " \"string layering\" \"albedo\"";
         w.Interior(&b.desc);
@@ -3468,8 +3486,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
                 if (light != "none") {
                     d.emissionTexture = b.prefix + "_glow";
                     b.desc.textures += "Texture " + HdPunkRay_Quote(d.emissionTexture) +
-                                       " \"spectrum\" \"punkrayclosureemission\" \"string closure\" " +
-                                       HdPunkRay_Quote(e.text + "out edf=" + light) + e.params + "\n";
+                                       " \"spectrum\" \"punkrayclosureemission\"" + e.Closure("out edf=" + light) + "\n";
                 }
             } catch (const _ClosureWriter::Unsupported &u) {
                 w.Note(u.what + " (light it emits) isn't supported");
