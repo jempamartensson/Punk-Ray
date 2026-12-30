@@ -1,0 +1,222 @@
+From 6b0fdd9d826332b91fb169beee015833e1414734 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 30 Dec 2026 11:08:57 +0100
+Subject: [PATCH 248/249] Punk Ray: CLOSUREPLAN C6: internal_reflection on
+ diffuse closure lobes
+
+OpenPBR's base_color is what is seen through the gloss above it; the lobe's
+own albedo is higher. "internal_reflection" (K) inverts that at each shading
+point. Default 0: the color is the albedo, as before.
+
+Test PunkRayAPI.ClosureEdits* (also covers the commit before).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/materials.cpp           |  14 +++-
+ src/pbrt/punkrayapi_test.cpp     | 121 +++++++++++++++++++++++++++++++
+ src/pbrt/util/punkrayclosure.cpp |   7 +-
+ src/pbrt/util/punkrayclosure.h   |   3 +
+ 4 files changed, 138 insertions(+), 7 deletions(-)
+
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 80ac65f..5e47109 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -1085,6 +1085,12 @@ PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator
+         o.mode = 0;
+         // (By place in PunkRayClosureParams' table.)
+         auto in = [&](int k) { return value(lobe.in[k]); };
++        // Input 1 of a diffuse lobe, behind a border that keeps input k of its light in.
++        auto albedo = [&](int k) {
++            const SampledSpectrum c = Clamp(in(1), 0, 1);
++            const Float K = Clamp(in(k)[0], 0, .99f);
++            return K > 0 ? c / (SampledSpectrum(1.f) - K * (SampledSpectrum(1.f) - c)) : c;
++        };
+         auto alpha = [&](int k) {
+             const PunkRayClosureInput &c = closure.inputs[lobe.in[k]];
+             o.ax = c.texture < 0 ? c.v[0] : in(k)[0];
+@@ -1130,11 +1136,11 @@ PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator
+         case PunkRayLobeType::Subsurface:  // (its inputs are the interior medium's)
+             o.a = SampledSpectrum(1.f);
+             break;
+-        case PunkRayLobeType::Translucent:  // weight color
+-            o.a = Clamp(in(1), 0, 1);
++        case PunkRayLobeType::Translucent:  // weight color N internal_reflection
++            o.a = albedo(3);
+             break;
+-        default:  // weight color roughness
+-            o.a = Clamp(in(1), 0, 1);
++        default:  // weight color roughness N (energy_compensation) internal_reflection
++            o.a = albedo(lobe.type == PunkRayLobeType::OrenNayar ? 5 : 4);
+             o.x = Clamp(in(2)[0], 0, 1);
+         }
+         b.tint[l] = closure.Product(lev.tint, true, value);
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index a97afc2..76c1cac 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -2248,6 +2248,127 @@ TEST(PunkRayAPI, NormalMapEditsWavefront) {
+     RunNormalMapEdits(true);
+ }
+ 
++// CLOSUREPLAN C6 live edits: an object with a closure material and a texture of its own is added to a world, then
++// the material's and an emission texture's tree grow and shrink; each image equals a cold render. (An added material
++// or texture was freed with its first edit, and what it kept in vectors ended up in the memory freed with the edit
++// after. MALLOC_PERTURB_=170 shows either.)
++static void RunClosureEdits(bool wavefront) {
++    Options->wavefront = wavefront;
++    const std::string dir =
++        (std::filesystem::temp_directory_path() / StringPrintf("punkray_closure_%d", getpid())).string();
++    std::filesystem::create_directories(dir);
++    const char *trees[] = {
++        "a = oren_nayar_diffuse color=$1; w = dielectric ior=1.8 roughness=.2,.2 weight=$0; "
++        "l = layer top=w base=a; out bsdf=l",
++        "a = oren_nayar_diffuse color=$1 weight=$0; out bsdf=a",
++        "a = oren_nayar_diffuse color=$1; g = conductor roughness=.1,.1; m = mix fg=g bg=a mix=$0; "
++        "w = dielectric ior=1.5 roughness=.05,.05; l = layer top=w base=m; s = sheen weight=.5; t = layer top=s base=l; "
++        "out bsdf=t"};
++    const char *glows[] = {"e = uniform color=$1; m = mix fg=e mix=$0; out edf=m",
++                           "e = uniform color=.5,1,2; f = uniform color=$1; m = mix fg=e bg=f mix=$0; out edf=m"};
++    struct Step { const char *name; int tree, glow; Float scale; };  // scale: the added texture's
++    const Step steps[] = {{"added", 0, 0, 8}, {"small", 1, 0, 8}, {"again", 0, 0, 8}, {"scaled", 0, 0, 5},
++                          {"large", 2, 0, 5}, {"glows", 2, 1, 5}, {"masked", 0, 0, 3}, {"end", 1, 1, 3}};
++    struct Made {
++        api::TextureHandle tint, own, glow;
++        api::MaterialHandle material;
++    };
++    auto checks = [](Float u, Float v) {
++        return api::Params().Float("uscale", u).Float("vscale", v);
++    };
++    auto params = [&](const char *closure, const Made &m) {
++        // (All use both: SetParams takes no parameter away.)
++        return api::Params().String("closure", closure).Texture("input0", m.own).Texture("input1", m.tint);
++    };
++    auto ownParams = [&](const Step &s) { return checks(s.scale, 4).Float("tex1", 0.1f).Float("tex2", 0.9f); };
++    // The scene without the object. (A first closure material with textures
++    // would build a wavefront world again.)
++    auto base = [&](api::Scene &sc, api::TextScene &ts, const Step &s, Made *m) {
++        ASSERT_TRUE(ts.Update(StringPrintf(R"(
++Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/e.pfm"
++Sampler "independent" "integer pixelsamples" 8
++Integrator "volpath" "integer maxdepth" 4
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  0 0 5 1]
++Camera "perspective" "float fov" 50
++WorldBegin
++LightSource "infinite" "rgb L" [0.3 0.3 0.3]
++LightSource "distant" "point3 from" [2 3 -4] "point3 to" [0 0 0] "rgb L" [2 2 2]
++Texture "ground" "float" "checkerboard" "float tex1" 0.4 "float tex2" 0.6
++Material "punkrayclosure" "string closure" "a = oren_nayar_diffuse weight=$0; out bsdf=a" "texture input0" "ground"
++Shape "bilinearmesh" "point3 P" [-4 -1 -4  4 -1 -4  -4 -1 4  4 -1 4] "integer punkrayprimid" 2
++)", dir.c_str())).ok);
++        m->tint = sc.CreateSpectrumTexture(
++            "checkerboard", checks(4, 8).Rgb("tex1", api::RGB(.1f, .2f, .7f)).Rgb("tex2", api::RGB(.7f, .3f, .1f)));
++        ASSERT_TRUE(bool(m->tint));
++    };
++    auto add = [&](api::Scene &sc, const Step &s, Made *m) {
++        m->own = sc.CreateFloatTexture("checkerboard", ownParams(s));
++        m->glow = sc.CreateSpectrumTexture("punkrayclosureemission", params(glows[s.glow], *m));
++        m->material = sc.CreateMaterial("punkrayclosure", params(trees[s.tree], *m));
++        api::ShapeBinding b;
++        b.material = m->material;
++        ASSERT_TRUE(bool(sc.CreateShape("sphere", api::Params().Float("radius", 1).Int("punkrayprimid", 1), b)));
++    };
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    auto render = [&](api::Scene &scene, const std::string &file, bool kept) {
++        Options->imageFile = dir + "/" + file;
++        api::Scene::CommitReport report;
++        ASSERT_TRUE(scene.Commit(&report).ok);
++        for (const std::string &r : report.rebuilt)
++            EXPECT_FALSE(kept && PunkRayCacheAcrossWorlds() && r == "world") << file;
++        ASSERT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++    };
++    {
++        punkrayWorldFromRender.reset();
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        Made m;
++        base(*scene, ts, steps[0], &m);
++        render(*scene, "first.pfm", false);
++        for (const Step &s : steps) {
++            if (&s == steps)
++                add(*scene, s, &m);
++            else {
++                ASSERT_TRUE(scene->SetParams(m.own, ownParams(s)).ok);
++                ASSERT_TRUE(scene->SetParams(m.glow, params(glows[s.glow], m)).ok);
++                ASSERT_TRUE(scene->SetParams(m.material, params(trees[s.tree], m)).ok);
++            }
++            render(*scene, std::string("warm_") + s.name + ".pfm", true);
++        }
++        punkrayWorldFromRender.reset();
++    }
++    std::string why;
++    for (const Step &s : steps) {
++        std::unique_ptr<api::Scene> scene = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(scene)) << st.message;
++        api::TextScene ts(*scene, "srgb");
++        Made m;
++        base(*scene, ts, s, &m);
++        add(*scene, s, &m);
++        render(*scene, std::string("cold_") + s.name + ".pfm", false);
++        punkrayWorldFromRender.reset();
++        EXPECT_TRUE(SameImage(dir + "/warm_" + s.name + ".pfm", dir + "/cold_" + s.name + ".pfm", &why))
++            << s.name << ": " << why;
++    }
++    EXPECT_FALSE(SameImage(dir + "/cold_small.pfm", dir + "/cold_large.pfm", &why));
++    EXPECT_FALSE(SameImage(dir + "/cold_again.pfm", dir + "/cold_scaled.pfm", &why));
++    Options->imageFile.clear();
++    Options->wavefront = false;
++    std::filesystem::remove_all(dir);
++}
++
++TEST(PunkRayAPI, ClosureEdits) {
++    RunClosureEdits(false);
++}
++
++TEST(PunkRayAPI, ClosureEditsWavefront) {
++    RunClosureEdits(true);
++}
++
+ // PERFPLAN P12 products: cooked chunks become product files (object space).
+ // A second scene renders the same image from them without cooking; a moved
+ // procedural hits them too; a changed knob misses; a damaged file is a miss.
+diff --git a/src/pbrt/util/punkrayclosure.cpp b/src/pbrt/util/punkrayclosure.cpp
+index 063beec..095d5a7 100644
+--- a/src/pbrt/util/punkrayclosure.cpp
++++ b/src/pbrt/util/punkrayclosure.cpp
+@@ -25,11 +25,12 @@ const std::vector<P> &PunkRayClosureParams(T type) {
+         white{P::Color, "color", {1, 1, 1}, nullptr}, retro{P::Choice, "retroreflective", {0, 0, 0}, "false|true"},
+         film{P::Float, "thinfilm_thickness", {0, 0, 0}, nullptr}, filmIor{P::Float, "thinfilm_ior", {1.5f, 1.5f, 1.5f}, nullptr},
+         ggx{P::Choice, "distribution", {0, 0, 0}, "ggx"}, mode{P::Choice, "scatter_mode", {0, 0, 0}, "R|T|RT"},
++        inside{P::Float, "internal_reflection", {0, 0, 0}, nullptr},
+         absorption{P::Vector, "absorption", {0, 0, 0}, nullptr}, g{P::Float, "anisotropy", {0, 0, 0}, nullptr};
+     static const std::vector<P> table[] = {
+-        {weight, grey, rough0, N, {P::Choice, "energy_compensation", {0, 0, 0}, "false|true"}},
+-        {weight, grey, rough0, N},
+-        {weight, white, N},
++        {weight, grey, rough0, N, {P::Choice, "energy_compensation", {0, 0, 0}, "false|true"}, inside},
++        {weight, grey, rough0, N, inside},
++        {weight, white, N, inside},
+         {weight, {P::Color, "tint", {1, 1, 1}, nullptr}, {P::Float, "ior", {1.5f, 1.5f, 1.5f}, nullptr}, rough2, retro, film, filmIor, N, tangent, ggx, mode},
+         {weight, {P::Color, "ior", {.183f, .421f, 1.373f}, nullptr}, {P::Color, "extinction", {3.424f, 2.346f, 1.770f}, nullptr}, rough2, retro, film, filmIor, N, tangent, ggx},
+         {weight, {P::Color, "color0", {1, 1, 1}, nullptr}, {P::Color, "color82", {1, 1, 1}, nullptr}, {P::Color, "color90", {1, 1, 1}, nullptr},
+diff --git a/src/pbrt/util/punkrayclosure.h b/src/pbrt/util/punkrayclosure.h
+index 8d83a21..b662f52 100644
+--- a/src/pbrt/util/punkrayclosure.h
++++ b/src/pbrt/util/punkrayclosure.h
+@@ -21,6 +21,9 @@
+ //  - add(A, B) with something below: A over B over it, when both let light through. Otherwise the sum of both.
+ //  - layer(A, vdf): the medium below A, down to the next lobe. "thickness" scales its coefficients, which are
+ //    otherwise optical depths between two lobes.
++//  - internal_reflection=K on a diffuse or translucent lobe: its color C is what is seen through the smooth border
++//    above (OpenPBR's base_color), which sends K of the diffuse light from below back down. The lobe's own albedo is
++//    then C / (1 - K (1 - C)): (1 - K) a / (1 - K a) = C. 0 (default): color is the albedo, as MaterialX's.
+ //  - a dielectric with scatter_mode T right under one with the same ior is the same surface: light that got through
+ //    leaves downwards ("open").
+ 
+-- 
+2.43.0
+
