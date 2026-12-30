@@ -1,0 +1,142 @@
+From 3174a1c58a592950b9576d74a27d471f46babe64 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 30 Dec 2026 12:34:24 +0100
+Subject: [PATCH 249/249] Punk Ray (CLOSUREPLAN C3): no white specks from gloss
+ in albedo scaling
+
+A gloss lobe was picked by its reflectance and then left by reflection as often
+as Fresnel says again; those samples weighed 1 / p. It now always reflects,
+with Fresnel in the weight, and its density says so too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/punkrayclosurebxdf.cpp      | 39 ++++++++++++++++++++++++--
+ src/pbrt/punkrayclosurebxdf_test.cpp | 41 ++++++++++++++++++++++++++++
+ 2 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index a6a9e76..5cae667 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -390,6 +390,21 @@ class LobeBxDF {
+         }
+     }
+ 
++    // Glass that only reflects, rough (albedo scaling): the facets always reflect and Fresnel is in the weight. Its own Sample
++    // leaves by reflection as often as Fresnel says; those that don't are lost, though the lobe was picked by its reflectance.
++    PBRT_CPU_GPU bool Gloss() const { return (kind == Kind::Dielectric || kind == Kind::FilmGlass) && !deltaR; }
++    PBRT_CPU_GPU static Float GlossPDF(const TrowbridgeReitzDistribution &d, Vector3f wo, Vector3f wi) {
++        const Vector3f sum = wo + wi;
++        if (wo.z <= 0 || wi.z <= 0 || LengthSquared(sum) == 0)
++            return 0;
++        const Vector3f wm = Normalize(sum);
++        const Float w = PunkRayMicrosurface(d).MultiPdfWeight();
++        return (1 - w) * d.PDF(wo, wm) / (4 * AbsDot(wo, wm)) + w * wi.z * InvPi;
++    }
++    PBRT_CPU_GPU static Vector3f GlossSample(const TrowbridgeReitzDistribution &d, Vector3f wo, Float uc, Point2f u) {
++        return uc < PunkRayMicrosurface(d).MultiPdfWeight() ? SampleCosineHemisphere(u) : Reflect(wo, d.Sample_wm(wo, u));
++    }
++
+     PBRT_CPU_GPU bool Soft() const { return kind == Kind::Diffuse || kind == Kind::Translucent; }
+ 
+     // Whether what it reflects, and what it lets through, has one direction only.
+@@ -877,6 +892,13 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo,
+     return sum;
+ }
+ 
++PBRT_CPU_GPU inline TrowbridgeReitzDistribution Facets(const PunkRayClosureBxDF::Lobe &l, bool regularize) {
++    TrowbridgeReitzDistribution d(l.ax, l.ay);
++    if (regularize)
++        d.Regularize();
++    return d;
++}
++
+ // Albedo scaling (C3), after Weidlich and Wilkie 2007 and MaterialX: the levels as one flat sum. Seen from above only.
+ struct PunkRayClosureBxDF::Flat {
+     SampledSpectrum t[Limits::Levels];  // what of the light reaches the level (0: none)
+@@ -957,7 +979,8 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::FlatSum(const Flat &flat, Vecto
+         if (diffuse && lobe.Soft())
+             *diffuse += v;
+         if (pdf)
+-            *pdf += flat.p[l] * lobe.PDF(wo, wi, mode, BxDFReflTransFlags::Reflection);
++            *pdf += flat.p[l] * (lobe.Gloss() ? LobeBxDF::GlossPDF(Facets(lobes[l], regularize), wo, wi)
++                                              : lobe.PDF(wo, wi, mode, BxDFReflTransFlags::Reflection));
+     }
+     return r;
+ }
+@@ -1059,7 +1082,19 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo
+         if (pick < 0)
+             return {};
+         const LobeBxDF lobe(lobes[pick], flat.ior[pick], iorAbove, seed, lambda, regularize, false);
+-        LobeBxDF::Even even{true, true, Clamp(uc / flat.p[pick], 0, OneMinusEpsilon), u};
++        uc = Clamp(uc / flat.p[pick], 0, OneMinusEpsilon);
++        if (lobe.Gloss()) {
++            const TrowbridgeReitzDistribution d = Facets(lobes[pick], regularize);
++            const Vector3f wi = LobeBxDF::GlossSample(d, wo, uc, u);
++            const Float pdf = LobeBxDF::GlossPDF(d, wo, wi);
++            if (!(pdf > 0))
++                return {};
++            const SampledSpectrum w = flat.t[pick] * tint[pick] * lobes[pick].tint * lobe.f(wo, wi, mode) / (pdf * flat.p[pick]);
++            if (!w)
++                return {};
++            return BSDFSample(w, flip ? -wi : wi, 1, BxDFFlags::GlossyReflection, 1, true);
++        }
++        LobeBxDF::Even even{true, true, uc, u};
+         RNG rng(Hash(seed, wo, 3), Hash(uc, u));
+         pstd::optional<BSDFSample> bs = lobe.Sample(wo, rng, mode, BxDFReflTransFlags::Reflection, &even, true);
+         if (!bs || bs->wi.z <= 0)
+diff --git a/src/pbrt/punkrayclosurebxdf_test.cpp b/src/pbrt/punkrayclosurebxdf_test.cpp
+index a7efe4c..a2d3e15 100644
+--- a/src/pbrt/punkrayclosurebxdf_test.cpp
++++ b/src/pbrt/punkrayclosurebxdf_test.cpp
+@@ -185,6 +185,47 @@ TEST(PunkRayClosureBxDF, AlbedoScalingGlass) {
+     }
+ }
+ 
++// Gloss over a base by albedo scaling: samples add up to f, and they vary little (a gloss that is picked by its reflectance and then reflects by it again makes white specks).
++TEST(PunkRayClosureBxDF, AlbedoScalingNoSpecks) {
++    const char *gloss[] = {"dielectric ior=1.5 roughness=.3,.3", "dielectric ior=1.5 roughness=.1,.1", "dielectric ior=1.5 roughness=0,0",
++                           "dielectric ior=1.5 roughness=.2,.2 thinfilm_thickness=400 thinfilm_ior=1.33"};
++    for (const char *top : gloss)
++        for (double mu : {.9, .3}) {
++            ClosureScene s(StringPrintf("b = oren_nayar_diffuse color=.5,.5,.5; t = %s; x = layer top=t base=b; out bsdf=x", top), "\"string layering\" \"albedo\"");
++            RNG rng(7);
++            const int n = 200000;
++            const Vector3f wo(std::sqrt(1 - mu * mu), 0, mu);
++            double sum[2] = {}, sum2[2] = {};
++            for (int k = 0; k < n; ++k) {
++                SampledWavelengths lambda = SampledWavelengths::SampleVisible(rng.Uniform<Float>());
++                MaterialEvalContext ctx = {};
++                ctx.punkrayEtaOuter = 1;
++                PunkRayClosureBxDF b = s.material.Cast<PunkRayClosureMaterial>()->GetBxDF(UniversalTextureEvaluator(), ctx, lambda);
++                auto bs = b.Sample_f(wo, rng.Uniform<Float>(), {rng.Uniform<Float>(), rng.Uniform<Float>()}, TransportMode::Radiance);
++                // By the balance heuristic against uniform directions, as light sampling does it in a render.
++                auto pdf = [&](Vector3f wi) { return double(b.PDF(wo, wi, TransportMode::Radiance)); };
++                const double u = 1 / (2 * Pi);
++                double got = 0;
++                if (bs) {
++                    got = (bs->f * AbsCosTheta(bs->wi) / bs->pdf).Average();
++                    if (!bs->IsSpecular())
++                        got *= pdf(bs->wi) / (pdf(bs->wi) + u);
++                }
++                const Vector3f wi = SampleUniformHemisphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
++                got += (b.f(wo, wi, TransportMode::Radiance) * AbsCosTheta(wi)).Average() / (pdf(wi) + u);
++                bs = b.Sample_f(wo, rng.Uniform<Float>(), {rng.Uniform<Float>(), rng.Uniform<Float>()}, TransportMode::Radiance);
++                const double v[2] = {got, bs ? (bs->f * AbsCosTheta(bs->wi) / bs->pdf).Average() : 0};
++                for (int i = 0; i < 2; ++i)
++                    sum[i] += v[i], sum2[i] += v[i] * v[i];
++            }
++            double mean[2], se[2];
++            for (int i = 0; i < 2; ++i)
++                mean[i] = sum[i] / n, se[i] = std::sqrt((sum2[i] / n - Sqr(mean[i])) / n);
++            EXPECT_NEAR(mean[0], mean[1], 4.5 * std::hypot(se[0], se[1]) + 1e-3) << top << ", mu " << mu;
++            EXPECT_LT(se[1] * std::sqrt(double(n)), .8 * mean[1]) << top << ", mu " << mu;
++        }
++}
++
+ // Standard Surface and OpenPBR whole, every layer partly there and white: nothing is lost.
+ extern const std::string StandardSurface, OpenPbr;
+ TEST(PunkRayClosureBxDF, SurfaceGraphs) {
+-- 
+2.43.0
+
