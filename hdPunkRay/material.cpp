@@ -1947,13 +1947,7 @@ struct _ClosureWriter {
                     return Child(n, "fg", bottom, weight);
             } else
                 m = .5f;
-            // A leaf: only what the sheet reflects meets the gloss again.
-            const float before = under;
-            const HdMaterialNode2 *f = b.net.Upstream(n, TfToken("fg")), *g = b.net.Upstream(n, TfToken("bg"));
-            if (_Is(f, "ND_translucent_bsdf") != _Is(g, "ND_translucent_bsdf"))
-                under *= _Is(f, "ND_translucent_bsdf") ? 1 - m : m;
             const std::string fg = Child(n, "fg", bottom, weight * m), bg = Child(n, "bg", bottom, weight * (1 - m));
-            under = before;
             return Emit("mix", " fg=" + fg + " bg=" + bg + In(n, "mix", Kind::Float));
         }
         if (is("ND_add_bsdf") || is("ND_add_edf") || is("ND_add_vdf")) {
@@ -2068,7 +2062,9 @@ struct _ClosureWriter {
             return Emit("burley_diffuse", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + InsideIn());
         if (is("ND_translucent_bsdf")) {
             seeThrough = true;
-            return Emit("translucent", weightIn + In(n, "color", Kind::Color) + InsideIn());
+            // A leaf of OpenPBR or Standard Surface has their gloss on both sides.
+            return Emit("translucent", weightIn + In(n, "color", Kind::Color) + InsideIn() +
+                                           (under > 1e-4f ? " back_reflection=" + Number(under) : std::string()));
         }
         if (is("ND_dielectric_bsdf")) {
             seeThrough |= transmits && bottom, refracts |= transmits && bottom;
