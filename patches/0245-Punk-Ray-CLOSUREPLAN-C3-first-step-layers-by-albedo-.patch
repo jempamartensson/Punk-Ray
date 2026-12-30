@@ -1,0 +1,296 @@
+From e59b95f3e2679f05834b9fb0499a220b7855c769 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 30 Dec 2026 08:20:41 +0100
+Subject: [PATCH 245/249] Punk Ray (CLOSUREPLAN C3, first step): layers by
+ albedo scaling, opt-in
+
+"string layering" "albedo" on punkrayclosure: each lobe once, scaled by what the lobes above it let through, in place of
+the random walk (still the default). An approximation: 1.1-1.8x too bright on the test stacks. Opaque stacks only; glass
+and light through the surface are not done. AMD: whole OpenPBR 463 -> 96 ms per sample.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/materials.cpp               |   6 ++
+ src/pbrt/materials.h                 |   1 +
+ src/pbrt/punkrayclosurebxdf.cpp      | 136 +++++++++++++++++++++++++++
+ src/pbrt/punkrayclosurebxdf.h        |   7 ++
+ src/pbrt/punkrayclosurebxdf_test.cpp |  35 +++++++
+ 5 files changed, 185 insertions(+)
+
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 6b06e5a..1d83859 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -884,6 +884,11 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+     if (terms != "all" && terms != "one")
+         ErrorExit(loc, "punkrayclosure: \"terms\" is \"all\" or \"one\", not \"%s\".", terms);
+     m->oneTerm = terms == "one";
++    // How light gets through the layers: followed through them, or scaled by what each lets through (C3, an approximation).
++    const std::string layering = parameters.GetOneString("layering", "randomwalk");
++    if (layering != "randomwalk" && layering != "albedo")
++        ErrorExit(loc, "punkrayclosure: \"layering\" is \"randomwalk\" or \"albedo\", not \"%s\".", layering);
++    m->albedo = layering == "albedo";
+ 
+     std::string error;
+     std::vector<std::string> warnings;
+@@ -957,6 +962,7 @@ PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator
+     b.lambda = lambda;
+     b.iorAbove = ctx.punkrayEtaOuter;
+     b.nSamples = nSamples;
++    b.albedo = albedo;
+     // Per sample and place: the hits of one path choose on their own.
+     b.seed = Hash(PunkRayWalkSeed(lambda), ctx.p, ctx.wo);
+ 
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index bb8e94a..6ead727 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -1087,6 +1087,7 @@ class PunkRayClosureMaterial {
+     const PunkRayNormalMap *normalMap = nullptr;
+     int nSamples = 1;
+     bool oneTerm = false;
++    bool albedo = false;  // "layering" "albedo" (C3)
+ };
+ 
+ // CoatedConductorMaterial Definition
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index f3324ee..a6a9e76 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -877,12 +877,105 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo,
+     return sum;
+ }
+ 
++// Albedo scaling (C3), after Weidlich and Wilkie 2007 and MaterialX: the levels as one flat sum. Seen from above only.
++struct PunkRayClosureBxDF::Flat {
++    SampledSpectrum t[Limits::Levels];  // what of the light reaches the level (0: none)
++    Float ior[Limits::Levels];          // above it
++    Float p[Limits::Levels];            // the chance to sample it
++    int n;
++};
++
++PBRT_CPU_GPU void PunkRayClosureBxDF::Flatten(Float mu, Flat *flat) const {
++    const int n = flat->n = int(closure->levels.size());
++    Float most[Limits::Levels];
++    for (int l = 0; l < n; ++l)
++        flat->t[l] = SampledSpectrum(0.f), flat->ior[l] = iorAbove, flat->p[l] = 0, most[l] = 0;
++    auto arrive = [&](int i, const SampledSpectrum &t, Float ior) {
++        const int l = closure->choices[i].level;
++        const SampledSpectrum w = t * weight[i];
++        flat->t[l] += w;
++        // (Of several media above it, the one most light comes from.)
++        if (Float a = w.Average(); a > most[l])
++            most[l] = a, flat->ior[l] = ior;
++    };
++    for (int i = closure->surface; i < closure->surface + closure->nSurface; ++i)
++        if (weight[i])
++            arrive(i, SampledSpectrum(1.f), iorAbove);
++    Float sum = 0;
++    // (What lies beneath a level is made before it: its number is lower.)
++    for (int l = n - 1; l >= 0; --l) {
++        const PunkRayClosureLevel &lev = closure->levels[l];
++        if (!flat->t[l] || lev.open)
++            continue;
++        const Lobe &in = lobes[l];
++        const Float alpha = .5f * (in.ax + in.ay);
++        SampledSpectrum E(0.f);
++        Float ior = flat->ior[l];
++        switch (in.type) {
++        case T::Dielectric:
++            E = SampledSpectrum(in.x > ior ? PunkRayDielectricAlbedo(mu, alpha, in.x / ior) : FrDielectric(mu, in.x / ior));
++            ior = in.x;
++            break;
++        case T::GeneralizedSchlick:
++            E = Clamp(in.a + (in.c - in.a) * Pow<5>(1 - mu), 0, 1);
++            break;
++        case T::Conductor:
++            E = SampledSpectrum(1.f);
++            break;
++        case T::Sheen:
++            E = SampledSpectrum(SheenBxDF(in.x, in.mode == 1, true).R(mu));
++            break;
++        default:
++            E = in.a;
++        }
++        sum += flat->p[l] = (flat->t[l] * E).Average();
++        if (lev.nBelow == 0)
++            continue;
++        SampledSpectrum t = flat->t[l] * (SampledSpectrum(1.f) - E);
++        if (sigma_a[l])
++            t *= Exp(-2 * sigma_a[l]);
++        for (int i = lev.below; i < lev.below + lev.nBelow; ++i)
++            if (weight[i])
++                arrive(i, t, ior);
++    }
++    for (int l = 0; l < n; ++l)
++        flat->p[l] = sum > 0 ? flat->p[l] / sum : 0;
++}
++
++PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::FlatSum(const Flat &flat, Vector3f wo, Vector3f wi, TransportMode mode, Float *pdf,
++                                                    SampledSpectrum *diffuse) const {
++    SampledSpectrum r(0.f);
++    for (int l = 0; l < flat.n; ++l) {
++        if (!(flat.p[l] > 0))
++            continue;
++        // (Not "pass", also with something beneath: p has the chance of reflection in it already.)
++        const LobeBxDF lobe(lobes[l], flat.ior[l], iorAbove, seed, lambda, regularize, false);
++        if (lobe.DeltaR())
++            continue;
++        const SampledSpectrum v = flat.t[l] * tint[l] * lobes[l].tint * lobe.f(wo, wi, mode);
++        r += v;
++        if (diffuse && lobe.Soft())
++            *diffuse += v;
++        if (pdf)
++            *pdf += flat.p[l] * lobe.PDF(wo, wi, mode, BxDFReflTransFlags::Reflection);
++    }
++    return r;
++}
++
+ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Sum(Vector3f wo, Vector3f wi, TransportMode mode, SampledSpectrum *diffuse) const {
+     SampledSpectrum sum(0.f);
+     if (diffuse)
+         *diffuse = sum;
+     if (total <= 0 || wo.z == 0 || wi.z == 0)
+         return sum;
++    if (albedo) {
++        if (!SameHemisphere(wo, wi))
++            return sum;
++        const Float side = wo.z < 0 ? -1 : 1;
++        Flat flat;
++        Flatten(side * wo.z, &flat);
++        return FlatSum(flat, side * wo, side * wi, mode, nullptr, diffuse);
++    }
+     RNG rng(Hash(seed, Key(wo), 1), Hash(Key(wi)));
+     for (int i = closure->surface; i < closure->surface + closure->nSurface; ++i) {
+         if (!weight[i])
+@@ -916,6 +1009,16 @@ PBRT_CPU_GPU Float PunkRayClosureBxDF::PDF(Vector3f wo, Vector3f wi, TransportMo
+         return 0;
+     if (!(sampleFlags & (SameHemisphere(wo, wi) ? BxDFReflTransFlags::Reflection : BxDFReflTransFlags::Transmission)))
+         return 0;
++    if (albedo) {
++        if (!SameHemisphere(wo, wi))
++            return 0;
++        const Float side = wo.z < 0 ? -1 : 1;
++        Flat flat;
++        Flatten(side * wo.z, &flat);
++        Float pdf = 0;
++        FlatSum(flat, side * wo, side * wi, mode, &pdf, nullptr);
++        return pdf;
++    }
+     RNG rng(Hash(seed, Key(wo), 2), Hash(Key(wi)));
+     Float sum = 0;
+     for (int i = closure->surface; i < closure->surface + closure->nSurface; ++i) {
+@@ -937,6 +1040,39 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo
+                                                         BxDFReflTransFlags sampleFlags) const {
+     if (total <= 0 || wo.z == 0)
+         return {};
++    if (albedo) {
++        if (!(sampleFlags & BxDFReflTransFlags::Reflection))
++            return {};
++        const bool flip = wo.z < 0;
++        if (flip)
++            wo = -wo;
++        Flat flat;
++        Flatten(wo.z, &flat);
++        int pick = -1;
++        for (int l = 0; l < flat.n; ++l)
++            if (flat.p[l] > 0) {
++                pick = l;
++                if (uc < flat.p[l])
++                    break;
++                uc -= flat.p[l];
++            }
++        if (pick < 0)
++            return {};
++        const LobeBxDF lobe(lobes[pick], flat.ior[pick], iorAbove, seed, lambda, regularize, false);
++        LobeBxDF::Even even{true, true, Clamp(uc / flat.p[pick], 0, OneMinusEpsilon), u};
++        RNG rng(Hash(seed, wo, 3), Hash(uc, u));
++        pstd::optional<BSDFSample> bs = lobe.Sample(wo, rng, mode, BxDFReflTransFlags::Reflection, &even, true);
++        if (!bs || bs->wi.z <= 0)
++            return {};
++        // The lobe's own weight: a walk over the facets doesn't sample by PDF(), which only balances (as in the walk below).
++        const SampledSpectrum w = flat.t[pick] * tint[pick] * lobes[pick].tint * bs->f / (bs->pdf * flat.p[pick]);
++        if (!w)
++            return {};
++        bs = BSDFSample(w, flip ? -bs->wi : bs->wi, 1,
++                        BxDFFlags::Reflection | (lobe.DeltaR() ? BxDFFlags::Specular : lobe.Soft() ? BxDFFlags::Diffuse : BxDFFlags::Glossy),
++                        1, true);
++        return bs;
++    }
+     // One of the surface's levels, by weight.
+     Float left = uc * total, share = 0;
+     int pick = -1;
+diff --git a/src/pbrt/punkrayclosurebxdf.h b/src/pbrt/punkrayclosurebxdf.h
+index d37082a..96d3d0f 100644
+--- a/src/pbrt/punkrayclosurebxdf.h
++++ b/src/pbrt/punkrayclosurebxdf.h
+@@ -77,6 +77,7 @@ class PunkRayClosureBxDF {
+     Float iorAbove = 1;
+     SampledWavelengths lambda;
+     int nSamples = 1;
++    bool albedo = false;  // layers by albedo scaling (C3): an approximation, no walk
+     // Set for what the surface reaches only.
+     Lobe lobes[Limits::Levels];  // of each level
+     SampledSpectrum tint[Limits::Levels];  // of each level
+@@ -92,6 +93,12 @@ class PunkRayClosureBxDF {
+                                           SampledSpectrum *diffuse = nullptr) const;
+     PBRT_CPU_GPU SampledSpectrum Sum(Vector3f wo, Vector3f wi, TransportMode mode, SampledSpectrum *diffuse) const;
+ 
++    // Albedo scaling: each level's lobe times what the lobes above it let through.
++    struct Flat;
++    PBRT_CPU_GPU void Flatten(Float mu, Flat *flat) const;
++    PBRT_CPU_GPU SampledSpectrum FlatSum(const Flat &flat, Vector3f wo, Vector3f wi, TransportMode mode, Float *pdf,
++                                         SampledSpectrum *diffuse) const;
++
+     BxDFFlags flags = BxDFFlags::Unset;
+     Float total = 0;  // of the surface's weights
+     bool exits[Limits::Levels] = {};  // there is an inside (glass, subsurface); else a stack seen alike from both sides
+diff --git a/src/pbrt/punkrayclosurebxdf_test.cpp b/src/pbrt/punkrayclosurebxdf_test.cpp
+index 7cd09bb..cb23c4e 100644
+--- a/src/pbrt/punkrayclosurebxdf_test.cpp
++++ b/src/pbrt/punkrayclosurebxdf_test.cpp
+@@ -121,6 +121,41 @@ TEST(PunkRayClosureBxDF, Lossless) {
+     }
+ }
+ 
++// Albedo scaling (C3): what it samples is what f says, and one lobe alone is the exact one.
++TEST(PunkRayClosureBxDF, AlbedoScaling) {
++    const std::string flat = "\"string layering\" \"albedo\"";
++    const std::vector<Float> mu = {1, .5f, .2f};
++    const std::string cases[] = {
++        "x = conductor roughness=.3,.3; out bsdf=x",
++        "x = generalized_schlick color0=.1,.4,.7 roughness=.5,.5; out bsdf=x",
++        "x = oren_nayar_diffuse color=.7; out bsdf=x",
++        "x = sheen color=1 roughness=.3; out bsdf=x",
++        "b = oren_nayar_diffuse color=.8,.35,.05; t = dielectric roughness=.3,.3; x = layer top=t base=b; out bsdf=x",
++        "b = conductor roughness=.4,.4; l = dielectric roughness=.3,.3; w = dielectric ior=1.33 roughness=.25,.25; "
++        "m = layer top=l base=b; x = layer top=w base=m; out bsdf=x",
++        "d = oren_nayar_diffuse color=.5; m = conductor roughness=.4,.4; b = mix fg=m bg=d mix=.4; c = dielectric roughness=.3,.3 weight=.6; "
++        "h = sheen color=1 roughness=.3; l = layer top=c base=b; x = layer top=h base=l; out bsdf=x"};
++    int i = 0;
++    for (const std::string &text : cases) {
++        SCOPED_TRACE(text);
++        const PunkRayGonioResult r = Measure(text, mu, 1 << 17, flat);
++        for (const PunkRayGonioAngle &a : r.angles) {
++            const PunkRayGonioValue &s = a.sample.albedo.back(), &f = a.f.albedo.back();
++            EXPECT_GT(s.mean, 0);
++            EXPECT_NEAR(s.mean, f.mean, 4.5 * std::hypot(s.se, f.se) + 1e-3) << "mu " << a.mu;
++            EXPECT_EQ(0, a.sample.bad + a.f.bad);
++            EXPECT_LE(a.compare.beyond3, std::max(2, a.compare.bins / 8)) << "mu " << a.mu;
++        }
++        if (i++ < 4) {
++            const PunkRayGonioResult e = Measure(text, mu);
++            for (size_t k = 0; k < mu.size(); ++k) {
++                const PunkRayGonioValue &s = r.angles[k].sample.albedo.back(), &x = e.angles[k].sample.albedo.back();
++                EXPECT_NEAR(x.mean, s.mean, 4.5 * std::hypot(s.se, x.se) + 1e-4) << "exact, mu " << mu[k];
++            }
++        }
++    }
++}
++
+ // Standard Surface and OpenPBR whole, every layer partly there and white: nothing is lost.
+ extern const std::string StandardSurface, OpenPbr;
+ TEST(PunkRayClosureBxDF, SurfaceGraphs) {
+-- 
+2.43.0
+
