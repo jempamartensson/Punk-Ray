@@ -154,7 +154,7 @@ SETTINGS = [
     ('pbrt:energyConservation', 'Energy-Conserving Rough Surfaces', 'bool', True, None, 'Materials',
      'Rough glass and metal keep the light that bounces more than once inside the rough '
      'surface. Off: they lose it and render darker, the look before this setting existed; for '
-     'shows in progress.'),
+     'shows in progress. Material Layers exact and albedo always keep it: off needs standard.'),
     ('pbrt:layering', 'Material Layers', 'menu', 'exact', ['standard', 'exact', 'albedo'], 'Materials',
      'How light gets through the layers of MaterialX materials (coat, fuzz, paint, metal). standard: '
      'the fast built-in material. exact: light is followed through every layer, for all mixes and '

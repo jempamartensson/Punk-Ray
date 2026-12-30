@@ -600,7 +600,7 @@
         type    toggle
         size    1
         default { 1 }
-        help    "Rough glass and metal keep the light that bounces more than once inside the rough surface. Off: they lose it and render darker, the look before this setting existed; for shows in progress."
+        help    "Rough glass and metal keep the light that bounces more than once inside the rough surface. Off: they lose it and render darker, the look before this setting existed; for shows in progress. Material Layers exact and albedo always keep it: off needs standard."
         parmtag { "spare_category" "Materials" }
         parmtag { "uiscope" "viewport" }
         parmtag { "usdvaluetype" "bool" }

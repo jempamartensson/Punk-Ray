@@ -114,7 +114,8 @@ camera; Karma's `karma:global:dicingcamera` is read when it is empty), `pbrt:fre
 (displaced meshes keep their current dicing while the camera moves, e.g. to tumble while placing
 lights; default off),
 `pbrt:energyConservation` (on: rough glass and metal keep the light that bounces more than once inside
-the rough surface; off: the darker look before patch 231, for shows in progress),
+the rough surface; off: the darker look before patch 231, for shows in progress; works only with
+`pbrt:layering` `standard`, the exact and albedo layers always keep that light),
 `pbrt:materialPreview` (render materials' UsdPreviewSurface instead of their MaterialX or Karma
 Material Builder graph, to compare; default off), `pbrt:exportPath`,
 `pbrt:device` (`cpu` or `gpu`: `punkray-cuda` with an NVIDIA GPU, else `punkray-hip` with an
