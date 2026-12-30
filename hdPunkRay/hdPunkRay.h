@@ -325,7 +325,7 @@ private:
     // The same with its surface as a tree of closures ("punkrayclosure"; CLOSUREPLAN C6): `layering`
     // is "exact" or "albedo". What the tree can't hold stays as in `plain`.
     HdPunkRayMaterialDesc _BuildClosure(VtValue const &materialResource, HdPunkRayMaterialDesc const &plain,
-                                     std::string const &layering) const;
+                                     std::string const &layering, bool gpu) const;
     void _BuildDisplacement(HdMaterialNetworkMap const &map, HdPunkRayMaterialDesc *result) const;
 
     HdPunkRayRenderDelegate *_delegate;
@@ -333,10 +333,13 @@ private:
     HdPunkRayMaterialDesc _desc;
     HdPunkRayMaterialDesc _previewDesc;  // from the universal context (UsdPreviewSurface)
     VtValue _resource;                // the network, for the closure versions:
-    mutable std::map<std::string, HdPunkRayMaterialDesc> _closureDescs;  // by layering, made when asked for
+    mutable std::map<std::string, HdPunkRayMaterialDesc> _closureDescs;  // by layering and device, made when asked for
     HdPunkRayWorkingSpace _space;
     std::string _layering;            // the material's own pbrt:layering, or empty
 };
+
+// closureCheck.cpp: would pbrt take this closure text, on the GPU or the CPU? (Too large, say; *why gets the reason.)
+bool HdPunkRay_ClosureFits(const std::string &text, bool gpu, std::string *why);
 
 // True while HdPunkRayMaterial fetches its preview network (material.cpp).
 // Procedural displacement (pbrt patch 41): compiles the MaterialX graph

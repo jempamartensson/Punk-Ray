@@ -525,8 +525,13 @@ void HdPunkRayRenderDelegate::SetRenderSetting(TfToken const &key, VtValue const
     const bool before = inDesc && GetSetting<bool>(k, energy);
     const bool layers = k == HdPunkRaySettingsTokens->layering;
     const std::string layering = layers ? GetSetting<std::string>(k, "exact") : std::string();
+    const bool isDevice = k == HdPunkRaySettingsTokens->device;
+    const std::string device = isDevice ? GetSetting<std::string>(k, "cpu") : std::string();
     HdRenderDelegate::SetRenderSetting(k, value);
     if (layers && layering != GetSetting<std::string>(k, "exact"))
+        _renderParam->Edit();
+    // (What fits the CPU may be too large for the GPU, HdPunkRayMaterial::GetDesc.)
+    if (isDevice && device != GetSetting<std::string>(k, "cpu"))
         _renderParam->Edit();
     // Materials hold every version (HdPunkRayMaterial::GetDesc): write the scene again.
     if (inDesc && before != GetSetting<bool>(k, energy))

@@ -2420,10 +2420,16 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::GetDesc() const
         if (layering.empty() && _delegate)
             layering = _delegate->GetSetting<std::string>(HdPunkRaySettingsTokens->layering, "exact");
         if (!preview && (layering == "exact" || layering == "albedo")) {
-            auto c = _closureDescs.find(layering);
+            // (The GPU takes smaller materials than the CPU.)
+            std::string device = HdPunkRay_Getenv("DEVICE");
+            if (device.empty() && _delegate)
+                device = _delegate->GetSetting<std::string>(HdPunkRaySettingsTokens->device, "cpu");
+            const bool gpu = device == "gpu";
+            const std::string key = layering + (gpu ? " gpu" : "");
+            auto c = _closureDescs.find(key);
             if (c == _closureDescs.end()) {
                 t_workingSpace = _space;
-                c = _closureDescs.emplace(layering, _BuildClosure(_resource, _desc, layering)).first;
+                c = _closureDescs.emplace(key, _BuildClosure(_resource, _desc, layering, gpu)).first;
             }
             desc = c->second;
         }
@@ -3390,7 +3396,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
 }
 
 HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPunkRayMaterialDesc const &plain,
-                                                 std::string const &layering) const
+                                                 std::string const &layering, bool gpu) const
 {
     if (!res.IsHolding<HdMaterialNetworkMap>() || plain.type == "interface" || plain.type == "hair")
         return plain;
@@ -3420,6 +3426,15 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
     };
     if (plain.irReflectance >= 0 || !plain.reflectanceSpectrum.empty())
         return standard("it has an infrared reflectance or a measured spectrum");
+
+    // Without this pbrt would stop at a material it can't take, and there would be no picture at all.
+    auto fits = [&](const std::string &closure, std::string *why) {
+#ifdef PUNKRAY_CLOSURE_CHECK
+        return HdPunkRay_ClosureFits(closure, gpu, why);
+#else
+        return true;
+#endif
+    };
 
     // For albedo scaling the graph keeps its approximations, unless light gets into the material: those
     // pbrt follows through the layers all the same.
@@ -3460,6 +3475,9 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         if (w.refracts && _Float(*surf, "transmission_dispersion_scale", 0) > 0)
             return standard("dispersion isn't supported in layers yet");
 
+        if (!fits(w.text + "out bsdf=" + root, &why))
+            return standard(why + (gpu ? " (on the GPU)" : ""));
+
         HdPunkRayMaterialDesc d;
         d.type = "punkrayclosure";
         d.writeReflectance = false;
@@ -3484,6 +3502,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
             try {
                 const std::string light = e.Child(*s, "edf", true, 1);
                 if (light != "none") {
+                    if (!fits(e.text + "out edf=" + light, &why))
+                        return standard("the light it emits: " + why + (gpu ? " (on the GPU)" : ""));
                     d.emissionTexture = b.prefix + "_glow";
                     b.desc.textures += "Texture " + HdPunkRay_Quote(d.emissionTexture) +
                                        " \"spectrum\" \"punkrayclosureemission\"" + e.Closure("out edf=" + light) + "\n";

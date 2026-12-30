@@ -112,6 +112,14 @@ if(PBRT_SOURCE AND EXISTS ${PBRT_SOURCE}/src/pbrt/punkraybuilder.cpp)
   # Only pbrt/punkray*.h are included; the directory holds pbrt's other headers too.
   target_include_directories(hdPunkRay PRIVATE ${PBRT_SOURCE}/src)
   target_compile_definitions(hdPunkRay PRIVATE PUNKRAY_SCENE_API=1)
+  # Does a material fit pbrt's closure limits: pbrt's own compiler answers (hdPunkRay/closureCheck.cpp).
+  if(EXISTS ${PBRT_SOURCE}/src/pbrt/util/punkrayclosure.cpp)
+    target_sources(hdPunkRay PRIVATE hdPunkRay/closureCheck.cpp)
+    set_source_files_properties(hdPunkRay/closureCheck.cpp PROPERTIES
+      INCLUDE_DIRECTORIES "${PBRT_SOURCE}/src/ext;${PBRT_SOURCE}/src/ext/double-conversion"
+      OBJECT_DEPENDS ${PBRT_SOURCE}/src/pbrt/util/punkrayclosure.cpp)
+    target_compile_definitions(hdPunkRay PRIVATE PUNKRAY_CLOSURE_CHECK=1)
+  endif()
 else()
   message(STATUS "hdPunkRay: no PBRT_SOURCE with the scene API client: scene files only")
 endif()
