@@ -1,0 +1,93 @@
+From 3910ee3625f865ddb64b3f184773443e034b618e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 12:03:57 +0100
+Subject: [PATCH 256/259] Punk Ray (CLOSUREPLAN C7): the image never denoised
+ and what the light-path AOVs leave of it
+
+Film AOVs punkray:rawBeauty and punkray:residual.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/film.cpp |  5 ++++-
+ src/pbrt/film.h   | 21 +++++++++++++++++++--
+ 2 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index a4b1ae5..77a15bf 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -1317,7 +1317,8 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+         {"punkray:variance", AovVariance, 3, 1}, {"punkray:sampleCount", AovSampleCount, 1, 1},
+         {"punkray:time", AovTime, 1, 1}, {"punkray:occlusion", AovOcclusion, 1, 1},
+         {"punkray:bakeNt", AovBakeNt, 7, 3}, {"punkray:bakeVd", AovBakeVd, 7, 3},
+-        {"punkray:bakeVdt", AovBakeVdt, 7, 3}, {"punkray:bakeDs", AovBakeDs, 7, 1}};
++        {"punkray:bakeVdt", AovBakeVdt, 7, 3}, {"punkray:bakeDs", AovBakeDs, 7, 1},
++        {"punkray:rawBeauty", AovRawBeauty, 3, 3}, {"punkray:residual", AovResidual, 3, 3}};
+     // PERFPLAN P11: light groups, "punkray:lightgroup:<group>" or
+     // "punkray:lightgroupOther" (lights without a group, emission that isn't
+     // a light), either followed by ":<light-path AOV>" (e.g. ":diffuse") for
+@@ -1422,6 +1423,8 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+         } else {
+             aovMask[nAovs] = l >= 0 ? lpe[l].mask : 0u;
+             lpeMask |= aovMask[nAovs];
++            if (kind == AovResidual)
++                lpeMask |= ((1u << PunkRayLpeBuckets) - 1) & ~(1u << PunkRayLpeLimitLoss);
+         }
+         aovOffset[nAovs] = aovStride;
+         snprintf(aovName[nAovs], sizeof(aovName[nAovs]), "%s", name.c_str());
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 9a04891..56d23dc 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -833,6 +833,21 @@ class RGBFilm : public FilmBase {
+                 case AovTime:  // [seconds]
+                     d[0] += vs.punkrayTime;
+                     break;
++                case AovRawBeauty: case AovResidual: {  // (CLOSUREPLAN 2c)
++                    if (badSample)
++                        break;
++                    RGB c = rgb;
++                    if (aovKind[i] == AovResidual && vs.punkrayLpe) {
++                        SampledSpectrum sum(0.f);
++                        for (int k = 0; k < PunkRayLpeBuckets; ++k)
++                            if (k != PunkRayLpeLimitLoss)
++                                sum += vs.punkrayLpe[k];
++                        c -= sensor->ToSensorRGB(sum, lambda) * clampScale;
++                    }
++                    for (int j = 0; j < 3; ++j)
++                        d[j] += weight * c[j];
++                    break;
++                }
+                 case AovLpe:  // weighted sensor RGB, clamped like the beauty
+                 case AovLightGroup:
+                     if (aovKind[i] == AovLpe ? vs.punkrayLpe && !badSample
+@@ -868,6 +883,8 @@ class RGBFilm : public FilmBase {
+     // punkray:nan (fraction of NaN/Inf samples), punkray:variance (variance of
+     // the pixel's mean luminance), punkray:sampleCount, punkray:time (CPU
+     // integrators: seconds spent in the pixel).
++    // CLOSUREPLAN 2c: punkray:rawBeauty (the image, never denoised) and punkray:residual (what the
++    // light-path buckets leave of it: black, or the whole image where the integrator doesn't fill them).
+     // CLOSUREPLAN 2c.2: "punkray:lpe:<i>" is light path expression i of "string punkraylpes".
+     void EnablePunkRayAovs(const std::vector<std::string> &names, const std::vector<std::string> &lpes,
+                            const Transform &worldFromRender, Allocator alloc);
+@@ -1023,7 +1040,7 @@ class RGBFilm : public FilmBase {
+             case AovSampleCount: case AovTime:
+                 out[o++] = d[0];
+                 break;
+-            case AovLpe: case AovLightGroup: {
++            case AovLpe: case AovLightGroup: case AovRawBeauty: case AovResidual: {
+                 RGB c = w == 0 ? RGB(0, 0, 0)
+                                : outputRGBFromSensorRGB * RGB(d[0] / w, d[1] / w, d[2] / w);
+                 for (int j = 0; j < 3; ++j)
+@@ -1270,7 +1287,7 @@ class RGBFilm : public FilmBase {
+     // Punk Ray (GPUPLAN L15.1): first-hit AOVs (see AddSample)
+     enum { AovP, AovN, AovNg, AovAlbedo, AovUV, AovPathDepth, AovNaN, AovVariance,
+            AovSampleCount, AovTime, AovLpe, AovOcclusion, AovBakeNt, AovBakeVd, AovBakeVdt,
+-           AovBakeDs, AovLightGroup };
++           AovBakeDs, AovLightGroup, AovRawBeauty, AovResidual };
+     bool wantsOcclusion = false, wantsBakeFrames = false;
+     const PunkRayBakeFrame *bakeFrames = nullptr;
+     PunkRayOcclusionParams ocParams;
+-- 
+2.43.0
+
