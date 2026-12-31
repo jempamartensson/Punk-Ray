@@ -11,11 +11,13 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--out', required=True); ap.add_argument('--mode', default='cpu'); ap.add_argument('--spp', type=int, default=256)
 a = ap.parse_args(); D = os.path.join(os.path.abspath(a.out), a.mode); os.makedirs(D, exist_ok=True)
 E = {'direct': 'C<RD>L', 'caustics': 'CDS+L', 'in_mirror': 'C<RS>+<RD>.*L', 'through_glass': 'C<TS>+<RD>.*L', 'coat': "C<R.'coat'>.*L",
-     'one': 'C[DGV].*[LO]', 'two': 'CS.*[LO]', 'three': 'C[LO]', 'key': "C<RD>S*<L.'key'>", 'open': 'unoccluded;C<RD>L'}
+     'one': 'C[DGV].*[LO]', 'two': 'CS.*[LO]', 'three': 'C[LO]', 'key': "C<RD>S*<L.'key'>", 'open': 'unoccluded;C<RD>L',
+     'varnish': "C<R.'varnish'>.*L", 'dirt': "C<R.'dirt'>.*L", 'smoke': "C<V.'smoke'>.*L", 'sss': "C<T.'sss'>.*L"}  # (labels of our own, on 'named' and the cloud)
+CLOUD = os.environ['HFS'] + '/houdini/usd/scenes/noise_sampler/cloud.vdb'
 RAW = {'raw': 'punkray:rawBeauty', 'residual': 'punkray:residual'}
-ball = lambda n, x, mat: f'''def Sphere "{n}" ( prepend apiSchemas = ["MaterialBindingAPI"] ) {{ double radius = 1
+ball = lambda n, x, mat, r=1, z=0: f'''def Sphere "{n}" ( prepend apiSchemas = ["MaterialBindingAPI"] ) {{ double radius = {r}
     rel material:binding = </{mat}>
-    double3 xformOp:translate = ({x}, 1, 0)
+    double3 xformOp:translate = ({x}, {r}, {z})
     uniform token[] xformOpOrder = ["xformOp:translate"] }}
 '''
 mat = lambda n, inputs: f'''def Material "{n}" {{ token outputs:mtlx:surface.connect = </{n}/s.outputs:out>
@@ -32,7 +34,31 @@ text = ('#usda 1.0\n( upAxis = "Y" )\n' + mat('floor', 'color3f inputs:base_colo
     + mat('glass', 'float inputs:transmission_weight = 1\nfloat inputs:specular_roughness = 0')
     + mat('mirror', 'float inputs:base_metalness = 1\ncolor3f inputs:base_color = (.9, .9, .9)\nfloat inputs:specular_roughness = 0')
     + mat('coated', 'color3f inputs:base_color = (.7, .1, .05)\nfloat inputs:coat_weight = 1\nfloat inputs:coat_roughness = .1')
-    + ball('a', -2.3, 'glass') + ball('b', 0, 'mirror') + ball('c', 2.3, 'coated') + '''def Mesh "ground" ( prepend apiSchemas = ["MaterialBindingAPI"] ) {
+    + ball('a', -2.3, 'glass') + ball('b', 0, 'mirror') + ball('c', 2.3, 'coated')
+    + mat('skin', 'color3f inputs:subsurface_color = (.8, .4, .3)\nfloat inputs:subsurface_weight = 1\nfloat inputs:subsurface_radius = .1')
+    + '''def Material "named" { token outputs:mtlx:surface.connect = </named/s.outputs:out>
+    def Shader "s" { uniform token info:id = "ND_surface"
+        token inputs:bsdf.connect = </named/l.outputs:out>
+        token outputs:out }
+    def Shader "l" { uniform token info:id = "ND_layer_bsdf"
+        token inputs:top.connect = </named/v.outputs:out>
+        token inputs:base.connect = </named/d.outputs:out>
+        token outputs:out }
+    def Shader "v" { uniform token info:id = "ND_dielectric_bsdf"
+        float2 inputs:roughness = (.04, .04)
+        string inputs:pbrt:aov = "varnish"
+        token outputs:out }
+    def Shader "d" { uniform token info:id = "ND_oren_nayar_diffuse_bsdf"
+        color3f inputs:color = (.1, .4, .7)
+        string inputs:pbrt:aov = "dirt"
+        token outputs:out } }
+def Volume "cloud" { string primvars:pbrt:aov = "smoke"
+    rel field:density = </cloud/density>
+    double3 xformOp:translate = (0, 2.4, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    def OpenVDBAsset "density" { asset filePath = @''' + CLOUD + '''@
+        token fieldName = "density" } }
+''' + ball('d', -1.15, 'named', .4, 2.2) + ball('e', 1.15, 'skin', .4, 2.2) + '''def Mesh "ground" ( prepend apiSchemas = ["MaterialBindingAPI"] ) {
     int[] faceVertexCounts = [4]
     int[] faceVertexIndices = [0, 1, 2, 3]
     point3f[] points = [(-20, 0, 20), (20, 0, 20), (20, 0, -20), (-20, 0, -20)]
@@ -75,8 +101,8 @@ for n in im:
     print('%-14s %-20s mean %s' % (n, E.get(n, 'beauty'), im[n].mean((0, 1)).round(4)))
 e = np.abs(im['one'] + im['two'] + im['three'] - im['C']).max(-1) / (im['C'].max(-1) + .05)
 print('one + two + three against the beauty: worst %.1e' % e.max())
-show = [np.clip(im[n], 0, 1) for n in ('C', 'direct', 'open', 'caustics', 'in_mirror', 'through_glass')]
-g = np.concatenate([np.concatenate(show[:3], 1), np.concatenate(show[3:], 1)], 0); g = np.where(g <= .0031308, g * 12.92, 1.055 * g ** (1 / 2.4) - .055)
+show = [np.clip(im[n], 0, 1) for n in ('C', 'direct', 'open', 'caustics', 'in_mirror', 'through_glass', 'varnish', 'dirt', 'smoke')]
+g = np.concatenate([np.concatenate(show[:3], 1), np.concatenate(show[3:6], 1), np.concatenate(show[6:], 1)], 0); g = np.where(g <= .0031308, g * 12.92, 1.055 * g ** (1 / 2.4) - .055)
 b = oiio.ImageBuf(oiio.ImageSpec(g.shape[1], g.shape[0], 3, 'uint8')); b.set_pixels(oiio.ROI(), g.astype('f4')); b.write(D + '/sheet.png')
 left = np.abs(im['residual']).max(-1) / (im['C'].max(-1) + .05); same = (np.abs(im['raw'] - im['C']).max(-1) / (im['C'].max(-1) + .05)).max()  # (Houdini's beauty is in half floats)
 print('residual: worst %.1e; raw beauty against the beauty: worst %.1e' % (left.max(), same))

@@ -148,6 +148,8 @@ SETTINGS = [
     ('pbrt:fireLights', 'Fire Lights', 'bool', True, None, 'Volumes',
      'Pyro fire also lights surfaces and smoke by direct sampling (fire as a light). Off: fire '
      'is found only by rays passing through it, which is noisier on surfaces it lights.'),
+    ('pbrt:throughMirrors', 'Passes Through Mirrors', 'bool', False, None, 'Materials',
+     'The render vars punkray:through:<pass> show what is behind glass. On: also what mirrors reflect.'),
     ('pbrt:materialPreview', 'Material Preview', 'bool', False, None, 'Materials',
      "Render materials' UsdPreviewSurface (e.g. the preview a Karma Material Builder writes) "
      'instead of their MaterialX / Karma graph, to compare.'),

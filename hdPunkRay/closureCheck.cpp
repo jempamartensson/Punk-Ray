@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <new>
 
 namespace hdPunkRayClosureCheck {
@@ -60,7 +61,13 @@ bool HdPunkRay_ClosureFits(const std::string &text, bool gpu, std::string *why)
 bool HdPunkRay_LpeValid(const std::string &expression, std::string *why)
 {
     hdPunkRayClosureCheck::PunkRayLpeMachine m;
-    return m.Compile(expression, [](const std::string &) { return 1; }, why);
+    // Labels of the user's own: pbrt takes only so many.
+    std::map<std::string, int> names;
+    auto own = [&](const std::string &name) {
+        const int next = int(names.size()) + 1, id = names.emplace(name, next).first->second;
+        return id <= hdPunkRayClosureCheck::PunkRayLpeEvent::Own ? id : 0;
+    };
+    return m.Compile(expression, [](const std::string &) { return 1; }, why, own);
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

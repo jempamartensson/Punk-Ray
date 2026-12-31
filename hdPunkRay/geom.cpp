@@ -68,6 +68,18 @@ VtValue _GetFlat(HdSceneDelegate *sd, SdfPath const &id, TfToken const &name)
     return v;
 }
 
+// The first value of a text primvar.
+std::string _Text(VtValue const &v)
+{
+    if (v.IsHolding<std::string>())
+        return v.UncheckedGet<std::string>();
+    if (v.IsHolding<TfToken>())
+        return v.UncheckedGet<TfToken>().GetString();
+    if (v.IsHolding<VtStringArray>() && !v.UncheckedGet<VtStringArray>().empty())
+        return v.UncheckedGet<VtStringArray>()[0];
+    return {};
+}
+
 // The first value of a scalar primvar, `fallback` if it has none.
 float _Scalar(VtValue const &v, float fallback)
 {
@@ -439,6 +451,8 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
     float v[n][3];
     for (auto &row : v)
         row[0] = row[1] = row[2] = -1.f;
+    static const TfToken ownName("pbrt:aov"), ownNameSop("pbrt_aov");
+    std::string name;
     for (HdInterpolation interp :
          {HdInterpolationConstant, HdInterpolationUniform, HdInterpolationVarying,
           HdInterpolationVertex, HdInterpolationFaceVarying})
@@ -446,6 +460,10 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
             const std::string &s = pv.name.GetString();
             if (s.compare(0, 4, "pbrt") != 0 && s.compare(0, 13, "karma:object:") != 0)
                 continue;
+            if (pv.name == ownName || pv.name == ownNameSop) {
+                name = _Text(_GetFlat(sd, id, pv.name));
+                continue;
+            }
             for (int i = 0; i < n; ++i)
                 for (int k = 0; k < 3; ++k)
                     if (pv.name == names[i][k] && v[i][k] < 0)
@@ -458,6 +476,7 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
     _ownBlur = any(0);
     _ownXformSamples = any(1);
     _ownGeoSamples = any(2);
+    _ownName = name;
     for (int t = 0; t < 5; ++t) {
         _ownLimits[t] = own(3 + t);
         _ownKarmaLimits[t] = v[3 + t][2];
@@ -511,15 +530,8 @@ void HdPunkRayGeom::_SyncDisplayColor(HdSceneDelegate *sd)
     std::string lightGroup;
     HdPunkRayPrimvar lg =
         HdPunkRay_FindPrimvar(sd, id, {_tokens->pbrtLightGroup, _tokens->pbrtLightGroupSop});
-    if (lg.valid) {
-        const VtValue &v = lg.value;
-        if (v.IsHolding<std::string>())
-            lightGroup = v.UncheckedGet<std::string>();
-        else if (v.IsHolding<TfToken>())
-            lightGroup = v.UncheckedGet<TfToken>().GetString();
-        else if (v.IsHolding<VtStringArray>() && !v.UncheckedGet<VtStringArray>().empty())
-            lightGroup = v.UncheckedGet<VtStringArray>()[0];
-    }
+    if (lg.valid)
+        lightGroup = _Text(lg.value);
     // Per-object dicing for displacement: pbrt:dicingRate (pixels) overrides
     // the render setting; Karma's dicing quality divides it (2 = twice as fine).
     auto scalar = [&](std::vector<TfToken> const &names) {

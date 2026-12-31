@@ -1932,10 +1932,20 @@ struct _ClosureWriter {
         if (it != done.end())
             return it->second;
         // The light-path AOV that gets what this lobe reflects: coat for the coat of MaterialX's surface shaders
-        // (its nodes keep their names), or the node's own pbrt:aov (coat, sheen, specular).
-        const std::string own = _String(n, "pbrt:aov", "");
-        aov = own == "coat" || own == "sheen" || own == "specular" ? " aov=" + own
-              : path.GetName().find("coat_bsdf") != std::string::npos ? std::string(" aov=coat") : std::string();
+        // (its nodes keep their names), or the node's own pbrt:aov: coat, sheen or specular, or any other name, a label
+        // for light path expressions (coat.varnish: both).
+        std::string own = _String(n, "pbrt:aov", ""), part = own.substr(0, own.find('.'));
+        if (part == "coat" || part == "sheen" || part == "specular")
+            own = own.size() > part.size() ? own.substr(part.size() + 1) : std::string();
+        else
+            part = path.GetName().find("coat_bsdf") != std::string::npos ? "coat" : "";
+        for (char c : own)
+            if (!isalnum((unsigned char)c) && c != '_' && c != '-') {
+                Note("pbrt:aov \"" + own + "\": a name has letters, digits, _ and - only; left out");
+                own.clear();
+                break;
+            }
+        aov = part.empty() && own.empty() ? std::string() : " aov=" + part + (own.empty() ? "" : "." + own);
         const std::string name = Write(n, bottom, weight);
         done[key] = name;
         return name;
@@ -2059,18 +2069,18 @@ struct _ClosureWriter {
             const _Builder::Val c = b.Mul(b.In(n, "color", true, _Color(n, "color", GfVec3f(.18f))),
                                                   b.In(n, "weight", false, GfVec3f(_Float(n, "weight", 1))), true, "seen");
             const GfVec3f v = c.c;
-            return Emit("oren_nayar_diffuse", " color=" + (c.tex.empty() ? Number(v[0]) + "," + Number(v[1]) + "," + Number(v[2])
+            return Emit("oren_nayar_diffuse", aov + " color=" + (c.tex.empty() ? Number(v[0]) + "," + Number(v[1]) + "," + Number(v[2])
                                                                          : TextureInput(c.tex)) +
                                                   In(n, "roughness", Kind::Float) + InsideIn());
         }
         if (is("ND_oren_nayar_diffuse_bsdf"))
-            return Emit("oren_nayar_diffuse", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + InsideIn());
+            return Emit("oren_nayar_diffuse", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + InsideIn() + aov);
         if (is("ND_burley_diffuse_bsdf"))
-            return Emit("burley_diffuse", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + InsideIn());
+            return Emit("burley_diffuse", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + InsideIn() + aov);
         if (is("ND_translucent_bsdf")) {
             seeThrough = true;
             // A leaf of OpenPBR or Standard Surface has their gloss on both sides.
-            return Emit("translucent", weightIn + In(n, "color", Kind::Color) + InsideIn() +
+            return Emit("translucent", weightIn + aov + In(n, "color", Kind::Color) + InsideIn() +
                                            (under > 1e-4f ? " back_reflection=" + Number(under) : std::string()));
         }
         if (is("ND_dielectric_bsdf")) {
@@ -2090,11 +2100,11 @@ struct _ClosureWriter {
         if (is("ND_subsurface_bsdf")) {
             const GfVec3f r = _Color(n, "radius", GfVec3f(1));
             if (!Connected(n, "radius") && std::max({r[0], r[1], r[2]}) <= 0)  // (no way in: a diffuse surface)
-                return Emit("oren_nayar_diffuse", weightIn + In(n, "color", Kind::Color) + InsideIn());
+                return Emit("oren_nayar_diffuse", weightIn + In(n, "color", Kind::Color) + InsideIn() + aov);
             seeThrough = true;
             inside.push_back({&n, share, under});
             // (Color, radius and anisotropy are the medium's: Interior.)
-            return Emit("subsurface", weightIn);
+            return Emit("subsurface", weightIn + aov);
         }
         if (is("ND_sheen_bsdf"))
             return Emit("sheen", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + Choice(n, "mode") + aov);
@@ -3486,7 +3496,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         d.writeReflectance = false;
         d.baseColor = plain.baseColor;
         d.uvPrimvar = plain.uvPrimvar;
-        d.otherParams = w.Closure("out bsdf=" + root);
+        // (pbrt:transmitAovs off: passes seen through glass stop here.)
+        d.otherParams = w.Closure("out bsdf=" + root + (_Float(*surf, "pbrt:transmitAovs", 1) > 0 ? "" : " aovs=stop"));
         if (layering == "albedo")
             d.otherParams += " \"string layering\" \"albedo\"";
         w.Interior(&b.desc);

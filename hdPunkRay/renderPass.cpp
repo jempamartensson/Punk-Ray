@@ -69,7 +69,7 @@ float HdPunkRay_FarDepth() { return HdPunkRay_ReversedDepth() ? 0.f : 1.f; }
 // pbrt's punkray:occlusion), Coverage ("Af", the film's alpha); "__bake_P" is P.
 enum class _AovKind {
     Color, Depth, PrimId, InstanceId, P, N, Ng, Albedo, UV, CamDepth, Diag, Lpe, Occlusion,
-    Coverage, BakeMap, Other
+    Coverage, BakeMap, Through, Other
 };
 
 // GPUPLAN L10.3: the Karma Bake LOP's tangent-space and displacement maps,
@@ -82,6 +82,14 @@ static const char *_BakeMapAov(std::string const &source, int *n)
     if (source == "Vdt") return "punkray:bakeVdt";
     if (source == "Ds") { *n = 1; return "punkray:bakeDs"; }
     return nullptr;
+}
+
+// CLOSUREPLAN 2c.1: a pass of what is behind glass, and its channels, or 0.
+static int _ThroughAov(const std::string &source)
+{
+    static const std::regex re("punkray:through(?:Weighted)?:(?:(P|N|Ng|albedo)|(uv)|(depth))");
+    std::smatch m;
+    return !std::regex_match(source, m, re) ? 0 : m[1].matched ? 3 : m[2].matched ? 2 : 1;
 }
 
 static const char *const _diagAovs[] = {"punkray:pathDepth", "punkray:nan",
@@ -207,6 +215,11 @@ static std::string _PbrtAov(_AovKind k, HdRenderPassAovBinding const &b, int *n)
     case _AovKind::Ng: return "Ng";
     case _AovKind::Albedo: return "albedo";
     case _AovKind::UV: *n = 2; return "uv";
+    case _AovKind::Through: {
+        const std::string source = _AovSetting(b, "sourceName");
+        *n = _ThroughAov(source);
+        return source;
+    }
     case _AovKind::Occlusion: *n = 1; return "punkray:occlusion";
     case _AovKind::BakeMap: {
         const char *a = _BakeMapAov(_AovSetting(b, "sourceName"), n);
@@ -284,6 +297,8 @@ static _AovKind _ClassifyAov(HdRenderPassAovBinding const &b)
         return _AovKind::Albedo;
     if (source == "uv" || source == "st")
         return _AovKind::UV;
+    if (_ThroughAov(source))
+        return _AovKind::Through;
     if (source == "Pz" || source == "depth")
         return _AovKind::CamDepth;
     for (const char *d : _diagAovs)

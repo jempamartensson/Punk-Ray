@@ -88,6 +88,7 @@ PXR_NAMESPACE_OPEN_SCOPE
     ((volumeAlbedo, "pbrt:volumeAlbedo"))       \
     ((volumeTemperatureScale, "pbrt:volumeTemperatureScale")) \
     ((fireLights, "pbrt:fireLights"))                         \
+    ((throughMirrors, "pbrt:throughMirrors"))                 \
     ((volumeQuantize, "pbrt:volumeQuantize"))   \
     ((volumeQuantizeTolerance, "pbrt:volumeQuantizeTolerance")) \
     ((exportPath, "pbrt:exportPath"))           \
@@ -669,6 +670,7 @@ protected:
     // karma:object:mblur, xformsamples, geosamples), < 0: the render settings.
     float _ownBlur = -1.f, _ownXformSamples = -1.f, _ownGeoSamples = -1.f;
     HdPunkRayLimits _ownLimits{-1, -1, -1, -1, -1}, _ownKarmaLimits{-1, -1, -1, -1, -1};
+    std::string _ownName;  // primvar pbrt:aov: a volume's label in light path expressions (CLOSUREPLAN C7)
     // This object's shutter ({0, 0}: no blur, it stands at the frame), and the times its
     // motion is sampled at (one time without blur). With _mutex held.
     GfVec2f _Shutter() const;

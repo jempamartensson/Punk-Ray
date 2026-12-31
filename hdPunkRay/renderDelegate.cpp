@@ -294,6 +294,7 @@ void HdPunkRayRenderDelegate::_Init()
     // PERFPLAN P6.2: pyro fire as a light (NEE with MIS).
     add("Fire Lights (pyro fire sampled as a light)", HdPunkRaySettingsTokens->fireLights,
         VtValue(true));
+    add("Passes Through Mirrors Too (punkray:through:...)", HdPunkRaySettingsTokens->throughMirrors, VtValue(false));
     // PERFPLAN P6a.2: lossy grid quantization (opt-in; the error is printed).
     add("Volume Quantize (off, fp16, fpn)", HdPunkRaySettingsTokens->volumeQuantize,
         VtValue(std::string("off")));
@@ -1811,6 +1812,8 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
         os << " ]";
         if (!lpes.empty())
             os << " \"string punkraylpes\" [" << lpes << " ]";
+        if (GetSetting<bool>(HdPunkRaySettingsTokens->throughMirrors, false))  // CLOSUREPLAN 2c.1
+            os << " \"bool punkraythroughmirrors\" true";
         // GPUPLAN L10.2: occlusion rays as the Karma Bake LOP sets them.
         if (std::find(aovs.begin(), aovs.end(), "punkray:occlusion") != aovs.end()) {
             static const TfToken samplesTok("karma:global:bake_oc_samples"),

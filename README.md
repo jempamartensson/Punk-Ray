@@ -387,7 +387,11 @@ vertex `<RD>`, `<TG>`, `<R[GS]>`, `<.D>`, `V` (type R, T or V, then scattering D
 the end `L` (lights and the sky), `O` (emission, also lights that are seen) or `B` (the sky alone);
 `.` any vertex, `[...]` one of, `[^...]` none of, `(a|b)`, `*`, `+`, `?`, `{n,m}`. Layers have labels:
 `<R.'coat'>`, `<R.'sheen'>`, `<R.'base'>`; `<T.'sss'>` is light into a
-surface that scatters it inside (or through a thin leaf). Light groups go on the light: `<L.'key'>`. `unoccluded;` in front
+surface that scatters it inside (or through a thin leaf). Your own labels work the same way (up to 4 in a render's
+expressions): `string inputs:pbrt:aov = "varnish"` on a MaterialX BSDF node gives `<R.'varnish'>`, and the primvar
+`pbrt:aov = "smoke"` on a volume gives `<V.'smoke'>` for its scattering and `<O.'smoke'>` for its glow. A layer with a label
+of its own stays in the ordinary passes (`coat.varnish`: a coat there), but in expressions goes by its label alone.
+Light groups go on the light: `<L.'key'>`. `unoccluded;` in front
 gives sampled lights without their shadows: `unoccluded;C<RD>L` (the sky's noise in the whole render
 changes a little with it, not the result). Examples:
 `CDS+L` caustics, `C<TS>+<RD>.*L` diffuse surfaces seen through glass, `C<R.'coat'>.*L` the coat. A wrong
@@ -395,6 +399,14 @@ expression is reported with the character where it goes wrong. As in Karma's own
 other short forms with a `G` alone take mirrors too; everywhere else `G` and `S` are apart.
 The coat, the sheen and the specular under them are also there as `punkray:coat`, `punkray:sheen` and
 `punkray:baseSpecular` (each also `...Direct`, `...Indirect`); they add up to `punkray:specular`.
+
+**Passes of what is behind glass.** `punkray:through:<pass>` (raw; `P`, `N`, `Ng`, `albedo`, `uv` or `depth`) holds the first
+surface behind windows, water and other glass instead of the glass itself, refracted into place and blurred by rough glass.
+`punkray:throughWeighted:<pass>` is the same times what the glass lets through: Fresnel losses, tint and absorption, as if the
+objects behind glowed with that value. What the glass only reflects isn't in them; `pbrt:throughMirrors` (render setting) follows
+mirrors and mirror-like reflections too. A material with `inputs:pbrt:transmitAovs = 0` on its surface shader stops them: they show
+that glass itself. Edges against an empty background aren't premultiplied in `punkray:through:`; use the weighted
+ones or the alpha there. Splats aren't in these passes.
 
 ## Troubleshooting
 
