@@ -1,0 +1,508 @@
+From 6c4d9c0ad636ad40c951e052c54d8ea93ecac1c1 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 12:22:54 +0100
+Subject: [PATCH 257/259] Punk Ray (CLOSUREPLAN C7): unoccluded light path
+ expressions, the label 'sss'
+
+unoccluded;<expression> takes sampled lights without their shadow rays, at full weight; lights are then sampled completely (an even sky too). 'sss' is <TD>. volpath files the sky's light at a pbrt BSSRDF's exit under its own light group again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/cpu/integrators.cpp       | 55 +++++++++++++++++++++---------
+ src/pbrt/cpu/integrators.h         |  5 +--
+ src/pbrt/film.cpp                  |  1 +
+ src/pbrt/film.h                    | 36 ++++++++++++-------
+ src/pbrt/util/punkraylpe.cpp       | 12 ++++++-
+ src/pbrt/util/punkraylpe.h         |  3 ++
+ src/pbrt/util/punkraylpe_test.cpp  |  6 +++-
+ src/pbrt/wavefront/integrator.cpp  |  9 +++--
+ src/pbrt/wavefront/integrator.h    | 11 ++++++
+ src/pbrt/wavefront/media.cpp       |  6 ++--
+ src/pbrt/wavefront/subsurface.cpp  |  2 +-
+ src/pbrt/wavefront/surfscatter.cpp |  6 ++--
+ 12 files changed, 112 insertions(+), 40 deletions(-)
+
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 69d6890..a80d037 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1370,7 +1370,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     PunkRayLpePath lpePath;
+     lpePath.Reset();
+     auto lpeAdd = [&](const SampledSpectrum &c, int group, bool background = false,
+-                      PunkRayLpeEnd end = PunkRayLpeEndEmission, bool toExprs = true) {
++                      PunkRayLpeEnd end = PunkRayLpeEndEmission, bool toExprs = true,
++                      PunkRayLpePath::Takes takes = PunkRayLpePath::All) {
+         if (!lpe)
+             return;
+         SampledSpectrum in = c;
+@@ -1381,7 +1382,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         PunkRayLpeAdd(lpe, lpeGroups, lpeGa, group, lpeKind, lpeShare, depth - lpeSkip,
+                       background, in);
+         if (exprs && toExprs)
+-            lpePath.End(*lpeGa, lpeGroups, end, group, in);
++            lpePath.End(*lpeGa, lpeGroups, end, group, in, takes);
+     };
+     SampledSpectrum *seenAovs = visibleSurf ? visibleSurf->punkraySeenAovs : nullptr;
+     auto seenAdd = [&](const SampledSpectrum &c, int group, bool background) {
+@@ -1393,6 +1394,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     };
+     auto group = [](int g) { return g < 0 ? -1 - g : g; };
+     auto end = [](int g) { return g < 0 ? PunkRayLpeEndSky : PunkRayLpeEndLight; };
++    // Light without its shadow ray, for the unoccluded expressions.
++    SampledSpectrum ldOpen(0.f), *const wantOpen = exprs && lpeGa->open ? &ldOpen : nullptr;
++    // A light a scattered ray meets that light sampling could have found too.
++    auto met = [&](bool sampled) { return sampled ? PunkRayLpePath::Shadowed : PunkRayLpePath::All; };
+     int ldGroup = 0;  // SampleLd's light's group (negative: the sky's, - 1 - group)
+     // Punk Ray: scattering steps in the current subsurface walk (reset at surfaces).
+     int sssSteps = 0;
+@@ -1549,10 +1554,13 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                 SampledSpectrum c =
+                                     SampleLd(intr, nullptr, lambda, sampler, beta, r_u,
+                                              nullptr, nullptr, &ldGroup,
+-                                             guidedM ? &gvm : nullptr);
++                                             guidedM ? &gvm : nullptr, wantOpen);
+                                 L += c;
+                                 gp.Scattered(c.Average());
+-                                lpeAdd(c, group(ldGroup), false, end(ldGroup));
++                                lpeAdd(c, group(ldGroup), false, end(ldGroup), true, PunkRayLpePath::Shadowed);
++                                if (wantOpen)
++                                    lpePath.End(*lpeGa, lpeGroups, end(ldGroup), group(ldGroup), ldOpen * keep,
++                                                PunkRayLpePath::Open);
+                             }
+ 
+                             // Sample new direction at real-scattering event
+@@ -1665,14 +1673,15 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         // second infinite light lit in the same direction, e.g. a
+                         // dome and a distant light's cone, got both lights' pdfs).
+                         Float p_l = lightSampler.PMF(prevIntrContext, light) *
+-                                    light.PDF_Li(prevIntrContext, ray.d, true);
++                                    light.PDF_Li(prevIntrContext, ray.d, !wantOpen);
+                         c = beta * Le / PunkRayMisAverage((r_u + r_l * p_l), lambda);
+                     }
+                     L += c;
+                     if (seen && !anyNonSpecularBounces)
+                         seenAdd(c, PunkRayLightGroup(light), true);
+                     gBackground += c.Average();
+-                    lpeAdd(c, PunkRayLightGroup(light), true, PunkRayLpeEndOf(light));
++                    lpeAdd(c, PunkRayLightGroup(light), true, PunkRayLpeEndOf(light), true,
++                           met(depth > 0 && !specularBounce));
+                 }
+             }
+             gp.Background(ray.o, ray.d, gBackground, beta.Average());
+@@ -1751,7 +1760,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 seenAdd(c, PunkRayLightGroup(Light(isect.areaLight)), false);
+             gLe = c.Average();
+             lpeAdd(c, PunkRayLightGroup(Light(isect.areaLight)), false,
+-                   isect.areaLight ? PunkRayLpeEndLight : PunkRayLpeEndEmission);
++                   isect.areaLight ? PunkRayLpeEndLight : PunkRayLpeEndEmission, true,
++                   met(isect.areaLight && depth > 0 && !specularBounce));
+         }
+ 
+         // Get BSDF and skip over medium boundaries
+@@ -1864,7 +1874,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             bool trans = false;
+             SampledSpectrum c = SampleLd(isect, &bsdf, lambda, sampler, beta, r_u,
+                                          first || exprs ? &share : nullptr, first || exprs ? &trans : nullptr,
+-                                         &ldGroup, guided ? &gv : nullptr);
++                                         &ldGroup, guided ? &gv : nullptr, wantOpen);
+             L += c;
+             gp.Scattered(c.Average());
+             if (first)
+@@ -1873,10 +1883,16 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                               share, 1, false, c);
+             else
+                 lpeAdd(c, group(ldGroup), false, end(ldGroup), false);
+-            if (exprs && walkExit)
+-                lpePath.End(*lpeGa, lpeGroups, end(ldGroup), group(ldGroup), c * keep);
+-            else if (exprs)
+-                lpePath.Sampled(*lpeGa, lpeGroups, trans, share, end(ldGroup), group(ldGroup), c * keep);
++            auto toExprs = [&](const SampledSpectrum &v, PunkRayLpePath::Takes takes) {
++                if (walkExit)
++                    lpePath.End(*lpeGa, lpeGroups, end(ldGroup), group(ldGroup), v * keep, takes);
++                else
++                    lpePath.Sampled(*lpeGa, lpeGroups, trans, share, end(ldGroup), group(ldGroup), v * keep, takes);
++            };
++            if (exprs)
++                toExprs(c, PunkRayLpePath::Shadowed);
++            if (wantOpen)
++                toExprs(ldOpen, PunkRayLpePath::Open);
+             DCHECK(IsInf(L.y(lambda)) == false);
+         }
+         const LightSampleContext prevIntrContextIn = prevIntrContext;
+@@ -2044,9 +2060,11 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+ 
+             // Account for attenuated direct illumination subsurface scattering
+             SampledSpectrum c = SampleLd(pi, &Sw, lambda, sampler, beta, r_u, nullptr,
+-                                         nullptr, &ldGroup);
++                                         nullptr, &ldGroup, nullptr, wantOpen);
+             L += c;
+-            lpeAdd(c, ldGroup);
++            lpeAdd(c, group(ldGroup), false, end(ldGroup), true, PunkRayLpePath::Shadowed);
++            if (wantOpen)
++                lpePath.End(*lpeGa, lpeGroups, end(ldGroup), group(ldGroup), ldOpen * keep, PunkRayLpePath::Open);
+ 
+             // Sample ray for indirect subsurface scattering
+             Float u = sampler.Get1D();
+@@ -2090,9 +2108,12 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+                                             PunkRayLpeShare *lpeShare,
+                                             bool *lpeTransmission,
+                                             int *lightGroup,
+-                                            const PunkRayGuiding::Vertex *guided) const {
++                                            const PunkRayGuiding::Vertex *guided,
++                                            SampledSpectrum *open) const {
+     if (lightGroup)
+         *lightGroup = 0;
++    if (open)
++        *open = SampledSpectrum(0.f);
+     // Estimate light-sampled direct illumination at _intr_
+     // Initialize _LightSampleContext_ for volumetric light sampling
+     LightSampleContext ctx;
+@@ -2123,7 +2144,7 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+         return SampledSpectrum(0.f);
+ 
+     // Sample a point on the light source
+-    pstd::optional<LightLiSample> ls = light.SampleLi(ctx, uLight, lambda, true);
++    pstd::optional<LightLiSample> ls = light.SampleLi(ctx, uLight, lambda, !open);
+     if (!ls || !ls->L || ls->pdf == 0)
+         return SampledSpectrum(0.f);
+     Float p_l = sampledLight->p * ls->pdf;
+@@ -2155,6 +2176,8 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+     }
+     if (!f_hat)
+         return SampledSpectrum(0.f);
++    if (open)
++        *open = beta * f_hat * ls->L / PunkRayMisAverage(r_p * p_l, lambda);
+ 
+     // Declare path state variables for ray to light source
+     Ray lightRay = intr.SpawnRayTo(ls->pLight);
+diff --git a/src/pbrt/cpu/integrators.h b/src/pbrt/cpu/integrators.h
+index b266801..06221cf 100644
+--- a/src/pbrt/cpu/integrators.h
++++ b/src/pbrt/cpu/integrators.h
+@@ -315,14 +315,15 @@ class VolPathIntegrator : public RayIntegrator {
+     // Punk Ray (GPUPLAN L15.3): lpeShare/lpeTransmission, when given (with a
+     // BSDF), get the light direction's diffuse share of f and whether it
+     // crosses the surface. PERFPLAN P11: lightGroup gets the sampled light's
+-    // group.
++    // group. open: the light without its shadow ray and at full weight.
+     SampledSpectrum SampleLd(const Interaction &intr, const BSDF *bsdf,
+                              SampledWavelengths &lambda, Sampler sampler,
+                              SampledSpectrum beta, SampledSpectrum inv_w_u,
+                              PunkRayLpeShare *lpeShare = nullptr,
+                              bool *lpeTransmission = nullptr,
+                              int *lightGroup = nullptr,
+-                             const PunkRayGuiding::Vertex *guided = nullptr) const;
++                             const PunkRayGuiding::Vertex *guided = nullptr,
++                             SampledSpectrum *open = nullptr) const;
+ 
+     // VolPathIntegrator Private Members
+     int maxDepth;
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index 77a15bf..e68ca4b 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -1381,6 +1381,7 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+                     machines[groupAovs.nMachines] = m;
+                     machine = ++groupAovs.nMachines;
+                     groupAovs.machines = machines;
++                    groupAovs.open |= m.unoccluded;
+                 }
+             }
+             if (!machine) {
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 56d23dc..c28846d 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -388,10 +388,18 @@ struct PunkRayGroupAovs {
+     int8_t machine[kMax] = {};
+     const PunkRayLpeMachine *machines = nullptr;
+     int nMachines = 0;
++    // Is one of them unoccluded? Lights are then sampled completely (pbrt leaves an even sky and the dim parts of an
++    // image's to scattered rays), so the beauty's noise changes a little, not what it converges to.
++    bool open = false;
+ };
+ 
+ // Punk Ray (CLOSUREPLAN 2c.2): where a path is in each of the film's light path expressions.
+ struct PunkRayLpePath {
++    // Which expressions a light goes to. An unoccluded one takes a sampled light without its shadow ray and at full
++    // weight, so a light that a scattered ray met, and that was sampled too, isn't for it.
++    enum Takes { All, Shadowed, Open };
++    PBRT_CPU_GPU static bool Skips(const PunkRayLpeMachine &m, Takes t) { return t != All && m.unoccluded != (t == Open); }
++
+     static constexpr uint8_t Start = 255;
+     uint8_t state[PunkRayGroupAovs::kMaxMachines];
+ 
+@@ -420,19 +428,19 @@ struct PunkRayLpePath {
+     }
+     // Light c at the end of the path.
+     PBRT_CPU_GPU void End(const PunkRayGroupAovs &ga, SampledSpectrum *g, PunkRayLpeEnd end, int group,
+-                          const SampledSpectrum &c) const {
++                          const SampledSpectrum &c, Takes takes = All) const {
+         for (int j = 0; j < ga.n; ++j)
+-            if (const int m = ga.machine[j] - 1; m >= 0 && ga.machines[m].Accepts(At(ga, m), end, group))
++            if (const int m = ga.machine[j] - 1; m >= 0 && !Skips(ga.machines[m], takes) && ga.machines[m].Accepts(At(ga, m), end, group))
+                 g[j] += c;
+     }
+     // Light c from a light sampled at a surface: one more vertex, whose lobes each have their share of it.
+     PBRT_CPU_GPU void Sampled(const PunkRayGroupAovs &ga, SampledSpectrum *g, bool transmission, const PunkRayLpeShare &share,
+-                              PunkRayLpeEnd end, int group, const SampledSpectrum &c) const {
++                              PunkRayLpeEnd end, int group, const SampledSpectrum &c, Takes takes = Shadowed) const {
+         using E = PunkRayLpeEvent;
+         const int type = transmission ? E::T : E::R;
+         for (int j = 0; j < ga.n; ++j) {
+             const int m = ga.machine[j] - 1;
+-            if (m < 0)
++            if (m < 0 || Skips(ga.machines[m], takes))
+                 continue;
+             const PunkRayLpeMachine &machine = ga.machines[m];
+             const uint8_t *next = machine.next[At(ga, m)];
+@@ -545,12 +553,12 @@ struct PunkRayLpeState {
+     PBRT_CPU_GPU
+     void Add(int vertex, bool background, const SampledSpectrum &c, int group = 0,
+              SampledSpectrum *g = nullptr, const PunkRayGroupAovs *ga = nullptr,
+-             PunkRayLpeEnd end = PunkRayLpeEndEmission) {
++             PunkRayLpeEnd end = PunkRayLpeEndEmission, bool alsoSampled = false) {
+         const SampledSpectrum in = c * keep;
+         bucket[PunkRayLpeLimitLoss] += c - in;
+         PunkRayLpeAdd(bucket, g, ga, group, kind, share, vertex, background, in);
+         if (g && ga->nMachines)
+-            path.End(*ga, g, end, group, in);
++            path.End(*ga, g, end, group, in, alsoSampled ? PunkRayLpePath::Shadowed : PunkRayLpePath::All);
+         accounted += c;
+     }
+     // Files L - accounted (the shadow rays' light) by the nee classification.
+@@ -563,14 +571,18 @@ struct PunkRayLpeState {
+         const SampledSpectrum in = d * neeKeep;
+         bucket[PunkRayLpeLimitLoss] += d - in;
+         PunkRayLpeAdd(bucket, g, ga, neeGroup, neeKind, neeShare, neeVertex, false, in);
+-        if (g && ga->nMachines) {
+-            if (exprVertex)
+-                neePath.Sampled(*ga, g, exprVertex == 2, exprShare, neeEnd, neeGroup, in);
+-            else
+-                neePath.End(*ga, g, neeEnd, neeGroup, in);
+-        }
++        if (g && ga->nMachines)
++            Sampled(in, g, *ga, PunkRayLpePath::Shadowed);
+         accounted = L;
+     }
++    // The pending shadow ray's light, for the expressions.
++    PBRT_CPU_GPU
++    void Sampled(const SampledSpectrum &c, SampledSpectrum *g, const PunkRayGroupAovs &ga, PunkRayLpePath::Takes takes) const {
++        if (exprVertex)
++            neePath.Sampled(ga, g, exprVertex == 2, exprShare, neeEnd, neeGroup, c, takes);
++        else
++            neePath.End(ga, g, neeEnd, neeGroup, c, takes);
++    }
+ };
+ 
+ // FilmBaseParameters Definition
+diff --git a/src/pbrt/util/punkraylpe.cpp b/src/pbrt/util/punkraylpe.cpp
+index 0350df4..982a1c6 100644
+--- a/src/pbrt/util/punkraylpe.cpp
++++ b/src/pbrt/util/punkraylpe.cpp
+@@ -155,10 +155,17 @@ struct LpeParser {
+             Take('.');
+             if (Take('\'')) {
+                 const std::string l = Label();
++                if (l == "sss") {  // as the limits per bounce type count it
++                    if (types == 1 << PunkRayLpeEvent::V || (scatters >= 0 && !(scatters >> PunkRayLpeEvent::D & 1)))
++                        Fail("'sss' is diffuse");
++                    if (!Take('>'))
++                        Fail("< without >");
++                    return Vertex(PunkRayLpeEvent::T, PunkRayLpeEvent::D, -1);
++                }
+                 part = l == "coat" ? PunkRayPartCoat : l == "sheen" || l == "fuzz" ? PunkRayPartSheen
+                        : l == "base" ? PunkRayPartSpecular : -1;
+                 if (part < 0)
+-                    Fail("no layer is called '" + l + "' (coat, sheen, base)");
++                    Fail("no layer is called '" + l + "' (coat, sheen, base, sss)");
+             }
+             for (int t = 0; t < 3; ++t)
+                 if (types < 0 || types >> t & 1) {
+@@ -264,6 +271,9 @@ bool PunkRayLpeMachine::Compile(const std::string &expression, const std::functi
+     *this = PunkRayLpeMachine();
+     try {
+         LpeParser p(expression, groupId);
++        const std::string open = "unoccluded;";
++        if (p.s.compare(0, open.size(), open) == 0)
++            unoccluded = true, p.at = open.size();
+         const LpeParser::Part all = p.Either();
+         if (p.at < p.s.size())
+             p.Fail(std::string("unexpected ") + p.Peek());
+diff --git a/src/pbrt/util/punkraylpe.h b/src/pbrt/util/punkraylpe.h
+index 9b36620..4a2a84e 100644
+--- a/src/pbrt/util/punkraylpe.h
++++ b/src/pbrt/util/punkraylpe.h
+@@ -8,6 +8,8 @@
+ //   L  a light (also the sky)      O  emission (also lights that are seen)      B  the sky
+ //   <RD>  <.D>  <R[GS]>  <RG'coat'>  a vertex: type, scattering, layer ('coat', 'sheen', 'base')
+ //   D  the same as <.D>            <L.'key'>  L'key'  a light of light group key
++//   <T.'sss'>  into a surface that scatters light inside (also through a thin leaf): the same as <TD>
++//   unoccluded;<expression>  sampled lights as if nothing cast a shadow
+ //   .  any vertex    [DS] any of   [^S] none of   ( ) |   * + ?  {n} {n,m}
+ // Spaces don't matter. Examples: C<RD>L direct diffuse; CDS+L caustics; CS+<RD>.*L diffuse seen in mirrors or glass.
+ 
+@@ -45,6 +47,7 @@ struct PunkRayLpeMachine {
+     static constexpr int MaxStates = 64;
+     // State 0: no path that starts like this can match any more.
+     uint8_t start = 0, nStates = 0;
++    bool unoccluded = false;
+     uint8_t next[MaxStates][PunkRayLpeEvent::Count] = {};
+     // Which ends match: light groups (bit g; bit 31: any of the groups from 31 on), then O and B.
+     uint32_t groups[MaxStates] = {};
+diff --git a/src/pbrt/util/punkraylpe_test.cpp b/src/pbrt/util/punkraylpe_test.cpp
+index fbae257..6e6c6ea 100644
+--- a/src/pbrt/util/punkraylpe_test.cpp
++++ b/src/pbrt/util/punkraylpe_test.cpp
+@@ -57,12 +57,16 @@ TEST(PunkRayLpe, Matches) {
+     EXPECT_TRUE(Matches("CB", "B"));
+     EXPECT_FALSE(Matches("CB", "L"));
+     EXPECT_TRUE(Matches("CO", "L"));  // a lamp that is seen
++    EXPECT_TRUE(Matches("unoccluded; C<RD>L", "RD L"));
++    EXPECT_TRUE(Matches("C<T.'sss'>.*L", "TD RD L"));
++    EXPECT_FALSE(Matches("C<T.'sss'>.*L", "TG L"));
++    EXPECT_FALSE(Matches("C<R'sss'>.*L", "RD L"));
+ }
+ 
+ TEST(PunkRayLpe, Errors) {
+     PunkRayLpeMachine m;
+     std::string error;
+-    for (const char *bad : {"", "C", "C.*", "L", "C<RD", "C<RX>L", "C<R.'paint'>L", "C(D|)L", "C[DL", "CD{0}L", "C.*L)", "C**?{", "CxL"}) {
++    for (const char *bad : {"", "C", "C.*", "L", "C<RD", "C<RX>L", "C<R.'paint'>L", "C(D|)L", "C[DL", "CD{0}L", "C.*L)", "C**?{", "CxL", "unoccluded;", "C<RG'sss'>L"}) {
+         EXPECT_FALSE(m.Compile(bad, [](const std::string &) { return 1; }, &error)) << bad;
+         EXPECT_FALSE(error.empty()) << bad;
+     }
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index c21d0e4..bbb5855 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -1035,7 +1035,7 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
+                         LightSampleContext ctx = w.prevIntrCtx;
+                         Float lightChoicePDF = lightSampler.PMF(ctx, light);
+                         SampledSpectrum r_l =
+-                            w.r_l * lightChoicePDF * light.PDF_Li(ctx, w.rayd, true);
++                            w.r_l * lightChoicePDF * light.PDF_Li(ctx, w.rayd, !punkrayGroupAovs.open);
+                         c = w.beta * Le / PunkRayMisAverage(w.r_u + r_l, w.lambda);
+                     }
+                     L += c;
+@@ -1044,7 +1044,8 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
+                     if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                         PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+                         s.Add(w.depth - s.skip, true, c, PunkRayLightGroup(light),
+-                              PunkRayGroupSums(w.pixelIndex), &punkrayGroupAovs, PunkRayLpeEndOf(light));
++                              PunkRayGroupSums(w.pixelIndex), &punkrayGroupAovs, PunkRayLpeEndOf(light),
++                              w.depth > 0 && !w.specularBounce);
+                     }
+                 }
+             }
+@@ -1122,7 +1123,8 @@ void WavefrontPathIntegrator::PunkRayEmissiveHits() {
+             if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                 PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+                 s.Add(w.depth - s.skip, false, L, PunkRayLightGroup(w.areaLight),
+-                      PunkRayGroupSums(w.pixelIndex), &punkrayGroupAovs, PunkRayLpeEndLight);
++                      PunkRayGroupSums(w.pixelIndex), &punkrayGroupAovs, PunkRayLpeEndLight,
++                      w.depth > 0 && !w.specularBounce);
+             }
+ 
+             // Update _L_ in _PixelSampleState_ for area light's radiance
+@@ -1169,6 +1171,7 @@ void WavefrontPathIntegrator::PunkRayGraphEmission() {
+             if (!ls || !ls->L)
+                 return;
+             const Float shadowTMax = PunkRayShadowTMax(w.ray, ls->pLight.n);
++            PunkRayAddOpen(w.pixelIndex, w.beta * ls->L, w.r_l, w.lambda);
+             shadowRayQueue->Push(ShadowRayWorkItem{w.ray, shadowTMax, w.lambda,
+                                                    w.beta * ls->L, w.r_u, w.r_l,
+                                                    w.pixelIndex, w.shadowLink});
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 4ed9c0a..d3338d8 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -319,6 +319,17 @@ class WavefrontPathIntegrator {
+         return punkrayGroupSums ? punkrayGroupSums + size_t(pixelIndex) * punkrayGroupAovs.n
+                                 : nullptr;
+     }
++    // A sampled light without its shadow ray and at full weight, for the unoccluded light path expressions.
++    // Ld, r_l: the shadow ray's (the path state says how it is filed).
++    PBRT_CPU_GPU
++    void PunkRayAddOpen(int pixelIndex, const SampledSpectrum &Ld, const SampledSpectrum &r_l,
++                        const SampledWavelengths &lambda) const {
++        if (!punkrayGroupAovs.open || !punkrayLpe || !punkrayGroupSums)
++            return;
++        const PunkRayLpeState &s = punkrayLpe[pixelIndex];
++        s.Sampled(Ld * s.neeKeep / PunkRayMisAverage(r_l, lambda), PunkRayGroupSums(pixelIndex), punkrayGroupAovs,
++                  PunkRayLpePath::Open);
++    }
+     // Punk Ray (PERFPLAN P13): what each path has left per bounce type, when a
+     // limit is set (else nullptr).
+     // PERFPLAN P13.5: the limit sets (PunkRayBounceTable), null without limits.
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 35448e4..1dfbce1 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -411,7 +411,7 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                     punkrayLpe[w.pixelIndex].neeEnd = PunkRayLpeEndOf(light);
+                 // And now sample a point on the light.
+                 pstd::optional<LightLiSample> ls =
+-                    light.SampleLi(ctx, raySamples.direct.u, w.lambda, true);
++                    light.SampleLi(ctx, raySamples.direct.u, w.lambda, !punkrayGroupAovs.open);
+                 // (GPUPLAN L17 step 4: no radiance, but an emission graph.)
+                 const bool graphL =
+                     ls && !ls->L && PunkRayDeferEmission(punkrayGraphEmitQueue, light);
+@@ -439,10 +439,12 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                             ray, w.lambda, beta, r_u, r_l, w.pixelIndex,
+                             PunkRayShadowLinkBit(light), light, ctx.pi, ctx.n, ctx.ns,
+                             ctx.time, raySamples.direct.u});
+-                    else
++                    else {
++                        PunkRayAddOpen(w.pixelIndex, Ld, r_l, w.lambda);
+                         shadowRayQueue->Push(
+                             ShadowRayWorkItem{ray, shadowTMax, w.lambda, Ld, r_u, r_l,
+                                               w.pixelIndex, PunkRayShadowLinkBit(light)});
++                    }
+ 
+                     PBRT_DBG("Enqueued medium shadow ray depth %d "
+                              "Ld %f %f %f %f r_u %f %f %f %f "
+diff --git a/src/pbrt/wavefront/subsurface.cpp b/src/pbrt/wavefront/subsurface.cpp
+index 633ca6a..2d9b733 100644
+--- a/src/pbrt/wavefront/subsurface.cpp
++++ b/src/pbrt/wavefront/subsurface.cpp
+@@ -165,7 +165,7 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
+                 Light light = sampledLight->light;
+ 
+                 pstd::optional<LightLiSample> ls =
+-                    light.SampleLi(ctx, raySamples.direct.u, lambda, true);
++                    light.SampleLi(ctx, raySamples.direct.u, lambda, !punkrayGroupAovs.open);
+                 if (!ls || ls->pdf == 0)
+                     return;
+                 // (GPUPLAN L17 step 4: no radiance, or an emission graph.)
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 236d312..f6e386b 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -574,7 +574,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+ 
+                 // Sample light source and evaluate BSDF for direct lighting
+                 pstd::optional<LightLiSample> ls =
+-                    light.SampleLi(ctx, raySamples.direct.u, lambda, true);
++                    light.SampleLi(ctx, raySamples.direct.u, lambda, !punkrayGroupAovs.open);
+                 if (!ls || ls->pdf == 0)
+                     return;
+                 // Punk Ray (GPUPLAN L17 step 4): no radiance: nothing to do,
+@@ -647,10 +647,12 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     punkrayGraphEmitQueue->Push(PunkRayGraphEmitWorkItem{
+                         ray, lambda, beta, r_u, r_l, w.pixelIndex, PunkRayShadowLinkBit(light),
+                         light, ctx.pi, ctx.n, ctx.ns, ctx.time, raySamples.direct.u});
+-                else
++                else {
++                    PunkRayAddOpen(w.pixelIndex, Ld, r_l, lambda);
+                     shadowRayQueue->Push(ShadowRayWorkItem{ray, shadowTMax, lambda,
+                                                            Ld, r_u, r_l, w.pixelIndex,
+                                                            PunkRayShadowLinkBit(light)});
++                }
+ 
+                 PBRT_DBG("w.index %d spawned shadow ray depth %d Ld %f %f %f %f "
+                          "new beta %f %f %f %f beta/uni %f %f %f %f Ld/uni %f %f %f %f\n",
+-- 
+2.43.0
+
