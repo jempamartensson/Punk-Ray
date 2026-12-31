@@ -1,0 +1,1219 @@
+From 3d093c35edceaa04b5b67f5a4f0b61edd280f4b0 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 16:06:01 +0100
+Subject: [PATCH 260/260] Filtered normal maps: bumps smaller than a pixel widen the
+ lobes (C8)
+
+Material parameter "string punkraynormalfilter" "lean" (default "none"), for normal maps from images. After Olano & Baker's
+LEAN mapping, with the moments of the map as it is read (bilinearly), the spread taken from the 8 x 8 footprints around
+(one normal distribution per footprint gave highlights 25-50% too bright at 1-3 bumps per footprint), and GGX as its exact
+mix of Beckmann lobes, one drawn per hit. Dielectric, conductor, subsurface, layered and closure materials; brushed lobes
+keep their direction. CPU, wavefront, GPU. Warns about maps that aren't evenly bumpy (tiles).
+
+Tests: PunkRayLean.*, PunkRayGaussian.Facets, PunkRayAPI.FilteredNormalMapEdits*.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                      |   3 +
+ src/pbrt/bsdfs_test.cpp             |  47 ++++++++++
+ src/pbrt/interaction.cpp            |   9 +-
+ src/pbrt/materials.cpp              |  80 +++++++++++++++++
+ src/pbrt/materials.h                |  76 +++++++++++++---
+ src/pbrt/punkrayapi.cpp             |   7 ++
+ src/pbrt/punkrayapi_test.cpp        |  20 ++++-
+ src/pbrt/punkrayclosurebxdf.cpp     |   6 +-
+ src/pbrt/punkrayclosurebxdf.h       |   4 +
+ src/pbrt/textures.h                 |  18 ++++
+ src/pbrt/util/math.h                |   2 +-
+ src/pbrt/util/mipmap.h              |   1 +
+ src/pbrt/util/punkraylean.cpp       | 127 ++++++++++++++++++++++++++
+ src/pbrt/util/punkraylean.h         | 114 +++++++++++++++++++++++
+ src/pbrt/util/punkraylean_test.cpp  | 134 ++++++++++++++++++++++++++++
+ src/pbrt/util/punkraymicrosurface.h |  16 +++-
+ src/pbrt/util/scattering.h          |  54 +++++++++++
+ src/pbrt/wavefront/surfscatter.cpp  |   8 +-
+ 18 files changed, 703 insertions(+), 23 deletions(-)
+ create mode 100644 src/pbrt/util/punkraylean.cpp
+ create mode 100644 src/pbrt/util/punkraylean.h
+ create mode 100644 src/pbrt/util/punkraylean_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 11414ac..f725a7f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -801,6 +801,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/math.cpp
+   src/pbrt/util/memory.cpp
+   src/pbrt/util/punkrayclosure.cpp
++  src/pbrt/util/punkraylean.cpp
+   src/pbrt/util/punkraylpe.cpp
+   src/pbrt/util/punkraygraph.cpp
+   src/pbrt/util/mesh.cpp
+@@ -860,6 +861,7 @@ SET (PBRT_UTIL_SOURCE_HEADERS
+   src/pbrt/util/math.h
+   src/pbrt/util/memory.h
+   src/pbrt/util/punkrayclosure.h
++  src/pbrt/util/punkraylean.h
+   src/pbrt/util/punkraylpe.h
+   src/pbrt/util/punkraypart.h
+   src/pbrt/util/punkraygraph.h
+@@ -1492,6 +1494,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/util/math_test.cpp
+   src/pbrt/util/mesh_test.cpp
+   src/pbrt/util/punkrayclosure_test.cpp
++  src/pbrt/util/punkraylean_test.cpp
+   src/pbrt/util/punkraylpe_test.cpp
+   src/pbrt/util/parallel_test.cpp
+   src/pbrt/util/print_test.cpp
+diff --git a/src/pbrt/bsdfs_test.cpp b/src/pbrt/bsdfs_test.cpp
+index 7557d8c..9b4f21d 100644
+--- a/src/pbrt/bsdfs_test.cpp
++++ b/src/pbrt/bsdfs_test.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <pbrt/bsdf.h>
+ #include <pbrt/interaction.h>
++#include <pbrt/materials.h>
+ #include <pbrt/options.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/shapes.h>
+@@ -994,3 +995,49 @@ TEST(LayeredBxDF, PunkRayCoatSampledAndIntegrated) {
+         EXPECT_LT(std::abs(integrated / sampled - 1), .015) << rough;
+     }
+ }
++
++// CLOSUREPLAN C8: Beckmann facets. The visible normals' density is 1 in all, samples follow it, and GGX is the mix of them
++// that filtered normal maps draw from.
++TEST(PunkRayGaussian, Facets) {
++    RNG rng(11);
++    for (auto [ax, ay] : {std::pair<Float, Float>(.3f, .3f), {.1f, .6f}, {1.5f, 1.5f}}) {
++        const auto d = TrowbridgeReitzDistribution::PunkRayGaussian(ax, ay);
++        const PunkRayMicrosurface ms(d);
++        for (Vector3f w : {Vector3f(0, 0, 1), Normalize(Vector3f(.5f, .2f, 1)), Normalize(Vector3f(-1, 2, .3f)), Normalize(Vector3f(1, .5f, -.2f))}) {
++            // Over slopes: d(normal) = cos^3 d(slopes).
++            double sum = 0, cosine = 0;
++            const int n = 1500;
++            for (int i = 0; i < n; ++i)
++                for (int j = 0; j < n; ++j) {
++                    const Float sx = 5 * ax * (2 * (i + .5f) / n - 1), sy = 5 * ay * (2 * (j + .5f) / n - 1);
++                    const Vector3f m = Normalize(Vector3f(-sx, -sy, 1));
++                    const double p = double(ms.Dwi(w, m)) * m.z * m.z * m.z * (10. * ax / n) * (10. * ay / n);
++                    sum += p, cosine += p * m.z;
++                    if (w.z > 0 && i % 150 == 0 && j % 150 == 0 && Dot(w, m) > 0)
++                        EXPECT_NEAR(d.D(w, m), ms.Dwi(w, m), 1e-3f * ms.Dwi(w, m) + 1e-6f);
++                }
++            EXPECT_NEAR(sum, 1, .003) << ax << " " << ay << " " << w;
++            double a = 0, b = 0;
++            const int N = 100000;
++            for (int i = 0; i < N; ++i) {
++                const Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
++                a += ms.SampleVNDF(w, u).z / N, b += d.Sample_wm(w, u).z / N;
++            }
++            EXPECT_NEAR(a, cosine, .004) << ax << " " << ay << " " << w;
++            if (w.z > 0)
++                EXPECT_NEAR(b, cosine, .004) << ax << " " << ay << " " << w;
++        }
++    }
++    MaterialEvalContext ctx;
++    ctx.punkrayLean = Point2f(1e-12f, 1e-12f);
++    const TrowbridgeReitzDistribution ggx(.2f, .3f);
++    for (Vector3f m : {Vector3f(0, 0, 1), Normalize(Vector3f(.1f, .2f, 1)), Normalize(Vector3f(.8f, -.2f, 1))}) {
++        double mean = 0;
++        const int N = 400000;
++        for (int i = 0; i < N; ++i) {
++            ctx.punkrayLeanSeed = i;
++            mean += ctx.PunkRayFacets(.2f, .3f, 1).D(m) / N;
++        }
++        EXPECT_NEAR(mean, ggx.D(m), .015 * ggx.D(m)) << m;
++    }
++}
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index 362d76e..33ee5d9 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -184,11 +184,12 @@ BSDF SurfaceInteraction::PunkRayBSDFHere(SampledWavelengths &lambda,
+     // Punk Ray (GPUPLAN L17): node graphs see the normal without a normal map.
+     const PunkRayGraphTextureEvaluator graphEval(shading.n, wo, shading.dpdu, punkrayRayType);
+     const Normal3f nsMesh = shading.n;
++    Point2f lean(0, 0);  // CLOSUREPLAN C8
+     if (displacement || normalMap) {
+         // Get shading $\dpdu$ and $\dpdv$ using normal or bump map
+         Vector3f dpdu, dpdv;
+         if (normalMap)
+-            NormalMap<PunkRayGraphTextureEvaluator>(*normalMap, *this, &dpdu, &dpdv);
++            NormalMap<PunkRayGraphTextureEvaluator>(*normalMap, *this, &dpdu, &dpdv, &lean);
+         else
+             BumpMap(graphEval, displacement, *this, &dpdu, &dpdv);
+ 
+@@ -197,7 +198,11 @@ BSDF SurfaceInteraction::PunkRayBSDFHere(SampledWavelengths &lambda,
+     }
+ 
+     // Return BSDF for surface interaction
+-    BSDF bsdf = material.GetBSDF(graphEval, *this, lambda, scratchBuffer);
++    MaterialEvalContext mctx(*this);
++    mctx.punkrayLean = lean;
++    if (mctx.PunkRayWidens())
++        mctx.punkrayLeanSeed = Hash(p(), wo, lambda[0]);
++    BSDF bsdf = material.GetBSDF(graphEval, mctx, lambda, scratchBuffer);
+     if (bsdf && normalMap && normalMap->PunkRay())  // Punk Ray (GPUPLAN L17)
+         bsdf.PunkRaySetWoSide(Dot(wo, n) < 0 ? -1 : 1);
+     if (bsdf && GetOptions().forceDiffuse) {
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index cd8d1f7..9adcb3e 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -824,6 +824,57 @@ PunkRayLayeredMaterial *PunkRayLayeredMaterial::Create(
+     return m;
+ }
+ 
++// CLOSUREPLAN C8: the slopes in a normal map's images. Materials of one world share them.
++using PunkRayLeanKey = std::tuple<const MIPMap *, Float, Float, Float, Float, Float, Float, Float>;
++static std::mutex leanMutex;
++static std::map<PunkRayLeanKey, const PunkRayLeanMap *> leanMaps;
++static const bool leanRegistered = (PunkRayRegisterWorldCache([] {
++                                        std::lock_guard<std::mutex> lock(leanMutex);
++                                        leanMaps.clear();
++                                    }),
++                                    true);
++STAT_MEMORY_COUNTER("Memory/Filtered normal maps", leanBytes);
++
++static const PunkRayLeanMap *const *PunkRayLeanMaps(const PunkRayNormalMap &map, Allocator alloc) {
++    const FloatImageTexture &tex = *map.texture;
++    const int n = tex.PunkRayImages();
++    const PunkRayLeanMap **maps = alloc.allocate_object<const PunkRayLeanMap *>(n);
++    for (int i = 0; i < n; ++i) {
++        maps[i] = nullptr;
++        const MIPMap *mip = tex.PunkRayImage(i);
++        if (!mip)
++            continue;
++        const PunkRayLeanKey key(mip, tex.PunkRayScale(), map.scale.x, map.scale.y, map.scale.z, map.bias.x, map.bias.y,
++                                 map.bias.z);
++        {
++            std::lock_guard<std::mutex> lock(leanMutex);
++            if (auto it = leanMaps.find(key); it != leanMaps.end()) {
++                maps[i] = it->second;
++                continue;
++            }
++        }
++        // (Not under the lock: the loops inside may run other materials' work.)
++        const PunkRayLeanMap *lean = alloc.new_object<PunkRayLeanMap>(
++            mip->LevelResolution(0), WrapMode2D(mip->PunkRayWrap()),
++            [&](Point2f st) {
++                const RGB t = tex.PunkRayImageRGB(i, st);
++                return t.r == 0 && t.g == 0 && t.b == 0 ? Vector2f(0, 0) : PunkRayLeanSlope(map.Decode(t));
++            },
++            alloc);
++        leanBytes += lean->BytesUsed();
++        if (const Vector2f k = lean->Normality(); std::max(k.x, k.y) > 4.5f || std::min(k.x, k.y) < 1.8f)
++            Warning("A filtered normal map isn't evenly bumpy (flat parts with edges?): from afar its reflections will be too "
++                    "blurred. Use \"punkraynormalfilter\" \"none\" for it. (Kurtosis %.1f %.1f; 3 is ideal.)", k.x, k.y);
++        if (PunkRayOwnMemory()) {  // (an edited material's: it goes with its next edit)
++            maps[i] = lean;
++            continue;
++        }
++        std::lock_guard<std::mutex> lock(leanMutex);
++        maps[i] = leanMaps.emplace(key, lean).first->second;
++    }
++    return maps;
++}
++
+ // PunkRayNormalMap Method Definitions
+ const PunkRayNormalMap *PunkRayNormalMap::Create(const Image *image,
+                                                  const TextureParameterDictionary &parameters,
+@@ -849,6 +900,14 @@ const PunkRayNormalMap *PunkRayNormalMap::Create(const Image *image,
+         map->scale = Vector3f(s[0], s[1], s[2]);
+     if (b.size() == 3)
+         map->bias = Vector3f(b[0], b[1], b[2]);
++    const std::string filter = parameters.GetOneString("punkraynormalfilter", "none");
++    if (filter != "none" && filter != "lean")
++        ErrorExit(loc, "\"punkraynormalfilter\" is \"none\" or \"lean\", not \"%s\".", filter);
++    if (filter == "lean" && texture) {
++        map->lean = PunkRayLeanMaps(*map, alloc);
++        map->keepFrame = bool(parameters.GetFloatTextureOrNull("uroughness", alloc)) ||
++                         bool(parameters.GetFloatTextureOrNull("vroughness", alloc));
++    }
+     return map;
+ }
+ 
+@@ -989,6 +1048,22 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+         }
+         m->inputs.push_back(r);
+     }
++    // CLOSUREPLAN C8: a brushed lobe keeps its direction under a filtered normal map.
++    if (normalMap && normalMap->lean) {
++        bool brushed = false;
++        for (const PunkRayClosureLobe &l : c.lobes)
++            if (const int k = PunkRayClosureParamIndex(l.type, "roughness"); k >= 0 && l.in[k] >= 0) {
++                const PunkRayClosureInput &in = c.inputs[l.in[k]];
++                brushed |= in.texture < 0 && in.v[0] != in.v[1] &&
++                           (l.type == PunkRayLobeType::Dielectric || l.type == PunkRayLobeType::Conductor ||
++                            l.type == PunkRayLobeType::GeneralizedSchlick);
++            }
++        if (brushed) {
++            PunkRayNormalMap *own = alloc.new_object<PunkRayNormalMap>(*normalMap);
++            own->keepFrame = true;
++            m->normalMap = own;
++        }
++    }
+     // Albedo scaling is for what reflects only. Decided for the material as a whole: by the hit, a texture that is 0 in
+     // places would show a seam.
+     if (m->albedo && PunkRayLetsLightThrough(c, m->inputs))
+@@ -1081,6 +1156,7 @@ PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator
+         o.exponent = 5;
+         o.tint = SampledSpectrum(1.f);
+         o.ax = o.ay = o.x = o.y = 0;
++        o.gaussian = false;
+         o.z = 1.5f;
+         o.mode = 0;
+         // (By place in PunkRayClosureParams' table.)
+@@ -1096,6 +1172,10 @@ PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator
+             o.ax = c.texture < 0 ? c.v[0] : in(k)[0];
+             o.ay = c.texture < 0 ? c.v[1] : o.ax;
+             o.ax = Clamp(o.ax, 0, 1), o.ay = Clamp(o.ay, 0, 1);
++            if (ctx.PunkRayWidens()) {
++                const TrowbridgeReitzDistribution d = ctx.PunkRayFacets(o.ax, o.ay, 1 + l);
++                o.ax = d.AlphaX(), o.ay = d.AlphaY(), o.gaussian = true;
++            }
+         };
+         switch (lobe.type) {
+         case PunkRayLobeType::Dielectric:  // weight tint ior roughness retro film filmIor N T distribution mode
+diff --git a/src/pbrt/materials.h b/src/pbrt/materials.h
+index 4a75b8d..8b06dcd 100644
+--- a/src/pbrt/materials.h
++++ b/src/pbrt/materials.h
+@@ -22,6 +22,8 @@
+ #include <pbrt/util/taggedptr.h>
+ #include <pbrt/util/transform.h>
+ 
++#include <pbrt/util/punkraylean.h>
++
+ #include <memory>
+ #include <string>
+ #include <type_traits>
+@@ -47,6 +49,20 @@ struct MaterialEvalContext : public TextureEvalContext {
+     // Punk Ray (GPUPLAN L13): the IOR of the nested dielectric on the far
+     // side; dielectrics refract by their IOR relative to it.
+     Float punkrayEtaOuter = 1;
++    // Punk Ray (CLOSUREPLAN C8): a filtered normal map's bumps inside the footprint, twice the variance of their slopes along
++    // dpdus and across it. A lobe's own facets and the bumps together: GGX is a mix of Beckmann lobes, alpha^2 / w with w
++    // exponentially distributed, and to each of those (normally distributed) bumps simply add their variance. So a hit
++    // draws one w per lobe (which: 1, 2, ...); the average is exact.
++    Point2f punkrayLean{0, 0};
++    uint64_t punkrayLeanSeed = 0;
++    PBRT_CPU_GPU bool PunkRayWidens() const { return punkrayLean.x + punkrayLean.y > 0; }
++    PBRT_CPU_GPU TrowbridgeReitzDistribution PunkRayFacets(Float ax, Float ay, int which) const {
++        if (!PunkRayWidens())
++            return TrowbridgeReitzDistribution(ax, ay);
++        const Float w = -std::log(1 - std::min(HashFloat(punkrayLeanSeed, which), OneMinusEpsilon));
++        auto wide = [&](Float a, Float bumps) { return std::min<Float>(std::sqrt(Sqr(a) / std::max<Float>(w, 1e-6f) + bumps), 10); };
++        return TrowbridgeReitzDistribution::PunkRayGaussian(wide(ax, punkrayLean.x), wide(ay, punkrayLean.y));
++    }
+ };
+ 
+ // NormalBumpEvalContext Definition
+@@ -111,6 +127,14 @@ struct PunkRayNormalMap {
+     const PunkRayGraphShader *graph = nullptr;
+     PBRT_CPU_GPU bool PunkRay() const { return texture || graph; }
+     Vector3f scale{2, 2, 2}, bias{-1, -1, -1};
++    // CLOSUREPLAN C8, "string punkraynormalfilter" "lean": the slopes in each of the texture's images (null where a UDIM set
++    // has none), or null: the map is read at a point.
++    const PunkRayLeanMap *const *lean = nullptr;
++    // The material has a lobe with a direction of its own: the frame stays, and bumps askew of it widen each axis by their share.
++    bool keepFrame = false;
++    PBRT_CPU_GPU Vector3f Decode(RGB c) const {
++        return Vector3f(scale.x * c.r + bias.x, scale.y * c.g + bias.y, scale.z * c.b + bias.z);
++    }
+ 
+     static const PunkRayNormalMap *Create(const Image *image,
+                                           const TextureParameterDictionary &parameters,
+@@ -148,7 +172,7 @@ inline PBRT_CPU_GPU void NormalMap(const Image &normalMap,
+ template <typename TextureEvaluator>
+ inline PBRT_CPU_GPU void NormalMap(const PunkRayNormalMap &map,
+                                    const NormalBumpEvalContext &ctx, Vector3f *dpdu,
+-                                   Vector3f *dpdv) {
++                                   Vector3f *dpdv, Point2f *widen = nullptr) {
+     if (map.image) {
+         NormalMap(*map.image, ctx, dpdu, dpdv);
+         return;
+@@ -158,14 +182,28 @@ inline PBRT_CPU_GPU void NormalMap(const PunkRayNormalMap &map,
+     const Vector3f n(ctx.shading.n);
+     TextureEvalContext tctx = ctx;
+     Vector3f m(0, 0, 1);
+-    if (map.texture) {
++    PunkRayLeanSlopes slopes;
++    bool filtered = false;
++    if (map.lean && widen) {
++        TexCoord2D c;
++        const int i = map.texture->PunkRayImageAt(tctx, &c);
++        if (i >= 0) {
++            filtered = true;
++            const Point2f u(HashFloat(ctx.p, ctx.uv, 1), HashFloat(ctx.p, ctx.uv, 2));
++            slopes = map.lean[i]->Filter(c.st, {c.dsdx, c.dtdx}, {c.dsdy, c.dtdy}, u, [&](Point2f st) {
++                const RGB t = map.texture->PunkRayImageRGB(i, st);
++                return t.r == 0 && t.g == 0 && t.b == 0 ? Vector2f(0, 0) : PunkRayLeanSlope(map.Decode(t));
++            });
++            m = Vector3f(slopes.x, slopes.y, 1);
++        }
++    }
++    if (map.texture && !filtered) {
+         tctx.dudx = tctx.dudy = tctx.dvdx = tctx.dvdy = 0;
+         tctx.dpdx = tctx.dpdy = Vector3f(0, 0, 0);
+         const RGB c = map.texture->EvaluateRGB(tctx);
+         if (c.r == 0 && c.g == 0 && c.b == 0)  // (MaterialX: no normal here)
+             return;
+-        m = Vector3f(map.scale.x * c.r + map.bias.x, map.scale.y * c.g + map.bias.y,
+-                     map.scale.z * c.b + map.bias.z);
++        m = map.Decode(c);
+     }
+     Vector3f t = GramSchmidt(ctx.shading.dpdu, n);
+     if (LengthSquared(t) == 0 || LengthSquared(m) == 0)
+@@ -194,7 +232,23 @@ inline PBRT_CPU_GPU void NormalMap(const PunkRayNormalMap &map,
+         Vector3f tv;
+         CoordinateSystem(ns, &tu, &tv);
+     }
+-    *dpdu = Normalize(tu) * ulen;
++    tu = Normalize(tu);
++    if (filtered) {
++        const Vector3f tv = Cross(ns, tu);
++        Float uu, vv, uv;
++        PunkRayLeanCovariance(slopes, t, b, tu, tv, &uu, &vv, &uv);
++        if (!map.keepFrame && uu + vv > 1e-9f) {
++            // The frame turns to where the slopes vary most: round lobes become ellipses along its axes.
++            const Float d = .5f * (uu - vv), r = std::sqrt(d * d + uv * uv), mid = .5f * (uu + vv);
++            if (r > 1e-3f * mid) {
++                const Float phi = .5f * std::atan2(uv, d);
++                tu = Normalize(std::cos(phi) * tu + std::sin(phi) * tv);
++                uu = mid + r, vv = std::max<Float>(mid - r, 0);
++            }
++        }
++        *widen = Point2f(2 * uu, 2 * vv);
++    }
++    *dpdu = tu * ulen;
+     *dpdv = Normalize(Cross(ns, *dpdu)) * vlen;
+ }
+ 
+@@ -310,7 +364,7 @@ class DielectricMaterial {
+             urough = TrowbridgeReitzDistribution::RoughnessToAlpha(urough);
+             vrough = TrowbridgeReitzDistribution::RoughnessToAlpha(vrough);
+         }
+-        TrowbridgeReitzDistribution distrib(urough, vrough);
++        const TrowbridgeReitzDistribution distrib = ctx.PunkRayFacets(urough, vrough, 1);
+ 
+         // Return BSDF for dielectric material
+         SampledSpectrum t(1.f);
+@@ -326,7 +380,7 @@ class DielectricMaterial {
+                 vr = TrowbridgeReitzDistribution::RoughnessToAlpha(vr);
+             }
+             if (ur != urough || vr != vrough)
+-                bxdf.SetReflectionDistrib(TrowbridgeReitzDistribution(ur, vr));
++                bxdf.SetReflectionDistrib(ctx.PunkRayFacets(ur, vr, 2));
+         }
+         if (filmWeight > 0 && filmThickness > 0) {
+             SampledSpectrum lambdaNm;
+@@ -705,7 +759,7 @@ class ConductorMaterial {
+             etas = SampledSpectrum(1.f);
+             ks = 2 * Sqrt(r) / Sqrt(ClampZero(SampledSpectrum(1) - r));
+         }
+-        TrowbridgeReitzDistribution distrib(uRough, vRough);
++        const TrowbridgeReitzDistribution distrib = ctx.PunkRayFacets(uRough, vRough, 1);
+         ConductorBxDF bxdf(distrib, etas, ks);
+         bxdf.SetMicrofacet(punkrayMicrofacet, PunkRayWalkSeed(lambda));
+         return bxdf;
+@@ -899,12 +953,12 @@ class PunkRayLayeredMaterial {
+         // "texture punkrayeta": a varying specular IOR (e.g. relative to a
+         // varying coat), in place of the constant "eta".
+         const Float e = etaTex ? std::max<Float>(texEval(etaTex, ctx), 1.0001f) : eta;
+-        PunkRayDielectricLobe spec{w, e, TrowbridgeReitzDistribution(urough, vrough)};
++        PunkRayDielectricLobe spec{w, e,  ctx.PunkRayFacets(urough, vrough, 1)};
+         Float cr = texEval(coatRoughness, ctx);
+         if (remapRoughness)
+             cr = TrowbridgeReitzDistribution::RoughnessToAlpha(cr);
+         PunkRayDielectricLobe coat{Clamp(texEval(coatWeight, ctx), 0, 1), coatEta,
+-                                  TrowbridgeReitzDistribution(cr, cr)};
++                                  ctx.PunkRayFacets(cr, cr, 2)};
+         SampledSpectrum ct = Clamp(texEval(coatTint, ctx, lambda), 0, 1);
+         Float mw = Clamp(texEval(metalWeight, ctx), 0, 1);
+         SampledSpectrum ma(0.f), mb(0.f);
+@@ -1218,7 +1272,7 @@ class SubsurfaceMaterial {
+             urough = TrowbridgeReitzDistribution::RoughnessToAlpha(urough);
+             vrough = TrowbridgeReitzDistribution::RoughnessToAlpha(vrough);
+         }
+-        TrowbridgeReitzDistribution distrib(urough, vrough);
++        const TrowbridgeReitzDistribution distrib = ctx.PunkRayFacets(urough, vrough, 1);
+ 
+         // Initialize _bsdf_ for smooth or rough dielectric
+         return DielectricBxDF(eta, distrib);
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 447081d..4558e91 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1397,6 +1397,13 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         for (const Params::Entry &e : sh.params.entries)
+             if (e.name == "displacement" && e.texture)
+                 todo.push_back(e.texture);
++    // (And a filtered normal map's, whose moments are made with the material: CLOSUREPLAN C8.)
++    for (const auto &[id, m] : materials)
++        if (std::any_of(m.params.entries.begin(), m.params.entries.end(),
++                        [](const Params::Entry &e) { return e.name == "punkraynormalfilter"; }))
++            for (const Params::Entry &e : m.params.entries)
++                if (e.name == "punkraynormalmap" && e.texture)
++                    todo.push_back(e.texture);
+     while (!todo.empty()) {
+         const uint64_t t = todo.back();
+         todo.pop_back();
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 76c1cac..216a1d9 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -2142,10 +2142,10 @@ TEST(PunkRayAPI, LimitSetEditsWavefront) {
+ // removal keep the world, and each image equals a cold render. (Wavefront and
+ // GPU: adding or removing one changes the material's kernels, Basic to
+ // Universal and back, whose queues are made with the world: a new world.)
+-static void RunNormalMapEdits(bool wavefront) {
++static void RunNormalMapEdits(bool wavefront, bool filter = false) {
+     Options->wavefront = wavefront;
+     const std::string dir = (std::filesystem::temp_directory_path() /
+-                             StringPrintf("punkray_normalmap_%d", getpid()))
++                             StringPrintf("punkray_normalmap%d_%d", int(filter), getpid()))
+                                 .string();
+     std::filesystem::create_directories(dir);
+     for (int k = 0; k < 2; ++k) {
+@@ -2172,6 +2172,9 @@ static void RunNormalMapEdits(bool wavefront) {
+                                   "punkraynormalscale\" [%f %f 2] \"float punkraynormalbias\" "
+                                   "[%f %f -1]",
+                                   2 * s.strength, 2 * s.strength, -s.strength, -s.strength);
++        // C8: filtered, but for one step, so that the filter goes off too.
++        if (filter && s.strength > 0 && std::string(s.name) != "full")
++            normal += " \"string punkraynormalfilter\" \"lean\"";
+         return StringPrintf(R"(
+ Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/e.pfm"
+ Sampler "independent" "integer pixelsamples" 8
+@@ -2182,11 +2185,12 @@ WorldBegin
+ LightSource "infinite" "rgb L" [0.3 0.3 0.3]
+ LightSource "distant" "point3 from" [2 3 -4] "point3 to" [0 0 0] "rgb L" [2 2 2]
+ Texture "nm" "float" "imagemap" "string filename" "%s/n%d.pfm" "string encoding" "linear"
++  "float uscale" %d "float vscale" %d
+ Material "conductor" "float roughness" 0.3 %s
+ Shape "sphere" "float radius" 1 "integer punkrayprimid" 1
+ Shape "bilinearmesh" "point3 P" [-4 -1 -4  4 -1 -4  -4 -1 4  4 -1 4] "integer punkrayprimid" 2
+ )",
+-                            dir.c_str(), dir.c_str(), s.map, normal.c_str());
++                            dir.c_str(), dir.c_str(), s.map, filter ? 24 : 1, filter ? 24 : 1, normal.c_str());
+     };
+     api::SceneOptions opts;
+     opts.device = Options->useGPU ? "gpu" : "cpu";
+@@ -2196,7 +2200,7 @@ Shape "bilinearmesh" "point3 P" [-4 -1 -4  4 -1 -4  -4 -1 4  4 -1 4] "integer pu
+         Options->imageFile = dir + "/" + file;
+         api::Scene::CommitReport report;
+         ASSERT_TRUE(scene.Commit(&report).ok);
+-        if (kept && PunkRayCacheAcrossWorlds())
++        if (kept && !filter && PunkRayCacheAcrossWorlds())  // (a filtered map's image: a new world)
+             EXPECT_TRUE(!report.rebuilt.empty() && (report.rebuilt[0] == "materials" ||
+                                                     report.rebuilt[0] == "textures"))
+                 << file << ": " << (report.rebuilt.empty() ? "nothing" : report.rebuilt[0]);
+@@ -2248,6 +2252,14 @@ TEST(PunkRayAPI, NormalMapEditsWavefront) {
+     RunNormalMapEdits(true);
+ }
+ 
++TEST(PunkRayAPI, FilteredNormalMapEdits) {
++    RunNormalMapEdits(false, true);
++}
++
++TEST(PunkRayAPI, FilteredNormalMapEditsWavefront) {
++    RunNormalMapEdits(true, true);
++}
++
+ // CLOSUREPLAN C6 live edits: an object with a closure material and a texture of its own is added to a world, then
+ // the material's and an emission texture's tree grow and shrink; each image equals a cold render. (An added material
+ // or texture was freed with its first edit, and what it kept in vectors ended up in the memory freed with the edit
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index f33cd06..983c582 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -339,7 +339,7 @@ class LobeBxDF {
+     PBRT_CPU_GPU LobeBxDF(const PunkRayClosureBxDF::Lobe &l, Float iorAbove, Float outside, uint64_t seed, const SampledWavelengths &lambda,
+              bool regularize, bool pass)
+         : diffuse() {
+-        TrowbridgeReitzDistribution d(l.ax, l.ay);
++        TrowbridgeReitzDistribution d = l.Facets();
+         if (regularize)
+             d.Regularize();
+         switch (l.type) {
+@@ -714,7 +714,7 @@ PBRT_CPU_GPU void PunkRayClosureBxDF::Finish() {
+             continue;
+         }
+         if (in.type == T::Dielectric || in.type == T::Conductor || in.type == T::GeneralizedSchlick) {
+-            TrowbridgeReitzDistribution d(in.ax, in.ay);
++            TrowbridgeReitzDistribution d = in.Facets();
+             if (regularize)
+                 d.Regularize();
+             (d.EffectivelySmooth() ? smooth : glossy) = true;
+@@ -970,7 +970,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo,
+ }
+ 
+ PBRT_CPU_GPU inline TrowbridgeReitzDistribution Facets(const PunkRayClosureBxDF::Lobe &l, bool regularize) {
+-    TrowbridgeReitzDistribution d(l.ax, l.ay);
++    TrowbridgeReitzDistribution d = l.Facets();
+     if (regularize)
+         d.Regularize();
+     return d;
+diff --git a/src/pbrt/punkrayclosurebxdf.h b/src/pbrt/punkrayclosurebxdf.h
+index 012c8c1..c8bba09 100644
+--- a/src/pbrt/punkrayclosurebxdf.h
++++ b/src/pbrt/punkrayclosurebxdf.h
+@@ -49,6 +49,10 @@ class PunkRayClosureBxDF {
+         Float ax, ay, x, y, z;  // x: roughness or ior; y, z: film thickness and ior
+         Float exponent;
+         int mode;  // scatter_mode: 0 R, 1 T, 2 RT; sheen: 0 Charlie, 1 Zeltner
++        bool gaussian;  // Beckmann facets (a filtered normal map's bumps are in ax, ay)
++        PBRT_CPU_GPU TrowbridgeReitzDistribution Facets() const {
++            return gaussian ? TrowbridgeReitzDistribution::PunkRayGaussian(ax, ay) : TrowbridgeReitzDistribution(ax, ay);
++        }
+     };
+ 
+     PunkRayClosureBxDF() = default;
+diff --git a/src/pbrt/textures.h b/src/pbrt/textures.h
+index 7f3776b..18afc70 100644
+--- a/src/pbrt/textures.h
++++ b/src/pbrt/textures.h
+@@ -1076,6 +1076,24 @@ class FloatImageTexture : public ImageTextureBase {
+         return mipmap ? mipmap->GetRGBColorSpace() : nullptr;
+     }
+ 
++    // Punk Ray (CLOSUREPLAN C8): for filtered normal maps, which keep moments beside each image: the image a hit reads (an
++    // index, -1: a UDIM set's gap), with c the lookup in it, and the images themselves.
++    PBRT_CPU_GPU
++    int PunkRayImageAt(TextureEvalContext ctx, TexCoord2D *c) const {
++        *c = mapping.Map(ctx);
++        const Point2f st = c->st;
++        if (!PunkRayLookup(c))
++            return -1;
++        return punkrayTiles ? int(pstd::floor(st[1])) * punkrayTileCols + int(pstd::floor(st[0])) : 0;
++    }
++    PBRT_CPU_GPU
++    int PunkRayImages() const { return punkrayTiles ? punkrayTileCols * punkrayTileRows : 1; }
++    PBRT_CPU_GPU
++    const MIPMap *PunkRayImage(int i) const { return punkrayTiles ? punkrayTiles[i] : mipmap; }
++    PBRT_CPU_GPU
++    RGB PunkRayImageRGB(int i, Point2f st) const { return scale * PunkRayImage(i)->Filter<RGB>(st, {0, 0}, {0, 0}); }
++    Float PunkRayScale() const { return scale; }
++
+     static FloatImageTexture *Create(const Transform &renderFromTexture,
+                                      const TextureParameterDictionary &parameters,
+                                      const FileLoc *loc, Allocator alloc);
+diff --git a/src/pbrt/util/math.h b/src/pbrt/util/math.h
+index e03bb3b..811c5ee 100644
+--- a/src/pbrt/util/math.h
++++ b/src/pbrt/util/math.h
+@@ -775,7 +775,7 @@ inline Float ErfInv(Float a) {
+     // https://stackoverflow.com/a/49743348
+     float p;
+     float t = std::log(std::max(FMA(a, -a, 1), std::numeric_limits<Float>::min()));
+-    CHECK(!IsNaN(t) && !IsInf(t));
++    DCHECK(!IsNaN(t) && !IsInf(t));  // (Punk Ray: punkray_albedo_gen has no log)
+     if (std::abs(t) > 6.125f) {          // maximum ulp error = 2.35793
+         p = 3.03697567e-10f;             //  0x1.4deb44p-32
+         p = FMA(p, t, 2.93243101e-8f);   //  0x1.f7c9aep-26
+diff --git a/src/pbrt/util/mipmap.h b/src/pbrt/util/mipmap.h
+index 0fcaa5c..cd3a53a 100644
+--- a/src/pbrt/util/mipmap.h
++++ b/src/pbrt/util/mipmap.h
+@@ -85,6 +85,7 @@ class MIPMap {
+     PBRT_CPU_GPU
+     const RGBColorSpace *GetRGBColorSpace() const { return colorSpace; }
+     const Image &GetLevel(int level) const { return pyramid[level]; }
++    WrapMode PunkRayWrap() const { return wrapMode; }
+ 
+   private:
+     // MIPMap Private Methods
+diff --git a/src/pbrt/util/punkraylean.cpp b/src/pbrt/util/punkraylean.cpp
+new file mode 100644
+index 0000000..2f4726a
+--- /dev/null
++++ b/src/pbrt/util/punkraylean.cpp
+@@ -0,0 +1,127 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/util/punkraylean.h>
++
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/print.h>
++
++#include <array>
++#include <vector>
++
++namespace pbrt {
++
++std::string PunkRayLeanSlopes::ToString() const {
++    return StringPrintf("[ PunkRayLeanSlopes x: %f y: %f xx: %f yy: %f xy: %f ]", x, y, xx, yy, xy);
++}
++
++namespace {
++
++using Products = std::array<double, 5>;  // means of x, y, xx, yy, xy
++
++struct Means {
++    Point2i res;
++    std::vector<Products> v;
++    explicit Means(Point2i r) : res(r), v(size_t(r.x) * r.y) {}
++    Products &At(int x, int y) { return v[size_t(y) * res.x + x]; }
++};
++
++Point2i Half(Point2i r) {
++    return Point2i(std::max(1, r.x / 2), std::max(1, r.y / 2));
++}
++
++// The means over each texel of an image of half the resolution of one that is read bilinearly by f(st). That is one
++// polynomial per half texel: two Gauss points in each give its square's mean exactly. fourth: also x^3, x^4, y^3, y^4 of all.
++template <typename F>
++Means Integrate(Point2i from, F f, std::array<double, 4> *fourth = nullptr) {
++    Means m(Half(from));
++    const int nx = 4 * from.x / m.res.x, ny = 4 * from.y / m.res.y;
++    const Float g[2] = {.21132487f, .78867513f};
++    std::vector<std::array<double, 4>> rows(m.res.y, std::array<double, 4>{});
++    ParallelFor(0, m.res.y, [&](int64_t y) {
++        for (int x = 0; x < m.res.x; ++x) {
++            Products s{};
++            for (int j = 0; j < ny; ++j)
++                for (int i = 0; i < nx; ++i) {
++                    const Vector2f v = f(Point2f((x + (i / 2 + g[i & 1]) * 2 / nx) / m.res.x, (y + (j / 2 + g[j & 1]) * 2 / ny) / m.res.y));
++                    const double a = v.x, b = v.y;
++                    s[0] += a, s[1] += b, s[2] += a * a, s[3] += b * b, s[4] += a * b;
++                    if (fourth)
++                        rows[y][0] += a * a * a, rows[y][1] += a * a * a * a, rows[y][2] += b * b * b, rows[y][3] += b * b * b * b;
++                }
++            for (int k = 0; k < 5; ++k)
++                m.At(x, int(y))[k] = s[k] / (nx * ny);
++        }
++    });
++    if (fourth) {
++        *fourth = {};
++        for (const auto &r : rows)
++            for (int k = 0; k < 4; ++k)
++                (*fourth)[k] += r[k] / (double(nx) * ny * m.res.x * m.res.y);
++    }
++    return m;
++}
++
++Means Halve(Means &from) {
++    Means m(Half(from.res));
++    const int nx = from.res.x / m.res.x, ny = from.res.y / m.res.y;
++    ParallelFor(0, m.res.y, [&](int64_t y) {
++        for (int x = 0; x < m.res.x; ++x)
++            for (int j = 0; j < ny; ++j)
++                for (int i = 0; i < nx; ++i)
++                    for (int k = 0; k < 5; ++k)
++                        m.At(x, int(y))[k] += from.At(x * nx + i, int(y) * ny + j)[k] / (nx * ny);
++    });
++    return m;
++}
++
++}  // namespace
++
++PunkRayLeanMap::PunkRayLeanMap(Point2i resolution, WrapMode2D wrap, const SlopeAt &at, Allocator alloc)
++    : levels(alloc), spreads(alloc), res(resolution), wrap(wrap) {
++    std::array<double, 4> fourth;
++    std::vector<Means> slopes;  // the surface's own, of each level
++    slopes.push_back(Integrate(res, at, &fourth));
++    while (slopes.back().res.x > 1 || slopes.back().res.y > 1)
++        slopes.push_back(Halve(slopes.back()));
++    const Products all = slopes.back().At(0, 0);
++    auto shape = [](double m, double m2, double m3, double m4) {
++        const double var = m2 - m * m;
++        return var > 1e-8 ? Float((m4 - 4 * m * m3 + 6 * m * m * m2 - 3 * m * m * m * m) / (var * var)) : Float(3);
++    };
++    kurtosis = Vector2f(shape(all[0], all[2], fourth[0], fourth[1]), shape(all[1], all[3], fourth[2], fourth[3]));
++
++    const std::vector<std::string> xy{"x", "y"}, products{"xx", "yy", "xy"};
++    levels.reserve(slopes.size());
++    spreads.reserve(slopes.size());
++    for (size_t l = 0; l < slopes.size(); ++l) {
++        Means &m = slopes[l];
++        levels.push_back(Image(PixelFormat::Float, m.res, xy, nullptr, alloc));
++        Image &im = levels.back();
++        for (int y = 0; y < m.res.y; ++y)
++            for (int x = 0; x < m.res.x; ++x)
++                im.SetChannel({x, y}, 0, m.At(x, y)[0]), im.SetChannel({x, y}, 1, m.At(x, y)[1]);
++        // The products of the means as Read() has them, over the same texels as the slopes' own.
++        Means read = Integrate(m.res, [&](Point2f st) { return Vector2f(im.BilerpChannel(st, 0, wrap), im.BilerpChannel(st, 1, wrap)); });
++        for (int k = 1; k < Around; ++k)
++            read = Halve(read);
++        Means &own = slopes[std::min(l + Around, slopes.size() - 1)];
++        CHECK(own.res == read.res);
++        spreads.push_back(Image(PixelFormat::Float, read.res, products, nullptr, alloc));
++        for (int y = 0; y < read.res.y; ++y)
++            for (int x = 0; x < read.res.x; ++x)
++                for (int k = 0; k < 3; ++k)
++                    spreads.back().SetChannel({x, y}, k, Float(own.At(x, y)[2 + k] - read.At(x, y)[2 + k]));
++    }
++}
++
++size_t PunkRayLeanMap::BytesUsed() const {
++    size_t b = 0;
++    for (const Image &im : levels)
++        b += im.BytesUsed();
++    for (const Image &im : spreads)
++        b += im.BytesUsed();
++    return b;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkraylean.h b/src/pbrt/util/punkraylean.h
+new file mode 100644
+index 0000000..a2a4c16
+--- /dev/null
++++ b/src/pbrt/util/punkraylean.h
+@@ -0,0 +1,114 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (CLOSUREPLAN C8, 2d): what a normal map does inside a footprint: the mean slope and how much the slopes vary
++// around it, which makes the lobes wider. After Olano & Baker, "LEAN Mapping" (I3D 2010), with two differences:
++//
++// - Between texels the renderer reads the map bilinearly, and that surface varies less than its texels do (4/9 of it for
++//   noise that changes from texel to texel). So the moments are those of the surface as it is read, and level 0 is the map
++//   itself, at a point: a footprint smaller than a texel changes nothing.
++// - A footprint about as large as a bump sees anything between a flat top and a full slope. One normal distribution for
++//   each, as LEAN has it, sums up to highlights 25-50% too bright (footprints of 1-3 bumps). Here the mean is the
++//   footprint's own and the spread that of the footprints around (8 x 8): their sum is right at every size where the bumps
++//   are alike. For the same reason a footprint is one step along its longer axis and one level, both drawn at random.
++//
++// Slopes must be about normally distributed. Flat tiles with bevels aren't: their mirror image would be lost (Normality).
++
++#ifndef PBRT_UTIL_PUNKRAYLEAN_H
++#define PBRT_UTIL_PUNKRAYLEAN_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/util/image.h>
++#include <pbrt/util/math.h>
++#include <pbrt/util/pstd.h>
++#include <pbrt/util/vecmath.h>
++
++#include <functional>
++#include <string>
++
++namespace pbrt {
++
++// Mean slopes (x, y) and the covariance around them. A normal m has the slopes m.x / m.z, m.y / m.z (tilts, really: a
++// height's slopes have the other sign, which changes no product).
++struct PunkRayLeanSlopes {
++    Float x = 0, y = 0, xx = 0, yy = 0, xy = 0;
++    std::string ToString() const;
++};
++
++// The slopes of a normal; one near or past the horizon counts as one 87 degrees over.
++PBRT_CPU_GPU inline Vector2f PunkRayLeanSlope(Vector3f m) {
++    const Float len = Length(m);
++    if (!(len > 0) || !IsFinite(len))
++        return {0, 0};
++    const Float z = std::max<Float>(m.z, .05f * len);
++    return {m.x / z, m.y / z};
++}
++
++// How the slopes around a mean one vary, seen from the mean normal's own tangent plane: t and b (unit, across n) are
++// the map's directions, tu and tv those of the plane across the mean normal t * x + b * y + n. Gives the 2x2 covariance.
++PBRT_CPU_GPU inline void PunkRayLeanCovariance(const PunkRayLeanSlopes &m, Vector3f t, Vector3f b, Vector3f tu, Vector3f tv,
++                                               Float *uu, Float *vv, Float *uv) {
++    const Float xx = std::max<Float>(m.xx, 0), yy = std::max<Float>(m.yy, 0);
++    const Float lim = std::sqrt(xx * yy), xy = Clamp(m.xy, -lim, lim);
++    // A change d of the slope moves the normal by (d.x t + d.y b) / length, less what is along the normal.
++    const Float inv = 1 / std::sqrt(1 + m.x * m.x + m.y * m.y);
++    const Float ut = Dot(tu, t) * inv, ub = Dot(tu, b) * inv, vt = Dot(tv, t) * inv, vb = Dot(tv, b) * inv;
++    *uu = std::max<Float>(ut * ut * xx + 2 * ut * ub * xy + ub * ub * yy, 0);
++    *vv = std::max<Float>(vt * vt * xx + 2 * vt * vb * xy + vb * vb * yy, 0);
++    *uv = ut * vt * xx + (ut * vb + ub * vt) * xy + ub * vb * yy;
++}
++
++// The slopes of one image, levels 1 and up.
++class PunkRayLeanMap {
++  public:
++    using SlopeAt = std::function<Vector2f(Point2f)>;  // the map as it is read at st (image coordinates, 0..1)
++
++    PunkRayLeanMap(Point2i resolution, WrapMode2D wrap, const SlopeAt &at, Allocator alloc);
++
++    // A footprint of dst0 and dst1 (st per pixel step); `at` reads the map at a point, u is random.
++    template <typename F>
++    PBRT_CPU_GPU PunkRayLeanSlopes Filter(Point2f st, Vector2f dst0, Vector2f dst1, Point2f u, F at) const {
++        auto texels = [&](Vector2f d) { return std::sqrt(Sqr(d.x * res.x) + Sqr(d.y * res.y)); };
++        Float l0 = texels(dst0), l1 = texels(dst1);
++        if (l0 < l1) {
++            pstd::swap(l0, l1);
++            pstd::swap(dst0, dst1);
++        }
++        int level = 0;
++        if (l0 > 0 && IsFinite(l0)) {
++            // Level l's texels are 2^l wide. The place: anywhere along the longer axis, less what the level itself covers.
++            const Float lod = std::min<Float>(l1 <= 1 ? Float(0) : Log2(l1), Float(levels.size()));
++            level = std::min(int(lod + u[1]), int(levels.size()));
++            if (l0 > l1)
++                st += (u[0] - .5f) * (1 - l1 / l0) * dst0;
++        }
++        if (level == 0) {
++            const Vector2f s = at(st);
++            return {s.x, s.y};
++        }
++        return Read(level, st);
++    }
++
++    PBRT_CPU_GPU int Levels() const { return int(levels.size()) + 1; }
++    PBRT_CPU_GPU PunkRayLeanSlopes Read(int level, Point2f st) const {
++        const Image &m = levels[level - 1], &v = spreads[level - 1];
++        return {m.BilerpChannel(st, 0, wrap), m.BilerpChannel(st, 1, wrap), v.BilerpChannel(st, 0, wrap),
++                v.BilerpChannel(st, 1, wrap), v.BilerpChannel(st, 2, wrap)};
++    }
++    size_t BytesUsed() const;
++    // E[(s - mean)^4] / variance^2 along each axis: 3 for a normal distribution (also where there is no variance).
++    Vector2f Normality() const { return kurtosis; }
++
++  private:
++    static constexpr int Around = 3;  // the spread: of 2^3 footprints each way
++    pstd::vector<Image> levels;   // mean slopes, x and y
++    pstd::vector<Image> spreads;  // xx, yy, xy: what each level's means, read bilinearly, leave of the slopes' variance
++    Point2i res;
++    WrapMode2D wrap;
++    Vector2f kurtosis{3, 3};
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYLEAN_H
+diff --git a/src/pbrt/util/punkraylean_test.cpp b/src/pbrt/util/punkraylean_test.cpp
+new file mode 100644
+index 0000000..0f964f2
+--- /dev/null
++++ b/src/pbrt/util/punkraylean_test.cpp
+@@ -0,0 +1,134 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/punkraylean.h>
++#include <pbrt/util/rng.h>
++
++#include <vector>
++
++using namespace pbrt;
++
++// Random slopes per texel, read bilinearly, repeating.
++struct Bumps {
++    Point2i res;
++    std::vector<Vector2f> s;
++    Bumps(Point2i res, Float size) : res(res), s(res.x * res.y) {
++        RNG rng(7);
++        for (Vector2f &v : s)
++            v = Vector2f(size * (rng.Uniform<Float>() - .3f), 2 * size * (rng.Uniform<Float>() - .5f));
++    }
++    Vector2f operator()(Point2f st) const {
++        const Float x = st.x * res.x - .5f, y = st.y * res.y - .5f;
++        const int xi = std::floor(x), yi = std::floor(y);
++        auto t = [&](int i, int j) { return s[Mod(j, res.y) * res.x + Mod(i, res.x)]; };
++        const Float dx = x - xi, dy = y - yi;
++        return (1 - dy) * ((1 - dx) * t(xi, yi) + dx * t(xi + 1, yi)) + dy * ((1 - dx) * t(xi, yi + 1) + dx * t(xi + 1, yi + 1));
++    }
++};
++
++struct Sums {
++    double x = 0, y = 0, xx = 0, yy = 0, xy = 0, n = 0;
++    void Add(const PunkRayLeanSlopes &s) {
++        x += s.x, y += s.y, xx += s.xx + s.x * s.x, yy += s.yy + s.y * s.y, xy += s.xy + s.x * s.y, ++n;
++    }
++    void ExpectNear(const Sums &b, double eps) const {
++        EXPECT_NEAR(x / n, b.x / b.n, eps);
++        EXPECT_NEAR(y / n, b.y / b.n, eps);
++        EXPECT_NEAR(xx / n, b.xx / b.n, eps);
++        EXPECT_NEAR(yy / n, b.yy / b.n, eps);
++        EXPECT_NEAR(xy / n, b.xy / b.n, eps);
++    }
++};
++
++// By 64 x 64 points per texel (8 x 8 give 0.7% too little variance).
++template <typename F>
++static Sums Whole(Point2i res, F f) {
++    Sums s;
++    for (int j = 0; j < 64 * res.y; ++j)
++        for (int i = 0; i < 64 * res.x; ++i)
++            s.Add(f(Point2f((i + .5f) / (64 * res.x), (j + .5f) / (64 * res.y))));
++    return s;
++}
++
++// Means and spreads of any level together are the slopes the surface has.
++TEST(PunkRayLean, LevelsAddUp) {
++    for (Point2i res : {Point2i(32, 32), Point2i(32, 8), Point2i(1, 16)}) {
++        const Bumps b(res, .5f);
++        const PunkRayLeanMap map(res, WrapMode::Repeat, b, Allocator());
++        ASSERT_EQ(map.Levels(), 1 + Log2Int(std::max(res.x, res.y)));
++        auto point = [&](Point2f st) {
++            const Vector2f s = b(st);
++            return PunkRayLeanSlopes{s.x, s.y};
++        };
++        const Sums whole = Whole(res, point);
++        for (int l = 1; l < map.Levels(); ++l) {
++            SCOPED_TRACE(l);
++            Whole(res, [&](Point2f st) { return map.Read(l, st); }).ExpectNear(whole, 6e-5);
++        }
++        // A footprint without a size, or a tiny one: the map itself.
++        for (Float w : {0.f, .01f}) {  // in texels
++            const PunkRayLeanSlopes m = map.Filter({.37f, .61f}, {w / res.x, 0}, {0, w / res.y}, {.3f, .99f}, b);
++            EXPECT_NEAR(m.x, b({.37f, .61f}).x, 1e-5f);
++            EXPECT_EQ(m.xx, 0);
++        }
++        // All of it, and more.
++        for (Float w : {32.f, 320.f, 1e6f}) {
++            const PunkRayLeanSlopes m = map.Filter({.37f, .61f}, {w / res.x, 0}, {0, w / res.y}, {.3f, .01f}, b);
++            EXPECT_NEAR(m.x, whole.x / whole.n, 1e-4);
++            EXPECT_NEAR(m.xx + m.x * m.x, whole.xx / whole.n, 1e-4);
++        }
++        // Footprints in between and long ones, anywhere.
++        RNG rng(5);
++        for (Vector2f size : {Vector2f(3, 3), Vector2f(20, 1.5f), Vector2f(9, .1f)}) {
++            Sums some;
++            for (int i = 0; i < 400000; ++i) {
++                const Point2f st(rng.Uniform<Float>(), rng.Uniform<Float>()), u(rng.Uniform<Float>(), rng.Uniform<Float>());
++                some.Add(map.Filter(st, {size.x / res.x, 0}, {0, size.y / res.y}, u, b));
++            }
++            some.ExpectNear(whole, 1.5e-3);
++        }
++    }
++}
++
++// Bumps are about normally distributed, tiles with bevels aren't.
++TEST(PunkRayLean, Normality) {
++    const Point2i res(256, 256);
++    const PunkRayLeanMap tiles(res, WrapMode::Repeat, [](Point2f st) {
++        auto edge = [](Float x) { x = 8 * x - std::floor(8 * x); return x < .08f ? .5f : x > .92f ? -.5f : 0.f; };
++        return Vector2f(edge(st.x), edge(st.y));
++    }, Allocator());
++    EXPECT_GT(tiles.Normality().x, 5);
++    const PunkRayLeanMap bumps(res, WrapMode::Repeat, Bumps(res, .5f), Allocator());
++    EXPECT_NEAR(bumps.Normality().x, 3, .8);
++}
++
++// The covariance about a tilted mean normal against the slopes of the normals themselves, in that normal's frame.
++TEST(PunkRayLean, Covariance) {
++    RNG rng(3);
++    const Vector3f t(1, 0, 0), n(0, 0, 1);
++    for (Vector3f b : {Vector3f(0, 1, 0), Vector3f(0, -1, 0)})
++        for (Vector2f mean : {Vector2f(0, 0), Vector2f(.8f, 0), Vector2f(-.5f, 1.f)}) {
++            const Vector3f ns = Normalize(mean.x * t + mean.y * b + n);
++            const Vector3f tu = Normalize(GramSchmidt(Vector3f(.3f, 1, 0), ns)), tv = Cross(ns, tu);
++            double xx = 0, yy = 0, xy = 0;
++            double uu = 0, vv = 0, uv = 0;
++            const int N = 200000;
++            for (int i = 0; i < N; ++i) {
++                const Float a = .02f * (rng.Uniform<Float>() - .5f), c = .06f * (rng.Uniform<Float>() - .5f);
++                const Vector2f s = mean + Vector2f(a + c, c);
++                xx += Sqr(s.x - mean.x) / N, yy += Sqr(s.y - mean.y) / N, xy += (s.x - mean.x) * (s.y - mean.y) / N;
++                const Vector3f v = s.x * t + s.y * b + n;
++                const double x = Dot(v, tu) / Dot(v, ns), y = Dot(v, tv) / Dot(v, ns);
++                uu += x * x / N, vv += y * y / N, uv += x * y / N;
++            }
++            const PunkRayLeanSlopes full{mean.x, mean.y, Float(xx), Float(yy), Float(xy)};
++            Float a, c, d;
++            PunkRayLeanCovariance(full, t, b, tu, tv, &a, &c, &d);
++            EXPECT_NEAR(a, uu, .02 * uu + 2e-6);
++            EXPECT_NEAR(c, vv, .02 * vv + 2e-6);
++            EXPECT_NEAR(d, uv, .02 * (uu + vv) + 2e-6);
++        }
++}
+diff --git a/src/pbrt/util/punkraymicrosurface.h b/src/pbrt/util/punkraymicrosurface.h
+index 366bacb..32ac03c 100644
+--- a/src/pbrt/util/punkraymicrosurface.h
++++ b/src/pbrt/util/punkraymicrosurface.h
+@@ -68,7 +68,7 @@ class PunkRayMicrosurface {
+   public:
+     PBRT_CPU_GPU
+     explicit PunkRayMicrosurface(const TrowbridgeReitzDistribution &d)
+-        : ax(d.AlphaX()), ay(d.AlphaY()) {}
++        : ax(d.AlphaX()), ay(d.AlphaY()), gaussian(d.IsPunkRayGaussian()) {}
+     PBRT_CPU_GPU PunkRayMicrosurface(Float ax, Float ay) : ax(ax), ay(ay) {}
+ 
+     static constexpr Float Inf = std::numeric_limits<Float>::infinity();
+@@ -79,6 +79,8 @@ class PunkRayMicrosurface {
+             return 0;
+         Float c2 = Sqr(wm.z);
+         Float e = Sqr(wm.x / ax) + Sqr(wm.y / ay);
++        if (gaussian)
++            return std::exp(-e / c2) / (Pi * ax * ay * Sqr(c2));
+         return 1 / (Pi * ax * ay * Sqr(c2 + e));
+     }
+ 
+@@ -92,6 +94,8 @@ class PunkRayMicrosurface {
+         Float x = s2 / z2;
+         if (IsInf(x))
+             return Inf;
++        if (gaussian)
++            return x > 0 ? PunkRayGaussLambda(1 / std::sqrt(x)) : Float(0);
+         return x / (2 * (std::sqrt(1 + x) + 1));
+     }
+     // Signed Lambda: L(-w) = -1 - L(w).
+@@ -158,6 +162,13 @@ class PunkRayMicrosurface {
+         if (w.z < -0.9999f)
+             return 0;
+         Float s2 = Sqr(w.x * ax) + Sqr(w.y * ay);
++        if (gaussian) {
++            const Float s = std::sqrt(s2);
++            if (s < 1e-7f)
++                return std::max<Float>(w.z, 0);
++            const Float a = w.z / s;
++            return a > 4 ? w.z : a < -4 ? Float(0) : s * PunkRayGaussSeen(a, a);
++        }
+         Float r = std::sqrt(Sqr(w.z) + s2);
+         if (w.z >= 0)
+             return (w.z + r) / 2;
+@@ -180,6 +191,8 @@ class PunkRayMicrosurface {
+     // the cap z >= -wi.z keeps the normal in the upper hemisphere, which also
+     // covers directions below the horizon).
+     PBRT_CPU_GPU Vector3f SampleVNDF(Vector3f wi, Point2f u) const {
++        if (gaussian)
++            return PunkRayGaussFacet(wi, ax, ay, u);
+         Vector3f wis = Normalize(Vector3f(ax * wi.x, ay * wi.y, wi.z));
+         Float phi = 2 * Pi * u[1];
+         Float z = (1 - u[0]) * (1 + wis.z) - wis.z;
+@@ -459,6 +472,7 @@ class PunkRayMicrosurface {
+     }
+ 
+     Float ax, ay;
++    bool gaussian = false;
+ };
+ 
+ // Seed for the stochastic parts of f(): per sample (the sampled wavelengths
+diff --git a/src/pbrt/util/scattering.h b/src/pbrt/util/scattering.h
+index 4c87f04..7587532 100644
+--- a/src/pbrt/util/scattering.h
++++ b/src/pbrt/util/scattering.h
+@@ -108,6 +108,45 @@ PBRT_CPU_GPU
+ Float FresnelMoment2(Float invEta);
+ 
+ // TrowbridgeReitzDistribution Definition
++// Punk Ray (CLOSUREPLAN C8): facets whose slopes are normally distributed (Beckmann), for lobes under a filtered normal
++// map. With the roughness taken out by stretching: a is the direction's cotangent, x a facet's slope towards it, and the
++// direction sees a facet by (a - x)+.
++PBRT_CPU_GPU inline Float PunkRayGaussSeen(Float x, Float a) {  // up to slope x
++    return .5f * (a * std::erfc(-x) + std::exp(-x * x) * .5641895835f);
++}
++// Smith's Lambda, a > 0.
++PBRT_CPU_GPU inline Float PunkRayGaussLambda(Float a) {
++    return a > 4 ? Float(0) : std::max<Float>(0, .5f * (std::exp(-a * a) * .5641895835f / a - std::erfc(a)));
++}
++// A visible facet's slopes towards the direction and across it.
++PBRT_CPU_GPU inline Vector2f PunkRayGaussSample(Float a, Point2f u) {
++    a = Clamp(a, -4, 1e6f);
++    const Float u0 = Clamp(u[0], 1e-6f, 1 - 1e-6f);
++    Float lo = std::min<Float>(-4.5f, a - 2), hi = std::min<Float>(a, 4.5f);
++    const Float goal = u0 * PunkRayGaussSeen(hi, a);
++    Float x = Clamp(ErfInv(2 * u0 - 1), lo, hi);
++    for (int i = 0; i < 24; ++i) {
++        const Float over = PunkRayGaussSeen(x, a) - goal;
++        if (std::abs(over) < 2e-6f * goal)
++            break;
++        (over > 0 ? hi : lo) = x;
++        const Float slope = (a - x) * std::exp(-x * x) * .5641895835f;
++        const Float next = x - over / slope;
++        x = slope > 0 && next > lo && next < hi ? next : .5f * (lo + hi);
++        if (hi - lo < 1e-6f)
++            break;
++    }
++    return {x, ErfInv(2 * Clamp(u[1], 1e-6f, 1 - 1e-6f) - 1)};
++}
++// The same for a direction w and roughness along x and y: the facet's normal.
++PBRT_CPU_GPU inline Vector3f PunkRayGaussFacet(Vector3f w, Float ax, Float ay, Point2f u) {
++    const Vector2f e(ax * w.x, ay * w.y);
++    const Float s = Length(e);
++    const Vector2f d = s > 1e-7f ? e / s : Vector2f(1, 0);
++    const Vector2f v = PunkRayGaussSample(s > 1e-7f ? w.z / s : (w.z >= 0 ? Float(1e6f) : Float(-1e6f)), u);
++    return Normalize(Vector3f(-ax * (d.x * v.x - d.y * v.y), -ay * (d.y * v.x + d.x * v.y), 1));
++}
++
+ class TrowbridgeReitzDistribution {
+   public:
+     // TrowbridgeReitzDistribution Public Methods
+@@ -124,6 +163,14 @@ class TrowbridgeReitzDistribution {
+         }
+     }
+ 
++    // Punk Ray (CLOSUREPLAN C8): Beckmann facets instead; alpha^2 is twice the slopes' variance.
++    PBRT_CPU_GPU static TrowbridgeReitzDistribution PunkRayGaussian(Float ax, Float ay) {
++        TrowbridgeReitzDistribution d(ax, ay);
++        d.gaussian = true;
++        return d;
++    }
++    PBRT_CPU_GPU bool IsPunkRayGaussian() const { return gaussian; }
++
+     PBRT_CPU_GPU inline Float D(Vector3f wm) const {
+         Float tan2Theta = Tan2Theta(wm);
+         if (IsInf(tan2Theta))
+@@ -132,6 +179,8 @@ class TrowbridgeReitzDistribution {
+         if (cos4Theta < 1e-16f)
+             return 0;
+         Float e = tan2Theta * (Sqr(CosPhi(wm) / alpha_x) + Sqr(SinPhi(wm) / alpha_y));
++        if (gaussian)
++            return std::exp(-e) / (Pi * alpha_x * alpha_y * cos4Theta);
+         return 1 / (Pi * alpha_x * alpha_y * cos4Theta * Sqr(1 + e));
+     }
+ 
+@@ -153,6 +202,8 @@ class TrowbridgeReitzDistribution {
+         if (IsInf(tan2Theta))
+             return 0;
+         Float alpha2 = Sqr(CosPhi(w) * alpha_x) + Sqr(SinPhi(w) * alpha_y);
++        if (gaussian)
++            return tan2Theta > 0 ? PunkRayGaussLambda(1 / std::sqrt(alpha2 * tan2Theta)) : Float(0);
+         return (std::sqrt(1 + alpha2 * tan2Theta) - 1) / 2;
+     }
+ 
+@@ -169,6 +220,8 @@ class TrowbridgeReitzDistribution {
+ 
+     PBRT_CPU_GPU
+     Vector3f Sample_wm(Vector3f w, Point2f u) const {
++        if (gaussian)
++            return PunkRayGaussFacet(w.z < 0 ? -w : w, alpha_x, alpha_y, u);
+         // Transform _w_ to hemispherical configuration
+         Vector3f wh = Normalize(Vector3f(alpha_x * w.x, alpha_y * w.y, w.z));
+         if (wh.z < 0)
+@@ -215,6 +268,7 @@ class TrowbridgeReitzDistribution {
+   private:
+     // TrowbridgeReitzDistribution Private Members
+     Float alpha_x, alpha_y;
++    bool gaussian = false;
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index fe71bd1..d6caa39 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -204,6 +204,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             Vector3f dpdus = w.dpdus;
+             FloatTexture displacement = w.material->GetDisplacement();
+             const PunkRayNormalMap *normalMap = w.material->GetNormalMap();
++            Point2f lean(0, 0);  // CLOSUREPLAN C8
+             if (normalMap) {
+                 // Call _NormalMap()_ to find shading geometry
+                 NormalBumpEvalContext bctx =
+@@ -223,7 +224,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 if constexpr (std::is_same_v<TextureEvaluator, BasicTextureEvaluator>)
+                     NormalMap(*normalMap->image, bctx, &dpdus, &dpdvs);
+                 else
+-                    NormalMap<TextureEvaluator>(*normalMap, bctx, &dpdus, &dpdvs);
++                    NormalMap<TextureEvaluator>(*normalMap, bctx, &dpdus, &dpdvs, &lean);
+                 ns = Normal3f(Normalize(Cross(dpdus, dpdvs)));
+                 ns = FaceForward(ns, w.n);
+ 
+@@ -243,6 +244,11 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             SampledWavelengths lambda = w.lambda;
+             MaterialEvalContext ctx =
+                 w.GetMaterialEvalContext(dudx, dudy, dvdx, dvdy, ns, dpdus);
++            if constexpr (!std::is_same_v<TextureEvaluator, BasicTextureEvaluator>)
++                if (lean.x + lean.y > 0) {
++                    ctx.punkrayLean = lean;
++                    ctx.punkrayLeanSeed = Hash(Point3f(w.pi), w.wo, lambda[0]);
++                }
+             // Punk Ray (GPUPLAN L17 step 5): the footprint, for derivatives in
+             // node graphs (only they read it).
+             if constexpr (std::is_same_v<TextureEvaluator, PunkRayGraphTextureEvaluator>) {
+-- 
+2.43.0
+
