@@ -1,0 +1,32 @@
+From ff63a1020c42385c27069755fd810d34dd963db8 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 10:18:21 +0100
+Subject: [PATCH 255/255] Punk Ray (CLOSUREPLAN C7): the coat and sheen test in
+ CPU builds only, as the file's others
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/punkrayclosurebxdf_test.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/pbrt/punkrayclosurebxdf_test.cpp b/src/pbrt/punkrayclosurebxdf_test.cpp
+index a46f287..9536280 100644
+--- a/src/pbrt/punkrayclosurebxdf_test.cpp
++++ b/src/pbrt/punkrayclosurebxdf_test.cpp
+@@ -568,7 +568,6 @@ TEST(PunkRayClosureBxDF, Emission) {
+         EXPECT_NEAR(mean, got[i] / white[i], .02 * mean);
+ }
+ 
+-#endif  // PBRT_BUILD_GPU_RENDERER
+ 
+ // CLOSUREPLAN C7: the coat's and the sheen's parts of f hold the light that samples say they reflected.
+ TEST(PunkRayClosureBxDF, CoatAndSheenParts) {
+@@ -610,3 +609,5 @@ TEST(PunkRayClosureBxDF, CoatAndSheenParts) {
+         }
+     }
+ }
++
++#endif  // PBRT_BUILD_GPU_RENDERER
+-- 
+2.43.0
+
