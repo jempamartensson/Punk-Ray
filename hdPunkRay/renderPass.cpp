@@ -92,6 +92,10 @@ static const char *const _lpeAovs[] = {
     "punkray:emission", "punkray:background", "punkray:directEmission",
     "punkray:diffuse", "punkray:diffuseDirect", "punkray:diffuseIndirect",
     "punkray:specular", "punkray:specularDirect", "punkray:specularIndirect",
+    // Parts of specular (CLOSUREPLAN C7).
+    "punkray:coat", "punkray:coatDirect", "punkray:coatIndirect",
+    "punkray:sheen", "punkray:sheenDirect", "punkray:sheenIndirect",
+    "punkray:baseSpecular", "punkray:baseSpecularDirect", "punkray:baseSpecularIndirect",
     "punkray:diffuseTransmission", "punkray:diffuseTransmissionDirect",
     "punkray:diffuseTransmissionIndirect",
     "punkray:transmission", "punkray:transmissionDirect", "punkray:transmissionIndirect",

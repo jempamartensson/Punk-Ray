@@ -1902,6 +1902,8 @@ struct _ClosureWriter {
         return s.empty() ? std::string() : std::string(" ") + input + "=" + s;
     }
 
+    std::string aov;  // of the node being written
+
     std::string Emit(const std::string &type, const std::string &args) {
         const std::string name = "n" + std::to_string(count++);
         text += name + " = " + type + args + "; ";
@@ -1929,6 +1931,11 @@ struct _ClosureWriter {
         auto it = done.find(key);
         if (it != done.end())
             return it->second;
+        // The light-path AOV that gets what this lobe reflects: coat for the coat of MaterialX's surface shaders
+        // (its nodes keep their names), or the node's own pbrt:aov (coat, sheen, specular).
+        const std::string own = _String(n, "pbrt:aov", "");
+        aov = own == "coat" || own == "sheen" || own == "specular" ? " aov=" + own
+              : path.GetName().find("coat_bsdf") != std::string::npos ? std::string(" aov=coat") : std::string();
         const std::string name = Write(n, bottom, weight);
         done[key] = name;
         return name;
@@ -2069,16 +2076,16 @@ struct _ClosureWriter {
         if (is("ND_dielectric_bsdf")) {
             seeThrough |= transmits && bottom, refracts |= transmits && bottom;
             return Emit("dielectric", weightIn + In(n, "tint", Kind::Color) + In(n, "ior", Kind::Float) +
-                                          In(n, "roughness", Kind::Vector) + facets + mode);
+                                          In(n, "roughness", Kind::Vector) + facets + mode + aov);
         }
         if (is("ND_conductor_bsdf"))
             return Emit("conductor", weightIn + In(n, "ior", Kind::Color) + In(n, "extinction", Kind::Color) +
-                                         In(n, "roughness", Kind::Vector) + facets);
+                                         In(n, "roughness", Kind::Vector) + facets + aov);
         if (is("ND_generalized_schlick_bsdf")) {
             seeThrough |= transmits && bottom, refracts |= transmits && bottom;
             return Emit("generalized_schlick", weightIn + In(n, "color0", Kind::Color) + In(n, "color82", Kind::Color) +
                                                    In(n, "color90", Kind::Color) + In(n, "exponent", Kind::Float) +
-                                                   In(n, "roughness", Kind::Vector) + facets + mode);
+                                                   In(n, "roughness", Kind::Vector) + facets + mode + aov);
         }
         if (is("ND_subsurface_bsdf")) {
             const GfVec3f r = _Color(n, "radius", GfVec3f(1));
@@ -2090,7 +2097,7 @@ struct _ClosureWriter {
             return Emit("subsurface", weightIn);
         }
         if (is("ND_sheen_bsdf"))
-            return Emit("sheen", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + Choice(n, "mode"));
+            return Emit("sheen", weightIn + In(n, "color", Kind::Color) + In(n, "roughness", Kind::Float) + Choice(n, "mode") + aov);
         throw Unsupported{t};
     }
 
