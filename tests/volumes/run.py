@@ -6,7 +6,8 @@
 PUNKRAY_BIN = folder with punkray and punkray-hip. A case passes within 0.5%, or within 4 standard errors of its own noise where
 that is more (marked ~). Cases of a later phase (V1 ...) are expected to be wrong until it is built and don't count."""
 import argparse, os, re, subprocess, sys, time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from functools import partial
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import optics as O
 ap = argparse.ArgumentParser(); ap.add_argument('out'); ap.add_argument('--modes', default='volpath,wavefront,gpu')
@@ -160,7 +161,39 @@ for inside, tag in (('', 'smoke'), ('"bool punkrayindielectric" true', 'bubbles'
     add(f'ref_tank_{tag}', scene(L + media + filled('b', ball(1)) + filled('ab' if inside else 'a', ball(.6), 'b'), eye(1, 3), size=1.05), None, 0)
     add(f'overlap_tank_{tag}', scene(L + media + filled('b', ball(1)) + tank(''), eye(1, 3), size=1.05), f'ref_tank_{tag}', 1)
 
-pick = [c for c in cases if re.search(a.only, c[0])]; need = {c[2] for c in pick}; cases = [c for c in cases if c[0] in {p[0] for p in pick} | need]
+# 8 particles (V2). Light scattered once by a slab under a sun, in directions such as the rainbow's (138 degrees); then the light
+# that comes back from and through slabs that scatter it many times, where the phase function is smooth enough to do by hand
+par = lambda kind, d, s, more='': f'"string phase" "mie" "string particle" "{kind}" "float particlediameter" {d} "float particlespread" {s} {more}'
+sort = {'doublehg': ('"string phase" "doublehg" "float g2" -.4 "float phaseweight" .3', .7, lambda nm, c: (O.blend('doublehg', c, .7, -.4, .3), 1, 1)),
+        'rayleigh': ('"string phase" "rayleigh"', 0, lambda nm, c: (O.blend('rayleigh', c), (550 / nm) ** 4, 1)),
+        'droplets': ('"string phase" "droplets" "float particlediameter" 12', 0, lambda nm, c: (O.blend('droplets', c, d=12), 1, 1))}
+for tag, kind, d, s, more in (('rain', 'water', 60, .1, {}), ('bubble', 'bubble', 40, .2, {}), ('dust', 'custom', .6, .3, dict(index=1.5, absorption=.01))):
+    if not any(re.search(a.only, f'phase_{tag}_{x}') for x in (138, 100, 50, 'slab_back', 'slab_through')): continue
+    nodes = np.append(np.polynomial.legendre.leggauss(400)[0] if tag == 'dust' else [], np.cos(np.radians([138, 100, 50])))  # (all angles in one go)
+    with ProcessPoolExecutor(3) as ex: mies = dict(zip(bands, ex.map(partial(O.particles, kind=kind, diameter=d, spread=s, mu=nodes, **more), map(float, bands))))
+    s5, a5 = mies[550][1:]
+    def ask(nm, c, mies=mies, nodes=nodes, s5=s5, a5=a5, more=more):
+        P, sca, ab_ = mies[int(nm)]; return P[np.abs(nodes[None] - np.asarray(c)[:, None]).argmin(1)], sca / s5, ab_ / a5 if more else 1
+    sort[tag] = (par(kind, d, s, ' '.join(f'"float particle{k}" {v}' for k, v in more.items())), 0, ask)
+for tag, (text, g, f) in sort.items():
+    for deg in (138, 100, 50):  # scattered by; the sun and the camera to either side of the slab's axis
+        half = np.radians((180 - deg) / 2); m_ = np.cos(half); sn = f'LightSource "distant" "point3 from" [{-np.tan(half):.9g} 0 1] "point3 to" [0 0 0]\n'
+        if f'ref_phase_{deg}' not in {c[0] for c in cases}: add(f'ref_phase_{deg}', scene(sn + 'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" [200 .5 1200 .5]\n' + sheet(0) + 'AttributeEnd\n', eye(m_), bands), None, 0)
+        want = []
+        for b in bands:
+            P, rs, ra = f(float(b), np.array([np.cos(np.radians(deg))])); ss, st = .5 * rs, .5 * rs + .1 * ra
+            want.append(ss * P[0] / st / 2 * (1 - np.exp(-2 * st / m_)) / (m_ * .5 / np.pi))
+        add(f'phase_{tag}_{deg}', scene(sn + homog('m', flat(.1), flat(.5), g, text) + filled('m', wide(-1, 0)), eye(m_), bands, depth=1), f'ref_phase_{deg}', want)
+    if tag in ('rain', 'bubble', 'droplets'): continue
+    R, T = [], []
+    for b in bands:
+        P, rs, ra = f(float(b), np.cos(np.radians([100]))); ss, st = 2 * rs, 2 * rs + .1 * ra; r, t = O.slab(st, ss / st, 0, .8, moments=O.moments(lambda x: f(float(b), x)[0], nodes=400)); R.append(r); T.append(t)
+    med = homog('m', flat(.1), flat(2), g, text) + filled('m', wide(-1, 0))
+    add(f'phase_{tag}_slab_back', scene(SKY + dark(-1.5) + med, eye(.8), bands, spp=2), 'ref_bands_sky', R); add(f'phase_{tag}_slab_through', scene(SKY + dark(2.5) + med, eye(.8), bands, spp=2), 'ref_bands_sky', T)
+
+pick = [c for c in cases if re.search(a.only, c[0])]
+if not pick: sys.exit(f'no case matches {a.only}')
+need = {c[2] for c in pick}; cases = [c for c in cases if c[0] in {p[0] for p in pick} | need]
 for c in cases: open(f'{out}/{c[0]}.pbrt', 'w').write(c[1])
 B8 = lambda i: i.mean(2).reshape(8, N // 8, 8, N // 8)
 def render(name, m):
@@ -196,7 +229,7 @@ for name, _, ref, want, waits in cases:
         if name.startswith('overlap') and (want == 1).all():
             b = (i[2] / r[2].clip(1e-9) - 1) * 100; sb = np.hypot(i[3] / i[2].clip(1e-9), r[3] / r[2].clip(1e-9)) * 100; w = np.abs(b / sb.clip(1e-9)).argmax(); e = np.array([b.mean(), b.flat[w]]); s = np.array([np.sqrt((sb ** 2).sum()) / 64, sb.flat[w]])
         else: e, s = off(i, r, want)
-        k = np.abs(e).argmax(); wrong = bool((np.abs(e) > np.maximum(.5, 4 * s)).any())
+        k = np.abs(e).argmax(); wrong = bool((np.abs(e) > np.maximum(1 if 'phase_rain' in name else .5, 4 * s)).any())  # (large drops: ripples no table or sum over sizes gets closer than about 1%)
         if waits: waiting.setdefault(waits, []).append(wrong)
         else: bad += wrong
         line_ += f'{e[k]:+11.2f} (se {s[k]:.2f})' + ('*' if wrong else '~' if abs(e[k]) > .5 else ' ')

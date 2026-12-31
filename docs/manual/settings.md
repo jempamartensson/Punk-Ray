@@ -335,9 +335,47 @@ Triangle budget for each of these displaced meshes; overrides the render setting
 *default 0; slider 0 to 16*  
 Nested glass and liquids: where closed dielectric objects overlap, the one with the highest priority (0 = highest) owns the overlap. Karma's Dielectric Priority (Karma tab) is read first.
 
+### Object settings: Volume
+
 **Inside Dielectrics** · `primvars:pbrt:insideDielectrics`  
 *default off*  
 For volumes: also there inside glass and liquids with a dielectric priority (bubbles or sediment in water). Off, the inside of such an object has only its own medium, as smoke doesn't enter glass. Overlapping volumes always add up.
+
+**Phase Function** · `primvars:pbrt:phaseFunction`  
+*default `hg`; one of `hg`, `doublehg`, `rayleigh`, `droplets`, `mie`*  
+Where a volume scatters light. hg: one lobe (Anisotropy). doublehg: two. rayleigh: particles far smaller than the wavelength (haze, blue smoke). droplets: a quick fit for fog and clouds, 5-50 micrometres. mie: exact for spheres of any size, per wavelength (rainbows, coronas, bubbles).
+
+**Anisotropy** · `primvars:pbrt:anisotropy`  
+*default 0; slider -1 to 1*  
+hg and doublehg: above 0 scatters forward, below 0 backward.
+
+**Second Anisotropy** · `primvars:pbrt:anisotropy2`  
+*default -0.3; slider -1 to 1*  
+doublehg: the second lobe.
+
+**Second Weight** · `primvars:pbrt:anisotropy2Weight`  
+*default 0.5; slider 0 to 1*  
+doublehg: the share of the light that the second lobe scatters.
+
+**Particle** · `primvars:pbrt:particle`  
+*default `water`; one of `water`, `bubble`, `custom`*  
+mie: water droplets in air, air bubbles in water, or a sphere of the index below.
+
+**Particle Diameter (micrometres)** · `primvars:pbrt:particleDiameter`  
+*default 20; slider 1 to 1000*  
+droplets and mie: the median size. Fog 5-20, clouds 10-30, drizzle 200, rain 500-2000.
+
+**Particle Size Spread** · `primvars:pbrt:particleSpread`  
+*default 0.1; slider 0 to 0.5*  
+mie: how much the sizes vary, as a share of the diameter.
+
+**Particle Index** · `primvars:pbrt:particleIndex`  
+*default 1.5; slider 1 to 3*  
+mie, custom: refractive index against what is around the particles.
+
+**Particle Absorption** · `primvars:pbrt:particleAbsorption`  
+*default 0; slider 0 to 1*  
+mie, custom: the imaginary part of the index (soot about 0.6).
 
 ### Object settings: AOVs
 

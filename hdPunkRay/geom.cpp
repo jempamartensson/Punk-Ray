@@ -454,6 +454,19 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
         row[0] = row[1] = row[2] = -1.f;
     static const TfToken ownName("pbrt:aov"), ownNameSop("pbrt_aov");
     std::string name;
+    // A volume's phase function and particles (CLOSUREPLAN V2), as pbrt's medium
+    // parameters.
+    static const char *const phaseNames[][3] = {
+        {"phaseFunction", "string", "phase"},
+        {"anisotropy", "float", "g"},
+        {"anisotropy2", "float", "g2"},
+        {"anisotropy2Weight", "float", "phaseweight"},
+        {"particle", "string", "particle"},
+        {"particleDiameter", "float", "particlediameter"},
+        {"particleSpread", "float", "particlespread"},
+        {"particleIndex", "float", "particleindex"},
+        {"particleAbsorption", "float", "particleabsorption"}};
+    std::string phase;
     for (HdInterpolation interp :
          {HdInterpolationConstant, HdInterpolationUniform, HdInterpolationVarying,
           HdInterpolationVertex, HdInterpolationFaceVarying})
@@ -465,6 +478,19 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
                 name = _Text(_GetFlat(sd, id, pv.name));
                 continue;
             }
+            if (s[4] == ':' || s[4] == '_')
+                for (const auto &p : phaseNames)
+                    if (s.compare(5, std::string::npos, p[0]) == 0 &&
+                        phase.find(std::string(" ") + p[2] + "\"") == std::string::npos) {
+                        const VtValue v = _GetFlat(sd, id, pv.name);
+                        std::ostringstream os;
+                        os << " \"" << p[1] << " " << p[2] << "\" ";
+                        if (p[1][0] == 's')
+                            os << HdPunkRay_Quote(_Text(v));
+                        else
+                            os << _Scalar(v, 0.f);
+                        phase += os.str();
+                    }
             for (int i = 0; i < n; ++i)
                 for (int k = 0; k < 3; ++k)
                     if (pv.name == names[i][k] && v[i][k] < 0)
@@ -479,6 +505,7 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
     _ownGeoSamples = any(2);
     _ownName = name;
     _insideDielectrics = own(8) > 0;
+    _phase = phase;
     for (int t = 0; t < 5; ++t) {
         _ownLimits[t] = own(3 + t);
         _ownKarmaLimits[t] = v[3 + t][2];

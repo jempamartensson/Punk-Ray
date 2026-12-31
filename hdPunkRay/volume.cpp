@@ -263,6 +263,7 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
         os << " \"integer punkraylimitset\" " << set;
     if (!_ownName.empty())
         os << " \"string punkrayaov\" " << HdPunkRay_Quote(_ownName);
+    os << _phase;
     if (_insideDielectrics)
         os << " \"bool punkrayindielectric\" true";
     os << "\n  MediumInterface " << HdPunkRay_Quote(name) << " \"\"\n  Material \"interface\"\n"

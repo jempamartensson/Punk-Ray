@@ -20,6 +20,7 @@ Safe to delete while nothing is rendering; they are made again when needed.
 | `PUNKRAY_PRODUCT_CACHE` | cut meshes, acceleration structures, dome images | `~/.cache/punkray/products` | 20 GB, `PUNKRAY_PRODUCT_CACHE_GB` |
 | `PUNKRAY_TILED_TEXTURES` | textures as tiles, for the CPU | `~/.cache/punkray/tiles` | 20 GB, `PUNKRAY_TILED_TEXTURES_MB` |
 | `PUNKRAY_CONVERTED_IMAGES` | converted domes and `.tx`, `.tif`, `.rat` textures | `~/.cache/punkray/converted` | **none**: an 8k sky is 220 MB |
+| `PUNKRAY_PHASE_CACHE` | how particles scatter light (`mie` volumes); `0` keeps none | `~/.cache/punkray/phase` | |
 | `PUNKRAY_HIPRT_CACHE` | compiled AMD GPU programs | `~/.cache/punkray/hiprt` | |
 
 `0` turns the first two off. `PUNKRAY_TEXTURE_CACHE_MB` limits the textures kept in memory between edits (default a quarter of the RAM).

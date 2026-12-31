@@ -674,6 +674,7 @@ protected:
     // Primvar pbrt:insideDielectrics: this volume is also inside nested glass and liquids
     // (bubbles, sediment); without it their interiors replace it (CLOSUREPLAN V1).
     bool _insideDielectrics = false;
+    std::string _phase;  // a volume's phase function (pbrt:phaseFunction, ...), medium parameters
     // This object's shutter ({0, 0}: no blur, it stands at the frame), and the times its
     // motion is sampled at (one time without blur). With _mutex held.
     GfVec2f _Shutter() const;

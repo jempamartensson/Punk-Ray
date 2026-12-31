@@ -14,11 +14,11 @@ import os
 import numpy as np
 
 
-def slab(tau, albedo, g, mu, n=32):
+def slab(tau, albedo, g, mu, n=32, moments=None):
     """R, T for a camera ray at cosine mu, light of radiance 1 from the whole half-space on its own side (R) or the other (T;
     with what passes unscattered). By reciprocity also the share of a beam at mu that comes back or gets through."""
     x, w = np.polynomial.legendre.leggauss(n); m = np.append((x + 1) / 2, mu); w = np.append(w / 2, 0.)
-    P = np.polynomial.legendre.legvander(m, 2 * n - 1); l = np.arange(2 * n); c = (2 * l + 1) * float(g) ** l
+    P = np.polynomial.legendre.legvander(m, 2 * n - 1); l = np.arange(2 * n); c = (2 * l + 1) * (float(g) ** l if moments is None else np.asarray(moments)[:2 * n])
     same, back = (P * c) @ P.T, (P * c * (-1.) ** l) @ P.T
     k = max(0, int(np.ceil(np.log2(tau / 1e-8)))); d = tau / 2 ** k; s = albedo * d / 2 / m[:, None] * w
     R, T, I = s * back, s * same + np.diag(np.exp(-d / m)), np.eye(n + 1)
@@ -88,6 +88,28 @@ def droplets(nm, radius_um, mu, m=None, spread=.05, sizes=41):
     for z in np.linspace(-2.5, 2.5, sizes):
         r = radius_um * (1 + spread * z); q = mie(m, 2 * np.pi * r * 1000 / nm, mu); w = np.exp(-z * z / 2) * r * r * q[1]; tot += w; P = P + w * q[3]
     return P / tot
+
+
+def particles(nm, kind, diameter, spread, mu, sizes=0, index=1.5, absorption=0.):
+    """As the renderer's "mie" particles: median diameter in micrometres, the logarithm of the sizes spread normally. Returns the
+    phase function and the mean cross sections that scatter and that absorb (to compare wavelengths with)."""
+    sizes = 1 if not spread else sizes or max(80, int(45 * spread * np.pi * diameter * 1000 / nm)); n = water_n(nm); m, k = {'water': (n, 1.), 'bubble': (1 / n, n), 'custom': (index + 1j * absorption, 1.)}[kind]; P = sca = ext = 0
+    for z in (np.arange(sizes) + .5) / sizes * 6 - 3 if spread else [0.]:
+        r = np.exp(spread * z); q = mie(m, np.pi * diameter * r * 1000 / nm * k, mu); w = np.exp(-z * z / 2) * r * r
+        sca += w * q[1]; ext += w * q[0]; P = P + w * q[1] * q[3]
+    return P / sca, sca / sizes, (ext - sca) / sizes
+
+
+def blend(kind, mu, g=0., g2=0., weight=.5, d=20.):  # the renderer's closed forms at scattering cosines mu
+    H = lambda g: (1 - g * g) / (4 * np.pi * (1 + g * g - 2 * g * mu) ** 1.5); mu = np.asarray(mu, float)
+    if kind == 'rayleigh': return 3 / (16 * np.pi) * (1 + mu * mu)
+    if kind == 'doublehg': return (1 - weight) * H(g) + weight * H(g2)
+    a, b, c, w = np.exp(-.0990567 / (d - 1.67154)), np.exp(-2.20679 / (d + 3.91029) - .428934), np.exp(3.62489 - 8.29288 / (d + 5.52825)), np.exp(-.599085 / (d - .641583) - .665888)
+    return (1 - w) * H(a) + w * H(b) * (1 + c * mu * mu) / (1 + c * (1 + 2 * b * b) / 3)  # Jendersie and d'Eon 2023
+
+
+def moments(f, n=64, nodes=2000):  # Legendre moments of a phase function f(cosines)
+    x, w = np.polynomial.legendre.leggauss(nodes); return 2 * np.pi * (np.polynomial.legendre.legvander(x, n - 1) * (w * f(x))[:, None]).sum(0)
 
 
 def rainbow(n, k):  # degrees from the point opposite the sun; k = 1 the primary bow, 2 the secondary

@@ -130,10 +130,254 @@
         size    1
         default { 0 }
         help    "For volumes: also there inside glass and liquids with a dielectric priority (bubbles or sediment in water). Off, the inside of such an object has only its own medium, as smoke doesn't enter glass. Overlapping volumes always add up."
-        parmtag { "spare_category" "Shading" }
+        parmtag { "spare_category" "Volume" }
         parmtag { "uiscope" "viewport" }
         parmtag { "usdvaluetype" "bool" }
         disablewhen "{ xn__primvarspbrtinsideDielectrics_control_e1be == block } { xn__primvarspbrtinsideDielectrics_control_e1be == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtphaseFunction_control_vube"
+        label   "Phase Function"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtphaseFunction_uhbe"
+        label   "Phase Function"
+        type    string
+        size    1
+        default { "hg" }
+        menu {
+            "hg" "hg"
+            "doublehg" "doublehg"
+            "rayleigh" "rayleigh"
+            "droplets" "droplets"
+            "mie" "mie"
+        }
+        help    "Where a volume scatters light. hg: one lobe (Anisotropy). doublehg: two. rayleigh: particles far smaller than the wavelength (haze, blue smoke). droplets: a quick fit for fog and clouds, 5-50 micrometres. mie: exact for spheres of any size, per wavelength (rainbows, coronas, bubbles)."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "token" }
+        disablewhen "{ xn__primvarspbrtphaseFunction_control_vube == block } { xn__primvarspbrtphaseFunction_control_vube == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtanisotropy_control_zpbe"
+        label   "Anisotropy"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtanisotropy_ycbe"
+        label   "Anisotropy"
+        type    float
+        size    1
+        default { 0.0 }
+        range   { -1 1 }
+        help    "hg and doublehg: above 0 scatters forward, below 0 backward."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtanisotropy_control_zpbe == block } { xn__primvarspbrtanisotropy_control_zpbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtanisotropy2_control_mrbe"
+        label   "Second Anisotropy"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtanisotropy2_lebe"
+        label   "Second Anisotropy"
+        type    float
+        size    1
+        default { -0.3 }
+        range   { -1 1 }
+        help    "doublehg: the second lobe."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtanisotropy2_control_mrbe == block } { xn__primvarspbrtanisotropy2_control_mrbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtanisotropy2Weight_control_e1be"
+        label   "Second Weight"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtanisotropy2Weight_dobe"
+        label   "Second Weight"
+        type    float
+        size    1
+        default { 0.5 }
+        range   { 0 1 }
+        help    "doublehg: the share of the light that the second lobe scatters."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtanisotropy2Weight_control_e1be == block } { xn__primvarspbrtanisotropy2Weight_control_e1be == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticle_control_qmbe"
+        label   "Particle"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticle_p8ae"
+        label   "Particle"
+        type    string
+        size    1
+        default { "water" }
+        menu {
+            "water" "water"
+            "bubble" "bubble"
+            "custom" "custom"
+        }
+        help    "mie: water droplets in air, air bubbles in water, or a sphere of the index below."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "token" }
+        disablewhen "{ xn__primvarspbrtparticle_control_qmbe == block } { xn__primvarspbrtparticle_control_qmbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticleDiameter_control_rzbe"
+        label   "Particle Diameter (micrometres)"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleDiameter_qmbe"
+        label   "Particle Diameter (micrometres)"
+        type    float
+        size    1
+        default { 20.0 }
+        range   { 1 1000 }
+        help    "droplets and mie: the median size. Fog 5-20, clouds 10-30, drizzle 200, rain 500-2000."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtparticleDiameter_control_rzbe == block } { xn__primvarspbrtparticleDiameter_control_rzbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticleSpread_control_iwbe"
+        label   "Particle Size Spread"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleSpread_hjbe"
+        label   "Particle Size Spread"
+        type    float
+        size    1
+        default { 0.1 }
+        range   { 0 0.5 }
+        help    "mie: how much the sizes vary, as a share of the diameter."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtparticleSpread_control_iwbe == block } { xn__primvarspbrtparticleSpread_control_iwbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticleIndex_control_vube"
+        label   "Particle Index"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleIndex_uhbe"
+        label   "Particle Index"
+        type    float
+        size    1
+        default { 1.5 }
+        range   { 1 3 }
+        help    "mie, custom: refractive index against what is around the particles."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtparticleIndex_control_vube == block } { xn__primvarspbrtparticleIndex_control_vube == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticleAbsorption_control_02be"
+        label   "Particle Absorption"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleAbsorption_zpbe"
+        label   "Particle Absorption"
+        type    float
+        size    1
+        default { 0.0 }
+        range   { 0 1 }
+        help    "mie, custom: the imaginary part of the index (soot about 0.6)."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtparticleAbsorption_control_02be == block } { xn__primvarspbrtparticleAbsorption_control_02be == none }"
     }
 
     parm {

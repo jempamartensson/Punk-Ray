@@ -257,10 +257,30 @@ GEOMETRY_SETTINGS = [
      'Nested glass and liquids: where closed dielectric objects overlap, the one with the '
      'highest priority (0 = highest) owns the overlap. Karma\'s Dielectric Priority (Karma tab) '
      'is read first.'),
-    ('primvars:pbrt:insideDielectrics', 'Inside Dielectrics', 'bool', False, None, 'Shading',
+    ('primvars:pbrt:insideDielectrics', 'Inside Dielectrics', 'bool', False, None, 'Volume',
      'For volumes: also there inside glass and liquids with a dielectric priority (bubbles or '
      'sediment in water). Off, the inside of such an object has only its own medium, as smoke '
      'doesn\'t enter glass. Overlapping volumes always add up.'),
+    ('primvars:pbrt:phaseFunction', 'Phase Function', 'menu', 'hg', ['hg', 'doublehg', 'rayleigh', 'droplets', 'mie'], 'Volume',
+     'Where a volume scatters light. hg: one lobe (Anisotropy). doublehg: two. rayleigh: '
+     'particles far smaller than the wavelength (haze, blue smoke). droplets: a quick fit for '
+     'fog and clouds, 5-50 micrometres. mie: exact for spheres of any size, per wavelength '
+     '(rainbows, coronas, bubbles).'),
+    ('primvars:pbrt:anisotropy', 'Anisotropy', 'float', 0.0, (-1, 1), 'Volume',
+     'hg and doublehg: above 0 scatters forward, below 0 backward.'),
+    ('primvars:pbrt:anisotropy2', 'Second Anisotropy', 'float', -0.3, (-1, 1), 'Volume', 'doublehg: the second lobe.'),
+    ('primvars:pbrt:anisotropy2Weight', 'Second Weight', 'float', 0.5, (0, 1), 'Volume',
+     'doublehg: the share of the light that the second lobe scatters.'),
+    ('primvars:pbrt:particle', 'Particle', 'menu', 'water', ['water', 'bubble', 'custom'], 'Volume',
+     'mie: water droplets in air, air bubbles in water, or a sphere of the index below.'),
+    ('primvars:pbrt:particleDiameter', 'Particle Diameter (micrometres)', 'float', 20.0, (1, 1000), 'Volume',
+     'droplets and mie: the median size. Fog 5-20, clouds 10-30, drizzle 200, rain 500-2000.'),
+    ('primvars:pbrt:particleSpread', 'Particle Size Spread', 'float', 0.1, (0, 0.5), 'Volume',
+     'mie: how much the sizes vary, as a share of the diameter.'),
+    ('primvars:pbrt:particleIndex', 'Particle Index', 'float', 1.5, (1, 3), 'Volume',
+     'mie, custom: refractive index against what is around the particles.'),
+    ('primvars:pbrt:particleAbsorption', 'Particle Absorption', 'float', 0.0, (0, 1), 'Volume',
+     'mie, custom: the imaginary part of the index (soot about 0.6).'),
     ('primvars:pbrt:lightGroup', 'Light Group', 'string', '', None, 'AOVs',
      'The light group of these objects\' emission (emissive materials), for light-group AOVs '
      '(see the light\'s pbrt tab).'),
