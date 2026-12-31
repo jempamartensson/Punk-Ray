@@ -289,6 +289,12 @@ Normal maps: an image through MaterialX's `normalmap` (with its scale) or into U
 `normal`, on the CPU and the GPU, read at full resolution. Bump maps (`bump`, `heighttonormal`) and
 node graphs into normals work too; heights are in scene units along the normal, as in Karma. One
 normal serves the whole material: a coat normal of its own is reported.
+Filtered normal maps: `inputs:pbrt:filterNormals = 1` on the surface shader (Houdini: "Filter Normal Map" in the shader's
+Punk Ray folder) turns bumps smaller than a pixel into roughness, off by default. Highlights on finely bumped surfaces far
+away get much less noisy, and light seen at a low angle is closer to that of real bumps than with the map read at points
+(which loses up to a quarter of it). For even bumps (skin, hammered metal); not for flat parts with edges, such as tiles:
+from afar their reflections blur, and Punk Ray warns. Normal map images only, not bump maps or node graphs. How far it is
+from real geometry: `tests/normalfilter/geometry.py`.
 Node graphs: MaterialX graphs (ramps, noise, math, images, primvars and nodes built from them in the
 standard library) drive colour, roughness and the other inputs that can vary, on the CPU and the GPU.
 Images placed by `place2d` or `UsdTransform2d`, with clamp, mirror or constant wrap modes, work too.

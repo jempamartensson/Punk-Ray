@@ -1175,6 +1175,14 @@ struct _Builder {
         if (!params.empty() && differ)
             PUNKRAY_WARN("hdPunkRay: %s: the material's layers have different normals; pbrt's "
                          "material has one for all of them.", id.c_str());
+        // CLOSUREPLAN C8: bumps smaller than a pixel make the lobes wider.
+        if (_Float(surf, "pbrt:filterNormals", 0) > 0 && !params.empty()) {
+            if (params.find("punkraynormalscale") != std::string::npos)
+                params += " \"string punkraynormalfilter\" \"lean\"";
+            else
+                PUNKRAY_WARN("hdPunkRay: %s: pbrt:filterNormals works on normal map images only, not on bump maps or "
+                             "node graphs.", id.c_str());
+        }
         return params;
     }
 };

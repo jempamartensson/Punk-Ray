@@ -26,6 +26,7 @@ FOLDER = 'hdpbrt_folder'
 TOGGLE = 'hdpbrt_ir'
 IR = 'hdpbrt_irReflectance'
 EDGE = 'hdpbrt_irEdge'
+FILTER = 'punkray_filterNormals'
 IR_DEFAULT, IR_OFF, EDGE_DEFAULT = 0.6, -1.0, 720.0
 
 # A parm at its default value isn't written to USD, and Houdini's activation
@@ -34,9 +35,19 @@ IR_DEFAULT, IR_OFF, EDGE_DEFAULT = 0.6, -1.0, 720.0
 _CALLBACK = ('import punkray_houdini; punkray_houdini.toggle_ir(kwargs["node"])')
 
 
-def _shader_tags(usd_name):
+def _shader_tags(usd_name, usd_type='float'):
     return {'sidefx::shader_isparm': '1', 'sidefx::shader_parmname': usd_name,
-            'sidefx::shader_parmtype': 'float'}
+            'sidefx::shader_parmtype': usd_type}
+
+
+def _filter_parm():
+    return hou.ToggleParmTemplate(
+        FILTER, 'Filter Normal Map', default_value=False,
+        tags=_shader_tags('pbrt:filterNormals', 'int'),
+        help='Bumps smaller than a pixel make the surface rougher instead of sparkling '
+             '(pbrt:filterNormals). For normal map images with even, fine bumps: skin, hammered '
+             'metal, water. Not for flat parts with edges, such as tiles or panels: their '
+             'reflections would blur from afar.')
 
 
 def _folder():
@@ -59,19 +70,23 @@ def _folder():
         conditionals={hou.parmCondType.HideWhen: hide}, tags=_shader_tags('pbrt:irEdge'),
         help='Where the reflectance switches to the infrared value (60 nm wide transition; '
              'pbrt:irEdge). Vegetation: about 700-730.'))
+    f.addParmTemplate(_filter_parm())
     return f
 
 
 def add_material_parms(nodes):
-    """Adds the pbrt folder to surface shader VOPs (once; others are skipped)."""
+    """Adds the Punk Ray folder to surface shader VOPs, or what an older one lacks."""
     if isinstance(nodes, hou.Node):
         nodes = [nodes]
     for node in nodes:
         if node.type().category() != hou.vopNodeTypeCategory() or \
-                node.type().nameComponents()[2] not in SHADER_TYPES or node.parm(TOGGLE):
+                node.type().nameComponents()[2] not in SHADER_TYPES or node.parm(FILTER):
             continue
         g = node.parmTemplateGroup()
-        g.append(_folder())
+        if node.parm(TOGGLE):  # made before the normal map filter
+            g.appendToFolder(g.containingFolder(TOGGLE), _filter_parm())
+        else:
+            g.append(_folder())
         node.setParmTemplateGroup(g)
 
 
