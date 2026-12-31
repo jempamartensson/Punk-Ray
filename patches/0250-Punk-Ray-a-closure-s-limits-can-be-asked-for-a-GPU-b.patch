@@ -1,0 +1,183 @@
+From f7b7b908fd44152847525bc3e731bf4d75c27e1b Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Wed, 30 Dec 2026 18:55:09 +0100
+Subject: [PATCH 250/251] Punk Ray: a closure's limits can be asked for a GPU
+ build
+
+Compile(..., gpu) refuses what a GPU build would, so that the delegate can use
+its standard material there: pbrt stops at a material that is too large.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/util/punkrayclosure.cpp      | 32 +++++++++++++++------------
+ src/pbrt/util/punkrayclosure.h        | 16 ++++++++++----
+ src/pbrt/util/punkrayclosure_test.cpp |  5 +++++
+ 3 files changed, 35 insertions(+), 18 deletions(-)
+
+diff --git a/src/pbrt/util/punkrayclosure.cpp b/src/pbrt/util/punkrayclosure.cpp
+index 095d5a7..7c8e4a0 100644
+--- a/src/pbrt/util/punkrayclosure.cpp
++++ b/src/pbrt/util/punkrayclosure.cpp
+@@ -3,8 +3,6 @@
+ 
+ #include <pbrt/util/punkrayclosure.h>
+ 
+-#include <pbrt/util/print.h>
+-
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
+@@ -98,8 +96,12 @@ struct Below {
+ 
+ class Compiler {
+   public:
+-    Compiler(PunkRayClosure &c, int nTextures, std::vector<std::string> *warnings)
+-        : c(c), nTextures(nTextures), warnings(warnings) {}
++    Compiler(PunkRayClosure &c, int nTextures, std::vector<std::string> *warnings, bool gpu)
++        : c(c), nTextures(nTextures), warnings(warnings) {
++        using G = PunkRayClosureGPULimits;
++        mostDepth = gpu ? G::Depth : Limits::Depth, mostLevels = gpu ? G::Levels : Limits::Levels;
++        mostChoices = gpu ? G::Choices : Limits::Choices, mostInputs = gpu ? G::Inputs : Limits::Inputs;
++    }
+ 
+     void Run(const std::string &text) {
+         int bsdf = -1, edf = -1;
+@@ -200,7 +202,7 @@ class Compiler {
+         auto key = std::make_tuple(in.texture, in.v[0], in.v[1], in.v[2], in.color);
+         auto [i, isNew] = inputs.insert({key, int(c.inputs.size())});
+         if (isNew) {
+-            Check(c.inputs.size() + 1, Limits::Inputs, "inputs");
++            Check(c.inputs.size() + 1, mostInputs, "inputs");
+             c.inputs.push_back(in);
+         }
+         return i->second;
+@@ -208,7 +210,7 @@ class Compiler {
+ 
+     static void Check(size_t n, int most, const char *what) {
+         if (n > size_t(most))
+-            throw Failure{StringPrintf("more than %d %s", most, what)};
++            throw Failure{"more than " + std::to_string(most) + " " + what};
+     }
+ 
+     void Statement(const std::vector<std::string> &w) {
+@@ -376,7 +378,7 @@ class Compiler {
+         return r;
+     }
+     void Commit(const std::vector<Choice> &v, int16_t *first, int16_t *n) {
+-        Check(c.choices.size() + v.size(), Limits::Choices, "layer choices");
++        Check(c.choices.size() + v.size(), mostChoices, "layer choices");
+         *first = int16_t(c.choices.size()), *n = int16_t(v.size());
+         for (const Choice &x : v) {
+             PunkRayClosureChoice y;
+@@ -387,13 +389,13 @@ class Compiler {
+     }
+ 
+     // Appends b, each weight times w.
+-    static void Append(std::vector<Choice> *a, const std::vector<Choice> &b, const Product &w) {
++    void Append(std::vector<Choice> *a, const std::vector<Choice> &b, const Product &w) {
+         for (const Choice &x : b) {
+             a->push_back(x);
+             a->back().weight.insert(a->back().weight.begin(), w.begin(), w.end());
+         }
+         // (Far over the limit is as wrong as just over it, and shared nodes could double it many times.)
+-        Check(a->size(), Limits::Choices, "layer choices");
++        Check(a->size(), mostChoices, "layer choices");
+     }
+ 
+     int Level(int lobe, Below &below, const Product &tint, int surface) {
+@@ -422,9 +424,9 @@ class Compiler {
+                 most = std::max(most, depth[x.level]);
+             d += most;
+         }
+-        if (d > Limits::Depth)
+-            throw Failure{StringPrintf("more than %d lobes on top of each other", Limits::Depth)};
+-        Check(c.levels.size() + 1, Limits::Levels, "lobes in the normal form");
++        if (d > mostDepth)
++            throw Failure{"more than " + std::to_string(mostDepth) + " lobes on top of each other"};
++        Check(c.levels.size() + 1, mostLevels, "lobes in the normal form");
+         c.levels.push_back(l);
+         depth.push_back(d);
+         return int(c.levels.size()) - 1;
+@@ -561,6 +563,7 @@ class Compiler {
+ 
+     PunkRayClosure &c;
+     int nTextures;
++    int mostDepth, mostLevels, mostChoices, mostInputs;
+     std::vector<std::string> *warnings;
+     std::vector<Node> nodes;
+     std::map<std::string, int> byName;
+@@ -571,14 +574,15 @@ class Compiler {
+ 
+ }  // namespace
+ 
+-bool PunkRayClosure::Compile(const std::string &text, int nTextures, std::string *error, std::vector<std::string> *warnings) {
++bool PunkRayClosure::Compile(const std::string &text, int nTextures, std::string *error, std::vector<std::string> *warnings,
++                             bool gpu) {
+     auto clear = [&] {
+         inputs.clear(), lobes.clear(), levels.clear(), choices.clear(), factors.clear(), names.clear();
+         surface = nSurface = emission = nEmission = depth = 0;
+     };
+     clear();
+     try {
+-        Compiler(*this, nTextures, warnings).Run(text);
++        Compiler(*this, nTextures, warnings, gpu).Run(text);
+         return true;
+     } catch (const Failure &f) {
+         clear();
+diff --git a/src/pbrt/util/punkrayclosure.h b/src/pbrt/util/punkrayclosure.h
+index b662f52..281fd8a 100644
+--- a/src/pbrt/util/punkrayclosure.h
++++ b/src/pbrt/util/punkrayclosure.h
+@@ -48,13 +48,19 @@ enum class PunkRayLobeType : uint8_t {
+ 
+ // The most one material may have; the walk of C2 keeps its state in arrays of these sizes.
+ // GPU builds: a kernel keeps them on its stack. (Standard Surface and OpenPBR whole: 11 levels, 25 choices, 25 inputs, depth 4.)
+-struct PunkRayClosureLimits {
+-#ifdef PBRT_BUILD_GPU_RENDERER
++struct PunkRayClosureGPULimits {
+     static constexpr int Depth = 6;  // lobes on top of each other
+     static constexpr int Levels = 16, Choices = 40, Inputs = 48;
+-#else
++};
++struct PunkRayClosureCPULimits {
+     static constexpr int Depth = 8;
+     static constexpr int Levels = 32, Choices = 64, Inputs = 128;
++};
++// Those of this build.
++#ifdef PBRT_BUILD_GPU_RENDERER
++struct PunkRayClosureLimits : PunkRayClosureGPULimits {
++#else
++struct PunkRayClosureLimits : PunkRayClosureCPULimits {
+ #endif
+     static constexpr int Factors = 256, Media = 16, Params = 13;
+ };
+@@ -94,7 +100,9 @@ class PunkRayClosure {
+     PunkRayClosure(Allocator alloc = {}) : inputs(alloc), lobes(alloc), levels(alloc), choices(alloc), factors(alloc) {}
+ 
+     // False and a message when the text is wrong or too large; *warnings gets one line for each part without effect.
+-    bool Compile(const std::string &text, int nTextures, std::string *error, std::vector<std::string> *warnings = nullptr);
++    // gpu: too large for a GPU build is too large, whatever this build takes (the delegate asks before it writes a material).
++    bool Compile(const std::string &text, int nTextures, std::string *error, std::vector<std::string> *warnings = nullptr,
++                 bool gpu = false);
+     // The normal form, for people and tests: "$0 [coat / base] + ~$0 [base]", ~x = 1 - x.
+     std::string ToString() const;
+ 
+diff --git a/src/pbrt/util/punkrayclosure_test.cpp b/src/pbrt/util/punkrayclosure_test.cpp
+index 0a77876..a2c9ff9 100644
+--- a/src/pbrt/util/punkrayclosure_test.cpp
++++ b/src/pbrt/util/punkrayclosure_test.cpp
+@@ -118,6 +118,11 @@ TEST(PunkRayClosure, Bounds) {
+     EXPECT_FALSE(c.Compile(stack(most + 1), 0, &error));
+     EXPECT_EQ("more than " + std::to_string(most) + " lobes on top of each other", error);
+     EXPECT_EQ(0u, c.levels.size());
++    // The delegate's question: would a GPU build take it?
++    const int gpu = PunkRayClosureGPULimits::Depth;
++    EXPECT_TRUE(c.Compile(stack(gpu), 0, &error, nullptr, true)) << error;
++    EXPECT_FALSE(c.Compile(stack(gpu + 1), 0, &error, nullptr, true));
++    EXPECT_EQ("more than " + std::to_string(gpu) + " lobes on top of each other", error);
+     // A node shared 60 times over is 2^60 choices: refused at once, not after a while.
+     std::string s = "x0 = conductor; ";
+     for (int i = 1; i < 60; ++i) {
+-- 
+2.43.0
+
