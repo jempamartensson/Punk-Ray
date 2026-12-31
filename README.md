@@ -386,7 +386,10 @@ Any other light path expression works too (up to 16 per render), in the usual no
 vertex `<RD>`, `<TG>`, `<R[GS]>`, `<.D>`, `V` (type R, T or V, then scattering D, G or S), or a letter alone;
 the end `L` (lights and the sky), `O` (emission, also lights that are seen) or `B` (the sky alone);
 `.` any vertex, `[...]` one of, `[^...]` none of, `(a|b)`, `*`, `+`, `?`, `{n,m}`. Layers have labels:
-`<R.'coat'>`, `<R.'sheen'>`, `<R.'base'>`; light groups go on the light: `<L.'key'>`. Examples:
+`<R.'coat'>`, `<R.'sheen'>`, `<R.'base'>`; `<T.'sss'>` is light into a
+surface that scatters it inside (or through a thin leaf). Light groups go on the light: `<L.'key'>`. `unoccluded;` in front
+gives sampled lights without their shadows: `unoccluded;C<RD>L` (the sky's noise in the whole render
+changes a little with it, not the result). Examples:
 `CDS+L` caustics, `C<TS>+<RD>.*L` diffuse surfaces seen through glass, `C<R.'coat'>.*L` the coat. A wrong
 expression is reported with the character where it goes wrong. As in Karma's own render vars, `C<RG>.*L` and the
 other short forms with a `G` alone take mirrors too; everywhere else `G` and `S` are apart.

@@ -11,7 +11,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--out', required=True); ap.add_argument('--mode', default='cpu'); ap.add_argument('--spp', type=int, default=256)
 a = ap.parse_args(); D = os.path.join(os.path.abspath(a.out), a.mode); os.makedirs(D, exist_ok=True)
 E = {'direct': 'C<RD>L', 'caustics': 'CDS+L', 'in_mirror': 'C<RS>+<RD>.*L', 'through_glass': 'C<TS>+<RD>.*L', 'coat': "C<R.'coat'>.*L",
-     'one': 'C[DGV].*[LO]', 'two': 'CS.*[LO]', 'three': 'C[LO]', 'key': "C<RD>S*<L.'key'>"}
+     'one': 'C[DGV].*[LO]', 'two': 'CS.*[LO]', 'three': 'C[LO]', 'key': "C<RD>S*<L.'key'>", 'open': 'unoccluded;C<RD>L'}
 RAW = {'raw': 'punkray:rawBeauty', 'residual': 'punkray:residual'}
 ball = lambda n, x, mat: f'''def Sphere "{n}" ( prepend apiSchemas = ["MaterialBindingAPI"] ) {{ double radius = 1
     rel material:binding = </{mat}>
@@ -75,10 +75,11 @@ for n in im:
     print('%-14s %-20s mean %s' % (n, E.get(n, 'beauty'), im[n].mean((0, 1)).round(4)))
 e = np.abs(im['one'] + im['two'] + im['three'] - im['C']).max(-1) / (im['C'].max(-1) + .05)
 print('one + two + three against the beauty: worst %.1e' % e.max())
-show = [np.clip(im[n], 0, 1) for n in ('C', 'direct', 'caustics', 'in_mirror', 'through_glass', 'coat')]
+show = [np.clip(im[n], 0, 1) for n in ('C', 'direct', 'open', 'caustics', 'in_mirror', 'through_glass')]
 g = np.concatenate([np.concatenate(show[:3], 1), np.concatenate(show[3:], 1)], 0); g = np.where(g <= .0031308, g * 12.92, 1.055 * g ** (1 / 2.4) - .055)
 b = oiio.ImageBuf(oiio.ImageSpec(g.shape[1], g.shape[0], 3, 'uint8')); b.set_pixels(oiio.ROI(), g.astype('f4')); b.write(D + '/sheet.png')
 left = np.abs(im['residual']).max(-1) / (im['C'].max(-1) + .05); same = (np.abs(im['raw'] - im['C']).max(-1) / (im['C'].max(-1) + .05)).max()  # (Houdini's beauty is in half floats)
 print('residual: worst %.1e; raw beauty against the beauty: worst %.1e' % (left.max(), same))
-bad = e.max() > 5e-3 or left.max() > 1e-3 or same > 2e-3 or any(not im[n].any() for n in E)
+print('unoccluded direct light: %.3f of the direct light, darker by more than noise in %.2f%% of the pixels' % (im['open'].mean() / im['direct'].mean(), 100 * (im['open'].mean(-1) < im['direct'].mean(-1) * .8 - .01).mean()))
+bad = im['open'].mean() < im['direct'].mean() or e.max() > 5e-3 or left.max() > 1e-3 or same > 2e-3 or any(not im[n].any() for n in E)
 print('FAIL' if bad else 'PASS'); sys.exit(bad)
