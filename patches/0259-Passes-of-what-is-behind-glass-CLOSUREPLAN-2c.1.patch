@@ -1,0 +1,729 @@
+From bc1707cfb75ec2db7cf9e09a4d8e0d90acbda88e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 12:59:52 +0100
+Subject: [PATCH 259/259] Passes of what is behind glass (CLOSUREPLAN 2c.1)
+
+"punkray:through:<P|N|Ng|albedo|uv|depth>": the first surface the camera path reaches through clear or rough glass, and
+"punkray:throughWeighted:<...>": times what the glass lets through. "bool punkraythroughmirrors" follows mirrors too; a closure's
+"out ... aovs=stop" shows that material instead. CPU and wavefront; nothing is stored without such a pass.
+
+The first-hit albedo AOV no longer clamps each sample to 0..1: with a few wavelengths a sample goes past that and the mean
+came out too low (6% in a saturated blue).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/bsdf.h                    |   7 ++
+ src/pbrt/cpu/integrators.cpp       |  44 ++++++++--
+ src/pbrt/film.cpp                  |  30 +++++--
+ src/pbrt/film.h                    |  93 +++++++++++++++++++++-
+ src/pbrt/punkrayclosurebxdf.cpp    |   5 +-
+ src/pbrt/punkrayclosurebxdf.h      |   5 +-
+ src/pbrt/util/punkrayclosure.cpp   |   4 +-
+ src/pbrt/util/punkrayclosure.h     |   1 +
+ src/pbrt/wavefront/camera.cpp      |   2 +
+ src/pbrt/wavefront/film.cpp        |   6 ++
+ src/pbrt/wavefront/integrator.cpp  |   6 ++
+ src/pbrt/wavefront/integrator.h    |   3 +
+ src/pbrt/wavefront/media.cpp       |   2 +
+ src/pbrt/wavefront/surfscatter.cpp | 124 +++++++++++++++++------------
+ 14 files changed, 264 insertions(+), 68 deletions(-)
+
+diff --git a/src/pbrt/bsdf.h b/src/pbrt/bsdf.h
+index a90ee2e..f840d01 100644
+--- a/src/pbrt/bsdf.h
++++ b/src/pbrt/bsdf.h
+@@ -105,6 +105,13 @@ class BSDF {
+         return bxdf.Is<PunkRayClosureBxDF>();
+     }
+ 
++    // CLOSUREPLAN 2c.1: do passes show what is behind it (the BxDF's own answer for closures)?
++    PBRT_CPU_GPU
++    bool PunkRayClear() const {
++        const BxDFFlags f = bxdf.Flags();
++        return IsTransmissive(f) && (IsSpecular(f) || IsGlossy(f));
++    }
++
+     // Punk Ray (GPUPLAN L15.3): the diffuse lobes' part of f.
+     PBRT_CPU_GPU
+     SampledSpectrum PunkRayDiffuseF(Vector3f woRender, Vector3f wiRender,
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 130e9f1..ce606a2 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -431,6 +431,7 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+     SampledSpectrum groupSums[PunkRayGroupAovs::kMax];
+     SampledSpectrum seen(0.f);  // light seen directly, for the denoiser
+     SampledSpectrum seenAovs[PunkRayGroupAovs::kMax];  // and in the color AOVs
++    PunkRayThrough through;  // CLOSUREPLAN 2c.1
+     if (cameraRay) {
+         // Double check that the ray's direction is normalized.
+         DCHECK_GT(Length(cameraRay->ray.d), .999f);
+@@ -466,6 +467,11 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+             visibleSurface.punkraySeen = &seen;
+         if (nSeenAovs > 0)
+             visibleSurface.punkraySeenAovs = seenAovs;
++        const bool wantThrough = lpeFilm && lpeFilm->PunkRayWantsThrough();
++        if (wantThrough) {
++            through.Reset();
++            visibleSurface.punkrayThrough = &through;
++        }
+         L = cameraRay->weight * Li(cameraRay->ray, lambda, sampler, scratchBuffer,
+                                    initializeVisibleSurface ? &visibleSurface : nullptr);
+         if (initializeVisibleSurface)
+@@ -485,6 +491,11 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
+                     groupSums[i] *= cameraRay->weight;
+             }
+         }
++        if (wantThrough) {
++            visibleSurface.punkrayThrough = &through;
++            if (through.set)
++                through.w *= cameraRay->weight;
++        }
+         if (wantSeen) {
+             visibleSurface.punkraySeen = &seen;
+             seen *= cameraRay->weight;
+@@ -1392,6 +1403,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             PunkRaySeenAdd(seenAovs, lpeFilm->PunkRaySeenAovs(), group, lpeKind, lpeShare,
+                            depth - lpeSkip, background, in);
+     };
++    // CLOSUREPLAN 2c.1: the surface behind glass.
++    PunkRayThrough *const through = visibleSurf ? visibleSurf->punkrayThrough : nullptr;
+     auto group = [](int g) { return g < 0 ? -1 - g : g; };
+     auto end = [](int g) { return g < 0 ? PunkRayLpeEndSky : PunkRayLpeEndLight; };
+     // Light without its shadow ray, for the unoccluded expressions.
+@@ -1508,6 +1521,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                             lpeWalk = true;
+                         else if (lpeKind == PunkRayLpeKindCamera)
+                             lpeKind = PunkRayLpeKindVolume;
++                        if (through)
++                            through->going = false;
+                         if (exprs && !mp.sss)
+                             lpePath.Step(*lpeGa, PunkRayLpeEvent::V, 0, 0, mediumOwn());
+ 
+@@ -1808,8 +1823,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                    beta.Average());
+         gp.Emission(gLe);
+ 
+-        // Initialize _visibleSurf_ at first intersection
+-        if (depth == 0 && visibleSurf) {
++        auto albedoOf = [&]() {
+             // Estimate BSDF's albedo
+             // Define sample arrays _ucRho_ and _uRho_ for reflectance estimate
+             constexpr int nRhoSamples = 16;
+@@ -1827,12 +1841,30 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 Point2f(0.756135, 0.731258), Point2f(0.516165, 0.152852),
+                 Point2f(0.180888, 0.214174), Point2f(0.898579, 0.503897)};
+ 
+-            SampledSpectrum albedo = bsdf.rho(isect.wo, ucRho, uRho);
+-
+-            *visibleSurf = VisibleSurface(isect, albedo, lambda);
++            return bsdf.rho(isect.wo, ucRho, uRho);
++        };
++        // Initialize _visibleSurf_ at first intersection
++        if (depth == 0 && visibleSurf) {
++            *visibleSurf = VisibleSurface(isect, albedoOf(), lambda);
+             PunkRayFillOcclusion(*this, camera, isect, visibleSurf);
+         }
+ 
++        const PunkRayClosureBxDF *closure = bsdf.GetBxDF().CastOrNullptr<PunkRayClosureBxDF>();
++        const bool clear = through && !isect.material.HasSubsurfaceScattering() &&
++                           (closure ? closure->PunkRayClear() : bsdf.PunkRayClear());
++        const bool mirror = through && lpeFilm->PunkRayThroughMirrors() && IsSpecular(bsdf.Flags());
++        auto throughAt = [&](const BSDFSample *bs) {
++            if (!through || !through->At(clear, mirror, bs))
++                return;
++            const VisibleSurface v(isect, albedoOf(), lambda);
++            through->p = v.p, through->n = v.n, through->ns = v.ns, through->uv = v.uv;
++            through->albedo = v.albedo;
++            through->w = betaIn / PunkRayMisAverage(r_u, lambda);
++            through->set = true;
++        };
++        if (!clear && !mirror)
++            throughAt(nullptr);
++
+         // Terminate path if maximum depth reached (Punk Ray: unless it can
+         // pass straight through a thin wall, which isn't a bounce)
+         const int depthIn = depth;
+@@ -1919,6 +1951,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             if (!(misPdf > 0))
+                 break;
+         }
++        if (!(canPass && bs && bs->IsSpecular() && bs->IsTransmission()))
++            throughAt(bs ? &*bs : nullptr);
+         if (!bs)
+             break;
+         if (canPass && bs->IsSpecular() && bs->IsTransmission()) {
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index d1d6cf6..4043314 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -1276,7 +1276,7 @@ std::string RGBFilm::ToString() const {
+ }
+ 
+ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std::vector<std::string> &lpes,
+-                                const Transform &wfr, Allocator alloc) {
++                                const Transform &wfr, const Transform &cfr, Allocator alloc) {
+     // name, kind, stored floats, output channels
+     // GPUPLAN L15.3: light-path AOVs (AovLpe), bucket masks.
+     constexpr unsigned D = 1u << PunkRayLpeDiffuse, Coat = 1u << PunkRayLpeCoat,
+@@ -1396,8 +1396,21 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+                 continue;
+             }
+         }
++        // "punkray:through:<pass>": of what is behind glass; "punkray:throughWeighted:<pass>": times what gets through.
++        int through = -1, throughN = 3;
++        for (const char *prefix : {"punkray:through:", "punkray:throughWeighted:"})
++            if (name.compare(0, strlen(prefix), prefix) == 0) {
++                const std::string what = name.substr(strlen(prefix));
++                through = what == "P" ? AovP : what == "N" ? AovN : what == "Ng" ? AovNg : what == "albedo" ? AovAlbedo
++                          : what == "uv" ? AovUV : what == "depth" ? AovDepthThrough : -1;
++                if (through < 0)
++                    break;
++                throughN = through == AovDepthThrough ? 1 : through == AovUV ? 2 : 3;
++                if (prefix[15] == 'W')
++                    through |= AovWeighted;
++            }
+         const bool isGroup = machine || (k < 0 && l < 0 && lightGroup(name, &group, &groupMask));
+-        if (k < 0 && l < 0 && !isGroup) {
++        if (k < 0 && l < 0 && !isGroup && through < 0) {
+             Warning("film: AOV \"%s\" isn't supported", name);
+             continue;
+         }
+@@ -1415,9 +1428,10 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+                     PunkRayGroupAovs::kMax, name);
+             continue;
+         }
+-        const int kind = isGroup ? AovLightGroup : l >= 0 ? AovLpe : known[k].kind;
+-        const int n = l >= 0 || isGroup ? 3 : known[k].n,
+-                  out = l >= 0 || isGroup ? 3 : known[k].out;
++        const int kind = isGroup ? AovLightGroup : l >= 0 ? AovLpe : through >= 0 ? AovThrough : known[k].kind;
++        const int n = l >= 0 || isGroup ? 3 : through >= 0 ? throughN + (through == AovAlbedo ? 4 : 1) : known[k].n,
++                  out = l >= 0 || isGroup ? 3 : through >= 0 ? throughN : known[k].out;
++        wantsThrough |= kind == AovThrough;
+         aovKind[nAovs] = kind;
+         wantsOcclusion |= kind == AovOcclusion;
+         wantsBakeFrames |= kind == AovBakeNt || kind == AovBakeVd || kind == AovBakeVdt ||
+@@ -1433,6 +1447,8 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+             lpeMask |= aovMask[nAovs];
+             if (kind == AovResidual)
+                 lpeMask |= ((1u << PunkRayLpeBuckets) - 1) & ~(1u << PunkRayLpeLimitLoss);
++            if (kind == AovThrough)
++                aovMask[nAovs] = unsigned(through);
+         }
+         aovOffset[nAovs] = aovStride;
+         snprintf(aovName[nAovs], sizeof(aovName[nAovs]), "%s", name.c_str());
+@@ -1465,6 +1481,7 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+         aovStride += 3 * seenAovs.n;
+     }
+     worldFromRender = wfr;
++    cameraFromRender = cfr;
+     luminance = colorSpace->LuminanceVector();  // output RGB -> Y
+     size_t n = size_t(pixelBounds.Area()) * aovStride;
+     // PERFPLAN P11: each light-group AOV costs 12 bytes per pixel here (and a
+@@ -2276,7 +2293,8 @@ Film Film::Create(const std::string &name, const ParameterDictionary &parameters
+         // Punk Ray (GPUPLAN L15.1)
+         std::vector<std::string> aovs = parameters.GetStringArray("punkrayaovs");
+         if (!aovs.empty())
+-            rgbFilm->EnablePunkRayAovs(aovs, parameters.GetStringArray("punkraylpes"), cameraTransform.WorldFromRender(), alloc);
++            rgbFilm->EnablePunkRayAovs(aovs, parameters.GetStringArray("punkraylpes"), cameraTransform.WorldFromRender(), cameraFromRender, alloc);
++        rgbFilm->PunkRaySetThroughMirrors(parameters.GetOneBool("punkraythroughmirrors", false));
+         // Punk Ray (GPUPLAN L10.2): occlusion rays.
+         PunkRayOcclusionParams oc;
+         oc.samples = std::max(1, parameters.GetOneInt("punkrayocsamples", 16));
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index 1294ae2..c3a1830 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -225,6 +225,29 @@ inline Triplet PixelSensor::ProjectReflectance(Spectrum refl, Spectrum illum, Sp
+     return result / g_integral;
+ }
+ 
++// CLOSUREPLAN 2c.1: what a camera ray shows once it is through glass, for the passes punkray:through:... The path itself
++// looks for it, so rough glass blurs it, colored glass and what fills it dim it (w).
++struct PunkRayThrough {
++    PBRT_CPU_GPU void Reset() { going = true, set = false; }
++    // At a surface: is it the one to show? clear: light goes through without being scattered all about; mirror: paths go on
++    // from mirrors too, and this is one. bs: where the path goes from here, if anywhere.
++    PBRT_CPU_GPU bool At(bool clear, bool mirror, const BSDFSample *bs) {
++        if (!going)
++            return false;
++        const bool reflected = bs && mirror && bs->IsSpecular() && bs->IsReflection();
++        if (reflected || (clear && bs && bs->IsTransmission() && !bs->IsDiffuse()))
++            return false;
++        going = false;
++        // (What clear glass only reflects isn't behind it.)
++        return !clear || (bs && bs->IsDiffuse());
++    }
++    bool going, set;
++    Point3f p;
++    Normal3f n, ns;
++    Point2f uv;
++    SampledSpectrum albedo, w;
++};
++
+ // VisibleSurface Definition
+ class VisibleSurface {
+   public:
+@@ -270,6 +293,8 @@ class VisibleSurface {
+     SampledSpectrum *punkraySeen = nullptr;
+     // And what the color AOVs hold of it (RGBFilm::PunkRaySeenAovs().n spectra).
+     SampledSpectrum *punkraySeenAovs = nullptr;
++    // The surface behind glass, when the film asks for it (the integrator's own storage).
++    PunkRayThrough *punkrayThrough = nullptr;
+     bool set = false;
+ };
+ 
+@@ -820,7 +845,7 @@ class RGBFilm : public FilmBase {
+                         SampledSpectrum alb = vs.albedo * colorSpace->illuminant.Sample(lambda);
+                         RGB albedo = alb.ToRGB(lambda, *colorSpace);
+                         for (int c = 0; c < 3; ++c)
+-                            d[c] += weight * Clamp(albedo[c], 0, 1);
++                            d[c] += weight * albedo[c];  // (Not clamped: a few wavelengths go past 0..1, their mean doesn't.)
+                     }
+                     break;
+                 case AovOcclusion:
+@@ -839,6 +864,48 @@ class RGBFilm : public FilmBase {
+                         d[6] += weight;
+                     }
+                     break;
++                case AovThrough: {  // [sum of the value (weighted: times what gets through), of the weights]
++                    const PunkRayThrough *t = vs.punkrayThrough;
++                    const Float tw = t && t->set && !badSample ? PunkRayMisAverage(t->w, lambda) : 0;
++                    if (!(tw > 0) || IsInf(tw))
++                        break;
++                    const int what = aovMask[i] & 7, n = what == AovDepthThrough ? 1 : what == AovUV ? 2 : 3;
++                    Float v[3] = {};
++                    if (what == AovP) {
++                        const Point3f q = worldFromRender(t->p);
++                        v[0] = q.x, v[1] = q.y, v[2] = q.z;
++                    } else if (what == AovN || what == AovNg) {
++                        Normal3f q = worldFromRender(what == AovN ? t->ns : t->n);
++                        if (LengthSquared(q) > 0)
++                            q = Normalize(q);
++                        v[0] = q.x, v[1] = q.y, v[2] = q.z;
++                    } else if (what == AovUV)
++                        v[0] = t->uv[0], v[1] = t->uv[1];
++                    else if (what == AovDepthThrough)
++                        v[0] = cameraFromRender(t->p).z;
++                    else {
++                        // (Weighted: by wavelength, colored glass colors it.)
++                        SampledSpectrum alb = t->albedo * colorSpace->illuminant.Sample(lambda);
++                        if (aovMask[i] & AovWeighted)
++                            alb *= t->w / tw;
++                        const RGB c = alb.ToRGB(lambda, *colorSpace);
++                        for (int j = 0; j < 3; ++j)
++                            v[j] = c[j];
++                    }
++                    // (The plain value: each path that gets there counts alike.)
++                    const Float share = weight * (aovMask[i] & AovWeighted ? tw : Float(1));
++                    for (int j = 0; j < n; ++j)
++                        d[j] += share * v[j];
++                    d[n] += share;
++                    if (what == AovAlbedo && !(aovMask[i] & AovWeighted)) {
++                        // Colored glass absorbs paths by their wavelengths, so those that get there aren't an even mix.
++                        // What white is with the same ones: see PunkRayAovValuesRaw.
++                        const RGB white = colorSpace->illuminant.Sample(lambda).ToRGB(lambda, *colorSpace);
++                        for (int j = 0; j < 3; ++j)
++                            d[4 + j] += share * white[j];
++                    }
++                    break;
++                }
+                 case AovUV:
+                     if (hit) {
+                         d[0] += weight * vs.uv[0]; d[1] += weight * vs.uv[1];
+@@ -916,12 +983,19 @@ class RGBFilm : public FilmBase {
+     // light-path buckets leave of it: black, or the whole image where the integrator doesn't fill them).
+     // CLOSUREPLAN 2c.2: "punkray:lpe:<i>" is light path expression i of "string punkraylpes".
+     void EnablePunkRayAovs(const std::vector<std::string> &names, const std::vector<std::string> &lpes,
+-                           const Transform &worldFromRender, Allocator alloc);
++                           const Transform &worldFromRender, const Transform &cfr, Allocator alloc);
+     std::vector<std::string> PunkRayAovChannels() const;
+     int PunkRayAovComponents() const { return aovOutStride; }
+     // GPUPLAN L15.3: light-path AOVs asked for (integrators fill
+     // VisibleSurface::punkrayLpe).
+     PBRT_CPU_GPU
++    // CLOSUREPLAN 2c.1: passes of what is behind glass, and in mirrors too.
++    PBRT_CPU_GPU
++    bool PunkRayWantsThrough() const { return wantsThrough; }
++    PBRT_CPU_GPU
++    bool PunkRayThroughMirrors() const { return throughMirrors; }
++    void PunkRaySetThroughMirrors(bool on) { throughMirrors = on; }
++    PBRT_CPU_GPU
+     bool PunkRayWantsLpe() const { return lpeMask != 0 || groupAovs.n > 0; }
+     // PERFPLAN P13.4: punkray:limitLoss asked for: paths go on past the limits
+     // per bounce type, and what they find there goes to its bucket.
+@@ -1020,6 +1094,16 @@ class RGBFilm : public FilmBase {
+                 for (int c = 0; c < 2; ++c)
+                     out[o++] = w == 0 ? 0.f : float(d[c] / w);
+                 break;
++            case AovThrough: {
++                const int n = aovOut[i];
++                const Float by = aovMask[i] & AovWeighted ? w : Float(d[n]);
++                const bool plainColor = aovMask[i] == AovAlbedo;
++                for (int c = 0; c < n; ++c) {
++                    const Float white = plainColor && by != 0 ? d[4 + c] / by : 1;
++                    out[o++] = by == 0 ? 0.f : float(d[c] / by / (white > .1f ? white : 1));
++                }
++                break;
++            }
+             case AovOcclusion:
+                 out[o++] = w == 0 ? 0.f : float(d[0] / w);
+                 break;
+@@ -1316,7 +1400,10 @@ class RGBFilm : public FilmBase {
+     // Punk Ray (GPUPLAN L15.1): first-hit AOVs (see AddSample)
+     enum { AovP, AovN, AovNg, AovAlbedo, AovUV, AovPathDepth, AovNaN, AovVariance,
+            AovSampleCount, AovTime, AovLpe, AovOcclusion, AovBakeNt, AovBakeVd, AovBakeVdt,
+-           AovBakeDs, AovLightGroup, AovRawBeauty, AovResidual };
++           AovBakeDs, AovLightGroup, AovRawBeauty, AovResidual, AovThrough };
++    // AovThrough: aovMask is one of the first five or this, and maybe AovWeighted.
++    enum { AovDepthThrough = 5, AovWeighted = 8 };
++    bool wantsThrough = false, throughMirrors = false;
+     bool wantsOcclusion = false, wantsBakeFrames = false;
+     const PunkRayBakeFrame *bakeFrames = nullptr;
+     PunkRayOcclusionParams ocParams;
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index bc8b68d..f33cd06 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -689,6 +689,7 @@ PBRT_CPU_GPU void PunkRayClosureBxDF::BackGloss() {
+ PBRT_CPU_GPU void PunkRayClosureBxDF::Finish() {
+     flags = BxDFFlags::Unset;
+     total = 0;
++    clear = false;
+     bool reach[Limits::Levels] = {};
+     for (int i = closure->surface; i < closure->surface + closure->nSurface; ++i)
+         if (Float w = weight[i].Average(); w > 0) {
+@@ -709,7 +710,7 @@ PBRT_CPU_GPU void PunkRayClosureBxDF::Finish() {
+         const PunkRayClosureLevel &lev = closure->levels[l];
+         const Lobe &in = lobes[l];
+         if (lev.open) {
+-            exits[l] = true;
++            exits[l] = clear = true;
+             continue;
+         }
+         if (in.type == T::Dielectric || in.type == T::Conductor || in.type == T::GeneralizedSchlick) {
+@@ -718,6 +719,7 @@ PBRT_CPU_GPU void PunkRayClosureBxDF::Finish() {
+                 d.Regularize();
+             (d.EffectivelySmooth() ? smooth : glossy) = true;
+             exits[l] = in.type == T::Dielectric && lev.nBelow == 0 && in.mode != 0;
++            clear |= exits[l];
+         } else
+             diffuse = true;
+         if (lev.nBelow > 0 && sigma_s[l])
+@@ -738,6 +740,7 @@ PBRT_CPU_GPU void PunkRayClosureBxDF::Finish() {
+         if (exits[l])
+             flags |= BxDFFlags::Transmission;
+     }
++    clear &= !closure->hidesAovs;
+     if (diffuse)
+         flags |= BxDFFlags::Diffuse;
+     if (glossy)
+diff --git a/src/pbrt/punkrayclosurebxdf.h b/src/pbrt/punkrayclosurebxdf.h
+index 234d040..012c8c1 100644
+--- a/src/pbrt/punkrayclosurebxdf.h
++++ b/src/pbrt/punkrayclosurebxdf.h
+@@ -78,6 +78,9 @@ class PunkRayClosureBxDF {
+     // Those of layers with an own name, as shares of f.
+     PBRT_CPU_GPU void PunkRayOwnParts(Vector3f wo, Vector3f wi, const uint8_t *slot, PunkRayOwnF *own) const;
+ 
++    // Clear or frosted glass: something of it lets light through otherwise than as a diffuse surface or a volume would.
++    PBRT_CPU_GPU bool PunkRayClear() const { return clear; }
++
+     const PunkRayClosure *closure = nullptr;
+     uint64_t seed = 0;
+     Float iorAbove = 1;
+@@ -109,7 +112,7 @@ class PunkRayClosureBxDF {
+     BxDFFlags flags = BxDFFlags::Unset;
+     Float total = 0;  // of the surface's weights
+     bool exits[Limits::Levels] = {};  // there is an inside (glass, subsurface); else a stack seen alike from both sides
+-    bool regularize = false;
++    bool regularize = false, clear = false;
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/punkrayclosure.cpp b/src/pbrt/util/punkrayclosure.cpp
+index 1b4ac8a..9d5f65c 100644
+--- a/src/pbrt/util/punkrayclosure.cpp
++++ b/src/pbrt/util/punkrayclosure.cpp
+@@ -123,8 +123,10 @@ class Compiler {
+                         bsdf = Find(value, Family::Bsdf);
+                     else if (key == "edf")
+                         edf = Find(value, Family::Edf);
++                    else if (key == "aovs" && value == "stop")
++                        c.hidesAovs = true;
+                     else
+-                        throw Failure{"out has bsdf= and edf=, not " + key};
++                        throw Failure{"out has bsdf=, edf= and aovs=stop, not " + key};
+                 }
+             } else
+                 Statement(w);
+diff --git a/src/pbrt/util/punkrayclosure.h b/src/pbrt/util/punkrayclosure.h
+index de7241a..31e2d9a 100644
+--- a/src/pbrt/util/punkrayclosure.h
++++ b/src/pbrt/util/punkrayclosure.h
+@@ -135,6 +135,7 @@ class PunkRayClosure {
+     int16_t surface = 0, nSurface = 0;  // choices[]: the material seen from above
+     int16_t emission = 0, nEmission = 0;  // choices[]
+     int16_t depth = 0;
++    bool hidesAovs = false;  // "out ... aovs=stop": passes seen through glass show this material, not what is behind it
+     std::vector<std::string> names;  // of the lobes (host only)
+ };
+ 
+diff --git a/src/pbrt/wavefront/camera.cpp b/src/pbrt/wavefront/camera.cpp
+index 88ad830..3f449ea 100644
+--- a/src/pbrt/wavefront/camera.cpp
++++ b/src/pbrt/wavefront/camera.cpp
+@@ -83,6 +83,8 @@ void WavefrontPathIntegrator::GenerateCameraRays(int y0, Transform movingFromCam
+                     for (int j = 0; j < punkrayGroupAovs.n; ++j)
+                         g[j] = SampledSpectrum(0.f);
+             }
++            if (punkrayThrough)  // CLOSUREPLAN 2c.1
++                punkrayThrough[pixelIndex].Reset();
+             punkrayPassedUc[pixelIndex] = -1;
+             punkrayRayTypes[pixelIndex] = 0;
+             if (punkrayNest)  // Punk Ray (GPUPLAN L13)
+diff --git a/src/pbrt/wavefront/film.cpp b/src/pbrt/wavefront/film.cpp
+index b0846c0..f3c1617 100644
+--- a/src/pbrt/wavefront/film.cpp
++++ b/src/pbrt/wavefront/film.cpp
+@@ -76,6 +76,12 @@ void WavefrontPathIntegrator::UpdateFilm(int items) {
+                         if (n > 0)
+                             visibleSurface.punkraySeenAovs = seenAovs;
+                     }
++                    PunkRayThrough through;  // CLOSUREPLAN 2c.1
++                    if (punkrayThrough && punkrayThrough[pixelIndex].set) {
++                        through = punkrayThrough[pixelIndex];
++                        through.w *= SampledSpectrum(pixelSampleState.cameraRayWeight[pixelIndex]);
++                        visibleSurface.punkrayThrough = &through;
++                    }
+                     // Punk Ray (GPUPLAN L10.2)
+                     if (punkrayOcclusion && punkrayOcclusion[pixelIndex].set == 2)
+                         visibleSurface.punkrayOcclusion = punkrayOcclusion[pixelIndex].value;
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 0764881..ed2c464 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -358,6 +358,10 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+             punkraySeenAovSums = queueAlloc.allocate_object<SampledSpectrum>(
+                 size_t(maxQueueSize) * punkraySeenAovs.n);
+     }
++    if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsThrough()) {  // (set by the camera rays)
++        punkrayThrough = queueAlloc.allocate_object<PunkRayThrough>(maxQueueSize);
++        punkrayThroughMirrors = rf->PunkRayThroughMirrors();
++    }
+     // Punk Ray (GPUPLAN L15.3): light-path AOVs.
+     if (const RGBFilm *rf = film.CastOrNullptr<RGBFilm>(); rf && rf->PunkRayWantsLpe())
+     {
+@@ -504,6 +508,7 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+         (punkrayLog && newQueueSize != maxQueueSize) ||
+         newFilm.UsesVisibleSurface() != initializeVisibleSurface ||
+         (newRgbFilm && newRgbFilm->WritesDenoiseAux()) != (punkraySeen != nullptr) ||
++        (newRgbFilm && newRgbFilm->PunkRayWantsThrough()) != (punkrayThrough != nullptr) ||
+         newLpe != (punkrayLpe != nullptr) || newOc != (punkrayOcclusion != nullptr) ||
+         (newLpe && newRgbFilm->PunkRayGroups().n != punkrayGroupAovs.n) ||
+         (newLpe && (newRgbFilm->PunkRayGroups().nOwn != 0) != (punkrayLpeOwn != nullptr)) ||
+@@ -519,6 +524,7 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+         punkrayGroupAovs = newRgbFilm->PunkRayGroups();
+         punkraySeenAovs = newRgbFilm->PunkRaySeenAovs();
+     }
++    punkrayThroughMirrors = newRgbFilm && newRgbFilm->PunkRayThroughMirrors();
+     punkrayLimitLoss = newLpe && newRgbFilm->PunkRayWantsLimitLoss();
+     camera = newCamera;
+     film = newFilm;
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index 22fa604..e2f44f0 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -310,6 +310,9 @@ class WavefrontPathIntegrator {
+                            in);
+         }
+     }
++    // CLOSUREPLAN 2c.1: the surface behind glass, when the film asks for it; mirrors too.
++    PunkRayThrough *punkrayThrough = nullptr;
++    bool punkrayThroughMirrors = false;
+     // The shares of the layers with an own name in a pending shadow ray's light, when an expression uses such names.
+     PunkRayOwnF *punkrayLpeOwn = nullptr;
+     // PERFPLAN P11: the film's light-group AOVs and their sums per pixel
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index c1e36d8..176ae61 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -488,6 +488,8 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+             bool anyNonSpecularBounces = true;
+             if (punkraySeen)  // Punk Ray
+                 punkraySeen[w.pixelIndex].direct = false;
++            if (punkrayThrough)
++                punkrayThrough[w.pixelIndex].going = false;
+ 
+             // Spawn indirect ray.
+             // Punk Ray (W16): a subsurface walk step doesn't count as a bounce.
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index 4345592..fe71bd1 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -265,7 +265,9 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             bool canPass = false;
+             if constexpr (std::is_same_v<ConcreteBxDF, PunkRayLayeredBxDF>)
+                 canPass = bxdf.HasPassThrough();
+-            if (atMaxDepth && !canPass)
++            // CLOSUREPLAN 2c.1 (a path at its end can still show a surface)
++            PunkRayThrough *through = punkrayThrough && punkrayThrough[w.pixelIndex].going ? &punkrayThrough[w.pixelIndex] : nullptr;
++            if (atMaxDepth && !canPass && !through)
+                 return;
+             // Handle terminated secondary wavelengths after BSDF creation
+             if (lambda.SecondaryTerminated())
+@@ -286,6 +288,13 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     return PunkRayFParts(diffuseF(wi));
+             };
+ 
++            bool clear = false;
++            if constexpr (OwnKernel)
++                clear = bxdf.PunkRayClear();
++            else if (through)
++                clear = bsdf.PunkRayClear() && !w.material->HasSubsurfaceScattering();
++            const bool mirror = through && punkrayThroughMirrors && IsSpecular(bsdf.Flags());
++
+             // Regularize BSDF, if appropriate
+             if (regularize && w.anyNonSpecularBounces) {
+                 if constexpr (OwnKernel)
+@@ -294,8 +303,58 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                     bsdf.Regularize();
+             }
+ 
++            // Punk Ray (GPUPLAN L15.3): light-path state (see VolPathIntegrator::Li);
++            // a subsurface walk's exit isn't a vertex of its own.
++            PunkRayLpeState *lpeS = punkrayLpe ? &punkrayLpe[w.pixelIndex] : nullptr;
++            // CLOSUREPLAN 2c.2: light path expressions.
++            const bool exprs = lpeS && punkrayGroupAovs.nMachines > 0;
++            const bool walkExit = lpeS && lpeS->walk;
++            if (exprs)
++                lpeS->neePath = lpeS->path;
++            if (lpeS && lpeS->walk) {
++                ++lpeS->skip;
++                lpeS->walk = 0;
++            }
++
++            // Sample BSDF and enqueue indirect ray at intersection point
++            Vector3f wo = w.wo;
++            RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
++            if (const Float uc = punkrayPassedUc[w.pixelIndex]; uc >= 0) {
++                raySamples.indirect.uc = uc;
++                punkrayPassedUc[w.pixelIndex] = -1;
++            }
++            pstd::optional<BSDFSample> bsdfSample = bsdf.Sample_f<ConcreteBxDF>(
++                woBsdf, raySamples.indirect.uc, raySamples.indirect.u);
++            // Punk Ray (W17, patch 27): straight through a thin wall: no bounce;
++            // light sampling from the last vertex passes the wall with
++            // certainty, BSDF sampling picked it with bsdfSample->pdf. Light
++            // sampling at this vertex still happens below (volpath order).
++            bool punkrayPassed = false;
++            if (bsdfSample && canPass && bsdfSample->IsSpecular() &&
++                bsdfSample->IsTransmission()) {
++                punkrayPassed = true;
++                punkrayPassedUc[w.pixelIndex] =
++                    HashFloat(raySamples.indirect.uc, raySamples.indirect.u, Point3f(w.pi), lambda[0]);
++                SampledSpectrum beta = w.beta * bsdfSample->f *
++                                       AbsDot(bsdfSample->wi, ns) / bsdfSample->pdf;
++                if (beta) {
++                    Ray ray = SpawnRay(w.pi, w.n, w.time, bsdfSample->wi);
++                    if (haveMedia)
++                        ray.medium = Dot(ray.d, w.n) > 0 ? w.mediumInterface.outside
++                                                         : w.mediumInterface.inside;
++                    nextRayQueue->PushIndirectRay(
++                        ray, w.depth, w.prevIntrCtx, beta, w.r_u, w.r_l / bsdfSample->pdf,
++                        lambda, w.etaScale, w.specularBounce, w.anyNonSpecularBounces,
++                        w.pixelIndex);
++                }
++            }
+             // Initialize _VisibleSurface_ at first intersection if necessary
+-            if (w.depth == 0 && initializeVisibleSurface) {
++            // CLOSUREPLAN 2c.1: and the surface behind glass.
++            bool shown = false;
++            if (through && !punkrayPassed)
++                shown = through->At(clear, mirror, bsdfSample ? &*bsdfSample : nullptr);
++            const bool first = w.depth == 0 && initializeVisibleSurface && !(atMaxDepth && !canPass);
++            if (first || shown) {
+                 SurfaceInteraction isect;
+                 isect.pi = w.pi;
+                 isect.n = w.n;
+@@ -331,10 +390,18 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                 else
+                     albedo = bsdf.rho(woBsdf, ucRho, uRho);
+ 
+-                pixelSampleState.visibleSurface[w.pixelIndex] =
+-                    VisibleSurface(isect, albedo, lambda);
++                const VisibleSurface visible(isect, albedo, lambda);
++                if (first)
++                    pixelSampleState.visibleSurface[w.pixelIndex] = visible;
++                if (shown) {
++                    through->p = visible.p, through->n = visible.n, through->ns = visible.ns;
++                    through->uv = visible.uv;
++                    through->albedo = albedo;
++                    through->w = w.beta / PunkRayMisAverage(w.r_u, lambda);
++                    through->set = true;
++                }
+                 // Punk Ray (GPUPLAN L10.2): occlusion rays for this first hit.
+-                if (punkrayOcclusion) {
++                if (punkrayOcclusion && first) {
+                     PunkRayOcclusionState &o = punkrayOcclusion[w.pixelIndex];
+                     o.pi = w.pi;
+                     o.n = FaceForward(w.n, w.wo);
+@@ -345,54 +412,9 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+             }
+             // Punk Ray (GPUPLAN L15.2): punkray:pathDepth, the scattering
+             // vertices so far (as volpath's depth, at most maxDepth).
+-            if (initializeVisibleSurface)
++            if (initializeVisibleSurface && !(atMaxDepth && !canPass))
+                 pixelSampleState.visibleSurface.punkrayPathDepth[w.pixelIndex] =
+                     std::min(over ? w.depth : w.depth + 1, maxDepth);
+-            // Punk Ray (GPUPLAN L15.3): light-path state (see VolPathIntegrator::Li);
+-            // a subsurface walk's exit isn't a vertex of its own.
+-            PunkRayLpeState *lpeS = punkrayLpe ? &punkrayLpe[w.pixelIndex] : nullptr;
+-            // CLOSUREPLAN 2c.2: light path expressions.
+-            const bool exprs = lpeS && punkrayGroupAovs.nMachines > 0;
+-            const bool walkExit = lpeS && lpeS->walk;
+-            if (exprs)
+-                lpeS->neePath = lpeS->path;
+-            if (lpeS && lpeS->walk) {
+-                ++lpeS->skip;
+-                lpeS->walk = 0;
+-            }
+-
+-            // Sample BSDF and enqueue indirect ray at intersection point
+-            Vector3f wo = w.wo;
+-            RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
+-            if (const Float uc = punkrayPassedUc[w.pixelIndex]; uc >= 0) {
+-                raySamples.indirect.uc = uc;
+-                punkrayPassedUc[w.pixelIndex] = -1;
+-            }
+-            pstd::optional<BSDFSample> bsdfSample = bsdf.Sample_f<ConcreteBxDF>(
+-                woBsdf, raySamples.indirect.uc, raySamples.indirect.u);
+-            // Punk Ray (W17, patch 27): straight through a thin wall: no bounce;
+-            // light sampling from the last vertex passes the wall with
+-            // certainty, BSDF sampling picked it with bsdfSample->pdf. Light
+-            // sampling at this vertex still happens below (volpath order).
+-            bool punkrayPassed = false;
+-            if (bsdfSample && canPass && bsdfSample->IsSpecular() &&
+-                bsdfSample->IsTransmission()) {
+-                punkrayPassed = true;
+-                punkrayPassedUc[w.pixelIndex] =
+-                    HashFloat(raySamples.indirect.uc, raySamples.indirect.u, Point3f(w.pi), lambda[0]);
+-                SampledSpectrum beta = w.beta * bsdfSample->f *
+-                                       AbsDot(bsdfSample->wi, ns) / bsdfSample->pdf;
+-                if (beta) {
+-                    Ray ray = SpawnRay(w.pi, w.n, w.time, bsdfSample->wi);
+-                    if (haveMedia)
+-                        ray.medium = Dot(ray.d, w.n) > 0 ? w.mediumInterface.outside
+-                                                         : w.mediumInterface.inside;
+-                    nextRayQueue->PushIndirectRay(
+-                        ray, w.depth, w.prevIntrCtx, beta, w.r_u, w.r_l / bsdfSample->pdf,
+-                        lambda, w.etaScale, w.specularBounce, w.anyNonSpecularBounces,
+-                        w.pixelIndex);
+-                }
+-            }
+             if (atMaxDepth)
+                 return;
+             // Punk Ray (PERFPLAN P13): not for a path straight through a thin wall.
+-- 
+2.43.0
+
