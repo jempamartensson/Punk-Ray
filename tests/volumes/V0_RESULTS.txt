@@ -1,0 +1,99 @@
+tests/volumes/run.py --vdb, 2026-12-31, main 9ed20f9: 1M paths per picture (volpath 15 s, wavefront 106 s, AMD 133 s).
+
+case                                     right             volpath           wavefront                 gpu   (off, %; * wrong, ~ within its noise)
+beer_0.3_cos1                          0.74082      -0.08 (se 0.06)       -0.09 (se 0.09)       -0.10 (se 0.06)
+beer_0.3_cos0.5                        0.54881      -0.18 (se 0.12)       -0.06 (se 0.09)       -0.08 (se 0.09)
+beer_2_cos1                            0.13534      -0.46 (se 0.25)       +0.08 (se 0.29)       -0.54 (se 0.25)~
+beer_2_cos0.5                          0.01832      -0.16 (se 0.36)       -0.40 (se 0.41)       -0.09 (se 0.41)
+beer_5_cos1                            0.00674      -0.53 (se 0.60)~      -0.85 (se 0.69)~      -0.80 (se 0.69)~
+beer_grid_cos1                         0.24380      -0.12 (se 0.17)       +0.11 (se 0.21)       +0.19 (se 0.17)
+beer_grid_cos0.8                       0.17132      +0.14 (se 0.26)       -0.25 (se 0.22)       -0.29 (se 0.22)
+shadow_cos1                            0.22313      -0.14 (se 0.23)       -0.15 (se 0.23)       +0.65 (se 0.23)~
+shadow_grid_cos1                       0.24380      +0.22 (se 0.17)       +0.19 (se 0.17)       -0.12 (se 0.13)
+shadow_cos0.7                          0.11732      +0.46 (se 0.27)       +0.47 (se 0.27)       -0.31 (se 0.32)
+shadow_grid_cos0.7                     0.13315      -0.40 (se 0.23)       -0.46 (se 0.23)       +0.12 (se 0.19)
+slab_t0.5_a1_g0_cos1_back              0.20251      +0.16 (se 0.19)       +0.29 (se 0.23)       +0.15 (se 0.20)
+slab_t0.5_a1_g0_cos1_through           0.79749      -0.05 (se 0.05)       -0.08 (se 0.05)       -0.06 (se 0.05)
+slab_t0.5_a1_g0_cos0.5_back            0.33438      +0.23 (se 0.17)       -0.23 (se 0.14)       +0.06 (se 0.14)
+slab_t0.5_a1_g0_cos0.5_through         0.66562      -0.11 (se 0.10)       +0.11 (se 0.07)       -0.04 (se 0.07)
+slab_t2_a0.9_g0_cos1_back              0.36165      -0.14 (se 0.13)       -0.02 (se 0.13)       +0.03 (se 0.16)
+slab_t2_a0.9_g0_cos1_through           0.35650      -0.25 (se 0.13)       -0.07 (se 0.16)       -0.09 (se 0.13)
+slab_t2_a0.9_g0_cos0.5_back            0.47394      -0.11 (se 0.11)       -0.15 (se 0.10)       -0.17 (se 0.11)
+slab_t2_a0.9_g0_cos0.5_through         0.21724      -0.24 (se 0.22)       +0.23 (se 0.19)       +0.07 (se 0.19)
+slab_t2_a1_g0.8_cos1_back              0.12717      +0.11 (se 0.26)       +0.54 (se 0.30)~      +0.32 (se 0.30)
+slab_t2_a1_g0.8_cos1_through           0.87283      -0.03 (se 0.04)       -0.08 (se 0.04)       -0.06 (se 0.04)
+slab_t2_a1_g0.8_cos0.5_back            0.33257      +0.07 (se 0.14)       +0.32 (se 0.17)       +0.34 (se 0.17)
+slab_t2_a1_g0.8_cos0.5_through         0.66743      -0.07 (se 0.07)       -0.17 (se 0.07)       -0.18 (se 0.10)
+slab_t8_a1_g0_cos1_back                0.82180      -0.02 (se 0.05)       -0.06 (se 0.05)       +0.04 (se 0.05)
+slab_t8_a1_g0_cos1_through             0.17820      -0.05 (se 0.25)       +0.24 (se 0.25)       -0.16 (se 0.21)
+slab_t8_a1_g0_cos0.5_back              0.87665      -0.05 (se 0.04)       -0.06 (se 0.04)       +0.03 (se 0.04)
+slab_t8_a1_g0_cos0.5_through           0.12335      +0.18 (se 0.26)       +0.34 (se 0.26)       -0.22 (se 0.26)
+slab_t8_a0.99_g0.8_cos1_back           0.37524      +0.30 (se 0.16)       +0.04 (se 0.16)       -0.17 (se 0.16)
+slab_t8_a0.99_g0.8_cos1_through        0.47852      -0.25 (se 0.13)       -0.13 (se 0.10)       +0.11 (se 0.13)
+slab_t8_a0.99_g0.8_cos0.5_back         0.54380      -0.05 (se 0.09)       +0.11 (se 0.12)       +0.09 (se 0.12)
+slab_t8_a0.99_g0.8_cos0.5_through      0.31582      -0.09 (se 0.18)       -0.23 (se 0.18)       -0.43 (se 0.18)
+slab_t2_a0.9_g-0.3_cos1_back           0.42755      -0.08 (se 0.12)       -0.02 (se 0.14)       +0.10 (se 0.11)
+slab_t2_a0.9_g-0.3_cos1_through        0.30044      -0.28 (se 0.18)       -0.05 (se 0.15)       -0.10 (se 0.15)
+slab_t2_a0.9_g-0.3_cos0.5_back         0.51959      -0.12 (se 0.10)       +0.03 (se 0.09)       +0.06 (se 0.09)
+slab_t2_a0.9_g-0.3_cos0.5_through      0.17585      -0.20 (se 0.21)       +0.20 (se 0.25)       -0.28 (se 0.21)
+deep_a0.5_cos1                         0.11523      -0.19 (se 0.27)       -0.21 (se 0.32)       -0.52 (se 0.32)~
+deep_a0.5_cos0.5                       0.16014      -0.06 (se 0.23)       -0.17 (se 0.23)       -0.67 (se 0.27)~
+deep_a0.9_cos1                         0.41495      -0.20 (se 0.12)       -0.16 (se 0.12)       -0.05 (se 0.12)
+deep_a0.9_cos0.5                       0.50794      -0.06 (se 0.10)       -0.19 (se 0.10)       -0.19 (se 0.13)
+deep_a0.99_cos1                        0.75272      -0.05 (se 0.06)       +0.01 (se 0.09)       +0.05 (se 0.06)
+deep_a0.99_cos0.5                      0.81514      -0.06 (se 0.05)       -0.14 (se 0.05)       -0.13 (se 0.05)
+slab_colours_back                      0.33790      -0.10 (se 0.11)       +0.13 (se 0.12)       +0.11 (se 0.12)
+slab_colours_through                   0.12959      +0.13 (se 0.20)       -0.04 (se 0.21)       -0.28 (se 0.20)
+glow_grid_1500K_depth30                0.21698      -0.04 (se 0.08)       +0.03 (se 0.08)       +0.09 (se 0.08)
+glow_grid_1500K_depth0.5               0.08537      -0.09 (se 0.14)       +0.18 (se 0.14)       -0.19 (se 0.14)
+glow_1500K_depth30                     1.00000      -0.04 (se 0.05)       -0.04 (se 0.05)       -0.04 (se 0.05)
+glow_grid_3000K_depth30               41.50225      -0.06 (se 0.08)       +0.03 (se 0.08)       +0.09 (se 0.08)
+glow_grid_noscale_depth30             41.50225     -37.55 (se 0.08)*     -37.52 (se 0.08)*     -37.47 (se 0.08)*  waits for V1
+glow_grid_3000K_depth0.5              16.32986      -0.11 (se 0.14)       +0.18 (se 0.14)       -0.22 (se 0.14)
+glow_grid_noscale_depth0.5            16.32986     -21.47 (se 0.14)*     -21.43 (se 0.14)*     -21.56 (se 0.14)*  waits for V1
+glow_3000K_depth30                     1.00000      +0.03 (se 0.05)       +0.03 (se 0.05)       +0.03 (se 0.05)
+glow_grid_6500K_depth30               96.83035      -0.06 (se 0.08)       +0.02 (se 0.08)       +0.09 (se 0.08)
+glow_grid_6500K_depth0.5              38.09977      -0.12 (se 0.14)       +0.19 (se 0.14)       -0.23 (se 0.14)
+glow_6500K_depth30                     1.00000      +0.03 (se 0.05)       +0.03 (se 0.05)       +0.03 (se 0.05)
+beer_vdb_cos1                          0.24380      -0.25 (se 0.17)       +0.31 (se 0.17)       +0.24 (se 0.21)
+beer_vdb_cos0.9                        0.20842      +0.05 (se 0.23)       +0.27 (se 0.19)       -0.09 (se 0.19)
+glow_vdb_1500K_depth30                 0.21698      +0.05 (se 0.08)       +0.05 (se 0.08)       +0.04 (se 0.08)
+glow_vdb_1500K_depth0.5                0.08537      -0.08 (se 0.14)       -0.12 (se 0.14)       +0.07 (se 0.14)
+water_visible_1m                       0.94511      -0.01 (se 0.03)       +0.00 (se 0.03)       +0.02 (se 0.04)
+water_visible_10m                      0.56872      +0.09 (se 0.07)       -0.07 (se 0.06)       -0.07 (se 0.06)
+water_infrared_0.1m                    0.77023      -0.04 (se 0.04)       +0.03 (se 0.04)       -0.03 (se 0.04)
+water_infrared_1m                      0.07349      -0.10 (se 0.12)       -0.20 (se 0.13)       -0.17 (se 0.13)
+overlap_nested_g0                      1.00000     +15.54 (se 0.60)*     +16.53 (se 0.60)*     +17.24 (se 0.60)*  waits for V1
+overlap_boxes_g0                       1.00000    +126.66 (se 0.60)*    +129.55 (se 0.60)*    +150.61 (se 0.60)*  waits for V1
+overlap_nested_g0.6                    1.00000     +20.27 (se 0.60)*     +20.58 (se 0.60)*     +19.75 (se 0.60)*  waits for V1
+overlap_boxes_g0.6                     1.00000    +165.75 (se 0.60)*    +168.12 (se 0.60)*    +180.36 (se 0.60)*  waits for V1
+V1: 0 of 18 right
+wrong or failed: 0
+
+optics.py against published values and itself:
+ok    Mie, index 0.75, size 10: Qsca, g: [2.232265 0.896473] (right: [2.232265 0.896473])
+ok    Mie, index 0.75, size 1000: Qsca, g: [1.997908 0.844944] (right: [1.997908 0.844944])
+ok    Mie, index 1.5, size 10: Qsca, g: [2.881999 0.742913] (right: [2.881999 0.742913])
+ok    Mie, index 1.5, size 100: Qsca, g: [2.094388 0.818246] (right: [2.094388 0.818246])
+ok    Mie, index 1.5, size 1000: Qsca, g: [2.013945 0.827882] (right: [2.013945 0.827882])
+ok    Mie, index (1.33+1e-05j), size 100: Qsca, g: [2.096594 0.868959] (right: [2.096594 0.868959])
+ok    Mie, Bohren and Huffman: Qext: 3.105426 (right: 3.10543)
+ok    Mie phase function, index 1.333, size 60: whole sphere, mean cosine: [1.       0.863101] (right: [1.       0.863101])
+ok    Mie phase function, index 0.75, size 200: whole sphere, mean cosine: [1.       0.849766] (right: [1.       0.849766])
+ok    water index at 589.3 nm, 20 C, against vacuum (tables: 1.33299 against air): 1.333349 (right: 1.333353)
+ok    endless depth, albedo 0.5, cos 1: doubling against the H function: 0.115226 (right: 0.115226)
+ok    endless depth, albedo 0.5, cos 0.5: doubling against the H function: 0.160144 (right: 0.160144)
+ok    endless depth, albedo 0.9, cos 1: doubling against the H function: 0.414948 (right: 0.414947)
+ok    endless depth, albedo 0.9, cos 0.5: doubling against the H function: 0.507939 (right: 0.507939)
+ok    endless depth, albedo 0.99, cos 1: doubling against the H function: 0.752721 (right: 0.752721)
+ok    endless depth, albedo 0.99, cos 0.5: doubling against the H function: 0.81514 (right: 0.81514)
+ok    H(1), albedo 1 (Chandrasekhar's table: 2.9078): 2.907811 (right: 2.9078)
+ok    slab that absorbs nothing, g 0: R + T: 1.0 (right: 1)
+ok    slab that absorbs nothing, g 0.8: R + T: 1.0 (right: 1)
+ok    slab that absorbs nothing, g -0.3: R + T: 1.0 (right: 1)
+ok    rainbow, Descartes: primary and secondary at 589 nm: [42.026018 50.984658] (right: [42.1 50.9])
+ok    bow 1 at 650 nm: droplets of .1 mm 0.92, .4 mm 0.40 degrees from Descartes' 42.27
+ok    bow 2 at 650 nm: droplets of .1 mm 1.66, .4 mm 0.68 degrees from Descartes' 50.54
+ok    bow 1 at 450 nm: droplets of .1 mm 0.78, .4 mm 0.30 degrees from Descartes' 41.13
+ok    bow 2 at 450 nm: droplets of .1 mm 1.27, .4 mm 0.54 degrees from Descartes' 52.61
+wrong: 0

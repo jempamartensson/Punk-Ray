@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+# Copyright 2026 Jens Mårtensson. Part of Punk Ray.
+# SPDX-License-Identifier: Apache-2.0
+"""Volumes against physics (CLOSUREPLAN 2b.7, V0). What is right comes from optics.py, never from another renderer.
+  run.py OUT [--modes volpath,wavefront,gpu] [--only REGEX] [--spp 1] [--jobs 6] [--vdb FILE.vdb --converter punkray_vdb2nvdb]
+PUNKRAY_BIN = folder with punkray and punkray-hip. A case passes within 0.5%, or within 4 standard errors of its own noise where
+that is more (marked ~). Cases of a later phase (V1 ...) are expected to be wrong until it is built and don't count."""
+import argparse, os, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import optics as O
+ap = argparse.ArgumentParser(); ap.add_argument('out'); ap.add_argument('--modes', default='volpath,wavefront,gpu')
+ap.add_argument('--only', default=''); ap.add_argument('--vdb', default='')  # (from make_vdb.py)
+ap.add_argument('--converter', default='punkray_vdb2nvdb'); ap.add_argument('--spp', type=int, default=1); ap.add_argument('--jobs', type=int, default=6)
+a = ap.parse_args(); out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True); modes = a.modes.split(',')
+B = os.path.expanduser('~/dev/pbrt_hydra/build'); PB = os.environ.get('PUNKRAY_BIN')
+EXE = lambda m: (f'{PB}/punkray-hip' if m == 'gpu' else f'{PB}/punkray') if PB else (f'{B}/pbrt-hip/punkray-hip' if m == 'gpu' else f'{B}/pbrt/punkray')
+FLAG = {'volpath': [], 'wavefront': ['--wavefront'], 'gpu': ['--gpu']}
+N, W = 1024, 50  # pixels (many, with few samples each: the wavefront and the GPU take a sample of every pixel per pass); half the width of "endless" slabs. (Not 1e4: positions are 32-bit, and a slab 1 thick between faces that wide
+# lost 1-3% of its light; lamps 1e5 wide were up to 25% wrong. Physics checked with slabs of 50, 100 and 1000)
+
+def pfm(p):
+    with open(p, 'rb') as f:
+        c = 3 if f.readline().strip() == b'PF' else 1; w, h = map(int, f.readline().split()); s = float(f.readline())
+        return np.frombuffer(f.read(), '<f4' if s < 0 else '>f4').reshape(h, w, c).astype(float)
+def spec(nm, v): return '[' + ' '.join(f'{x:g} {y:.7g}' for x, y in zip(nm, v)) + ']'
+def flat(v): return f'[200 {v:g} 1200 {v:g}]'
+def scene(world, eye, bands=None, depth=2000, spp=1, size=.5, at='0 0 0'):
+    film = f'"string sensor" "punkraybands" "float punkraysensorbands" [{" ".join(f"{b} 4" for b in bands)}]' if bands else ''
+    return f'''LookAt {eye} {at} 0 1 0
+Camera "orthographic" "float screenwindow" [{-size} {size} {-size} {size}]
+Film "rgb" {film} "integer xresolution" {N} "integer yresolution" {N} "string filename" "x.pfm" "float maxcomponentvalue" 1e9
+PixelFilter "box" "float xradius" 0.5 "float yradius" 0.5
+Sampler "independent" "integer pixelsamples" {max(1, int(a.spp * spp))}
+Integrator "volpath" "integer maxdepth" {depth}
+WorldBegin
+''' + world
+def sheet(z, w=W): return f'Shape "bilinearmesh" "point3 P" [{-w} {-w} {z} {w} {-w} {z} {-w} {w} {z} {w} {w} {z}]\n'
+def lamp(z, s=flat(1)): return f'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" {flat(0)}\nAreaLightSource "diffuse" "spectrum L" {s} "bool twosided" true\n{sheet(z, 10 * W)}AttributeEnd\n'
+def box(x0, x1, y0, y1, z0, z1):  # facing out
+    P = [(x, y, z) for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
+    return f'Shape "trianglemesh" "point3 P" [{" ".join(f"{c:g}" for p in P for c in p)}] "integer indices" [0 2 3 0 3 1 4 5 7 4 7 6 0 1 5 0 5 4 2 6 7 2 7 3 0 4 6 0 6 2 1 3 7 1 7 5]\n'
+def homog(name, sa, ss=flat(0), g=0, more=''): return f'MakeNamedMedium "{name}" "string type" "homogeneous" "spectrum sigma_a" {sa} "spectrum sigma_s" {ss} "float g" {g} {more}\n'
+def filled(name, shape, outside=''): return f'AttributeBegin\nMediumInterface "{name}" "{outside}"\nMaterial "interface"\n{shape}AttributeEnd\n'
+def wide(z0, z1, w=W): return box(-w, w, -w, w, z0, z1)
+SKY = f'LightSource "infinite" "spectrum L" {flat(1)}\n'  # even, from everywhere; a black sheet close to the slab takes away one half
+def dark(z): return f'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" {flat(0)}\n{sheet(z, 8 * W)}AttributeEnd\n'
+
+cases = []  # name, scene, scene it is divided by (or None), what is right (per colour), phase it waits for
+def add(name, text, ref, want, waits=''): cases.append((name, text, ref, np.broadcast_to(np.asarray(want, float), 3), waits))
+def eye(mu, h=2): return f'{h * np.sqrt(1 - mu * mu) / mu:.9g} 0 {h}'
+
+# 1 Beer-Lambert: what gets through is exp(-optical depth)
+add('ref_lamp', scene(lamp(-10), eye(1), spp=8), None, 0)
+add('ref_sky', scene(SKY, eye(1), spp=8), None, 0)
+for t in (.3, 2, 5):
+    for mu in ((1, .5) if t < 5 else (1,)): add(f'beer_{t}_cos{mu}', scene(lamp(-10) + homog('m', flat(t)) + filled('m', wide(-1, 0)), eye(mu), spp=4 if t > 4 or t / mu > 3 else 1), 'ref_lamp', np.exp(-t / mu))
+rng = np.random.default_rng(3); D = np.concatenate([[0], rng.random(14) * 4, [0]])  # density by depth, linear between voxel centres
+grid = lambda sa, d=D, more='': f'MakeNamedMedium "m" "string type" "uniformgrid" "spectrum sigma_a" {flat(sa)} "spectrum sigma_s" {flat(0)} "integer nx" 2 "integer ny" 2 "integer nz" {len(d)} ' \
+    f'"point3 p0" [-8 -8 -1] "point3 p1" [8 8 0] "float density" [{" ".join(f"{v:.5f}" for v in np.repeat(d, 4))}] {more}\n'
+gbox = box(-3, 3, -3, 3, -1, 0); tau = D.sum() / len(D)
+for mu in (1, .8): add(f'beer_grid_cos{mu}', scene(lamp(-10) + grid(1) + filled('m', gbox), eye(mu)), 'ref_lamp', np.exp(-tau / mu))
+# the same for shadow rays: a sun through the smoke onto a floor; the camera sits under the smoke
+floor = 'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" [200 .5 1200 .5]\n' + sheet(-3) + 'AttributeEnd\n'
+for mu in (1, .7):
+    sun = f'LightSource "distant" "point3 from" [{np.sqrt(1 - mu * mu):.9g} 0 {mu}] "point3 to" [0 0 0]\n'; cam = lambda w: scene(sun + floor + w, '1 0 -2', at='0 0 -3', spp=.5)
+    add(f'ref_sun_cos{mu}', cam(''), None, 0)
+    add(f'shadow_cos{mu}', cam(homog('m', flat(1.5)) + filled('m', wide(-1, 0))), f'ref_sun_cos{mu}', np.exp(-1.5 / mu))
+    add(f'shadow_grid_cos{mu}', cam(grid(1) + filled('m', box(-5, 5, -5, 5, -1, 0))), f'ref_sun_cos{mu}', np.exp(-tau / mu))
+
+# 2 scattering slabs under an even half-sky
+for tau2, o, g in ((.5, 1, 0), (2, .9, 0), (2, 1, .8), (8, 1, 0), (8, .99, .8), (2, .9, -.3)):
+    for mu in (1, .5):
+        R, T = O.slab(tau2, o, g, mu); med = homog('m', flat(tau2 * (1 - o)), flat(tau2 * o), g) + filled('m', wide(-1, 0))
+        add(f'slab_t{tau2}_a{o}_g{g}_cos{mu}_back', scene(SKY + dark(-1.5) + med, eye(mu)), 'ref_sky', R)
+        add(f'slab_t{tau2}_a{o}_g{g}_cos{mu}_through', scene(SKY + dark(2.5) + med, eye(mu)), 'ref_sky', T)
+for o in (.5, .9, .99):
+    for mu in (1, .5): add(f'deep_a{o}_cos{mu}', scene(SKY + homog('m', flat(1 - o), flat(o)) + filled('m', wide(-60, 0, 2 * W)), eye(mu)), 'ref_sky', O.halfspace(o, mu))
+bands = (640, 550, 460); add('ref_bands', scene(lamp(-10), eye(1), bands, spp=8), None, 0); add('ref_bands_sky', scene(SKY, eye(1), bands, spp=8), None, 0)
+nm = np.arange(300, 1101, 5); ab = lambda l: .05 + 1.5 * (np.asarray(l) - 300) / 800  # absorbs red more: one path, several wavelengths
+add('slab_colours_back', scene(SKY + dark(-1.5) + homog('m', spec(nm, ab(nm)), flat(3)) + filled('m', wide(-1, 0)), eye(1), bands, spp=2), 'ref_bands_sky', [O.slab(3 + ab(b), 3 / (3 + ab(b)), 0, 1)[0] for b in bands])
+add('slab_colours_through', scene(SKY + dark(2.5) + homog('m', spec(nm, ab(nm)), flat(3)) + filled('m', wide(-1, 0)), eye(1), bands, spp=2), 'ref_bands_sky', [O.slab(3 + ab(b), 3 / (3 + ab(b)), 0, 1)[1] for b in bands])
+
+# 3 a thick glowing gas of one temperature is a black body; a thin one 1 - exp(-optical depth) of it. A lamp of spectrum 1 has
+# radiance 1 / CIE_Y_integral, a grid's black body is 1 at its peak
+Y = 106.856895; fine = np.arange(300, 1101, 2.)
+line = lambda b, f: (lambda l: np.average(f(l), weights=np.exp(-4 * np.log(2) * ((l - b) / 4) ** 2)))(np.arange(b - 6, b + 6.1, .5))
+for T in (1500, 3000, 6500):
+    peak = O.planck(2.897771955e6 / T, T)
+    for t in (30, .5):
+        d = np.full(16, 1.); d[[0, 1, -1, -2]] = 0; k = t / (d.sum() / 16)  # (temperature falls off in the outermost half voxel: no gas there)
+        g = grid(k, d, f'"float temperature" [{" ".join([str(T)] * 64)}] "float Lescale" [{"1 " * 64}]')
+        want = [Y * (1 - np.exp(-t)) * line(b, lambda l: O.planck(l, T)) / peak for b in bands]
+        add(f'glow_grid_{T}K_depth{t}', scene(g + filled('m', gbox), eye(1), bands), 'ref_bands', want)
+        # (without Lescale pbrt reads a grid of one voxel, which fades out from its middle)
+        if T == 3000: add(f'glow_grid_noscale_depth{t}', scene(re.sub('"float Lescale" .*', '', g) + '\n' + filled('m', gbox), eye(1), bands), 'ref_bands', want, 'V1')
+    p = O.planck(fine, T)
+    add(f'ref_glow_{T}K', scene(lamp(-10, spec(fine, p / p.max())), eye(1), bands, spp=8), None, 0)
+    add(f'glow_{T}K_depth30', scene(homog('m', flat(30), more=f'"spectrum Le" {spec(fine, p / p.max())}') + filled('m', wide(-1, 0)), eye(1), bands), f'ref_glow_{T}K', 1)
+
+# the same through NanoVDB, the grids Houdini's volumes become
+if a.vdb:
+    for n, grids in (('density', ['density']), ('gas', ['gas', 'temperature'])): subprocess.run([a.converter, a.vdb, f'{out}/{n}.nvdb', *grids], check=True)
+    nano = lambda n, sa, more='': f'MakeNamedMedium "m" "string type" "nanovdb" "string filename" "{out}/{n}.nvdb" "spectrum sigma_a" {flat(sa)} "spectrum sigma_s" {flat(0)} {more}\n'
+    vbox = box(-.95, .95, -.95, .95, -1, 0)
+    for mu in (1, .9): add(f'beer_vdb_cos{mu}', scene(lamp(-10) + nano('density', 1) + filled('m', vbox), eye(mu), size=.2), 'ref_lamp', np.exp(-tau / mu))
+    for t in (30, .5):
+        add(f'glow_vdb_1500K_depth{t}', scene(nano('gas', t / .75, '"string temperaturename" "temperature" "float Lescale" 1') + filled('m', vbox), eye(1), bands), 'ref_bands',
+            [Y * (1 - np.exp(-t)) * line(b, lambda l: O.planck(l, 1500)) / O.planck(2.897771955e6 / 1500, 1500) for b in bands])
+
+# 4 pure water: what 1 m and 10 m let through
+wnm, wa = O.WATER.T
+for bset, tag in (((640, 550, 450), 'visible'), ((850, 750, 700), 'infrared')):
+    add(f'ref_water_{tag}', scene(lamp(-20), eye(1), bset, spp=8), None, 0)
+    for m in ((1, 10) if tag == 'visible' else (.1, 1)):
+        add(f'water_{tag}_{m}m', scene(lamp(-20) + homog('w', spec(wnm, wa)) + filled('w', wide(-m, 0)), eye(1), bset, spp=4), f'ref_water_{tag}',
+            [line(b, lambda l: np.exp(-O.water_a(l) * m)) for b in bset])
+
+# 7 overlap: two media in one place are one with the summed coefficients. The right picture says so by hand; the other leaves it to
+# the renderer (V1)
+A, C, S = (flat(.2), flat(1)), (flat(1), flat(.5)), (flat(1.2), flat(1.5))
+for g in (0, .6):
+    mm = homog('a', *A, g) + homog('b', *C, g) + homog('ab', *S, g); L = lamp(10) + lamp(-10, flat(.3))
+    ball = lambda r: f'Shape "sphere" "float radius" {r}\n'
+    add(f'ref_nested_g{g}', scene(L + mm + filled('a', ball(1)) + filled('ab', ball(.6), 'a'), eye(1, 3), size=1.05), None, 0)
+    add(f'overlap_nested_g{g}', scene(L + mm + filled('a', ball(1)) + filled('b', ball(.6)), eye(1, 3), size=1.05), f'ref_nested_g{g}', 1, 'V1')
+    wall = lambda x: f'Shape "bilinearmesh" "point3 P" [{x} -1 -1 {x} 1 -1 {x} -1 1 {x} 1 1]\n'  # (faces +x)
+    def tube(x0, x1): return f'Shape "trianglemesh" "point3 P" [{x0} -1 -1 {x1} -1 -1 {x0} 1 -1 {x1} 1 -1 {x0} -1 1 {x1} -1 1 {x0} 1 1 {x1} 1 1] "integer indices" [0 2 3 0 3 1 4 5 7 4 7 6 0 1 5 0 5 4 2 6 7 2 7 3]\n'
+    split = filled('a', tube(-1, -.3)) + filled('ab', tube(-.3, .3)) + filled('b', tube(.3, 1)) + filled('', wall(-1), 'a') + filled('a', wall(-.3), 'ab') + filled('ab', wall(.3), 'b') + filled('b', wall(1))
+    add(f'ref_boxes_g{g}', scene(L + mm + split, '1.5 .7 3', size=1.6), None, 0)
+    add(f'overlap_boxes_g{g}', scene(L + mm + filled('a', box(-1, .3, -1, 1, -1, 1)) + filled('b', box(-.3, 1, -1, 1, -1, 1)), '1.5 .7 3', size=1.6), f'ref_boxes_g{g}', 1, 'V1')
+
+pick = [c for c in cases if re.search(a.only, c[0])]; need = {c[2] for c in pick}; cases = [c for c in cases if c[0] in {p[0] for p in pick} | need]
+for c in cases: open(f'{out}/{c[0]}.pbrt', 'w').write(c[1])
+def render(name, m):
+    p = f'{out}/{name}.{m}'
+    r = subprocess.run([EXE(m), '--quiet', '--seed', '1', '--nthreads', '5', *FLAG[m], '--outfile', p + '.pfm', f'{out}/{name}.pbrt'], capture_output=True, text=True)
+    msg = (r.stdout + r.stderr).strip()
+    if r.returncode or not os.path.exists(p + '.pfm'): return f'FAILED rc {r.returncode} {msg[:300]}'
+    if msg and m == modes[0]: print('   ', name, msg.split('\n')[0][:200])
+    i = pfm(p + '.pfm'); os.remove(p + '.pfm')
+    if not np.isfinite(i).all(): return 'FAILED invalid pixels'
+    return i.mean((0, 1)), i.std((0, 1)) / N, i.mean(2).reshape(8, N // 8, 8, N // 8).mean((1, 3))  # mean, its standard error, 8x8 blocks
+res = {}
+def lane(m):
+    t0 = time.time()
+    with ThreadPoolExecutor(1 if m == 'gpu' else a.jobs) as ex:
+        for c, i in zip(cases, ex.map(lambda c: render(c[0], m), cases)): res[c[0], m] = i
+    print(f'    {m}: {time.time() - t0:.0f} s', flush=True)
+def off(i, ref, want):  # mean of the picture against what is right, per colour, %; its standard error
+    return (i[0] / ref[0] / want - 1) * 100, np.hypot(i[1] / i[0].clip(1e-12), ref[1] / ref[0]) * 100
+with ThreadPoolExecutor(2) as ex:  # the card beside the CPU
+    list(ex.map(lambda ms: [lane(m) for m in ms], [[m for m in modes if m != 'gpu'], [m for m in modes if m == 'gpu']]))
+bad = 0; waiting = {}
+print(f'{"case":36}{"right":>10}' + ''.join(f'{m:>20}' for m in modes) + '   (off, %; * wrong, ~ within its noise)')
+for name, _, ref, want, waits in cases:
+    if ref is None:
+        for m in modes:
+            if isinstance(res[name, m], str): bad += 1; print(name, m, res[name, m])
+        continue
+    line_ = f'{name:36}{want[1]:10.5f}'
+    for m in modes:
+        i, r = res[name, m], res[ref, m]
+        if isinstance(i, str) or isinstance(r, str): line_ += f'  {i if isinstance(i, str) else r}'; bad += 1; continue
+        if name.startswith('overlap'):
+            b = (i[2] / r[2].clip(1e-9) - 1) * 100; e = np.array([b.mean(), b.flat[np.abs(b).argmax()]]); s = np.array([.1, .6])
+        else: e, s = off(i, r, want)
+        k = np.abs(e).argmax(); wrong = bool((np.abs(e) > np.maximum(.5, 4 * s)).any())
+        if waits: waiting.setdefault(waits, []).append(wrong)
+        else: bad += wrong
+        line_ += f'{e[k]:+11.2f} (se {s[k]:.2f})' + ('*' if wrong else '~' if abs(e[k]) > .5 else ' ')
+    print(line_ + (f'  waits for {waits}' if waits else ''))
+for w, v in waiting.items(): print(f'{w}: {len(v) - sum(v)} of {len(v)} right' + ('' if sum(v) else ': built, count them from now on'))
+print('wrong or failed:', bad); sys.exit(bad > 0)
