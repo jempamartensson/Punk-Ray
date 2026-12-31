@@ -1,0 +1,1079 @@
+From 05fafe49599db24c5efe892745d203ac47225907 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 12:35:34 +0100
+Subject: [PATCH 258/259] Light path expressions: own labels for layers and
+ volumes (CLOSUREPLAN 2c.2)
+
+A lobe's "aov=[coat|sheen|specular].name" and a medium's "punkrayaov" name it for expressions:
+<R.'varnish'>, <V.'smoke'>, <O.'fire'>, up to four names in a render. A named vertex goes by its name alone there; the
+ordinary passes stay as they are. Without such an expression nothing more is computed or stored.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/base/bxdf.h               | 37 ++++++++++++++--
+ src/pbrt/bsdf.h                    |  8 ++++
+ src/pbrt/cpu/integrators.cpp       | 29 +++++++++----
+ src/pbrt/cpu/integrators.h         |  5 ++-
+ src/pbrt/film.cpp                  |  9 +++-
+ src/pbrt/film.h                    | 51 ++++++++++++++--------
+ src/pbrt/media.cpp                 |  6 +++
+ src/pbrt/media.h                   |  5 +++
+ src/pbrt/punkraybounces.h          |  5 +++
+ src/pbrt/punkrayclosurebxdf.cpp    | 51 ++++++++++++++--------
+ src/pbrt/punkrayclosurebxdf.h      |  9 ++--
+ src/pbrt/util/punkrayclosure.cpp   |  6 ++-
+ src/pbrt/util/punkrayclosure.h     |  2 +-
+ src/pbrt/util/punkraylpe.cpp       | 68 +++++++++++++++++++++++-------
+ src/pbrt/util/punkraylpe.h         | 30 +++++++------
+ src/pbrt/util/punkraylpe_test.cpp  | 33 +++++++++++++++
+ src/pbrt/util/punkraypart.h        |  5 +++
+ src/pbrt/wavefront/integrator.cpp  |  3 ++
+ src/pbrt/wavefront/integrator.h    |  2 +
+ src/pbrt/wavefront/media.cpp       |  7 ++-
+ src/pbrt/wavefront/surfscatter.cpp | 10 ++++-
+ 21 files changed, 297 insertions(+), 84 deletions(-)
+
+diff --git a/src/pbrt/base/bxdf.h b/src/pbrt/base/bxdf.h
+index 1657efc..fae37ba 100644
+--- a/src/pbrt/base/bxdf.h
++++ b/src/pbrt/base/bxdf.h
+@@ -128,13 +128,44 @@ struct PunkRayFParts {
+     PBRT_CPU_GPU void Add(const SampledSpectrum &v, bool soft, int part) {
+         if (soft)
+             diffuse += v;
+-        else if (part == PunkRayPartCoat)
++        else if ((part & PunkRayPartBits) == PunkRayPartCoat)
+             coat += v;
+-        else if (part == PunkRayPartSheen)
++        else if ((part & PunkRayPartBits) == PunkRayPartSheen)
+             sheen += v;
+     }
+     SampledSpectrum diffuse, coat, sheen;
+ };
++// What the layers with an own name have of it (light path expressions): by name, and what of the coat's and the sheen's.
++struct PunkRayOwnF {
++    static constexpr int Names = 4;
++    PBRT_CPU_GPU void Reset() {
++        for (int i = 0; i < Names; ++i)
++            soft[i] = gloss[i] = SampledSpectrum(0.f);
++        coat = sheen = SampledSpectrum(0.f);
++    }
++    // slot: by a name's number, its place here from 1 on, or 0.
++    PBRT_CPU_GPU void Add(const uint8_t *slot, const SampledSpectrum &v, bool isSoft, int part) {
++        const int s = slot[part / (PunkRayPartBits + 1)];
++        if (!s)
++            return;
++        (isSoft ? soft : gloss)[s - 1] += v;
++        if (!isSoft && (part & PunkRayPartBits) == PunkRayPartCoat)
++            coat += v;
++        else if (!isSoft && (part & PunkRayPartBits) == PunkRayPartSheen)
++            sheen += v;
++    }
++    // As shares of f.
++    PBRT_CPU_GPU void Divide(const SampledSpectrum &f) {
++        auto share = [&](SampledSpectrum *s) {
++            for (int i = 0; i < NSpectrumSamples; ++i)
++                (*s)[i] = f[i] > 0 ? Clamp((*s)[i] / f[i], 0, 1) : 0;
++        };
++        for (int i = 0; i < Names; ++i)
++            share(&soft[i]), share(&gloss[i]);
++        share(&coat), share(&sheen);
++    }
++    SampledSpectrum soft[Names], gloss[Names], coat, sheen;
++};
+ 
+ struct BSDFSample {
+     // BSDFSample Public Methods
+@@ -167,7 +198,7 @@ struct BSDFSample {
+     BxDFFlags flags;
+     Float eta = 1;
+     bool pdfIsProportional = false;
+-    uint8_t punkrayPart = 0;  // PunkRayPart of the lobe that reflected it
++    uint8_t punkrayPart = 0;  // PunkRayPart of the lobe that reflected it, and its layer's own name
+ };
+ 
+ class DiffuseBxDF;
+diff --git a/src/pbrt/bsdf.h b/src/pbrt/bsdf.h
+index 8e7e9ff..a90ee2e 100644
+--- a/src/pbrt/bsdf.h
++++ b/src/pbrt/bsdf.h
+@@ -244,6 +244,14 @@ class BSDF {
+             return PunkRayFParts(SampledSpectrum(0.f));
+         return bxdf.Cast<BxDF>()->PunkRayPartsF(wo, wi, TransportMode::Radiance);
+     }
++    // What f has of the layers with an own name.
++    template <typename BxDF>
++    PBRT_CPU_GPU void PunkRayOwnParts(Vector3f woRender, Vector3f wiRender, const uint8_t *slot, PunkRayOwnF *own) const {
++        own->Reset();
++        const Vector3f wi = RenderToLocal(wiRender), wo = PunkRayLocalWo(woRender);
++        if (wo.z != 0 && !PunkRayBlocked(wiRender))
++            bxdf.Cast<BxDF>()->PunkRayOwnParts(wo, wi, slot, own);
++    }
+     template <typename BxDF>
+     PBRT_CPU_GPU SampledSpectrum PunkRayRho(Vector3f woRender, pstd::span<const Float> uc,
+                                             pstd::span<const Point2f> u) const {
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index a80d037..130e9f1 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1371,7 +1371,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     lpePath.Reset();
+     auto lpeAdd = [&](const SampledSpectrum &c, int group, bool background = false,
+                       PunkRayLpeEnd end = PunkRayLpeEndEmission, bool toExprs = true,
+-                      PunkRayLpePath::Takes takes = PunkRayLpePath::All) {
++                      PunkRayLpePath::Takes takes = PunkRayLpePath::All, int own = 0) {
+         if (!lpe)
+             return;
+         SampledSpectrum in = c;
+@@ -1382,7 +1382,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         PunkRayLpeAdd(lpe, lpeGroups, lpeGa, group, lpeKind, lpeShare, depth - lpeSkip,
+                       background, in);
+         if (exprs && toExprs)
+-            lpePath.End(*lpeGa, lpeGroups, end, group, in, takes);
++            lpePath.End(*lpeGa, lpeGroups, end, group, in, takes, own);
+     };
+     SampledSpectrum *seenAovs = visibleSurf ? visibleSurf->punkraySeenAovs : nullptr;
+     auto seenAdd = [&](const SampledSpectrum &c, int group, bool background) {
+@@ -1396,6 +1396,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     auto end = [](int g) { return g < 0 ? PunkRayLpeEndSky : PunkRayLpeEndLight; };
+     // Light without its shadow ray, for the unoccluded expressions.
+     SampledSpectrum ldOpen(0.f), *const wantOpen = exprs && lpeGa->open ? &ldOpen : nullptr;
++    // The own name of the volume the path is in, and the shares of a layered material's layers with one.
++    auto mediumOwn = [&]() { return exprs && lpeGa->nOwn ? int(lpeGa->ownSlot[PunkRayMediumName(ray.medium)]) : 0; };
++    PunkRayOwnF ldOwn, *const wantOwn = exprs && lpeGa->nOwn ? &ldOwn : nullptr;
+     // A light a scattered ray meets that light sampling could have found too.
+     auto met = [&](bool sampled) { return sampled ? PunkRayLpePath::Shadowed : PunkRayLpePath::All; };
+     int ldGroup = 0;  // SampleLd's light's group (negative: the sky's, - 1 - group)
+@@ -1472,7 +1475,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                 PunkRayMisAverage(r_e, lambda);
+                             L += c;
+                             gp.MediumEmission(p, c.Average());
+-                            lpeAdd(c, 0);
++                            lpeAdd(c, 0, false, PunkRayLpeEndEmission, true, PunkRayLpePath::All, mediumOwn());
+                         }
+                     }
+ 
+@@ -1506,7 +1509,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         else if (lpeKind == PunkRayLpeKindCamera)
+                             lpeKind = PunkRayLpeKindVolume;
+                         if (exprs && !mp.sss)
+-                            lpePath.Step(*lpeGa, PunkRayLpeEvent::V, 0, 0);
++                            lpePath.Step(*lpeGa, PunkRayLpeEvent::V, 0, 0, mediumOwn());
+ 
+                         // Update _beta_ and _r_u_ for real-scattering event
+                         Float pdf = T_maj[0] * mp.sigma_s[0];
+@@ -1638,7 +1641,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                             dt * betap * Le / PunkRayMisAverage(r_e + r_le, lambda);
+                         L += c;
+                         gp.MediumEmission(p, c.Average());
+-                        lpeAdd(c, 0);
++                        lpeAdd(c, 0, false, PunkRayLpeEndEmission, true, PunkRayLpePath::All, mediumOwn());
+                     }
+                 });
+             // Handle terminated, scattered, and unscattered medium rays
+@@ -1872,9 +1875,12 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             const bool first = lpe && lpeKind == PunkRayLpeKindCamera;
+             PunkRayLpeShare share(0.f);
+             bool trans = false;
++            if (wantOwn)
++                ldOwn.Reset();
+             SampledSpectrum c = SampleLd(isect, &bsdf, lambda, sampler, beta, r_u,
+                                          first || exprs ? &share : nullptr, first || exprs ? &trans : nullptr,
+-                                         &ldGroup, guided ? &gv : nullptr, wantOpen);
++                                         &ldGroup, guided ? &gv : nullptr, wantOpen,
++                                         wantOwn ? lpeGa->ownSlot : nullptr, wantOwn);
+             L += c;
+             gp.Scattered(c.Average());
+             if (first)
+@@ -1887,7 +1893,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                 if (walkExit)
+                     lpePath.End(*lpeGa, lpeGroups, end(ldGroup), group(ldGroup), v * keep, takes);
+                 else
+-                    lpePath.Sampled(*lpeGa, lpeGroups, trans, share, end(ldGroup), group(ldGroup), v * keep, takes);
++                    lpePath.Sampled(*lpeGa, lpeGroups, trans, share, end(ldGroup), group(ldGroup), v * keep, takes, wantOwn);
+             };
+             if (exprs)
+                 toExprs(c, PunkRayLpePath::Shadowed);
+@@ -1957,7 +1963,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             if (lpeFirst)
+                 lpeShare = share;
+             if (exprs && !walkExit)
+-                lpePath.Step(*lpeGa, bs->IsTransmission(), bs->IsSpecular(), share, HashFloat(bs->wi, lambda[0], depth));
++                lpePath.Step(*lpeGa, bs->IsTransmission(), bs->IsSpecular(), share, HashFloat(bs->wi, lambda[0], depth),
++                             lpeGa->OwnOfPart(bs->punkrayPart));
+         }
+         // Update _beta_ and rescaled path probabilities for BSDF scattering
+         gp.Bounce(bs->wi, bs->pdf, bs->IsSpecular());
+@@ -2109,7 +2116,9 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+                                             bool *lpeTransmission,
+                                             int *lightGroup,
+                                             const PunkRayGuiding::Vertex *guided,
+-                                            SampledSpectrum *open) const {
++                                            SampledSpectrum *open,
++                                            const uint8_t *ownSlot,
++                                            PunkRayOwnF *own) const {
+     if (lightGroup)
+         *lightGroup = 0;
+     if (open)
+@@ -2163,6 +2172,8 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+             const Normal3f ns = intr.AsSurface().shading.n;
+             *lpeShare = PunkRayLpeShare(bsdf->PunkRayPartsF(wo, wi), bsdf->f(wo, wi));
+             *lpeTransmission = Dot(wo, ns) * Dot(wi, ns) < 0;
++            if (own && bsdf->GetBxDF().Is<PunkRayClosureBxDF>())
++                bsdf->PunkRayOwnParts<PunkRayClosureBxDF>(wo, wi, ownSlot, own);
+         }
+ 
+     } else {
+diff --git a/src/pbrt/cpu/integrators.h b/src/pbrt/cpu/integrators.h
+index 06221cf..127ea1c 100644
+--- a/src/pbrt/cpu/integrators.h
++++ b/src/pbrt/cpu/integrators.h
+@@ -316,6 +316,7 @@ class VolPathIntegrator : public RayIntegrator {
+     // BSDF), get the light direction's diffuse share of f and whether it
+     // crosses the surface. PERFPLAN P11: lightGroup gets the sampled light's
+     // group. open: the light without its shadow ray and at full weight.
++    // own (with ownSlot): the shares of layered materials' layers with an own name.
+     SampledSpectrum SampleLd(const Interaction &intr, const BSDF *bsdf,
+                              SampledWavelengths &lambda, Sampler sampler,
+                              SampledSpectrum beta, SampledSpectrum inv_w_u,
+@@ -323,7 +324,9 @@ class VolPathIntegrator : public RayIntegrator {
+                              bool *lpeTransmission = nullptr,
+                              int *lightGroup = nullptr,
+                              const PunkRayGuiding::Vertex *guided = nullptr,
+-                             SampledSpectrum *open = nullptr) const;
++                             SampledSpectrum *open = nullptr,
++                             const uint8_t *ownSlot = nullptr,
++                             PunkRayOwnF *own = nullptr) const;
+ 
+     // VolPathIntegrator Private Members
+     int maxDepth;
+diff --git a/src/pbrt/film.cpp b/src/pbrt/film.cpp
+index e68ca4b..d1d6cf6 100644
+--- a/src/pbrt/film.cpp
++++ b/src/pbrt/film.cpp
+@@ -1357,6 +1357,13 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+         return false;
+     };
+     PunkRayLpeMachine *machines = nullptr;
++    static_assert(PunkRayOwnF::Names == PunkRayLpeEvent::Own);
++    auto own = [&](const std::string &name) {
++        const int id = PunkRayLayerNameId(name);
++        if (id && !groupAovs.ownSlot[id] && groupAovs.nOwn < PunkRayLpeEvent::Own)
++            groupAovs.ownSlot[id] = uint8_t(++groupAovs.nOwn);
++        return int(groupAovs.ownSlot[id]);
++    };
+     for (const std::string &name : names) {
+         int k = -1, l = -1, group = 0;
+         unsigned groupMask = 0;
+@@ -1377,7 +1384,7 @@ void RGBFilm::EnablePunkRayAovs(const std::vector<std::string> &names, const std
+                 if (!machines)
+                     machines = alloc.allocate_object<PunkRayLpeMachine>(PunkRayGroupAovs::kMaxMachines);
+                 PunkRayLpeMachine m;
+-                if (i < lpes.size() && m.Compile(lpes[i], [](const std::string &g) { return PunkRayLightGroupId(g); }, &error)) {
++                if (i < lpes.size() && m.Compile(lpes[i], [](const std::string &g) { return PunkRayLightGroupId(g); }, &error, own)) {
+                     machines[groupAovs.nMachines] = m;
+                     machine = ++groupAovs.nMachines;
+                     groupAovs.machines = machines;
+diff --git a/src/pbrt/film.h b/src/pbrt/film.h
+index c28846d..1294ae2 100644
+--- a/src/pbrt/film.h
++++ b/src/pbrt/film.h
+@@ -324,8 +324,8 @@ struct PunkRayLpeShare {
+           sheen(PunkRayLpeDiffuseShare(p.sheen, f)) {}
+     // A sample that knows its lobe.
+     PBRT_CPU_GPU PunkRayLpeShare(bool isDiffuse, int part)
+-        : diffuse(isDiffuse ? 1.f : 0.f), coat(!isDiffuse && part == PunkRayPartCoat ? 1.f : 0.f),
+-          sheen(!isDiffuse && part == PunkRayPartSheen ? 1.f : 0.f) {}
++        : diffuse(isDiffuse ? 1.f : 0.f), coat(!isDiffuse && (part & PunkRayPartBits) == PunkRayPartCoat ? 1.f : 0.f),
++          sheen(!isDiffuse && (part & PunkRayPartBits) == PunkRayPartSheen ? 1.f : 0.f) {}
+     SampledSpectrum diffuse, coat, sheen;
+ };
+ 
+@@ -391,6 +391,10 @@ struct PunkRayGroupAovs {
+     // Is one of them unoccluded? Lights are then sampled completely (pbrt leaves an even sky and the dim parts of an
+     // image's to scattered rays), so the beauty's noise changes a little, not what it converges to.
+     bool open = false;
++    // The own names of layers and volumes that they use: the place of each (1..PunkRayLpeEvent::Own) by its number.
++    int nOwn = 0;
++    uint8_t ownSlot[PunkRayMaxNames] = {};
++    PBRT_CPU_GPU int OwnOfPart(int part) const { return nOwn ? ownSlot[part / (PunkRayPartBits + 1)] : 0; }
+ };
+ 
+ // Punk Ray (CLOSUREPLAN 2c.2): where a path is in each of the film's light path expressions.
+@@ -411,31 +415,33 @@ struct PunkRayLpePath {
+         return state[m] == Start ? ga.machines[m].start : state[m];
+     }
+     // A vertex.
+-    PBRT_CPU_GPU void Step(const PunkRayGroupAovs &ga, int type, int scatter, int part) {
+-        const int e = PunkRayLpeEvent::Of(type, scatter, part);
++    PBRT_CPU_GPU void Step(const PunkRayGroupAovs &ga, int type, int scatter, int part, int own = 0) {
++        const int e = PunkRayLpeEvent::Of(type, scatter, part, own);
+         for (int m = 0; m < ga.nMachines; ++m)
+             state[m] = ga.machines[m].next[At(ga, m)][e];
+     }
+     // A vertex is one event. Where a material mixes lobes, one of them by its share: every light the path then meets
+     // goes with it, so expressions that share out all paths still sum to the beauty.
+-    PBRT_CPU_GPU void Step(const PunkRayGroupAovs &ga, bool transmission, bool specular, const PunkRayLpeShare &share, Float u) {
++    PBRT_CPU_GPU void Step(const PunkRayGroupAovs &ga, bool transmission, bool specular, const PunkRayLpeShare &share, Float u,
++                           int own = 0) {
+         const Float d = share.diffuse.Average(), c = share.coat.Average(), s = share.sheen.Average();
+         const bool diffuse = u < d;
+         const int part = u < d + c ? PunkRayPartCoat : u < d + c + s ? PunkRayPartSheen : PunkRayPartSpecular;
+         Step(ga, transmission ? PunkRayLpeEvent::T : PunkRayLpeEvent::R,
+              diffuse ? PunkRayLpeEvent::D : specular ? PunkRayLpeEvent::S : PunkRayLpeEvent::G,
+-             diffuse || transmission ? PunkRayPartSpecular : part);
++             diffuse || transmission ? PunkRayPartSpecular : part, own);
+     }
+     // Light c at the end of the path.
+     PBRT_CPU_GPU void End(const PunkRayGroupAovs &ga, SampledSpectrum *g, PunkRayLpeEnd end, int group,
+-                          const SampledSpectrum &c, Takes takes = All) const {
++                          const SampledSpectrum &c, Takes takes = All, int own = 0) const {
+         for (int j = 0; j < ga.n; ++j)
+-            if (const int m = ga.machine[j] - 1; m >= 0 && !Skips(ga.machines[m], takes) && ga.machines[m].Accepts(At(ga, m), end, group))
++            if (const int m = ga.machine[j] - 1; m >= 0 && !Skips(ga.machines[m], takes) && ga.machines[m].Accepts(At(ga, m), end, group, own))
+                 g[j] += c;
+     }
+     // Light c from a light sampled at a surface: one more vertex, whose lobes each have their share of it.
+     PBRT_CPU_GPU void Sampled(const PunkRayGroupAovs &ga, SampledSpectrum *g, bool transmission, const PunkRayLpeShare &share,
+-                              PunkRayLpeEnd end, int group, const SampledSpectrum &c, Takes takes = Shadowed) const {
++                              PunkRayLpeEnd end, int group, const SampledSpectrum &c, Takes takes = Shadowed,
++                              const PunkRayOwnF *own = nullptr) const {
+         using E = PunkRayLpeEvent;
+         const int type = transmission ? E::T : E::R;
+         for (int j = 0; j < ga.n; ++j) {
+@@ -445,16 +451,25 @@ struct PunkRayLpePath {
+             const PunkRayLpeMachine &machine = ga.machines[m];
+             const uint8_t *next = machine.next[At(ga, m)];
+             SampledSpectrum rest = c;
+-            auto part = [&](const SampledSpectrum &s, int scatter, int p) {
++            auto part = [&](const SampledSpectrum &s, int scatter, int p, int name = 0) {
+                 const SampledSpectrum v = c * s;
+                 rest -= v;
+-                if (machine.Accepts(next[E::Of(type, scatter, p)], end, group))
++                if (machine.Accepts(next[E::Of(type, scatter, p, name)], end, group))
+                     g[j] += v;
+             };
+-            part(share.diffuse, E::D, PunkRayPartSpecular);
++            SampledSpectrum diffuse = share.diffuse, coat = share.coat, sheen = share.sheen;
++            if (own) {
++                for (int i = 0; i < ga.nOwn; ++i) {
++                    part(own->soft[i], E::D, PunkRayPartSpecular, i + 1);
++                    part(own->gloss[i], E::G, PunkRayPartSpecular, i + 1);
++                    diffuse -= own->soft[i];
++                }
++                coat -= own->coat, sheen -= own->sheen;
++            }
++            part(diffuse, E::D, PunkRayPartSpecular);
+             if (!transmission) {
+-                part(share.coat, E::G, PunkRayPartCoat);
+-                part(share.sheen, E::G, PunkRayPartSheen);
++                part(coat, E::G, PunkRayPartCoat);
++                part(sheen, E::G, PunkRayPartSheen);
+             }
+             if (machine.Accepts(next[E::Of(type, E::G, PunkRayPartSpecular)], end, group))
+                 g[j] += rest;
+@@ -535,6 +550,7 @@ struct PunkRayLpeState {
+     PunkRayLpeShare exprShare;
+     PunkRayLpeEnd neeEnd;
+     int exprVertex;
++    const PunkRayOwnF *exprOwn;  // of its light, the shares of the layers with an own name
+ 
+     PBRT_CPU_GPU
+     void Reset() {
+@@ -548,17 +564,18 @@ struct PunkRayLpeState {
+         path.Reset();
+         neePath.Reset();
+         neeEnd = PunkRayLpeEndLight;
++        exprOwn = nullptr;
+     }
+     // g: this pixel sample's light-group AOV sums (ga->n), or nullptr.
+     PBRT_CPU_GPU
+     void Add(int vertex, bool background, const SampledSpectrum &c, int group = 0,
+              SampledSpectrum *g = nullptr, const PunkRayGroupAovs *ga = nullptr,
+-             PunkRayLpeEnd end = PunkRayLpeEndEmission, bool alsoSampled = false) {
++             PunkRayLpeEnd end = PunkRayLpeEndEmission, bool alsoSampled = false, int own = 0) {
+         const SampledSpectrum in = c * keep;
+         bucket[PunkRayLpeLimitLoss] += c - in;
+         PunkRayLpeAdd(bucket, g, ga, group, kind, share, vertex, background, in);
+         if (g && ga->nMachines)
+-            path.End(*ga, g, end, group, in, alsoSampled ? PunkRayLpePath::Shadowed : PunkRayLpePath::All);
++            path.End(*ga, g, end, group, in, alsoSampled ? PunkRayLpePath::Shadowed : PunkRayLpePath::All, own);
+         accounted += c;
+     }
+     // Files L - accounted (the shadow rays' light) by the nee classification.
+@@ -579,7 +596,7 @@ struct PunkRayLpeState {
+     PBRT_CPU_GPU
+     void Sampled(const SampledSpectrum &c, SampledSpectrum *g, const PunkRayGroupAovs &ga, PunkRayLpePath::Takes takes) const {
+         if (exprVertex)
+-            neePath.Sampled(ga, g, exprVertex == 2, exprShare, neeEnd, neeGroup, c, takes);
++            neePath.Sampled(ga, g, exprVertex == 2, exprShare, neeEnd, neeGroup, c, takes, exprOwn);
+         else
+             neePath.End(ga, g, neeEnd, neeGroup, c, takes);
+     }
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 6cf68f3..91715b5 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -11,6 +11,7 @@
+ #include <pbrt/paramdict.h>
+ #include <pbrt/samplers.h>
+ #include <pbrt/textures.h>
++#include <pbrt/util/punkraypart.h>
+ #include <pbrt/util/color.h>
+ #include <pbrt/util/colorspace.h>
+ #include <pbrt/util/error.h>
+@@ -977,6 +978,11 @@ Medium Medium::Create(const std::string &name, const ParameterDictionary &parame
+         auto set = [&](auto ptr) { return ptr->punkrayLimitSet = limitSet; };
+         m.DispatchCPU(set);
+     }
++    if (const std::string own = parameters.GetOneString("punkrayaov", ""); !own.empty()) {
++        const int id = PunkRayLayerNameId(own);
++        auto set = [&](auto ptr) { return ptr->punkrayName = id; };
++        m.DispatchCPU(set);
++    }
+ 
+     parameters.ReportUnused();
+     return m;
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index a85e4c7..69a6ee1 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -283,6 +283,7 @@ class HomogeneousMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // HomogeneousMedium Public Type Definitions
+     using MajorantIterator = HomogeneousMajorantIterator;
+@@ -338,6 +339,7 @@ class GridMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // GridMedium Public Type Definitions
+     using MajorantIterator = DDAMajorantIterator;
+@@ -434,6 +436,7 @@ class RGBGridMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // RGBGridMedium Public Type Definitions
+     using MajorantIterator = DDAMajorantIterator;
+@@ -515,6 +518,7 @@ class CloudMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // CloudMedium Public Type Definitions
+     using MajorantIterator = HomogeneousMajorantIterator;
+@@ -839,6 +843,7 @@ class NanoVDBMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     using MajorantIterator = DDAMajorantIterator;
+     // NanoVDBMedium Public Methods
+diff --git a/src/pbrt/punkraybounces.h b/src/pbrt/punkraybounces.h
+index 131576e..5abb3d6 100644
+--- a/src/pbrt/punkraybounces.h
++++ b/src/pbrt/punkraybounces.h
+@@ -115,6 +115,11 @@ PBRT_CPU_GPU inline Float PunkRayBounceRandom(Vector3f wi, Float lambda, int dep
+     return HashFloat(wi, lambda, depth);
+ }
+ 
++// A medium's own name in light path expressions (0: none).
++PBRT_CPU_GPU inline int PunkRayMediumName(Medium m) {
++    auto name = [](auto ptr) { return ptr->punkrayName; };
++    return m ? m.Dispatch(name) : 0;
++}
+ PBRT_CPU_GPU inline int PunkRayMediumLimitSet(Medium m) {
+     auto set = [](auto ptr) { return ptr->punkrayLimitSet; };
+     return m ? m.Dispatch(set) : 0;
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index 58eb9a0..bc8b68d 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -746,9 +746,23 @@ PBRT_CPU_GPU void PunkRayClosureBxDF::Finish() {
+         flags |= BxDFFlags::Specular;
+ }
+ 
++// Where the parts of f are added up: what the light-path AOVs take, or the layers with an own name.
++struct PunkRayClosureBxDF::Parts {
++    PunkRayFParts *parts = nullptr;
++    PunkRayOwnF *own = nullptr;
++    const uint8_t *slot = nullptr;
++    SampledSpectrum scale = SampledSpectrum(1.f);
++    PBRT_CPU_GPU void Add(const SampledSpectrum &v, bool soft, int part) {
++        if (parts)
++            parts->Add(v * scale, soft, part);
++        else
++            own->Add(slot, v * scale, soft, part);
++    }
++};
++
+ template <bool Density>
+ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo, Vector3f wi, TransportMode mode, RNG &rng,
+-                                             PunkRayFParts *parts) const {
++                                             Parts *parts) const {
+     // Densities need no scaling between media.
+     if (Density)
+         mode = TransportMode::Importance;
+@@ -854,7 +868,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo,
+                 SampledSpectrum v = Density ? SampledSpectrum(lobe.PDF(o, wi, mode)) : lobe.f(o, wi, mode);
+                 if (walk.Level().nBelow > 0)
+                     out *= walk.Tr(1, wi, Density);
+-                add(beta * v * out, soft || lobe.Soft(), PunkRayPartSpecular);
++                add(beta * v * out, soft || lobe.Soft(), closure->lobes[walk.Level().lobe].aov & ~PunkRayPartBits);
+             }
+         }
+ 
+@@ -910,7 +924,8 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo,
+                     add(beta * v * walk.Tr(z, l->up, Density) * l->c * Share(l->q, v), true, part);
+                 }
+             } else if (SampledSpectrum out = walk.Out(Density); out && walk.Level().nBelow > 0)
+-                add(beta * out * walk.Tr(1 - z, wi, Density) * phase.p(-w, wi) / (Density ? 1 : AbsCosTheta(wi)), true, part);
++                add(beta * out * walk.Tr(1 - z, wi, Density) * phase.p(-w, wi) / (Density ? 1 : AbsCosTheta(wi)), true,
++                    closure->lobes[walk.Level().lobe].aov & ~PunkRayPartBits);
+             pstd::optional<PhaseFunctionSample> ps =
+                 phase.Sample_p(-w, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+             if (!ps || ps->pdf == 0 || ps->wi.z == 0 || !beta || ++depth >= most) {
+@@ -1024,7 +1039,7 @@ PBRT_CPU_GPU void PunkRayClosureBxDF::Flatten(Float mu, Flat *flat) const {
+ }
+ 
+ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::FlatSum(const Flat &flat, Vector3f wo, Vector3f wi, TransportMode mode, Float *pdf,
+-                                                    PunkRayFParts *parts) const {
++                                                    Parts *parts) const {
+     SampledSpectrum r(0.f);
+     for (int l = 0; l < flat.n; ++l) {
+         if (!(flat.p[l] > 0))
+@@ -1044,10 +1059,8 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::FlatSum(const Flat &flat, Vecto
+     return r;
+ }
+ 
+-PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Sum(Vector3f wo, Vector3f wi, TransportMode mode, PunkRayFParts *parts) const {
++PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Sum(Vector3f wo, Vector3f wi, TransportMode mode, Parts *parts) const {
+     SampledSpectrum sum(0.f);
+-    if (parts)
+-        *parts = PunkRayFParts(sum);
+     if (total <= 0 || wo.z == 0 || wi.z == 0)
+         return sum;
+     if (albedo) {
+@@ -1067,15 +1080,11 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Sum(Vector3f wo, Vector3f wi, T
+         // (Without layers the estimate is exact.)
+         const int n = closure->levels[root].nBelow > 0 ? nSamples : 1;
+         SampledSpectrum all(0.f);
+-        PunkRayFParts own(all);
++        if (parts)
++            parts->scale = weight[i] / n;
+         for (int k = 0; k < n; ++k)
+-            all += Estimate<false>(root, side * wo, side * wi, mode, rng, parts ? &own : nullptr);
++            all += Estimate<false>(root, side * wo, side * wi, mode, rng, parts);
+         sum += weight[i] * all / n;
+-        if (parts) {
+-            parts->diffuse += weight[i] * own.diffuse / n;
+-            parts->coat += weight[i] * own.coat / n;
+-            parts->sheen += weight[i] * own.sheen / n;
+-        }
+     }
+     return sum;
+ }
+@@ -1089,11 +1098,19 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::PunkRayDiffuseF(Vector3f wo, Ve
+ }
+ 
+ PBRT_CPU_GPU PunkRayFParts PunkRayClosureBxDF::PunkRayPartsF(Vector3f wo, Vector3f wi, TransportMode mode) const {
+-    PunkRayFParts parts;
+-    Sum(wo, wi, mode, &parts);
++    PunkRayFParts parts(SampledSpectrum(0.f));
++    Parts to;
++    to.parts = &parts;
++    Sum(wo, wi, mode, &to);
+     return parts;
+ }
+ 
++PBRT_CPU_GPU void PunkRayClosureBxDF::PunkRayOwnParts(Vector3f wo, Vector3f wi, const uint8_t *slot, PunkRayOwnF *own) const {
++    Parts to;
++    to.own = own, to.slot = slot;
++    own->Divide(Sum(wo, wi, TransportMode::Radiance, &to));
++}
++
+ PBRT_CPU_GPU Float PunkRayClosureBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode, BxDFReflTransFlags sampleFlags) const {
+     if (total <= 0 || wo.z == 0 || wi.z == 0)
+         return 0;
+@@ -1261,7 +1278,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo
+             BxDFFlags fl = (reflected ? BxDFFlags::Reflection : BxDFFlags::Transmission) |
+                            (specular ? BxDFFlags::Specular : soft ? BxDFFlags::Diffuse : BxDFFlags::Glossy);
+             BSDFSample s(beta / AbsCosTheta(w), flip ? -w : w, 1, fl, eta, true);
+-            s.punkrayPart = part;
++            s.punkrayPart = reflected ? part : closure->lobes[walk.Level().lobe].aov & ~PunkRayPartBits;
+             return s;
+         }
+         Float most = beta.MaxComponentValue() * walk.Inside(w, mode);
+diff --git a/src/pbrt/punkrayclosurebxdf.h b/src/pbrt/punkrayclosurebxdf.h
+index a42da7f..234d040 100644
+--- a/src/pbrt/punkrayclosurebxdf.h
++++ b/src/pbrt/punkrayclosurebxdf.h
+@@ -75,6 +75,8 @@ class PunkRayClosureBxDF {
+     // never more than f. A sample has the flag Diffuse for those.
+     PBRT_CPU_GPU SampledSpectrum PunkRayDiffuseF(Vector3f wo, Vector3f wi, TransportMode mode) const;
+     PBRT_CPU_GPU PunkRayFParts PunkRayPartsF(Vector3f wo, Vector3f wi, TransportMode mode) const;
++    // Those of layers with an own name, as shares of f.
++    PBRT_CPU_GPU void PunkRayOwnParts(Vector3f wo, Vector3f wi, const uint8_t *slot, PunkRayOwnF *own) const;
+ 
+     const PunkRayClosure *closure = nullptr;
+     uint64_t seed = 0;
+@@ -92,16 +94,17 @@ class PunkRayClosureBxDF {
+ 
+   private:
+     struct Walk;
++    struct Parts;
+     template <bool Density>
+     PBRT_CPU_GPU SampledSpectrum Estimate(int root, Vector3f wo, Vector3f wi, TransportMode mode, RNG &rng,
+-                                          PunkRayFParts *parts = nullptr) const;
+-    PBRT_CPU_GPU SampledSpectrum Sum(Vector3f wo, Vector3f wi, TransportMode mode, PunkRayFParts *parts) const;
++                                          Parts *parts = nullptr) const;
++    PBRT_CPU_GPU SampledSpectrum Sum(Vector3f wo, Vector3f wi, TransportMode mode, Parts *parts) const;
+ 
+     // Albedo scaling: each level's lobe times what the lobes above it let through.
+     struct Flat;
+     PBRT_CPU_GPU void Flatten(Float mu, Flat *flat) const;
+     PBRT_CPU_GPU SampledSpectrum FlatSum(const Flat &flat, Vector3f wo, Vector3f wi, TransportMode mode, Float *pdf,
+-                                         PunkRayFParts *parts) const;
++                                         Parts *parts) const;
+ 
+     BxDFFlags flags = BxDFFlags::Unset;
+     Float total = 0;  // of the surface's weights
+diff --git a/src/pbrt/util/punkrayclosure.cpp b/src/pbrt/util/punkrayclosure.cpp
+index 37860f4..1b4ac8a 100644
+--- a/src/pbrt/util/punkrayclosure.cpp
++++ b/src/pbrt/util/punkrayclosure.cpp
+@@ -277,13 +277,17 @@ class Compiler {
+             PunkRayClosureLobe lobe;
+             lobe.type = t->second;
+             std::fill(std::begin(lobe.in), std::end(lobe.in), int16_t(-1));
+-            const std::string aov = take("aov");
++            std::string aov = take("aov"), own;
++            if (const size_t dot = aov.find('.'); dot != std::string::npos)
++                own = aov.substr(dot + 1), aov = aov.substr(0, dot);
+             if (aov.empty())
+                 lobe.aov = lobe.type == T::Sheen ? PunkRayPartSheen : PunkRayPartSpecular;
+             else if (aov == "coat" || aov == "sheen" || aov == "specular")
+                 lobe.aov = aov == "coat" ? PunkRayPartCoat : aov == "sheen" ? PunkRayPartSheen : PunkRayPartSpecular;
+             else
+                 throw Failure{name + ": aov is one of coat|sheen|specular"};
++            if (!own.empty())
++                lobe.aov |= uint8_t(PunkRayLayerNameId(own) * (PunkRayPartBits + 1));
+             const auto &params = PunkRayClosureParams(lobe.type);
+             for (size_t i = 0; i < params.size(); ++i) {
+                 const P &p = params[i];
+diff --git a/src/pbrt/util/punkrayclosure.h b/src/pbrt/util/punkrayclosure.h
+index 0c9807d..de7241a 100644
+--- a/src/pbrt/util/punkrayclosure.h
++++ b/src/pbrt/util/punkrayclosure.h
+@@ -81,7 +81,7 @@ struct PunkRayClosureLobe {
+     PunkRayLobeType type;
+     // Inputs in the order of PunkRayClosureParams(type); -1: the geometry's own normal or tangent.
+     int16_t in[PunkRayClosureLimits::Params];
+-    uint8_t aov = 0;  // PunkRayPart: "aov=coat|sheen|specular", by default sheen for a sheen lobe
++    uint8_t aov = 0;  // PunkRayPart and an own name: "aov=[coat|sheen|specular][.name]", by default sheen for a sheen lobe
+ };
+ 
+ // A product of inputs x, or 1 - x with the low bit set: (input << 1) | complement.
+diff --git a/src/pbrt/util/punkraylpe.cpp b/src/pbrt/util/punkraylpe.cpp
+index 982a1c6..28c2812 100644
+--- a/src/pbrt/util/punkraylpe.cpp
++++ b/src/pbrt/util/punkraylpe.cpp
+@@ -6,14 +6,28 @@
+ #include <bitset>
+ #include <cstdlib>
+ #include <map>
++#include <mutex>
+ #include <set>
+ 
+ namespace pbrt {
+ 
++int PunkRayLayerNameId(const std::string &name) {
++    static std::mutex mutex;
++    static std::map<std::string, int> ids;
++    std::lock_guard<std::mutex> lock(mutex);
++    auto it = ids.find(name);
++    if (it != ids.end())
++        return it->second;
++    if (name.empty() || int(ids.size()) + 1 >= PunkRayMaxNames)
++        return 0;
++    const int id = int(ids.size()) + 1;
++    return ids[name] = id;
++}
++
+ namespace {
+ 
+-// Symbols: the camera, the scattering events, O, B, then L by light group (0..31).
+-constexpr int Camera = 0, Events = 1, Emission = Events + PunkRayLpeEvent::Count, Sky = Emission + 1, Light = Sky + 1,
++// Symbols: the camera, the scattering events, O (without a name, then by name), B, then L by light group (0..31).
++constexpr int Camera = 0, Events = 1, Emission = Events + PunkRayLpeEvent::Count, Sky = Emission + 1 + PunkRayLpeEvent::Own, Light = Sky + 1,
+               Symbols = Light + 32;
+ using Set = std::bitset<Symbols>;
+ 
+@@ -26,9 +40,10 @@ struct LpeParser {
+     std::vector<State> states;
+     std::string s;
+     size_t at = 0;
+-    const std::function<int(const std::string &)> &groupId;
++    const std::function<int(const std::string &)> &groupId, &ownName;
+ 
+-    LpeParser(const std::string &text, const std::function<int(const std::string &)> &groupId) : groupId(groupId) {
++    LpeParser(const std::string &text, const std::function<int(const std::string &)> &groupId,
++              const std::function<int(const std::string &)> &ownName) : groupId(groupId), ownName(ownName) {
+         bool quoted = false;
+         for (char c : text) {
+             quoted ^= c == '\'' || c == '"';
+@@ -64,8 +79,14 @@ struct LpeParser {
+             r.set(Light + g);
+         return r;
+     }
+-    // type: R T V or -1, scatter: D G S or -1, part: -1 any.
+-    static Set Vertex(int type, int scatter, int part) {
++    static Set Emissions() {
++        Set r;
++        for (int o = 0; o <= PunkRayLpeEvent::Own; ++o)
++            r.set(Emission + o);
++        return r;
++    }
++    // type: R T V or -1, scatter: D G S or -1, part: -1 any (else without an own name), own: 0 any.
++    static Set Vertex(int type, int scatter, int part, int own = 0) {
+         using E = PunkRayLpeEvent;
+         Set r;
+         for (int t = 0; t < 3; ++t)
+@@ -75,7 +96,9 @@ struct LpeParser {
+                         continue;
+                     if (part >= 0 && (t != E::R || p != part || (c == E::D && p != PunkRayPartSpecular)))
+                         continue;
+-                    r.set(Events + E::Of(t, c, p));
++                    for (int o = 0; o <= E::Own; ++o)
++                        if (part >= 0 ? o == 0 : !own || o == own)
++                            r.set(Events + E::Of(t, c, p, o));
+                 }
+         return r;
+     }
+@@ -93,6 +116,14 @@ struct LpeParser {
+         r.set(Light + std::min(g, 31));
+         return r;
+     }
++    int Name(const std::string &l) {
++        if (!ownName || l.empty())
++            Fail("no layer is called '" + l + "' (coat, sheen, base, sss)");
++        const int own = ownName(l);
++        if (own <= 0)
++            Fail("'" + l + "' is one name too many (" + std::to_string(PunkRayLpeEvent::Own) + " own names in a render's expressions)");
++        return own;
++    }
+     // One letter outside < >.
+     Set Letter() {
+         const char c = Peek();
+@@ -106,7 +137,7 @@ struct LpeParser {
+         case 'D': return Vertex(-1, E::D, -1);
+         case 'G': return Vertex(-1, E::G, -1);
+         case 'S': return Vertex(-1, E::S, -1);
+-        case 'O': return Set().set(Emission);
++        case 'O': return Emissions();
+         case 'B': return Set().set(Sky);
+         case 'L': return Take('\'') ? Group() : Lights();
+         case '.': return Vertices();
+@@ -143,15 +174,17 @@ struct LpeParser {
+         Set r;
+         if (Peek() == 'L' || Peek() == 'O' || Peek() == 'B' || Peek() == 'C') {
+             const char c = s[at++];
+-            r = c == 'L' ? Lights() : Set().set(c == 'O' ? Emission : c == 'B' ? Sky : Camera);
++            r = c == 'L' ? Lights() : c == 'O' ? Emissions() : Set().set(c == 'B' ? Sky : Camera);
+             Take('.');
+             if (c == 'L' && Take('\''))
+                 r = Group();
++            else if (c == 'O' && Take('\''))
++                r = Set().set(Emission + Name(Label()));
+             Take('.');
+         } else {
+             const int types = Slot("RTV");
+             const int scatters = Peek() == '>' || Peek() == '\'' ? -1 : Slot("DGS");
+-            int part = -1;
++            int part = -1, own = 0;
+             Take('.');
+             if (Take('\'')) {
+                 const std::string l = Label();
+@@ -165,16 +198,16 @@ struct LpeParser {
+                 part = l == "coat" ? PunkRayPartCoat : l == "sheen" || l == "fuzz" ? PunkRayPartSheen
+                        : l == "base" ? PunkRayPartSpecular : -1;
+                 if (part < 0)
+-                    Fail("no layer is called '" + l + "' (coat, sheen, base, sss)");
++                    own = Name(l);
+             }
+             for (int t = 0; t < 3; ++t)
+                 if (types < 0 || types >> t & 1) {
+                     if (scatters < 0)
+-                        r |= Vertex(t, -1, part);
++                        r |= Vertex(t, -1, part, own);
+                     else
+                         for (int c = 0; c < 3; ++c)
+                             if (scatters >> c & 1)
+-                                r |= Vertex(t, c, part);
++                                r |= Vertex(t, c, part, own);
+                 }
+         }
+         if (!Take('>'))
+@@ -267,10 +300,10 @@ struct LpeParser {
+ }  // namespace
+ 
+ bool PunkRayLpeMachine::Compile(const std::string &expression, const std::function<int(const std::string &)> &groupId,
+-                                std::string *error) {
++                                std::string *error, const std::function<int(const std::string &)> &ownName) {
+     *this = PunkRayLpeMachine();
+     try {
+-        LpeParser p(expression, groupId);
++        LpeParser p(expression, groupId, ownName);
+         const std::string open = "unoccluded;";
+         if (p.s.compare(0, open.size(), open) == 0)
+             unoccluded = true, p.at = open.size();
+@@ -316,7 +349,10 @@ bool PunkRayLpeMachine::Compile(const std::string &expression, const std::functi
+             for (int g = 0; g < 32; ++g)
+                 if (step(k, Light + g).count(all.out))
+                     groups[i] |= 1u << g;
+-            emission[i] = step(k, Emission).count(all.out), sky[i] = step(k, Sky).count(all.out);
++            for (int o = 0; o <= PunkRayLpeEvent::Own; ++o)
++                if (step(k, Emission + o).count(all.out))
++                    emission[i] |= uint8_t(1 << o);
++            sky[i] = step(k, Sky).count(all.out);
+             any |= groups[i] || emission[i] || sky[i];
+         }
+         nStates = uint8_t(order.size());
+diff --git a/src/pbrt/util/punkraylpe.h b/src/pbrt/util/punkraylpe.h
+index 4a2a84e..f7261ab 100644
+--- a/src/pbrt/util/punkraylpe.h
++++ b/src/pbrt/util/punkraylpe.h
+@@ -8,6 +8,7 @@
+ //   L  a light (also the sky)      O  emission (also lights that are seen)      B  the sky
+ //   <RD>  <.D>  <R[GS]>  <RG'coat'>  a vertex: type, scattering, layer ('coat', 'sheen', 'base')
+ //   D  the same as <.D>            <L.'key'>  L'key'  a light of light group key
++//   <R.'dirt'>  <V.'smoke'>  <O.'fire'>  a layer, a volume or a volume's glow with a name of its own ("aov")
+ //   <T.'sss'>  into a surface that scatters light inside (also through a thin leaf): the same as <TD>
+ //   unoccluded;<expression>  sampled lights as if nothing cast a shadow
+ //   .  any vertex    [DS] any of   [^S] none of   ( ) |   * + ?  {n} {n,m}
+@@ -28,15 +29,17 @@ namespace pbrt {
+ struct PunkRayLpeEvent {
+     enum Type { R, T, V };
+     enum Scatter { D, G, S };
+-    // R: D, G and S of the base, G and S of the coat and the sheen; T: D, G, S; V.
+-    static constexpr int Count = 11;
+-    PBRT_CPU_GPU static int Of(int type, int scatter, int part) {
++    // Own: how many own names the expressions of a render can use. A vertex with one of them (own, from 1) goes by it
++    // alone, not as base, coat or sheen.
++    static constexpr int Own = 4;
++    // R: D (no name, or one of them), G and S (base, coat, sheen, or a name); T: D, G, S; V.
++    static constexpr int Count = 39;
++    PBRT_CPU_GPU static int Of(int type, int scatter, int part, int own = 0) {
+         if (type == V)
+-            return 10;
++            return 34 + own;
+         if (type == T)
+-            return 7 + scatter;
+-        return scatter == D || part == PunkRayPartSpecular ? scatter
+-               : (part == PunkRayPartCoat ? 3 : 5) + (scatter == S ? 1 : 0);
++            return 19 + 5 * scatter + own;
++        return scatter == D ? own : (scatter == G ? 5 : 12) + (own ? 2 + own : part);
+     }
+ };
+ 
+@@ -51,19 +54,22 @@ struct PunkRayLpeMachine {
+     uint8_t next[MaxStates][PunkRayLpeEvent::Count] = {};
+     // Which ends match: light groups (bit g; bit 31: any of the groups from 31 on), then O and B.
+     uint32_t groups[MaxStates] = {};
+-    bool emission[MaxStates] = {}, sky[MaxStates] = {};
++    uint8_t emission[MaxStates] = {};  // bit 0: without a name, bit i: name i
++    bool sky[MaxStates] = {};
+ 
+-    PBRT_CPU_GPU bool Accepts(int state, PunkRayLpeEnd end, int group) const {
++    PBRT_CPU_GPU bool Accepts(int state, PunkRayLpeEnd end, int group, int own = 0) const {
+         const bool light = groups[state] >> (group < 31 ? group : 31) & 1;
+         switch (end) {
+         case PunkRayLpeEndSky: return light || sky[state];
+-        case PunkRayLpeEndLight: return light || emission[state];
+-        default: return emission[state];
++        case PunkRayLpeEndLight: return light || (emission[state] & 1);
++        default: return emission[state] >> own & 1;
+         }
+     }
+ 
+     // False and a message when the expression is wrong or too large. groupId: a light group's number (0: no group).
+-    bool Compile(const std::string &expression, const std::function<int(const std::string &)> &groupId, std::string *error);
++    // ownName: an own name's number here, 1..Own (0: too many).
++    bool Compile(const std::string &expression, const std::function<int(const std::string &)> &groupId, std::string *error,
++                 const std::function<int(const std::string &)> &ownName = nullptr);
+ };
+ 
+ }  // namespace pbrt
+diff --git a/src/pbrt/util/punkraylpe_test.cpp b/src/pbrt/util/punkraylpe_test.cpp
+index 6e6c6ea..b15481d 100644
+--- a/src/pbrt/util/punkraylpe_test.cpp
++++ b/src/pbrt/util/punkraylpe_test.cpp
+@@ -6,6 +6,9 @@
+ #include <pbrt/pbrt.h>
+ #include <pbrt/util/punkraylpe.h>
+ 
++#include <map>
++#include <sstream>
++
+ using namespace pbrt;
+ 
+ // path: vertices as "RD TS RGc V" (c: coat, s: sheen), then the end: L (group 0), K (group 'key'), O, B (the sky).
+@@ -63,6 +66,36 @@ TEST(PunkRayLpe, Matches) {
+     EXPECT_FALSE(Matches("C<R'sss'>.*L", "RD L"));
+ }
+ 
++TEST(PunkRayLpe, OwnNames) {
++    using E = PunkRayLpeEvent;
++    PunkRayLpeMachine m;
++    std::string error;
++    int n = 0;
++    std::map<std::string, int> names;
++    auto group = [](const std::string &) { return 1; };
++    auto own = [&](const std::string &l) { return names.count(l) ? names[l] : n < E::Own ? names[l] = ++n : 0; };
++    ASSERT_TRUE(m.Compile("C<R.'dirt'>L", group, &error, own)) << error;
++    auto takes = [&](int type, int scatter, int part, int o) {
++        return m.Accepts(m.next[m.start][E::Of(type, scatter, part, o)], PunkRayLpeEndLight, 0);
++    };
++    EXPECT_TRUE(takes(E::R, E::D, 0, 1) && takes(E::R, E::G, 0, 1) && takes(E::R, E::S, 0, 1));
++    EXPECT_FALSE(takes(E::R, E::D, 0, 0) || takes(E::R, E::G, PunkRayPartCoat, 0) || takes(E::R, E::D, 0, 2) || takes(E::T, E::D, 0, 1));
++    ASSERT_TRUE(m.Compile("C<R.'coat'>L", group, &error, own)) << error;
++    EXPECT_TRUE(takes(E::R, E::G, PunkRayPartCoat, 0));
++    EXPECT_FALSE(takes(E::R, E::G, PunkRayPartCoat, 1));
++    ASSERT_TRUE(m.Compile("C<V'smoke'>*<O.'fire'>", group, &error, own)) << error;
++    const int smoke = m.next[m.start][E::Of(E::V, 0, 0, 2)];
++    EXPECT_TRUE(m.Accepts(smoke, PunkRayLpeEndEmission, 0, 3) && m.Accepts(m.start, PunkRayLpeEndEmission, 0, 3));
++    EXPECT_FALSE(m.Accepts(smoke, PunkRayLpeEndEmission, 0, 0) || m.next[m.start][E::Of(E::V, 0, 0, 0)]);
++    ASSERT_TRUE(m.Compile("C.*[LO]", group, &error, own)) << error;
++    for (int e = 0; e < E::Count; ++e)  // every vertex, with and without a name
++        for (int o = 0; o <= E::Own; ++o)
++            EXPECT_TRUE(m.Accepts(m.next[m.start][e], PunkRayLpeEndEmission, 0, o)) << e;
++    EXPECT_TRUE(m.Compile("C<R'last'>L", group, &error, own));
++    EXPECT_FALSE(m.Compile("C<R'more'>L", group, &error, own));
++    EXPECT_FALSE(error.empty());
++}
++
+ TEST(PunkRayLpe, Errors) {
+     PunkRayLpeMachine m;
+     std::string error;
+diff --git a/src/pbrt/util/punkraypart.h b/src/pbrt/util/punkraypart.h
+index a6ea2b1..94a7367 100644
+--- a/src/pbrt/util/punkraypart.h
++++ b/src/pbrt/util/punkraypart.h
+@@ -5,11 +5,16 @@
+ #define PBRT_UTIL_PUNKRAYPART_H
+ 
+ #include <cstdint>
++#include <string>
+ 
+ namespace pbrt {
+ 
+ // Punk Ray (CLOSUREPLAN C7): what the light a lobe reflects is filed as in the light-path AOVs (a closure lobe's "aov").
+ enum PunkRayPart : uint8_t { PunkRayPartSpecular, PunkRayPartCoat, PunkRayPartSheen };
++// A lobe's "aov" has that in its two lowest bits and above them the layer's own name, for the light path expressions
++// (0: none). A name's number, 1..63, is the same as long as the process runs; 0 when there are too many.
++constexpr int PunkRayPartBits = 3, PunkRayMaxNames = 64;
++int PunkRayLayerNameId(const std::string &name);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index bbb5855..0764881 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -367,6 +367,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+             punkrayLpe[i].Reset();
+         // PERFPLAN P11: light-group AOV sums (reset with the state).
+         punkrayGroupAovs = rf->PunkRayGroups();
++        if (punkrayGroupAovs.nOwn)  // (set with each shadow ray)
++            punkrayLpeOwn = queueAlloc.allocate_object<PunkRayOwnF>(maxQueueSize);
+         if (punkrayGroupAovs.n > 0) {
+             const size_t n = size_t(maxQueueSize) * punkrayGroupAovs.n;
+             punkrayGroupSums = queueAlloc.allocate_object<SampledSpectrum>(n);
+@@ -504,6 +506,7 @@ bool WavefrontPathIntegrator::PunkRayRebind(BasicScene &scene) {
+         (newRgbFilm && newRgbFilm->WritesDenoiseAux()) != (punkraySeen != nullptr) ||
+         newLpe != (punkrayLpe != nullptr) || newOc != (punkrayOcclusion != nullptr) ||
+         (newLpe && newRgbFilm->PunkRayGroups().n != punkrayGroupAovs.n) ||
++        (newLpe && (newRgbFilm->PunkRayGroups().nOwn != 0) != (punkrayLpeOwn != nullptr)) ||
+         (newRgbFilm ? newRgbFilm->PunkRaySeenAovs().n : 0) != punkraySeenAovs.n)
+         return false;
+     if (newOc)
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index d3338d8..22fa604 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -310,6 +310,8 @@ class WavefrontPathIntegrator {
+                            in);
+         }
+     }
++    // The shares of the layers with an own name in a pending shadow ray's light, when an expression uses such names.
++    PunkRayOwnF *punkrayLpeOwn = nullptr;
+     // PERFPLAN P11: the film's light-group AOVs and their sums per pixel
+     // sample (punkrayGroupAovs.n spectra each; nullptr without any).
+     PunkRayGroupAovs punkrayGroupAovs;
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 1dfbce1..c1e36d8 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -181,7 +181,8 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                 if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+                     PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+                     s.Add(w.depth - s.skip, false, L, 0, PunkRayGroupSums(w.pixelIndex),
+-                          &punkrayGroupAovs);
++                          &punkrayGroupAovs, PunkRayLpeEndEmission, false,
++                          punkrayGroupAovs.nOwn ? punkrayGroupAovs.ownSlot[PunkRayMediumName(ray.medium)] : 0);
+                 }
+                 PBRT_DBG("Added emitted radiance %f %f %f %f at pixel index %d\n", L[0],
+                          L[1], L[2], L[3], w.pixelIndex);
+@@ -386,9 +387,11 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                     s.neeKeep = s.keep;
+                     s.neeVertex = w.depth + 1 - s.skip;
+                     if (punkrayGroupAovs.nMachines) {
+-                        s.path.Step(punkrayGroupAovs, PunkRayLpeEvent::V, 0, 0);
++                        s.path.Step(punkrayGroupAovs, PunkRayLpeEvent::V, 0, 0,
++                                    punkrayGroupAovs.nOwn ? punkrayGroupAovs.ownSlot[PunkRayMediumName(w.medium)] : 0);
+                         s.neePath = s.path;
+                         s.exprVertex = 0;
++                        s.exprOwn = nullptr;
+                     }
+                 }
+             }
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index f6e386b..4345592 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -417,7 +417,8 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                                 : PunkRayLpeShare(partsF(wi), bsdf.f<ConcreteBxDF>(woBsdf, wi));
+                 if (exprs && !walkExit)
+                     lpeS->path.Step(punkrayGroupAovs, bsdfSample->IsTransmission(), bsdfSample->IsSpecular(), parts,
+-                                    HashFloat(wi, lambda[0], w.depth));
++                                    HashFloat(wi, lambda[0], w.depth),
++                                    punkrayGroupAovs.OwnOfPart(bsdfSample->punkrayPart));
+                 if (lpeFirst)
+                     share = parts.diffuse;
+                 else if (bounces && PunkRayBounceNeedsShare(*bsdfSample, bounces->state))
+@@ -617,6 +618,13 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                         lpeS->exprVertex = walkExit ? 0 : Dot(wo, ns) * Dot(wi, ns) < 0 ? 2 : 1;
+                         if (!walkExit)
+                             lpeS->exprShare = PunkRayLpeShare(partsF(wi), f);
++                        lpeS->exprOwn = nullptr;
++                        if constexpr (OwnKernel)
++                            if (punkrayGroupAovs.nOwn && !walkExit) {
++                                bsdf.PunkRayOwnParts<ConcreteBxDF>(woBsdf, wi, punkrayGroupAovs.ownSlot,
++                                                                   &punkrayLpeOwn[w.pixelIndex]);
++                                lpeS->exprOwn = &punkrayLpeOwn[w.pixelIndex];
++                            }
+                     }
+                     if (lpeS->neeVertex == 1) {
+                         lpeS->neeKind = Dot(wo, ns) * Dot(wi, ns) < 0
+-- 
+2.43.0
+
