@@ -81,6 +81,31 @@ For bumps large enough to see in the outline, use [displacement](geometry.md#dis
 - Dispersion is real: set OpenPBR's `transmission_dispersion_abbe_number` and `transmission_dispersion_scale`.
 - Turn on thin walled for bubbles, windows without thickness, leaves and paper.
 
+### Water
+
+Give a refracting material (transmission 1, not thin walled) **Water** in the shader's Punk Ray folder (`inputs:pbrt:water`). It becomes
+real water: measured refraction and absorption for every wavelength. Its colour comes from depth: a glass is clear, a pool turquoise, deep sea
+blue. The shader's own colour, IOR and depth settings are not used; roughness and bumps are.
+
+| Water | |
+|---|---|
+| `pure` | no particles: drinking water, a clean pool |
+| `I`, `IA`, `IB`, `II`, `III` | Jerlov's ocean types, clearest to greenest |
+| `1C`, `3C`, `5C`, `7C`, `9C` | coast, clear to murky |
+
+Add to any of them:
+
+| Setting | Input | Typical |
+|---|---|---|
+| Chlorophyll (mg/m3) | `pbrt:waterChlorophyll` | ocean 0.05, coast 1-5, algal bloom 10 and more; greener |
+| Dissolved Matter (1/m) | `pbrt:waterDissolved` | coast 0.1-1, brown lakes 5 and more; yellow to brown |
+| Sediment (g/m3) | `pbrt:waterSediment` | coast 1-10, muddy river 100 and more; milky |
+| Metres per Unit | `pbrt:waterMetersPerUnit` | 1; 0.01 for a scene in centimetres |
+
+- The mesh must be closed, with a bottom and sides: the water is what is inside.
+- Murky water scatters light many times: raise Max Depth (30 and more), or it turns too dark.
+- Water in a glass: see below.
+
 ### Liquid in a glass
 
 Where a liquid meets its glass, don't try to make the surfaces match. Let the liquid overlap the glass wall a little and give each

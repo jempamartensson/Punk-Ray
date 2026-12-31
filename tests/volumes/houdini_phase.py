@@ -15,7 +15,8 @@ import OpenImageIO as oiio
 ap = argparse.ArgumentParser()
 ap.add_argument('dir'); ap.add_argument('--mode', default='cpu', choices=['cpu', 'cpu-wf', 'gpu'])
 a = ap.parse_args(); D = os.path.abspath(a.dir)
-env = dict(os.environ, PUNKRAY_DEVICE='gpu' if a.mode == 'gpu' else 'cpu',
+env = dict(os.environ, PUNKRAY_DEBUG='1',  # (husk hides warnings)
+           PUNKRAY_DEVICE='gpu' if a.mode == 'gpu' else 'cpu',
            PUNKRAY_INTEGRATOR_MODE='wavefront' if a.mode == 'cpu-wf' else 'volpath')
 base = re.sub(r'over "materials"\n\{.*?\n\}\n', '', open(f'{D}/pyro_scene.usda').read(), count=1, flags=re.S)
 base = base.replace('        rel material:binding = </materials/pyro>\n', '')
@@ -37,7 +38,7 @@ for name, extra in kinds.items():
     if os.path.exists(f + '.exr'): os.remove(f + '.exr')
     r = subprocess.run(['husk', '-R', 'HdPunkRayRendererPlugin', '-s', '/Render/Settings', '-f', '1', '-o', f + '.exr', f + '.usda'],
                        env=env, capture_output=True, text=True); log = r.stdout + r.stderr
-    problems = [l for l in log.split('\n') if re.search(r'warning|error|unused', l, re.I)]
+    problems = [l for l in log.split('\n') if re.search(r'hdPunkRay problem: |warning.?\S*:|error.?\S*:', l, re.I)]
     if not os.path.exists(f + '.exr'): print(name, 'no picture', log[-300:]); bad += 1; continue
     pics[name] = oiio.ImageInput.open(f + '.exr').read_image(oiio.FLOAT)[..., :3].astype(float)
     text = open(f + '.pbrt', errors='ignore').read()

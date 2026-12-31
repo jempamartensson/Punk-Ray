@@ -27,6 +27,7 @@ TOGGLE = 'hdpbrt_ir'
 IR = 'hdpbrt_irReflectance'
 EDGE = 'hdpbrt_irEdge'
 FILTER = 'punkray_filterNormals'
+WATER = 'punkray_water'
 IR_DEFAULT, IR_OFF, EDGE_DEFAULT = 0.6, -1.0, 720.0
 
 # A parm at its default value isn't written to USD, and Houdini's activation
@@ -50,6 +51,31 @@ def _filter_parm():
              'reflections would blur from afar.')
 
 
+def _water_parms():
+    hide = {hou.parmCondType.HideWhen: '{ %s == "" }' % WATER}
+    kinds = [('', 'Off'), ('pure', 'Pure'), ('I', 'Ocean I (clearest)'), ('IA', 'Ocean IA'), ('IB', 'Ocean IB'),
+             ('II', 'Ocean II'), ('III', 'Ocean III'), ('1C', 'Coast 1C'), ('3C', 'Coast 3C'), ('5C', 'Coast 5C'),
+             ('7C', 'Coast 7C'), ('9C', 'Coast 9C (murkiest)')]
+    f = lambda name, label, usd, default, top, text: hou.FloatParmTemplate(
+        'punkray_' + name, label, 1, default_value=(default,), min=0, max=top, conditionals=hide,
+        tags=_shader_tags('pbrt:' + usd), help=text)
+    return [
+        hou.StringParmTemplate(
+            WATER, 'Water', 1, default_value=('',), menu_items=[k[0] for k in kinds],
+            menu_labels=[k[1] for k in kinds], tags=_shader_tags('pbrt:water', 'string'),
+            help='Makes a refracting material (transmission 1) real water: measured index and '
+                 'absorption per wavelength, by depth (pbrt:water). Its colour, IOR and depth '
+                 'settings are not used then. The kinds are Jerlov\'s water types.'),
+        f('waterChlorophyll', 'Chlorophyll (mg/m3)', 'waterChlorophyll', 0, 20,
+          'Algae on top of the kind\'s own: clear ocean 0.05, coast 1-5, bloom 10 and more. Greener.'),
+        f('waterDissolved', 'Dissolved Matter (1/m)', 'waterDissolved', 0, 5,
+          'Humus from land, as its absorption at 440 nm: coast 0.1-1, brown lakes 5 and more. Yellow to brown.'),
+        f('waterSediment', 'Sediment (g/m3)', 'waterSediment', 0, 100,
+          'Clay and silt: coast 1-10, muddy river 100 and more. Milky.'),
+        f('waterMetersPerUnit', 'Metres per Unit', 'waterMetersPerUnit', 1, 1,
+          'How long a scene unit is: 0.01 for centimetres. Water\'s colour depends on real depth.')]
+
+
 def _folder():
     f = hou.FolderParmTemplate(FOLDER, 'Punk Ray', folder_type=hou.folderType.Collapsible)
     f.addParmTemplate(hou.ToggleParmTemplate(
@@ -71,6 +97,8 @@ def _folder():
         help='Where the reflectance switches to the infrared value (60 nm wide transition; '
              'pbrt:irEdge). Vegetation: about 700-730.'))
     f.addParmTemplate(_filter_parm())
+    for p in _water_parms():
+        f.addParmTemplate(p)
     return f
 
 
@@ -80,11 +108,12 @@ def add_material_parms(nodes):
         nodes = [nodes]
     for node in nodes:
         if node.type().category() != hou.vopNodeTypeCategory() or \
-                node.type().nameComponents()[2] not in SHADER_TYPES or node.parm(FILTER):
+                node.type().nameComponents()[2] not in SHADER_TYPES or node.parm(WATER):
             continue
         g = node.parmTemplateGroup()
-        if node.parm(TOGGLE):  # made before the normal map filter
-            g.appendToFolder(g.containingFolder(TOGGLE), _filter_parm())
+        if node.parm(TOGGLE):  # made before the normal map filter or water
+            for p in ([] if node.parm(FILTER) else [_filter_parm()]) + _water_parms():
+                g.appendToFolder(g.containingFolder(TOGGLE), p)
         else:
             g.append(_folder())
         node.setParmTemplateGroup(g)

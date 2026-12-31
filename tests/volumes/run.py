@@ -117,6 +117,34 @@ for bset, tag in (((640, 550, 450), 'visible'), ((850, 750, 700), 'infrared')):
         add(f'water_{tag}_{m}m', scene(lamp(-20) + homog('w', spec(wnm, wa)) + filled('w', wide(-m, 0)), eye(1), bset, spp=4), f'ref_water_{tag}',
             [line(b, lambda l: np.exp(-O.water_a(l) * m)) for b in bset])
 
+# 9 the renderer's own water (V4): the beam through a slab, with Jerlov's types and what may be in it; then a slab with water's surface,
+# which bends the path, reflects at both faces and absorbs in between
+for tag, more, m in (('pure', {}, 10), ('IB', dict(type='IB'), 5), ('III', dict(type='III'), 1), ('5C', dict(type='5C'), .5), ('9C', dict(type='9C'), .3),
+                     ('mixed', dict(chlorophyll=2., dissolved=.3, sediment=1.5), 1)):
+    med = 'MakeNamedMedium "w" "string type" "water" ' + ' '.join(f'"string watertype" "{v}"' if k == 'type' else f'"float {k}" {v}' for k, v in more.items()) + '\n'
+    add(f'body_{tag}', scene(lamp(-20) + med + filled('w', wide(-m, 0)), eye(1), (640, 550, 450), depth=0, spp=4), 'ref_water_visible',
+        [line(b, lambda l: np.exp(-sum(O.water_body(l, **more)) * m)) for b in (640, 550, 450)])
+add('body_centimetres', scene(lamp(-20) + 'MakeNamedMedium "w" "string type" "water" "string watertype" "III" "float metersperunit" .01\n' + filled('w', wide(-10, 0)), eye(1), (640, 550, 450), depth=0, spp=4),
+    'ref_water_visible', [line(b, lambda l: np.exp(-sum(O.water_body(l, type='III')) * .1)) for b in (640, 550, 450)])
+def pane(l, mu, m):
+    n = O.water_n(l) / 1.000273; ct = np.sqrt(1 - (1 - mu * mu) / n ** 2); a = np.exp(-O.water_a(l) * m / ct); r = lambda p, q: ((p - q) / (p + q)) ** 2
+    # (Light is taken as unpolarized at each face, as the renderer does: with polarization .9% more gets through at cos .4.)
+    R = (r(mu, n * ct) + r(ct, n * mu)) / 2; return (1 - R) ** 2 * a / (1 - (R * a) ** 2)
+surf = (750, 650, 550); add('ref_surface', scene(lamp(-20), eye(1), surf, spp=8), None, 0)  # (red: hardly any scattering by molecules)
+for mu in (1, .4):
+    glass = 'AttributeBegin\nMediumInterface "w" ""\nMaterial "dielectric" "spectrum eta" "water"\n' + wide(-.5, 0) + 'AttributeEnd\n'
+    add(f'surface_cos{mu}', scene(lamp(-10) + dark(8) + 'MakeNamedMedium "w" "string type" "water"\n' + glass, eye(mu), surf, spp=8), 'ref_surface',
+        [line(b, lambda l: pane(l, mu, .5)) for b in surf])
+
+# water in a glass: the glass reaches .2 into the water and wins there (nested dielectrics); light meets air, glass, water, air
+def glass_of_water(l):
+    n = [1, 1.5, O.water_n(l) / 1.000273, 1]; R = [((p - q) / (p + q)) ** 2 for p, q in zip(n, n[1:])]; r, t = R[0], 1 - R[0]  # (r: seen from below)
+    for k, a in ((1, 1.), (2, np.exp(-O.water_a(l) * .5))): r, t = r * a * a, t * a; t, r = t * (1 - R[k]) / (1 - r * R[k]), R[k] + (1 - R[k]) ** 2 * r / (1 - r * R[k])
+    return t
+nested = lambda med, eta, p, i, z0, z1: f'AttributeBegin\nMediumInterface "{med}" ""\nMaterial "dielectric" {eta}\n' + wide(z0, z1).replace('"trianglemesh"', f'"trianglemesh" "integer punkraydielectricpriority" {p} "integer punkrayprimid" {i}') + 'AttributeEnd\n'
+add('water_in_glass', scene(lamp(-10) + dark(8) + 'MakeNamedMedium "w" "string type" "water"\n' + nested('', '"float eta" 1.5', 0, 1, -1, 0) + nested('w', '"spectrum eta" "water"', 1, 2, -1.5, -.8), eye(1), surf, spp=8),
+    'ref_surface', [line(b, glass_of_water) for b in surf])
+
 # 7 overlap: two media in one place are one with the summed coefficients. The right picture says so by hand; the other leaves it to
 # the renderer (V1)
 A, C, S = (flat(.2), flat(1)), (flat(1), flat(.5)), (flat(1.2), flat(1.5))

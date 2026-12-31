@@ -50,6 +50,22 @@ def water_n(nm):  # against vacuum; Daimon and Masumura 2007, 20 C
                                                         (2.086189578e-2, 2.620722293e-2), (1.130748688e-1, 1.069792721e1))))
 
 
+# What natural water holds, per metre: absorption, scattering (sea water's molecules with it). Jerlov's types from M. G. Solonenko and
+# C. D. Mobley, Appl. Opt. 54, 5392 (2015): the difference to type I in their tables, plus type I's own constituents; algae: Bricaud 1998
+TYPES = {t: (np.array(a), *c) for t, a, c in (
+    ('I', [.018, .062, .334], (.010, 2e-4, 8e-5, 2.34, .018)), ('IB', [.0235, .0623, .334], (.037, .083, .03, 1.49, .022)), ('III', [.0388, .0646, .336], (.177, .006, 1.1, .95, .024)),
+    ('5C', [.297, .117, np.nan], (3.95, .022, 1.5, 1.89, .022)), ('9C', [.943, .348, .456], (9.1, .016, 3.54, 4.32, .015)))}
+ALGAE = np.array([[440, .0520, .6350], [450, .0479, .6151], [460, .0446, .6124], [540, .0137, .8218], [550, .0118, .8385], [560, .01, .8413], [630, .0093, .8455], [640, .0097, .8374], [650, .0103, .8142]]).T
+def water_body(nm, type='', chlorophyll=0., dissolved=0., sediment=0.):
+    algae = lambda c, l: np.interp(l, *ALGAE[:2]) * c ** np.interp(l, ALGAE[0], ALGAE[2]) if c else 0.
+    held = lambda t, l: algae(TYPES[t][1], l) + TYPES[t][4] * .06 * TYPES[t][1] ** .65 * np.exp(-TYPES[t][5] * (l - 440))
+    a = water_a(nm) + algae(chlorophyll, nm) + dissolved * np.exp(-.014 * (nm - 440)) + .031 * sediment * np.exp(-.0123 * (nm - 443)); b = 5.826e-3 * (400 / nm) ** 4.322 + .51 * sediment
+    if type:  # (below 575 nm the table at the band's middle, with the constituents' slope around it)
+        i = int(np.argmin(np.abs(np.array([450, 550, 640]) - np.mean(nm)))); mid = (450, 550, 640)[i]
+        a = a + held(type, nm) + (TYPES[type][0][i] - TYPES['I'][0][i] + held('I', mid) - held(type, mid) if i < 2 else 0)
+        b = b + 1.513 * TYPES[type][3] * (400 / nm) ** 1.7 + .3411 * TYPES[type][2] * (400 / nm) ** .3
+    if chlorophyll: b = b + .416 * chlorophyll ** .766 * (nm / 550) ** (.5 * (np.log10(chlorophyll) - .3) if chlorophyll < 2 else 0)
+    return a, b
 WATER = np.loadtxt(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'water.csv'), delimiter=',')
 def water_a(nm): return np.interp(nm, *WATER.T)  # per metre
 

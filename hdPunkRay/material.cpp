@@ -13,6 +13,7 @@
 #include "hdPunkRay.h"
 #include "env.h"
 #include <filesystem>
+#include <regex>
 #include <sstream>
 #include <fstream>
 
@@ -2640,6 +2641,38 @@ void HdPunkRayMaterial::_BuildDisplacement(HdMaterialNetworkMap const &map,
     result->textures += b.desc.textures;
 }
 
+// CLOSUREPLAN V4: a refracting material as water: its index (per wavelength) in
+// place of the shader's, its body (pbrt's medium "water") in place of the
+// shader's colour and interior. Roughness and bumps stay.
+static void _MakeWater(HdPunkRayMaterialDesc *d, std::string const &params, SdfPath const &id)
+{
+    static const char *const types[] = {"pure", "I", "IA", "IB", "II", "III", "1C", "3C", "5C", "7C", "9C"};
+    if (std::find(std::begin(types), std::end(types), d->water) == std::end(types)) {
+        PUNKRAY_WARN("hdPunkRay: %s: pbrt:water \"%s\" isn't a kind of water (pure, I, IA, IB, II, III, 1C, 3C, "
+                     "5C, 7C, 9C); ignored.", id.GetText(), d->water.c_str());
+        d->water.clear();
+        return;
+    }
+    if (d->type != "dielectric") {
+        PUNKRAY_WARN("hdPunkRay: %s: pbrt:water needs a refracting material (transmission 1, not thin walled); "
+                     "ignored.", id.GetText());
+        d->water.clear();
+        return;
+    }
+    static const std::regex own(
+        " \"(float|rgb|spectrum|texture) (eta|transmissiontint|punkraytopweight)\" (\\[[^\\]]*\\]|\"[^\"]*\"|[^ ]+)");
+    d->otherParams = std::regex_replace(d->otherParams, own, "") + " \"spectrum eta\" \"water\"";
+    if (d->mediumName.empty())
+        d->mediumName = TfMakeValidIdentifier(id.GetString()) + "_interior";
+    std::istringstream lines(d->textures);
+    std::string kept;
+    const std::string made = "MakeNamedMedium " + HdPunkRay_Quote(d->mediumName);
+    for (std::string line; std::getline(lines, line);)
+        if (!TfStringStartsWith(line, made))
+            kept += line + "\n";
+    d->textures = kept + made + " \"string type\" \"water\" \"string watertype\" \"" + d->water + "\"" + params + "\n";
+}
+
 HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
 {
     HdPunkRayMaterialDesc result = HdPunkRay_DefaultMaterial();
@@ -3388,9 +3421,17 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
     // Infrared reflectance: inputs pbrt:irReflectance / pbrt:irEdge on the
     // surface shader (or the Material's terminal node).
     if (res.IsHolding<HdMaterialNetworkMap>()) {
+        std::ostringstream water;
         for (auto const &kv : res.UncheckedGet<HdMaterialNetworkMap>().map)
             for (auto const &node : kv.second.nodes)
                 for (auto const &p : node.parameters) {
+                    if (p.first == "pbrt:water") {
+                        if (p.second.IsHolding<std::string>())
+                            result.water = p.second.UncheckedGet<std::string>();
+                        else if (p.second.IsHolding<TfToken>())
+                            result.water = p.second.UncheckedGet<TfToken>().GetString();
+                        continue;
+                    }
                     if (p.first == "pbrt:reflectanceSpectrum") {  // GPUPLAN L9.2
                         if (p.second.IsHolding<SdfAssetPath>()) {
                             const SdfAssetPath &a = p.second.UncheckedGet<SdfAssetPath>();
@@ -3408,7 +3449,17 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                         result.irReflectance = f;
                     else if (p.first == "pbrt:irEdge")
                         result.irEdge = std::min(std::max(f, 400.f), 1100.f);
+                    else if (p.first == "pbrt:waterChlorophyll")
+                        water << " \"float chlorophyll\" " << std::max(f, 0.f);
+                    else if (p.first == "pbrt:waterDissolved")
+                        water << " \"float dissolved\" " << std::max(f, 0.f);
+                    else if (p.first == "pbrt:waterSediment")
+                        water << " \"float sediment\" " << std::max(f, 0.f);
+                    else if (p.first == "pbrt:waterMetersPerUnit" && f > 0)
+                        water << " \"float metersperunit\" " << f;
                 }
+        if (!result.water.empty())
+            _MakeWater(&result, water.str(), GetId());
     }
     result.volumeParams = volume.volumeParams;
     result.densityField = volume.densityField;
@@ -3419,7 +3470,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
 HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPunkRayMaterialDesc const &plain,
                                                  std::string const &layering, bool gpu) const
 {
-    if (!res.IsHolding<HdMaterialNetworkMap>() || plain.type == "interface" || plain.type == "hair")
+    if (!res.IsHolding<HdMaterialNetworkMap>() || plain.type == "interface" || plain.type == "hair" ||
+        (!plain.water.empty() && plain.type == "dielectric"))
         return plain;
     HdMaterialNetworkMap const &map = res.UncheckedGet<HdMaterialNetworkMap>();
     const HdMaterialNetwork2 net = HdConvertToHdMaterialNetwork2(map);

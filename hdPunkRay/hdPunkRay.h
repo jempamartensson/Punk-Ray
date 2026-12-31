@@ -270,6 +270,7 @@ struct HdPunkRayMaterialDesc {
     std::string otherParams;         // remaining pbrt parameters
     bool writeReflectance = true;    // false: no "reflectance" (conductor with eta/k)
     std::string mediumName;          // interior medium (defined in `textures`), or empty
+    std::string water;               // CLOSUREPLAN V4: the shader input pbrt:water (a type), or empty
     std::string textures;            // Texture directives this material needs
     GfVec3f emission{0, 0, 0};
     // Varying emission (image or primvar; color x weight): a spectrum texture
