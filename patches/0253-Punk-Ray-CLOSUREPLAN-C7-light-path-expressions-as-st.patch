@@ -1,0 +1,528 @@
+From 2db99eee87d1fc49cc3e5a9f108a0450b72b85f8 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 09:46:13 +0100
+Subject: [PATCH 253/255] Punk Ray (CLOSUREPLAN C7): light path expressions as
+ state machines (not used yet)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                    |   4 +
+ src/pbrt/util/punkraylpe.cpp      | 324 ++++++++++++++++++++++++++++++
+ src/pbrt/util/punkraylpe.h        |  68 +++++++
+ src/pbrt/util/punkraylpe_test.cpp |  69 +++++++
+ 4 files changed, 465 insertions(+)
+ create mode 100644 src/pbrt/util/punkraylpe.cpp
+ create mode 100644 src/pbrt/util/punkraylpe.h
+ create mode 100644 src/pbrt/util/punkraylpe_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 39156b8..11414ac 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -801,6 +801,7 @@ SET (PBRT_UTIL_SOURCE
+   src/pbrt/util/math.cpp
+   src/pbrt/util/memory.cpp
+   src/pbrt/util/punkrayclosure.cpp
++  src/pbrt/util/punkraylpe.cpp
+   src/pbrt/util/punkraygraph.cpp
+   src/pbrt/util/mesh.cpp
+   src/pbrt/util/punkraymikk.cpp
+@@ -859,6 +860,8 @@ SET (PBRT_UTIL_SOURCE_HEADERS
+   src/pbrt/util/math.h
+   src/pbrt/util/memory.h
+   src/pbrt/util/punkrayclosure.h
++  src/pbrt/util/punkraylpe.h
++  src/pbrt/util/punkraypart.h
+   src/pbrt/util/punkraygraph.h
+   src/pbrt/util/punkrayproducts.h
+   src/pbrt/util/mesh.h
+@@ -1489,6 +1492,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/util/math_test.cpp
+   src/pbrt/util/mesh_test.cpp
+   src/pbrt/util/punkrayclosure_test.cpp
++  src/pbrt/util/punkraylpe_test.cpp
+   src/pbrt/util/parallel_test.cpp
+   src/pbrt/util/print_test.cpp
+   src/pbrt/util/pstd_test.cpp
+diff --git a/src/pbrt/util/punkraylpe.cpp b/src/pbrt/util/punkraylpe.cpp
+new file mode 100644
+index 0000000..23c5473
+--- /dev/null
++++ b/src/pbrt/util/punkraylpe.cpp
+@@ -0,0 +1,324 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/util/punkraylpe.h>
++
++#include <bitset>
++#include <cstdlib>
++#include <map>
++#include <set>
++
++namespace pbrt {
++
++namespace {
++
++// Symbols: the camera, the scattering events, O, B, then L by light group (0..31).
++constexpr int Camera = 0, Events = 1, Emission = Events + PunkRayLpeEvent::Count, Sky = Emission + 1, Light = Sky + 1,
++              Symbols = Light + 32;
++using Set = std::bitset<Symbols>;
++
++struct Failure { std::string what; };
++
++struct Parser {
++    // Thompson's construction: a state has at most one step on symbols, and free steps.
++    struct State { Set on; int to = -1; std::vector<int> free; };
++    struct Part { int in, out; };
++    std::vector<State> states;
++    std::string s;
++    size_t at = 0;
++    const std::function<int(const std::string &)> &groupId;
++
++    Parser(const std::string &text, const std::function<int(const std::string &)> &groupId) : groupId(groupId) {
++        bool quoted = false;
++        for (char c : text) {
++            quoted ^= c == '\'' || c == '"';
++            if (quoted || !isspace((unsigned char)c))
++                s += c == '"' ? '\'' : c;
++        }
++    }
++    char Peek() const { return at < s.size() ? s[at] : 0; }
++    bool Take(char c) { return Peek() == c && c ? (++at, true) : false; }
++    [[noreturn]] void Fail(const std::string &why) const { throw Failure{why + " at character " + std::to_string(at + 1)}; }
++    int New() {
++        if (states.size() > 4096)
++            Fail("too long");
++        states.emplace_back();
++        return int(states.size()) - 1;
++    }
++    Part On(const Set &on) {
++        Part p{New(), New()};
++        states[p.in].on = on, states[p.in].to = p.out;
++        return p;
++    }
++    Part Then(Part a, Part b) { states[a.out].free.push_back(b.in); return {a.in, b.out}; }
++
++    static Set Vertices() {
++        Set r;
++        for (int i = 0; i < PunkRayLpeEvent::Count; ++i)
++            r.set(Events + i);
++        return r;
++    }
++    static Set Lights() {
++        Set r;
++        for (int g = 0; g < 32; ++g)
++            r.set(Light + g);
++        return r;
++    }
++    // type: R T V or -1, scatter: D G S or -1, part: -1 any.
++    static Set Vertex(int type, int scatter, int part) {
++        using E = PunkRayLpeEvent;
++        Set r;
++        for (int t = 0; t < 3; ++t)
++            for (int c = 0; c < 3; ++c)
++                for (int p = 0; p < 3; ++p) {
++                    if ((type >= 0 && t != type) || (t == E::V ? scatter >= 0 : scatter >= 0 && c != scatter))
++                        continue;
++                    if (part >= 0 && (t != E::R || p != part || (c == E::D && p != PunkRayPartSpecular)))
++                        continue;
++                    r.set(Events + E::Of(t, c, p));
++                }
++        return r;
++    }
++    std::string Label() {
++        std::string l;
++        while (Peek() && Peek() != '\'')
++            l += s[at++];
++        if (!Take('\''))
++            Fail("a label without its closing quote");
++        return l;
++    }
++    Set Group() {
++        const int g = groupId(Label());
++        Set r;
++        r.set(Light + std::min(g, 31));
++        return r;
++    }
++    // One letter outside < >.
++    Set Letter() {
++        const char c = Peek();
++        ++at;
++        using E = PunkRayLpeEvent;
++        switch (c) {
++        case 'C': return Set().set(Camera);
++        case 'R': return Vertex(E::R, -1, -1);
++        case 'T': return Vertex(E::T, -1, -1);
++        case 'V': return Vertex(E::V, -1, -1);
++        case 'D': return Vertex(-1, E::D, -1);
++        case 'G': return Vertex(-1, E::G, -1);
++        case 'S': return Vertex(-1, E::S, -1);
++        case 'O': return Set().set(Emission);
++        case 'B': return Set().set(Sky);
++        case 'L': return Take('\'') ? Group() : Lights();
++        case '.': return Vertices();
++        case '<': return Angle();
++        }
++        --at;
++        Fail(c ? std::string("unexpected ") + c : std::string("ends too early"));
++    }
++    // A position inside < >: a letter, '.', or [set]; -1 any, else a bit per letter of `from`.
++    int Slot(const char *from) {
++        auto bit = [&](char c) {
++            for (int i = 0; from[i]; ++i)
++                if (from[i] == c)
++                    return 1 << i;
++            Fail(std::string("not one of ") + from);
++            return 0;
++        };
++        if (Take('.'))
++            return -1;
++        if (Take('[')) {
++            const bool no = Take('^');
++            int r = 0;
++            while (Peek() && Peek() != ']')
++                r |= bit(s[at++]);
++            if (!Take(']'))
++                Fail("[ without ]");
++            return no ? 7 & ~r : r;
++        }
++        const int r = bit(Peek());
++        ++at;
++        return r;
++    }
++    Set Angle() {
++        Set r;
++        if (Peek() == 'L' || Peek() == 'O' || Peek() == 'B' || Peek() == 'C') {
++            const char c = s[at++];
++            r = c == 'L' ? Lights() : Set().set(c == 'O' ? Emission : c == 'B' ? Sky : Camera);
++            Take('.');
++            if (c == 'L' && Take('\''))
++                r = Group();
++            Take('.');
++        } else {
++            const int types = Slot("RTV");
++            const int scatters = Peek() == '>' || Peek() == '\'' ? -1 : Slot("DGS");
++            int part = -1;
++            Take('.');
++            if (Take('\'')) {
++                const std::string l = Label();
++                part = l == "coat" ? PunkRayPartCoat : l == "sheen" || l == "fuzz" ? PunkRayPartSheen
++                       : l == "base" ? PunkRayPartSpecular : -1;
++                if (part < 0)
++                    Fail("no layer is called '" + l + "' (coat, sheen, base)");
++            }
++            for (int t = 0; t < 3; ++t)
++                if (types < 0 || types >> t & 1) {
++                    if (scatters < 0)
++                        r |= Vertex(t, -1, part);
++                    else
++                        for (int c = 0; c < 3; ++c)
++                            if (scatters >> c & 1)
++                                r |= Vertex(t, c, part);
++                }
++        }
++        if (!Take('>'))
++            Fail("< without >");
++        return r;
++    }
++    Part Atom() {
++        if (Take('(')) {
++            Part p = Either();
++            if (!Take(')'))
++                Fail("( without )");
++            return p;
++        }
++        if (Take('[')) {
++            const bool no = Take('^');
++            Set r;
++            while (Peek() && Peek() != ']')
++                r |= Letter();
++            if (!Take(']'))
++                Fail("[ without ]");
++            return On(no ? Vertices() & ~r : r);
++        }
++        return On(Letter());
++    }
++    Part Optional(Part p) { states[p.in].free.push_back(p.out); return p; }
++    Part Wrap(Part p) {
++        Part w{New(), New()};
++        states[w.in].free.push_back(p.in), states[p.out].free.push_back(w.out);
++        return w;
++    }
++    Part Repeated() {
++        const size_t from = at;
++        Part p = Atom();
++        for (;;) {
++            if (Take('*') || Peek() == '+') {
++                const bool some = Take('+');
++                states[p.out].free.push_back(p.in);
++                p = Wrap(p);
++                if (!some)
++                    p = Optional(p);
++            } else if (Take('?'))
++                p = Optional(Wrap(p));
++            else if (Take('{')) {
++                auto number = [&] {
++                    int n = 0, digits = 0;
++                    for (; isdigit((unsigned char)Peek()) && digits < 3; ++digits)
++                        n = 10 * n + (s[at++] - '0');
++                    return digits ? n : -1;
++                };
++                const int least = number(), most = Take(',') ? number() : least;
++                if (!Take('}') || least < 0 || (most >= 0 && (most < least || most == 0)) || least > 32 || most > 32)
++                    Fail("{n}, {n,} or {n,m} up to 32");
++                const size_t after = at;
++                Part all{New(), 0};
++                all.out = all.in;
++                auto again = [&] { at = from; Part q = Atom(); at = after; return q; };
++                for (int i = 0; i < std::max(least, most); ++i)
++                    all = Then(all, i < least ? again() : Optional(Wrap(again())));
++                if (most < 0) {
++                    Part q = again();
++                    states[q.out].free.push_back(q.in);
++                    all = Then(all, Optional(Wrap(q)));
++                }
++                p = all;
++            } else
++                return p;
++        }
++    }
++    Part Sequence() {
++        if (!Peek() || Peek() == ')' || Peek() == '|')
++            Fail("nothing there");
++        Part p = Repeated();
++        while (Peek() && Peek() != ')' && Peek() != '|')
++            p = Then(p, Repeated());
++        return p;
++    }
++    Part Either() {
++        Part p = Sequence();
++        while (Take('|')) {
++            Part q = Sequence();
++            Part w{New(), New()};
++            for (Part x : {p, q})
++                states[w.in].free.push_back(x.in), states[x.out].free.push_back(w.out);
++            p = w;
++        }
++        return p;
++    }
++};
++
++}  // namespace
++
++bool PunkRayLpeMachine::Compile(const std::string &expression, const std::function<int(const std::string &)> &groupId,
++                                std::string *error) {
++    *this = PunkRayLpeMachine();
++    try {
++        Parser p(expression, groupId);
++        const Parser::Part all = p.Either();
++        if (p.at < p.s.size())
++            p.Fail(std::string("unexpected ") + p.Peek());
++        using Key = std::set<int>;
++        auto close = [&](Key k) {
++            std::vector<int> todo(k.begin(), k.end());
++            while (!todo.empty()) {
++                const int i = todo.back();
++                todo.pop_back();
++                for (int j : p.states[i].free)
++                    if (k.insert(j).second)
++                        todo.push_back(j);
++            }
++            return k;
++        };
++        auto step = [&](const Key &k, int symbol) {
++            Key to;
++            for (int i : k)
++                if (p.states[i].to >= 0 && p.states[i].on[symbol])
++                    to.insert(p.states[i].to);
++            return close(to);
++        };
++        std::map<Key, int> number{{Key(), 0}};
++        std::vector<Key> order{Key()};
++        auto of = [&](const Key &k) {
++            auto it = number.find(k);
++            if (it != number.end())
++                return it->second;
++            if (order.size() == MaxStates)
++                throw Failure{"too complex (more than " + std::to_string(MaxStates) + " states)"};
++            order.push_back(k);
++            return number[k] = int(order.size()) - 1;
++        };
++        start = of(step(close({all.in}), Camera));
++        bool any = false;
++        for (size_t i = 0; i < order.size(); ++i) {
++            const Key k = order[i];
++            for (int e = 0; e < PunkRayLpeEvent::Count; ++e)
++                next[i][e] = uint8_t(of(step(k, Events + e)));
++            for (int g = 0; g < 32; ++g)
++                if (step(k, Light + g).count(all.out))
++                    groups[i] |= 1u << g;
++            emission[i] = step(k, Emission).count(all.out), sky[i] = step(k, Sky).count(all.out);
++            any |= groups[i] || emission[i] || sky[i];
++        }
++        nStates = uint8_t(order.size());
++        if (!start || !any)
++            throw Failure{"no light path matches: it starts with C and ends with L, O or B"};
++        return true;
++    } catch (const Failure &f) {
++        *this = PunkRayLpeMachine();
++        if (error)
++            *error = f.what;
++        return false;
++    }
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/util/punkraylpe.h b/src/pbrt/util/punkraylpe.h
+new file mode 100644
+index 0000000..9b36620
+--- /dev/null
++++ b/src/pbrt/util/punkraylpe.h
+@@ -0,0 +1,68 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray: light path expressions (CLOSUREPLAN 2c.2). Each expression becomes a table (a deterministic state machine);
++// a path carries one state per expression and looks up the next at each vertex.
++//
++//   C  camera                      R T V  reflection, transmission, volume      D G S  diffuse, glossy, mirror-like
++//   L  a light (also the sky)      O  emission (also lights that are seen)      B  the sky
++//   <RD>  <.D>  <R[GS]>  <RG'coat'>  a vertex: type, scattering, layer ('coat', 'sheen', 'base')
++//   D  the same as <.D>            <L.'key'>  L'key'  a light of light group key
++//   .  any vertex    [DS] any of   [^S] none of   ( ) |   * + ?  {n} {n,m}
++// Spaces don't matter. Examples: C<RD>L direct diffuse; CDS+L caustics; CS+<RD>.*L diffuse seen in mirrors or glass.
++
++#ifndef PBRT_UTIL_PUNKRAYLPE_H
++#define PBRT_UTIL_PUNKRAYLPE_H
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/punkraypart.h>
++
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++struct PunkRayLpeEvent {
++    enum Type { R, T, V };
++    enum Scatter { D, G, S };
++    // R: D, G and S of the base, G and S of the coat and the sheen; T: D, G, S; V.
++    static constexpr int Count = 11;
++    PBRT_CPU_GPU static int Of(int type, int scatter, int part) {
++        if (type == V)
++            return 10;
++        if (type == T)
++            return 7 + scatter;
++        return scatter == D || part == PunkRayPartSpecular ? scatter
++               : (part == PunkRayPartCoat ? 3 : 5) + (scatter == S ? 1 : 0);
++    }
++};
++
++// How a path can end.
++enum PunkRayLpeEnd { PunkRayLpeEndLight, PunkRayLpeEndSky, PunkRayLpeEndEmission };
++
++struct PunkRayLpeMachine {
++    static constexpr int MaxStates = 64;
++    // State 0: no path that starts like this can match any more.
++    uint8_t start = 0, nStates = 0;
++    uint8_t next[MaxStates][PunkRayLpeEvent::Count] = {};
++    // Which ends match: light groups (bit g; bit 31: any of the groups from 31 on), then O and B.
++    uint32_t groups[MaxStates] = {};
++    bool emission[MaxStates] = {}, sky[MaxStates] = {};
++
++    PBRT_CPU_GPU bool Accepts(int state, PunkRayLpeEnd end, int group) const {
++        const bool light = groups[state] >> (group < 31 ? group : 31) & 1;
++        switch (end) {
++        case PunkRayLpeEndSky: return light || sky[state];
++        case PunkRayLpeEndLight: return light || emission[state];
++        default: return emission[state];
++        }
++    }
++
++    // False and a message when the expression is wrong or too large. groupId: a light group's number (0: no group).
++    bool Compile(const std::string &expression, const std::function<int(const std::string &)> &groupId, std::string *error);
++};
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYLPE_H
+diff --git a/src/pbrt/util/punkraylpe_test.cpp b/src/pbrt/util/punkraylpe_test.cpp
+new file mode 100644
+index 0000000..fbae257
+--- /dev/null
++++ b/src/pbrt/util/punkraylpe_test.cpp
+@@ -0,0 +1,69 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <gtest/gtest.h>
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/punkraylpe.h>
++
++using namespace pbrt;
++
++// path: vertices as "RD TS RGc V" (c: coat, s: sheen), then the end: L (group 0), K (group 'key'), O, B (the sky).
++static bool Matches(const std::string &lpe, const std::string &path) {
++    PunkRayLpeMachine m;
++    std::string error;
++    EXPECT_TRUE(m.Compile(lpe, [](const std::string &g) { return g == "key" ? 1 : 2; }, &error)) << lpe << ": " << error;
++    int state = m.start;
++    std::istringstream in(path);
++    for (std::string v; in >> v;) {
++        if (v == "L" || v == "K" || v == "O" || v == "B")
++            return m.Accepts(state, v == "O" ? PunkRayLpeEndEmission : v == "B" ? PunkRayLpeEndSky : PunkRayLpeEndLight, v == "K");
++        const int type = v[0] == 'R' ? 0 : v[0] == 'T' ? 1 : 2, scatter = v.size() < 2 || v[1] == 'D' ? 0 : v[1] == 'G' ? 1 : 2;
++        const int part = v.size() < 3 ? PunkRayPartSpecular : v[2] == 'c' ? PunkRayPartCoat : PunkRayPartSheen;
++        state = m.next[state][PunkRayLpeEvent::Of(type, scatter, part)];
++    }
++    return false;
++}
++
++TEST(PunkRayLpe, Matches) {
++    EXPECT_TRUE(Matches("C.*L", "RD TS V L"));
++    EXPECT_TRUE(Matches("C.*L", "L"));
++    EXPECT_FALSE(Matches("C.*L", "RD O"));
++    EXPECT_TRUE(Matches("C.*[LO]", "RD O"));
++    EXPECT_TRUE(Matches("C<RD>L", "RD L"));
++    EXPECT_TRUE(Matches("C<RD>L", "RD B"));
++    EXPECT_FALSE(Matches("C<RD>L", "RD RD L"));
++    EXPECT_FALSE(Matches("C<RD>L", "TD L"));
++    EXPECT_TRUE(Matches("CDS+L", "RD TS TS L"));
++    EXPECT_FALSE(Matches("CDS+L", "RD L"));
++    EXPECT_FALSE(Matches("CDS+L", "RD TS RD L"));
++    EXPECT_TRUE(Matches("C S+ <RD> .* L", "RS RD RG L"));
++    EXPECT_TRUE(Matches("C<RG'coat'>.*L", "RGc RD L"));
++    EXPECT_FALSE(Matches("C<RG'coat'>.*L", "RG RD L"));
++    EXPECT_TRUE(Matches("C<R[GS]>L", "RSs L"));
++    EXPECT_FALSE(Matches("C<R.'base'>L", "RSs L"));
++    EXPECT_TRUE(Matches("C.*<L.'key'>", "RD K"));
++    EXPECT_FALSE(Matches("C.*<L.'key'>", "RD L"));
++    EXPECT_TRUE(Matches("C.*L'key'", "RD K"));
++    EXPECT_TRUE(Matches("C[^S]L", "V L"));
++    EXPECT_FALSE(Matches("C[^S]L", "TS L"));
++    EXPECT_TRUE(Matches("C(DG|SD)?L", "RS RD L"));
++    EXPECT_TRUE(Matches("C(DG|SD)?L", "L"));
++    EXPECT_FALSE(Matches("C(DG|SD)?L", "RD L"));
++    EXPECT_TRUE(Matches("CD{2,3}L", "RD RD RD L"));
++    EXPECT_FALSE(Matches("CD{2,3}L", "RD L"));
++    EXPECT_FALSE(Matches("CD{2,3}L", "RD RD RD RD L"));
++    EXPECT_TRUE(Matches("CD{2,}L", "RD RD RD RD L"));
++    EXPECT_TRUE(Matches("CB", "B"));
++    EXPECT_FALSE(Matches("CB", "L"));
++    EXPECT_TRUE(Matches("CO", "L"));  // a lamp that is seen
++}
++
++TEST(PunkRayLpe, Errors) {
++    PunkRayLpeMachine m;
++    std::string error;
++    for (const char *bad : {"", "C", "C.*", "L", "C<RD", "C<RX>L", "C<R.'paint'>L", "C(D|)L", "C[DL", "CD{0}L", "C.*L)", "C**?{", "CxL"}) {
++        EXPECT_FALSE(m.Compile(bad, [](const std::string &) { return 1; }, &error)) << bad;
++        EXPECT_FALSE(error.empty()) << bad;
++    }
++}
+-- 
+2.43.0
+
