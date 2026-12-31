@@ -1,8 +1,11 @@
 # Punk Ray
 
 A spectral renderer based on [pbrt-v4](https://github.com/mmp/pbrt-v4), with a Hydra delegate
-(HdPunkRay) for Houdini 22 Solaris and Blender 5.3. Renders on the CPU, and on AMD GPUs through
-HIP.
+(HdPunkRay) for Houdini 22 Solaris and Blender 5.3. Renders on the CPU, on AMD GPUs through HIP
+and on NVIDIA GPUs through CUDA and OptiX.
+
+**[Read the manual](docs/manual/README.md)**: getting started, materials, lights, cameras, volumes,
+passes, batch rendering, every setting, and troubleshooting. This page is the short technical overview.
 
 **Renamed from hdPbrt** (2026-11-30). What changed for users:
 - Plugin id `HdPunkRayRendererPlugin`, shown as "Punk Ray" in renderer menus and Render
@@ -72,17 +75,17 @@ against Blender's `libusd_ms.so` with OpenUSD v26.08 source headers and the gene
 
 - **Houdini:** put a `dso/usd_plugins/plugInfo.json` that includes the install dir on
   `HOUDINI_PATH` (Houdini ignores `PXR_PLUGINPATH_NAME` set from a package), then pick
-  **pbrt** in the LOP viewport's renderer menu. Put the install dir itself on `HOUDINI_PATH`
-  too: its `soho/parameters/HdPunkRayRendererPlugin_*.ds` add a **pbrt** tab to the Render
+  **Punk Ray** in the LOP viewport's renderer menu. Put the install dir itself on `HOUDINI_PATH`
+  too: its `soho/parameters/HdPunkRayRendererPlugin_*.ds` add a **Punk Ray** tab to the Render
   Settings LOP (`pbrt:*` attributes on the RenderSettings prim, used by the viewport and husk)
-  and pbrt settings to the viewport's display options; `UsdRenderers.json` names it in the
+  and its settings to the viewport's display options; `UsdRenderers.json` names it in the
   renderer menu.
   Nodes made before an update keep the parameters they had: the shelf tool **Update Punk Ray
   Parameters** (shelf Punk Ray, from `toolbar/`) gives the Render Settings, light, camera and Render
   Geometry Settings LOPs of the current network the new ones; values stay. Ctrl-click: only the
   selected nodes.
 - **Blender 5.3:** install `blender/hydra_punkray` as an add-on (its `plugin` folder points at
-  the Blender build) and choose **Hydra pbrt** as the render engine.
+  the Blender build) and choose **Punk Ray** as the render engine.
 
 Render settings: `pbrt:pixelSamples`, `pbrt:maxDepth`, `pbrt:maxDiffuse`, `pbrt:maxReflection`,
 `pbrt:maxRefraction`, `pbrt:maxVolume`, `pbrt:maxSSS` (limits per bounce type, counted as Karma does:
