@@ -379,6 +379,9 @@ standard_surface transmission colour with a depth) is the medium inside the wate
 Not yet: volume materials other than the Karma pyro shader,
 in-memory Houdini volumes (write VDBs to disk).
 
+`punkray:rawBeauty` (raw) is the image as rendered, never denoised: the light-path passes sum to it. `punkray:residual`
+(raw) is what they leave of it: black, unless light was missed (or the integrator doesn't sort its paths, as BDPT).
+
 Any other light path expression works too (up to 16 per render), in the usual notation: `C` the camera; a
 vertex `<RD>`, `<TG>`, `<R[GS]>`, `<.D>`, `V` (type R, T or V, then scattering D, G or S), or a letter alone;
 the end `L` (lights and the sky), `O` (emission, also lights that are seen) or `B` (the sky alone);

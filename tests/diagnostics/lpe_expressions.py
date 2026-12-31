@@ -12,6 +12,7 @@ ap.add_argument('--out', required=True); ap.add_argument('--mode', default='cpu'
 a = ap.parse_args(); D = os.path.join(os.path.abspath(a.out), a.mode); os.makedirs(D, exist_ok=True)
 E = {'direct': 'C<RD>L', 'caustics': 'CDS+L', 'in_mirror': 'C<RS>+<RD>.*L', 'through_glass': 'C<TS>+<RD>.*L', 'coat': "C<R.'coat'>.*L",
      'one': 'C[DGV].*[LO]', 'two': 'CS.*[LO]', 'three': 'C[LO]', 'key': "C<RD>S*<L.'key'>"}
+RAW = {'raw': 'punkray:rawBeauty', 'residual': 'punkray:residual'}
 ball = lambda n, x, mat: f'''def Sphere "{n}" ( prepend apiSchemas = ["MaterialBindingAPI"] ) {{ double radius = 1
     rel material:binding = </{mat}>
     double3 xformOp:translate = ({x}, 1, 0)
@@ -56,8 +57,8 @@ def Scope "Render" {
         int pbrt:pixelSamples = %d }
     def RenderProduct "p" { token productName = "%s/r.exr"
         rel orderedVars = [%s] }
-    ''' % ('gpu' if a.mode == 'gpu' else 'cpu', a.spp, D, ', '.join(f'</Render/{n}>' for n in ['C'] + list(E)))
-    + var('C', 'C', 'raw') + ''.join(var(n, e, 'lpe') for n, e in E.items()) + '}\n')
+    ''' % ('gpu' if a.mode == 'gpu' else 'cpu', a.spp, D, ', '.join(f'</Render/{n}>' for n in ['C'] + list(E) + list(RAW)))
+    + var('C', 'C', 'raw') + ''.join(var(n, e, 'lpe') for n, e in E.items()) + ''.join(var(n, e, 'raw') for n, e in RAW.items()) + '}\n')
 open(D + '/s.usda', 'w').write(text.replace('{ ', '{\n').replace(' }', '\n}'))  # (USD wants the line breaks)
 if os.path.exists(D + '/r.exr'):
     os.remove(D + '/r.exr')
@@ -77,5 +78,7 @@ print('one + two + three against the beauty: worst %.1e' % e.max())
 show = [np.clip(im[n], 0, 1) for n in ('C', 'direct', 'caustics', 'in_mirror', 'through_glass', 'coat')]
 g = np.concatenate([np.concatenate(show[:3], 1), np.concatenate(show[3:], 1)], 0); g = np.where(g <= .0031308, g * 12.92, 1.055 * g ** (1 / 2.4) - .055)
 b = oiio.ImageBuf(oiio.ImageSpec(g.shape[1], g.shape[0], 3, 'uint8')); b.set_pixels(oiio.ROI(), g.astype('f4')); b.write(D + '/sheet.png')
-bad = e.max() > 5e-3 or any(not im[n].any() for n in E)
+left = np.abs(im['residual']).max(-1) / (im['C'].max(-1) + .05); same = (np.abs(im['raw'] - im['C']).max(-1) / (im['C'].max(-1) + .05)).max()  # (Houdini's beauty is in half floats)
+print('residual: worst %.1e; raw beauty against the beauty: worst %.1e' % (left.max(), same))
+bad = e.max() > 5e-3 or left.max() > 1e-3 or same > 2e-3 or any(not im[n].any() for n in E)
 print('FAIL' if bad else 'PASS'); sys.exit(bad)
