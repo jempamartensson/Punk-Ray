@@ -257,6 +257,10 @@ GEOMETRY_SETTINGS = [
      'Nested glass and liquids: where closed dielectric objects overlap, the one with the '
      'highest priority (0 = highest) owns the overlap. Karma\'s Dielectric Priority (Karma tab) '
      'is read first.'),
+    ('primvars:pbrt:insideDielectrics', 'Inside Dielectrics', 'bool', False, None, 'Shading',
+     'For volumes: also there inside glass and liquids with a dielectric priority (bubbles or '
+     'sediment in water). Off, the inside of such an object has only its own medium, as smoke '
+     'doesn\'t enter glass. Overlapping volumes always add up.'),
     ('primvars:pbrt:lightGroup', 'Light Group', 'string', '', None, 'AOVs',
      'The light group of these objects\' emission (emissive materials), for light-group AOVs '
      '(see the light\'s pbrt tab).'),

@@ -93,7 +93,7 @@ for T in (1500, 3000, 6500):
         want = [Y * (1 - np.exp(-t)) * line(b, lambda l: O.planck(l, T)) / peak for b in bands]
         add(f'glow_grid_{T}K_depth{t}', scene(g + filled('m', gbox), eye(1), bands), 'ref_bands', want)
         # (without Lescale pbrt reads a grid of one voxel, which fades out from its middle)
-        if T == 3000: add(f'glow_grid_noscale_depth{t}', scene(re.sub('"float Lescale" .*', '', g) + '\n' + filled('m', gbox), eye(1), bands), 'ref_bands', want, 'V1')
+        if T == 3000: add(f'glow_grid_noscale_depth{t}', scene(re.sub('"float Lescale" .*', '', g) + '\n' + filled('m', gbox), eye(1), bands), 'ref_bands', want)
     p = O.planck(fine, T)
     add(f'ref_glow_{T}K', scene(lamp(-10, spec(fine, p / p.max())), eye(1), bands, spp=8), None, 0)
     add(f'glow_{T}K_depth30', scene(homog('m', flat(30), more=f'"spectrum Le" {spec(fine, p / p.max())}') + filled('m', wide(-1, 0)), eye(1), bands), f'ref_glow_{T}K', 1)
@@ -123,15 +123,46 @@ for g in (0, .6):
     mm = homog('a', *A, g) + homog('b', *C, g) + homog('ab', *S, g); L = lamp(10) + lamp(-10, flat(.3))
     ball = lambda r: f'Shape "sphere" "float radius" {r}\n'
     add(f'ref_nested_g{g}', scene(L + mm + filled('a', ball(1)) + filled('ab', ball(.6), 'a'), eye(1, 3), size=1.05), None, 0)
-    add(f'overlap_nested_g{g}', scene(L + mm + filled('a', ball(1)) + filled('b', ball(.6)), eye(1, 3), size=1.05), f'ref_nested_g{g}', 1, 'V1')
+    add(f'overlap_nested_g{g}', scene(L + mm + filled('a', ball(1)) + filled('b', ball(.6)), eye(1, 3), size=1.05), f'ref_nested_g{g}', 1)
     wall = lambda x: f'Shape "bilinearmesh" "point3 P" [{x} -1 -1 {x} 1 -1 {x} -1 1 {x} 1 1]\n'  # (faces +x)
     def tube(x0, x1): return f'Shape "trianglemesh" "point3 P" [{x0} -1 -1 {x1} -1 -1 {x0} 1 -1 {x1} 1 -1 {x0} -1 1 {x1} -1 1 {x0} 1 1 {x1} 1 1] "integer indices" [0 2 3 0 3 1 4 5 7 4 7 6 0 1 5 0 5 4 2 6 7 2 7 3]\n'
     split = filled('a', tube(-1, -.3)) + filled('ab', tube(-.3, .3)) + filled('b', tube(.3, 1)) + filled('', wall(-1), 'a') + filled('a', wall(-.3), 'ab') + filled('ab', wall(.3), 'b') + filled('b', wall(1))
     add(f'ref_boxes_g{g}', scene(L + mm + split, '1.5 .7 3', size=1.6), None, 0)
-    add(f'overlap_boxes_g{g}', scene(L + mm + filled('a', box(-1, .3, -1, 1, -1, 1)) + filled('b', box(-.3, 1, -1, 1, -1, 1)), '1.5 .7 3', size=1.6), f'ref_boxes_g{g}', 1, 'V1')
+    add(f'overlap_boxes_g{g}', scene(L + mm + filled('a', box(-1, .3, -1, 1, -1, 1)) + filled('b', box(-.3, 1, -1.0002, 1.0002, -1.0002, 1.0002)), '1.5 .7 3', size=1.6), f'ref_boxes_g{g}', 1)
+
+# different phase functions and colours: light scattered once from a slab under a sun, by hand. The camera is on the sun's side
+hg = lambda g, c: (1 - g * g) / (4 * np.pi * (1 + g * g + 2 * g * c) ** 1.5)  # (c = cos between the two directions away from the point)
+m0, mu = .8, .6; sun = f'LightSource "distant" "point3 from" [{np.sqrt(1 - m0 * m0):.9g} 0 {m0}] "point3 to" [0 0 0]\n'
+cosv = m0 * mu + np.sqrt(1 - m0 * m0) * np.sqrt(1 - mu * mu); add('ref_once', scene(sun + 'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" [200 .5 1200 .5]\n' + sheet(0) + 'AttributeEnd\n', eye(mu), bands), None, 0)
+up, down = lambda l: .1 + (np.asarray(l) - 300) / 800, lambda l: 1.1 - (np.asarray(l) - 300) / 800
+two = [(up, .6), (down, -.5)]; one_ = lambda i: homog('ab'[i], spec(nm, .3 * two[i][0](nm)), spec(nm, two[i][0](nm)), two[i][1]) + filled('ab'[i], wide(-1 - i / 5000, i / 5000))
+def once(b):
+    ss = [f(b) for f, _ in two]; st = 1.3 * sum(ss); path = 1 / mu + 1 / m0
+    return sum(s_ * hg(g, cosv) for s_, (_, g) in zip(ss, two)) / st / mu / path * (1 - np.exp(-st * path)) / (m0 * .5 / np.pi)
+add('overlap_phases', scene(sun + one_(0) + one_(1), eye(mu), bands, depth=1, spp=2), 'ref_once', [once(b) for b in bands])
+# grids: absorption adds up along the ray, seen and for shadows; two half clouds that also glow are one cloud
+add('overlap_grid_gas', scene(lamp(-10) + grid(.6) + filled('m', gbox) + homog('h', flat(.7)) + filled('h', wide(-.8, -.2)), eye(.8), spp=2), 'ref_lamp', np.exp(-(.6 * tau + .7 * .6) / .8))
+add('overlap_shadow', scene(sun + floor + grid(.6) + filled('m', box(-8, 8, -8, 8, -1, 0)) + homog('h', flat(.7)) + filled('h', wide(-.8, -.2)), '1 0 -2', at='0 0 -3'), 'ref_shadow', np.exp(-(.6 * tau + .7 * .6) / m0))
+add('ref_shadow', scene(sun + floor, '1 0 -2', at='0 0 -3'), None, 0)
+E = np.random.default_rng(4).random((8, 8, 8)); E = ' '.join(f'{v:.4f}' for v in E.ravel());  # (a box larger than its grid is empty out there)
+cloud = lambda n, k, g=.4, w=1: f'MakeNamedMedium "{n}" "string type" "uniformgrid" "spectrum sigma_a" {flat(k * .5)} "spectrum sigma_s" {flat(k * 2)} "float g" {g} "integer nx" 8 "integer ny" 8 "integer nz" 8 "point3 p0" [-1 -1 -1] "point3 p1" [1 1 1] "float density" [{E}] "spectrum Le" {flat(.5)}\n' + filled(n, box(-w, w, -w, w, -w, w))
+add('ref_clouds', scene(lamp(10) + cloud('c', 1), eye(.8, 3), size=1.3), None, 0)
+add('overlap_clouds', scene(lamp(10) + cloud('c', .25) + cloud('d', .75, w=1.001), eye(.8, 3), size=1.3), 'ref_clouds', 1)
+add('overlap_eight', scene(lamp(10) + ''.join(cloud(f'c{i}', 1 / 8, w=1 + i / 1000) for i in range(8)), eye(.8, 3), size=1.3), 'ref_clouds', 1)
+# a thing with an interior of its own standing in smoke: the smoke is still there for light that bounced off it, or left it
+smoke = homog('b', *C); thing = lambda mi: f'AttributeBegin\n{mi}\nMaterial "diffuse" "spectrum reflectance" {flat(.8)}\n{ball(.5)}AttributeEnd\n'
+add('ref_thing', scene(L + smoke + filled('b', ball(1)) + thing(''), eye(1, 3), size=1.05), None, 0)
+add('overlap_thing', scene(L + smoke + homog('x', *A) + filled('b', ball(1)) + thing('MediumInterface "x" ""'), eye(1, 3), size=1.05), 'ref_thing', 1)
+# nested dielectrics (of index 1: nothing else changes): their interior replaces the smoke, and "punkrayindielectric" media stay
+tank = lambda w: 'AttributeBegin\nMediumInterface "a" ""\nMaterial "dielectric" "float eta" 1\nShape "sphere" "float radius" .6 "integer punkraydielectricpriority" 1\nAttributeEnd\n' + w
+for inside, tag in (('', 'smoke'), ('"bool punkrayindielectric" true', 'bubbles')):
+    media = homog('a', *A) + homog('b', *C, more=inside) + homog('ab', *S)
+    add(f'ref_tank_{tag}', scene(L + media + filled('b', ball(1)) + filled('ab' if inside else 'a', ball(.6), 'b'), eye(1, 3), size=1.05), None, 0)
+    add(f'overlap_tank_{tag}', scene(L + media + filled('b', ball(1)) + tank(''), eye(1, 3), size=1.05), f'ref_tank_{tag}', 1)
 
 pick = [c for c in cases if re.search(a.only, c[0])]; need = {c[2] for c in pick}; cases = [c for c in cases if c[0] in {p[0] for p in pick} | need]
 for c in cases: open(f'{out}/{c[0]}.pbrt', 'w').write(c[1])
+B8 = lambda i: i.mean(2).reshape(8, N // 8, 8, N // 8)
 def render(name, m):
     p = f'{out}/{name}.{m}'
     r = subprocess.run([EXE(m), '--quiet', '--seed', '1', '--nthreads', '5', *FLAG[m], '--outfile', p + '.pfm', f'{out}/{name}.pbrt'], capture_output=True, text=True)
@@ -140,7 +171,7 @@ def render(name, m):
     if msg and m == modes[0]: print('   ', name, msg.split('\n')[0][:200])
     i = pfm(p + '.pfm'); os.remove(p + '.pfm')
     if not np.isfinite(i).all(): return 'FAILED invalid pixels'
-    return i.mean((0, 1)), i.std((0, 1)) / N, i.mean(2).reshape(8, N // 8, 8, N // 8).mean((1, 3))  # mean, its standard error, 8x8 blocks
+    return i.mean((0, 1)), i.std((0, 1)) / N, B8(i).mean((1, 3)), B8(i).std((1, 3)) / (N // 8)  # mean, its standard error, 8x8 blocks, theirs
 res = {}
 def lane(m):
     t0 = time.time()
@@ -162,8 +193,8 @@ for name, _, ref, want, waits in cases:
     for m in modes:
         i, r = res[name, m], res[ref, m]
         if isinstance(i, str) or isinstance(r, str): line_ += f'  {i if isinstance(i, str) else r}'; bad += 1; continue
-        if name.startswith('overlap'):
-            b = (i[2] / r[2].clip(1e-9) - 1) * 100; e = np.array([b.mean(), b.flat[np.abs(b).argmax()]]); s = np.array([.1, .6])
+        if name.startswith('overlap') and (want == 1).all():
+            b = (i[2] / r[2].clip(1e-9) - 1) * 100; sb = np.hypot(i[3] / i[2].clip(1e-9), r[3] / r[2].clip(1e-9)) * 100; w = np.abs(b / sb.clip(1e-9)).argmax(); e = np.array([b.mean(), b.flat[w]]); s = np.array([np.sqrt((sb ** 2).sum()) / 64, sb.flat[w]])
         else: e, s = off(i, r, want)
         k = np.abs(e).argmax(); wrong = bool((np.abs(e) > np.maximum(.5, 4 * s)).any())
         if waits: waiting.setdefault(waits, []).append(wrong)

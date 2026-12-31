@@ -671,6 +671,9 @@ protected:
     float _ownBlur = -1.f, _ownXformSamples = -1.f, _ownGeoSamples = -1.f;
     HdPunkRayLimits _ownLimits{-1, -1, -1, -1, -1}, _ownKarmaLimits{-1, -1, -1, -1, -1};
     std::string _ownName;  // primvar pbrt:aov: a volume's label in light path expressions (CLOSUREPLAN C7)
+    // Primvar pbrt:insideDielectrics: this volume is also inside nested glass and liquids
+    // (bubbles, sediment); without it their interiors replace it (CLOSUREPLAN V1).
+    bool _insideDielectrics = false;
     // This object's shutter ({0, 0}: no blur, it stands at the frame), and the times its
     // motion is sampled at (one time without blur). With _mutex held.
     GfVec2f _Shutter() const;
@@ -1022,6 +1025,7 @@ private:
     mutable std::string _nvdb;       // converted density (+ temperature) grids
     mutable GfRange3d _bbox;         // density's active voxels, volume object space
     mutable bool _hasTemperature = false;
+    const int _slot;  // which size its box has (HdPunkRayRenderDelegate::VolumeSlot)
 };
 
 // ---------------------------------------------------------------------------
@@ -1216,8 +1220,13 @@ public:
     bool AnyOwnBlur() const { return _ownBlurOn > 0; }
     // PERFPLAN P13.5: the limit set of an object with these limits (0: the scene's).
     int LimitSet(HdPunkRayLimits const &own, HdPunkRayLimits const &karma) const;
+    // The lowest number no other volume has (CLOSUREPLAN V1; see HdPunkRayVolume::Write).
+    int VolumeSlot();
+    void ReleaseVolumeSlot(int slot);
 
 private:
+    std::mutex _volumeSlotMutex;
+    std::set<int> _volumeSlots;
     std::string _BakeCamera(HdRenderIndex *index) const;  // GPUPLAN L10
     // PERFPLAN P13: the integrator's maxdepth and limits per bounce type.
     std::string _DepthParameters();

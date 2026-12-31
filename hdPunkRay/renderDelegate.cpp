@@ -399,6 +399,21 @@ HdPunkRayLimits HdPunkRayRenderDelegate::_ResolveLimits(HdPunkRayLimits const &o
     return l;
 }
 
+int HdPunkRayRenderDelegate::VolumeSlot()
+{
+    std::lock_guard<std::mutex> lock(_volumeSlotMutex);
+    int slot = 0;
+    while (!_volumeSlots.insert(slot).second)
+        ++slot;
+    return slot;
+}
+
+void HdPunkRayRenderDelegate::ReleaseVolumeSlot(int slot)
+{
+    std::lock_guard<std::mutex> lock(_volumeSlotMutex);
+    _volumeSlots.erase(slot);
+}
+
 int HdPunkRayRenderDelegate::LimitSet(HdPunkRayLimits const &own, HdPunkRayLimits const &karma) const
 {
     if (_limitSets.empty())

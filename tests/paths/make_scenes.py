@@ -118,6 +118,7 @@ SCENES = {
     'rig': (DOME + SPHERE + QUAD, OBJECTS),
     'fog': (DOME + SPHERE + QUAD, GROUND + medium('fog')),
     'grid': (DOME + SPHERE + QUAD, GROUND + medium('grid')),
+    'overlap': (DOME + SPHERE + QUAD, GROUND + medium('fog') + medium('grid')),  # CLOSUREPLAN V1
     'link': (link(SPHERE, 0) + link(QUAD, 1), LINKED),
     'disperse': (DOME + SPHERE, DISPERSE),
     'walk': (DOME + SPHERE + QUAD, WALK),

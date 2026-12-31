@@ -53,11 +53,14 @@ void HdPunkRayField::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
 // --- volume -----------------------------------------------------------------
 
 HdPunkRayVolume::HdPunkRayVolume(SdfPath const &id, HdPunkRayRenderDelegate *delegate)
-    : HdVolume(id), HdPunkRayGeom(delegate)
+    : HdVolume(id), HdPunkRayGeom(delegate), _slot(delegate->VolumeSlot())
 {
 }
 
-HdPunkRayVolume::~HdPunkRayVolume() = default;
+HdPunkRayVolume::~HdPunkRayVolume()
+{
+    _delegate->ReleaseVolumeSlot(_slot);
+}
 
 void HdPunkRayVolume::Finalize(HdRenderParam *renderParam)
 {
@@ -203,7 +206,27 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
         _delegate->GetSetting<float>(HdPunkRaySettingsTokens->volumeTemperatureScale, 0.f);
 
     const std::string name = "punkray_vol_" + ctx.namePrefix + std::to_string(ctx.volumeCounter++);
-    const GfVec3d lo = _bbox.GetMin(), hi = _bbox.GetMax();
+    // Volumes from one simulation often have the same box, and a ray that crosses
+    // two faces in one place only meets one of them (it goes on a little past it):
+    // it would miss a volume. So each box is a little larger than the one before.
+    // The grid is empty out there: the picture stays the same.
+    GfVec3d lo = _bbox.GetMin(), hi = _bbox.GetMax();
+    if (_slot > 0) {
+        GfRange3d world;
+        double far = 0;
+        for (int i = 0; i < 8; ++i) {
+            const GfVec3d p = xf.Transform(_bbox.GetCorner(i));
+            world.UnionWith(p);
+            for (int k = 0; k < 3; ++k)
+                far = std::max(far, std::abs(p[k]));
+        }
+        const double size = (hi - lo).GetLength(), worldSize = world.GetSize().GetLength();
+        if (worldSize > 0) {
+            const GfVec3d grow(_slot * (1e-4 * size + 1e-5 * far * size / worldSize));
+            lo -= grow;
+            hi += grow;
+        }
+    }
     char box[512];
     // Outward-facing box: pbrt picks the medium a ray enters from the normal.
     snprintf(box, sizeof(box),
@@ -240,6 +263,8 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
         os << " \"integer punkraylimitset\" " << set;
     if (!_ownName.empty())
         os << " \"string punkrayaov\" " << HdPunkRay_Quote(_ownName);
+    if (_insideDielectrics)
+        os << " \"bool punkrayindielectric\" true";
     os << "\n  MediumInterface " << HdPunkRay_Quote(name) << " \"\"\n  Material \"interface\"\n"
        << box << "AttributeEnd\n";
 }

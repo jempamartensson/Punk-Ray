@@ -112,6 +112,31 @@
     }
 
     parm {
+        name    "xn__primvarspbrtinsideDielectrics_control_e1be"
+        label   "Inside Dielectrics"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'bool')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtinsideDielectrics_dobe"
+        label   "Inside Dielectrics"
+        type    toggle
+        size    1
+        default { 0 }
+        help    "For volumes: also there inside glass and liquids with a dielectric priority (bubbles or sediment in water). Off, the inside of such an object has only its own medium, as smoke doesn't enter glass. Overlapping volumes always add up."
+        parmtag { "spare_category" "Shading" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "bool" }
+        disablewhen "{ xn__primvarspbrtinsideDielectrics_control_e1be == block } { xn__primvarspbrtinsideDielectrics_control_e1be == none }"
+    }
+
+    parm {
         name    "xn__primvarspbrtlightGroup_control_zpbe"
         label   "Light Group"
         type    string

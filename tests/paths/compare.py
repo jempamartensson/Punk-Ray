@@ -18,7 +18,7 @@ def rd(n):
 
 os.chdir(sys.argv[1])
 bad = 0
-for name in sys.argv[2:] or ('sphere', 'quad', 'dome', 'rig', 'fog', 'grid', 'link', 'disperse', 'walk'):
+for name in sys.argv[2:] or ('sphere', 'quad', 'dome', 'rig', 'fog', 'grid', 'overlap', 'link', 'disperse', 'walk'):
     c = prpaths.Cache(name + '.prpaths')
     linked = name == 'link'
     # (the names make_scenes.py gives; without them a cache says so)

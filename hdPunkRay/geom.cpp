@@ -446,7 +446,8 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
          TfToken("karma:object:refractlimit")},
         {TfToken("pbrt:maxVolume"), TfToken("pbrt_maxVolume"),
          TfToken("karma:object:volumelimit")},
-        {TfToken("pbrt:maxSSS"), TfToken("pbrt_maxSSS"), TfToken("karma:object:ssslimit")}};
+        {TfToken("pbrt:maxSSS"), TfToken("pbrt_maxSSS"), TfToken("karma:object:ssslimit")},
+        {TfToken("pbrt:insideDielectrics"), TfToken("pbrt_insideDielectrics"), TfToken()}};
     constexpr int n = sizeof(names) / sizeof(names[0]);
     float v[n][3];
     for (auto &row : v)
@@ -477,6 +478,7 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
     _ownXformSamples = any(1);
     _ownGeoSamples = any(2);
     _ownName = name;
+    _insideDielectrics = own(8) > 0;
     for (int t = 0; t < 5; ++t) {
         _ownLimits[t] = own(3 + t);
         _ownKarmaLimits[t] = v[3 + t][2];
