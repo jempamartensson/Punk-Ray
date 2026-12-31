@@ -17,7 +17,7 @@
 #   plastic (UsdPreviewSurface, layered): both, no transmission;
 #   glass: no diffuse, mostly transmission; floor: direct and indirect
 #   diffuse; emitter: emission = its color (mean);
-# - an LPE Punk Ray can't split is reported as unsupported;
+# - an LPE that isn't a valid expression is reported as unsupported;
 # - a second scene, Houdini's sample cloud (VDB) over a floor: buckets sum to
 #   the beauty, the volume AOVs are filled, direct + indirect = combined.
 # Exit 0 on pass.
@@ -48,7 +48,7 @@ VARS = {'C': ('color4f', 'C', 'raw'),
         'diffuseTransmission': ('color3f', 'C<TD>.*L', 'lpe'),
         'transmission': ('color3f', 'C<T[GS]>.*[LO]', 'lpe'),
         'volume': ('color3f', 'CV.*L', 'lpe'),
-        'unsplit': ('color3f', "C<R.'paint'>L", 'lpe')}  # (no such layer: reported)
+        'unsplit': ('color3f', 'C(<RD>L', 'lpe')}  # (not an expression: reported)
 SPP = 16
 BALLS = {'diffuse': (-3.15, 1, 0), 'metal': (-1.05, 1, 0), 'glass': (1.05, 1, 0),
          'emit': (3.15, 1, 0), 'plastic': (0, 2.9, -3)}
