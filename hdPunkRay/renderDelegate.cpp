@@ -1801,9 +1801,16 @@ bool HdPunkRayRenderDelegate::StartRender(HdRenderIndex *index, const GfMatrix4d
     // GPUPLAN L15.1: first-hit AOVs the render vars ask for.
     if (!aovs.empty()) {
         os << " \"string punkrayaovs\" [";
-        for (const std::string &a : aovs)
-            os << " " << HdPunkRay_Quote(a);
+        std::string lpes;  // the expressions of "punkray:lpe:<number>=<expression>", in order
+        for (const std::string &a : aovs) {
+            const size_t eq = a.compare(0, 12, "punkray:lpe:") == 0 ? a.find('=') : std::string::npos;
+            os << " " << HdPunkRay_Quote(a.substr(0, eq));
+            if (eq != std::string::npos)
+                lpes += " " + HdPunkRay_Quote(a.substr(eq + 1));
+        }
         os << " ]";
+        if (!lpes.empty())
+            os << " \"string punkraylpes\" [" << lpes << " ]";
         // GPUPLAN L10.2: occlusion rays as the Karma Bake LOP sets them.
         if (std::find(aovs.begin(), aovs.end(), "punkray:occlusion") != aovs.end()) {
             static const TfToken samplesTok("karma:global:bake_oc_samples"),

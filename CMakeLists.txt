@@ -117,7 +117,7 @@ if(PBRT_SOURCE AND EXISTS ${PBRT_SOURCE}/src/pbrt/punkraybuilder.cpp)
     target_sources(hdPunkRay PRIVATE hdPunkRay/closureCheck.cpp)
     set_source_files_properties(hdPunkRay/closureCheck.cpp PROPERTIES
       INCLUDE_DIRECTORIES "${PBRT_SOURCE}/src/ext;${PBRT_SOURCE}/src/ext/double-conversion"
-      OBJECT_DEPENDS ${PBRT_SOURCE}/src/pbrt/util/punkrayclosure.cpp)
+      OBJECT_DEPENDS "${PBRT_SOURCE}/src/pbrt/util/punkrayclosure.cpp;${PBRT_SOURCE}/src/pbrt/util/punkraylpe.cpp")
     target_compile_definitions(hdPunkRay PRIVATE PUNKRAY_CLOSURE_CHECK=1)
   endif()
 else()

@@ -8,6 +8,7 @@
 #define pbrt hdPunkRayClosureCheck
 #define pstd hdPunkRayClosureCheckStd
 #include <pbrt/util/punkrayclosure.cpp>
+#include <pbrt/util/punkraylpe.cpp>
 
 #include <pxr/pxr.h>
 
@@ -54,6 +55,12 @@ bool HdPunkRay_ClosureFits(const std::string &text, bool gpu, std::string *why)
     using namespace hdPunkRayClosureCheck;
     PunkRayClosure c;
     return c.Compile(text, gpu ? PunkRayClosureGPULimits::Inputs : PunkRayClosureCPULimits::Inputs, why, nullptr, gpu);
+}
+
+bool HdPunkRay_LpeValid(const std::string &expression, std::string *why)
+{
+    hdPunkRayClosureCheck::PunkRayLpeMachine m;
+    return m.Compile(expression, [](const std::string &) { return 1; }, why);
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

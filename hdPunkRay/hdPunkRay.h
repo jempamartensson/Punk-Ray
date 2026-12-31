@@ -340,6 +340,8 @@ private:
 
 // closureCheck.cpp: would pbrt take this closure text, on the GPU or the CPU? (Too large, say; *why gets the reason.)
 bool HdPunkRay_ClosureFits(const std::string &text, bool gpu, std::string *why);
+// Whether pbrt takes this light path expression (CLOSUREPLAN 2c.2), and why not.
+bool HdPunkRay_LpeValid(const std::string &expression, std::string *why);
 
 // True while HdPunkRayMaterial fetches its preview network (material.cpp).
 // Procedural displacement (pbrt patch 41): compiles the MaterialX graph

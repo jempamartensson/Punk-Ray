@@ -46,9 +46,9 @@ VARS = {'C': ('color4f', 'C', 'raw'),
         'specularDirect': ('color3f', 'punkray:specularDirect', 'raw'),
         'specularIndirect': ('color3f', 'punkray:specularIndirect', 'raw'),
         'diffuseTransmission': ('color3f', 'C<TD>.*L', 'lpe'),
-        'transmission': ('color3f', 'C<TS>.*[LO]', 'lpe'),
+        'transmission': ('color3f', 'C<T[GS]>.*[LO]', 'lpe'),
         'volume': ('color3f', 'CV.*L', 'lpe'),
-        'unsplit': ('color3f', 'C<RD><RS>L', 'lpe')}
+        'unsplit': ('color3f', "C<R.'paint'>L", 'lpe')}  # (no such layer: reported)
 SPP = 16
 BALLS = {'diffuse': (-3.15, 1, 0), 'metal': (-1.05, 1, 0), 'glass': (1.05, 1, 0),
          'emit': (3.15, 1, 0), 'plastic': (0, 2.9, -3)}

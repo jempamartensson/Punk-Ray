@@ -110,6 +110,8 @@ static const char *const _lpeAovs[] = {
 // (either way, also written C<.D>, C<.[GS]>), CV followed by
 // nothing (direct), .+ (indirect) or .* (both), then L or [LO]; CO (emitters
 // seen by the camera), C[LO] (those and the background).
+// A G alone means mirror-like lobes too here, as in Karma's own render vars; an S alone, and every other
+// expression, is pbrt's (_ExpressionAov), where G and S are apart.
 static const char *_LpeAov(const std::string &e)
 {
     if (e == "CO" || e == "C<O>")
@@ -117,7 +119,7 @@ static const char *_LpeAov(const std::string &e)
     if (e == "C[LO]" || e == "C[OL]" || e == "CL")
         return "punkray:directEmission";
     static const std::regex re(
-        R"(C(?:<([RT.])(D|G|S|\[GS\]|\[SG\])>|(V)|(D|G|S|\[GS\]|\[SG\]))(\.\*|\.\+|)(?:L|\[LO\]|\[OL\]))");
+        R"(C(?:<([RT.])(D|G|\[GS\]|\[SG\])>|(V)|(D|G|\[GS\]|\[SG\]))(\.\*|\.\+|)(?:L|\[LO\]|\[OL\]))");
     std::smatch m;
     if (!std::regex_match(e, m, re))
         return nullptr;
@@ -167,6 +169,20 @@ static std::string _LightGroupAov(const std::string &e)
     return std::string();
 }
 
+// Any other light path expression goes to pbrt as it is (CLOSUREPLAN 2c.2): "lpe:<expression>", or empty when it
+// isn't one, with the reason in the log.
+static std::string _ExpressionAov(std::string e)
+{
+    std::replace(e.begin(), e.end(), '"', '\'');
+    std::string why = "this build has no expressions";
+#ifdef PUNKRAY_CLOSURE_CHECK
+    if (HdPunkRay_LpeValid(e, &why))
+        return "lpe:" + e;
+#endif
+    PUNKRAY_WARN("light path expression %s: %s", e.c_str(), why.c_str());
+    return std::string();
+}
+
 static std::string _AovSetting(HdRenderPassAovBinding const &b, const char *key)
 {
     auto it = b.aovSettings.find(TfToken(key));
@@ -212,7 +228,8 @@ static std::string _PbrtAov(_AovKind k, HdRenderPassAovBinding const &b, int *n)
                 return a;
         if (const char *a = _LpeAov(source))
             return a;
-        return _LightGroupAov(source);
+        const std::string group = _LightGroupAov(source);
+        return group.empty() ? _ExpressionAov(source) : group;
     }
     default: break;
     }
@@ -243,7 +260,7 @@ static _AovKind _ClassifyAov(HdRenderPassAovBinding const &b)
                 e += c;
         if (_BeautyLpe(e))
             return _AovKind::Color;
-        return _LpeAov(e) || !_LightGroupAov(e).empty() ? _AovKind::Lpe : _AovKind::Other;
+        return _LpeAov(e) || !_LightGroupAov(e).empty() || !_ExpressionAov(e).empty() ? _AovKind::Lpe : _AovKind::Other;
     }
     if (source == "C" || source == "Ci" || source == "color" || source == "beauty" ||
         source == HdAovTokens->color.GetString())
@@ -340,6 +357,7 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
         std::string var;  // the render var (bake filters name these)
     };
     std::vector<AovOut> aovOuts;
+    std::vector<std::string> lpes;
     std::vector<std::string> aovNames;
     bool wantCoverage = false;
     HdPunkRayRenderBuffer *primId = nullptr, *instanceId = nullptr;
@@ -375,7 +393,19 @@ void HdPunkRayRenderPass::_Execute(HdRenderPassStateSharedPtr const &state,
             continue;
         const _AovKind kind = _ClassifyAov(b);
         int nComp = 0;
-        if (const std::string name = _PbrtAov(kind, b, &nComp); !name.empty()) {
+        if (std::string name = _PbrtAov(kind, b, &nComp); !name.empty()) {
+            // An expression: pbrt's name for it is its number; aovNames has "punkray:lpe:<number>=<expression>".
+            if (name.compare(0, 4, "lpe:") == 0) {
+                const std::string e = name.substr(4);
+                size_t i = std::find(lpes.begin(), lpes.end(), e) - lpes.begin();
+                name = "punkray:lpe:" + std::to_string(i);
+                aovOuts.push_back({pb, kind, 0.f, name, nComp, _BakeVarName(b)});
+                if (i == lpes.size()) {
+                    lpes.push_back(e);
+                    aovNames.push_back(name + "=" + e);
+                }
+                continue;
+            }
             aovOuts.push_back({pb, kind, 0.f, name, nComp, _BakeVarName(b)});
             if (std::find(aovNames.begin(), aovNames.end(), name) == aovNames.end())
                 aovNames.push_back(name);

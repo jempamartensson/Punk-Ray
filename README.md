@@ -216,7 +216,7 @@ over the camera shutter (meshes and point instances) and deformation blur for me
 points are time-sampled, with N keys for curved motion, and camera motion (two keys);
 color, depth, primId and instanceId AOVs (viewport selection, including point instances).
 Render vars (husk, Render Var LOPs): first-hit P, N, Ng, albedo, uv, depth; light-path
-AOVs (`C<RD>.*L`, `C<RS>.*L`, ... or `punkray:diffuse`, `punkray:specularDirect`, ...; `CD.*L` and
+AOVs (`C<RD>.*L`, `C<R[GS]>.*L`, ... or `punkray:diffuse`, `punkray:specularDirect`, ...; `CD.*L` and
 `C[GS].*L`, or `punkray:anyDiffuse` and `punkray:anySpecular`, take reflected and transmitted light together); and
 light groups: give lights a group (`pbrt:lightGroup` on the light's pbrt tab, or Karma's LPE
 Tag; emissive objects through the `pbrt:lightGroup` primvar) and ask for `C.*<L.'key'>` (or
@@ -378,6 +378,17 @@ object in the scene has a priority, every glass-like (dielectric) object without
 standard_surface transmission colour with a depth) is the medium inside the water only.
 Not yet: volume materials other than the Karma pyro shader,
 in-memory Houdini volumes (write VDBs to disk).
+
+Any other light path expression works too (up to 16 per render), in the usual notation: `C` the camera; a
+vertex `<RD>`, `<TG>`, `<R[GS]>`, `<.D>`, `V` (type R, T or V, then scattering D, G or S), or a letter alone;
+the end `L` (lights and the sky), `O` (emission, also lights that are seen) or `B` (the sky alone);
+`.` any vertex, `[...]` one of, `[^...]` none of, `(a|b)`, `*`, `+`, `?`, `{n,m}`. Layers have labels:
+`<R.'coat'>`, `<R.'sheen'>`, `<R.'base'>`; light groups go on the light: `<L.'key'>`. Examples:
+`CDS+L` caustics, `C<TS>+<RD>.*L` diffuse surfaces seen through glass, `C<R.'coat'>.*L` the coat. A wrong
+expression is reported with the character where it goes wrong. As in Karma's own render vars, `C<RG>.*L` and the
+other short forms with a `G` alone take mirrors too; everywhere else `G` and `S` are apart.
+The coat, the sheen and the specular under them are also there as `punkray:coat`, `punkray:sheen` and
+`punkray:baseSpecular` (each also `...Direct`, `...Indirect`); they add up to `punkray:specular`.
 
 ## Troubleshooting
 
