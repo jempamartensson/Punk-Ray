@@ -532,6 +532,7 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
     _ownName = name;
     // Bubbles in water are in the water.
     _insideDielectrics = own(8) > 0 || (own(8) < 0 && amount && bubbles);
+    _insideDielectricsSet = own(8) >= 0;
     _phase = phase;
     _particleAmount = amount;
     _sizeField = sizes;

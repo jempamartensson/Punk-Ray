@@ -95,6 +95,31 @@ far more than large ones: the same water in drops half the size scatters twice a
 - With a Radius Field, sizes from 0.05 to 2000 micrometres across have their own scattering pattern; larger ones use that of 2000.
 - The first render computes a table for each size it meets, once: with a Radius Field that can take a few minutes.
 
+## Straight from a simulation
+
+Punk Ray knows these field names. A volume with one of them needs no settings:
+
+| Field | What it is | Goes with |
+|---|---|---|
+| `bubble_fraction` | share of the water that is air, 0 to 1 | `bubble_radius` |
+| `spray_fraction` | share of the air that is water | `droplet_radius` |
+| `foam_fraction` | share of space that is foam | `foam_bubble_radius` |
+| `soot_fraction` | share of space that is soot: fire | `temperature`, in kelvin |
+
+The radius is in metres, and optional: without it bubbles and foam are 1 millimetre across and drops 0.2. Settings on the object still win, and
+**Density Is** `none` turns this off. Each kind needs a volume of its own. For fire, and for a scene that isn't in metres, still set
+**Metres per Unit**.
+
+In Houdini, the SOP **Punk Ray Simulation Fields** makes them:
+
+1. Connect the particles of a Whitewater Solver to the first input, the volumes of a pyro simulation to the second, or only one of them.
+2. Set **Voxel Size** to about the whitewater scale. The amounts of air and water don't depend on it.
+3. Set how much there is. A whitewater simulation doesn't know this, its `pscale` is only the distance between particles, so the tool asks:
+   **Air Where Packed** is the share of air where the particles are as close as they get. Judge it by eye.
+4. For fire, set **Kelvin per Unit** and **Soot at Density 1**.
+5. Bring it into Solaris with a SOP Import: each kind becomes a volume of its own. Save the scene with a USD ROP and render that with husk. Punk
+   Ray can't read volumes from Houdini's memory, so for the viewport write a `.vdb` and load it with a Volume LOP.
+
 ## Piles of foam
 
 Foam is bubbles that touch, with a little water between them. For foam that is deep or has a shape of its own, use a volume:

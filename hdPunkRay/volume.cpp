@@ -11,6 +11,8 @@
 #include "pxr/imaging/hd/tokens.h"
 #include "pxr/usd/sdf/assetPath.h"
 
+#include <cstring>
+#include <iterator>
 #include <cstdio>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -110,6 +112,22 @@ void HdPunkRayVolume::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
     *dirtyBits &= ~HdChangeTracker::AllSceneDirtyBits;
 }
 
+namespace {
+// CLOSUREPLAN V7, the field contract: a volume whose field has one of these names
+// needs no settings. All are shares of space (0-1); the radius is in metres, the
+// temperature in kelvin. The prim's own pbrt:particleAmount (also "none") or a
+// Karma pyro material replaces it, and its other settings replace the defaults here.
+struct SimField {
+    const char *name, *amount, *particle, *radius;
+    float diameter;  // micrometres, without a radius field
+};
+const SimField kSimFields[] = {
+    {"bubble_fraction", "volumefraction", "bubble", "bubble_radius", 1000},
+    {"spray_fraction", "volumefraction", "water", "droplet_radius", 200},
+    {"foam_fraction", "foam", "", "foam_bubble_radius", 1000},
+    {"soot_fraction", "soot", "", "", 0}};
+}  // namespace
+
 // The density field is the one named "density", or the first; "temperature"
 // is optional. A Karma pyro material names its own density and fire (emission)
 // fields; its medium parameters are read when the scene is written (material
@@ -131,6 +149,29 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
             }
         }
     }
+    // (_phase holds the prim's own settings, as pbrt's parameters.)
+    _simField = -1;
+    TfToken sizeName(_particleAmount ? _sizeField : std::string());
+    bool karma = false;
+    if (!GetMaterialId().IsEmpty())
+        if (auto *m = static_cast<HdPunkRayMaterial *>(
+                index.GetSprim(HdPrimTypeTokens->material, GetMaterialId())))
+            karma = !m->GetDesc().volumeParams.empty();
+    if (!karma && _phase.find(" particleamount\"") == std::string::npos) {
+        int found = 0;
+        for (const HdVolumeFieldDescriptor &fd : _fields)
+            for (int i = 0; i < int(std::size(kSimFields)); ++i)
+                if (fd.fieldName == kSimFields[i].name && ++found == 1)
+                    _simField = i;
+        if (found > 1)
+            PUNKRAY_WARN("hdPunkRay: %s holds several simulation fields; only %s renders. Give each "
+                         "its own volume (SOP attribute usdvolumepath).", GetId().GetText(),
+                         kSimFields[_simField].name);
+        if (_simField >= 0) {
+            densityName = TfToken(kSimFields[_simField].name);
+            sizeName = TfToken(_sizeField.empty() ? kSimFields[_simField].radius : _sizeField);
+        }
+    }
     std::string densityFile, densityGrid, temperatureFile, temperatureGrid, sizeFile, sizeGrid;
     for (const HdVolumeFieldDescriptor &fd : _fields) {
         auto *field = dynamic_cast<HdPunkRayField *>(index.GetBprim(fd.fieldPrimType, fd.fieldId));
@@ -140,7 +181,7 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         field->Get(&file, &grid);
         if (grid.empty())
             grid = fd.fieldName.GetString();
-        if (_particleAmount && !_sizeField.empty() && fd.fieldName == _sizeField) {
+        if (!sizeName.IsEmpty() && fd.fieldName == sizeName) {
             sizeFile = file;
             sizeGrid = grid;
         } else if (!temperatureName.IsEmpty() && fd.fieldName == temperatureName) {
@@ -169,7 +210,7 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         const bool sameFile = !temperatureFile.empty() && temperatureFile == densityFile;
         hasTemperature = sameFile;
         hasSize = !sizeFile.empty() && sizeFile == densityFile;
-        if (_particleAmount && !_sizeField.empty() && !hasSize)
+        if (!_sizeField.empty() && !sizeName.IsEmpty() && !hasSize)
             PUNKRAY_WARN("hdPunkRay: %s: the size field \"%s\" isn't a field of the volume in the "
                          "density's file; the particle diameter is used everywhere.",
                          GetId().GetText(), _sizeField.c_str());
@@ -245,12 +286,27 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
              "%.9g %.9g %.9g  %.9g %.9g %.9g  %.9g %.9g %.9g  %.9g %.9g %.9g]\n",
              lo[0], lo[1], lo[2], hi[0], lo[1], lo[2], hi[0], hi[1], lo[2], lo[0], hi[1], lo[2],
              lo[0], lo[1], hi[2], hi[0], lo[1], hi[2], hi[0], hi[1], hi[2], lo[0], hi[1], hi[2]);
+    // The prim's own settings, and what its field's name says where they are silent.
+    const SimField *sim = _simField >= 0 ? &kSimFields[_simField] : nullptr;
+    std::string phase = _phase;
+    if (sim) {
+        auto add = [&](const char *type, const std::string &key, const std::string &value) {
+            if (_phase.find(" " + key + "\"") == std::string::npos)
+                phase += std::string(" \"") + type + " " + key + "\" " + value;
+        };
+        add("string", "particleamount", HdPunkRay_Quote(sim->amount));
+        if (sim->particle[0])
+            add("string", "particle", HdPunkRay_Quote(sim->particle));
+        if (sim->diameter > 0)
+            add("float", "particlediameter", std::to_string(sim->diameter));
+    }
+    const bool amount = _particleAmount || sim;
     os << "# " << GetId().GetString() << "\nAttributeBegin\n  Transform "
        << HdPunkRay_Matrix(xf) << "\n  MakeNamedMedium " << HdPunkRay_Quote(name)
        << " \"string type\" \"nanovdb\" \"string filename\" " << HdPunkRay_Quote(_nvdb);
     std::string volumeParams;
     // (An amount of particles says all a smoke shader would.)
-    if (!_particleAmount && !GetMaterialId().IsEmpty())
+    if (!amount && !GetMaterialId().IsEmpty())
         if (auto *m = static_cast<HdPunkRayMaterial *>(
                 index.GetSprim(HdPrimTypeTokens->material, GetMaterialId())))
             volumeParams = m->GetDesc().volumeParams;
@@ -264,7 +320,7 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
     } else {
         os << " \"rgb sigma_a\" " << HdPunkRay_Rgb(sigmaA) << " \"rgb sigma_s\" "
            << HdPunkRay_Rgb(sigmaS) << " \"float scale\" " << density;
-        if (_phase.find("particleamount\" \"soot\"") != std::string::npos) {
+        if (phase.find("particleamount\" \"soot\"") != std::string::npos) {
             // CLOSUREPLAN V3: glows by itself; its own scale and offset (in _phase) make kelvin.
             if (!_hasTemperature)
                 PUNKRAY_WARN("hdPunkRay: %s: soot without a \"temperature\" field in the density's file "
@@ -280,14 +336,14 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
         os << " \"integer punkraylimitset\" " << set;
     if (!_ownName.empty())
         os << " \"string punkrayaov\" " << HdPunkRay_Quote(_ownName);
-    os << _phase;
-    if (_particleAmount) {
+    os << phase;
+    if (amount) {
         os << " \"float particlemetersperunit\" " << _particleMeters;
-        if (_hasSize)  // a radius in scene units
+        if (_hasSize)  // a radius in scene units, or in metres (the contract's)
             os << " \"string particlesizegrid\" \"size\" \"float particlesizescale\" "
-               << 2e6 * _particleMeters;
+               << 2e6 * (sim && _sizeField.empty() ? 1 : _particleMeters);
     }
-    if (_insideDielectrics)
+    if (_insideDielectrics || (sim && !_insideDielectricsSet && !std::strcmp(sim->particle, "bubble")))
         os << " \"bool punkrayindielectric\" true";
     os << "\n  MediumInterface " << HdPunkRay_Quote(name) << " \"\"\n  Material \"interface\"\n"
        << box << "AttributeEnd\n";

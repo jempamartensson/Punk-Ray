@@ -679,6 +679,7 @@ protected:
     // Primvar pbrt:insideDielectrics: this volume is also inside nested glass and liquids
     // (bubbles, sediment); without it their interiors replace it (CLOSUREPLAN V1).
     bool _insideDielectrics = false;
+    bool _insideDielectricsSet = false;  // (by the prim itself)
     // CLOSUREPLAN V5: pbrt:particleAmount is on (the density is an amount of particles);
     // the field with their radius in scene units, and metres per scene unit.
     bool _particleAmount = false;
@@ -1036,6 +1037,9 @@ private:
     mutable std::string _nvdb;       // converted density (+ temperature) grids
     mutable GfRange3d _bbox;         // density's active voxels, volume object space
     mutable bool _hasTemperature = false;
+    // CLOSUREPLAN V7: the simulation field the volume's fields name (an index into
+    // volume.cpp's kSimFields), or -1. Under _mutex.
+    mutable int _simField = -1;
     mutable bool _hasSize = false;  // _nvdb has the particles' sizes (_sizeField)
     const int _slot;  // which size its box has (HdPunkRayRenderDelegate::VolumeSlot)
 };
