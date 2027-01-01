@@ -287,6 +287,12 @@ struct HdPunkRayMaterialDesc {
     // medium (pbrt patch 35) and the fields it reads. Empty: not a pyro material.
     std::string volumeParams;
     TfToken densityField, fireField;
+    // From MaterialX's volume nodes instead: their phase function (the prim's own
+    // pbrt:phase wins), what of them isn't rendered, and whether a mesh's interior
+    // (mediumName) was meant to read fields, which a mesh doesn't have.
+    std::string volumePhase;
+    std::vector<std::string> volumeNotes;
+    bool volumeMaterialX = false, mediumReadsFields = false;
     // Infrared reflectance (pbrt patch 38): the diffuse reflectance above the
     // red edge (nm), for infrared renders; < 0: the RGB fit continues.
     float irReflectance = -1.f;

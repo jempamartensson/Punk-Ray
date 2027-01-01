@@ -410,7 +410,8 @@ void _FoldConstants(HdMaterialNetwork2 *net, HdPunkRayRenderDelegate *delegate)
         HdMaterialNode2 &n = kv.second;
         const std::string &t = n.nodeTypeId.GetString();
         auto has = [&](const char *w) { return t.find(w) != std::string::npos; };
-        if (t != "UsdPreviewSurface" && !has("surface") && !has("bsdf") && !has("edf") && !has("vdf"))
+        if (t != "UsdPreviewSurface" && !has("surface") && !has("bsdf") && !has("edf") && !has("vdf") &&
+            !has("_volumeshader"))
             continue;
         std::vector<TfToken> done;
         for (auto const &c : n.inputConnections) {
@@ -2372,6 +2373,286 @@ bool HdPunkRay_PyroVolume(const HdMaterialNetwork2 &net, const HdMaterialNode2 &
     return true;
 }
 
+// MaterialX volume shading (ND_volume and its VDFs and EDFs; CLOSUREPLAN V7). Karma
+// (22.0.508) renders none of it, so this follows MaterialX's definition: absorption and
+// scattering per unit length, the EDF radiance emitted per unit length. Every input is
+// worked out as constant + slope x one field of the volume, which pbrt's media take as
+// they are. What doesn't fit that form is named in a warning.
+namespace {
+
+struct _Linear {
+    GfVec3f k{0, 0, 0}, s{0, 0, 0};
+    TfToken field;       // empty: constant
+    float outside = 0;   // the field's value where there is no field (a mesh)
+};
+
+struct _VolumeShading {
+    _Linear absorption, emission;
+    std::vector<std::pair<_Linear, float>> lobes;  // scattering, anisotropy
+};
+
+struct _VolumeGraph {
+    _Net net;
+    std::set<std::string> notes;
+
+    _Linear Add(const _Linear &a, const _Linear &b, float sign = 1) {
+        if (!a.field.IsEmpty() && !b.field.IsEmpty() && a.field != b.field) {
+            notes.insert("a sum of two fields (" + a.field.GetString() + ", " + b.field.GetString() +
+                         "): only the first counts");
+            return a;
+        }
+        _Linear r = a.field.IsEmpty() ? b : a;
+        r.k = a.k + sign * b.k;
+        r.s = a.s + sign * b.s;
+        return r;
+    }
+    _Linear Mul(const _Linear &a, const _Linear &b) {
+        if (!a.field.IsEmpty() && !b.field.IsEmpty()) {
+            notes.insert("a product of fields (" + a.field.GetString() + ", " + b.field.GetString() +
+                         "): only the first counts");
+            return a;
+        }
+        const _Linear &f = a.field.IsEmpty() ? b : a, &c = a.field.IsEmpty() ? a : b;
+        _Linear r = f;
+        r.k = GfCompMult(f.k, c.k);
+        r.s = GfCompMult(f.s, c.k);
+        return r;
+    }
+    static _Linear Const(GfVec3f v) { _Linear r; r.k = v; return r; }
+    _Linear OneMinus(const _Linear &a) { return Add(Const(GfVec3f(1)), a, -1); }
+
+    _Linear Input(const HdMaterialNode2 &n, const char *name, float def, int depth = 0) {
+        if (const HdMaterialNode2 *up = net.Upstream(n, TfToken(name)))
+            return Node(*up, def, depth + 1);
+        const VtValue v = _Param(n, name);
+        return Const(v.IsHolding<GfVec3f>() ? v.UncheckedGet<GfVec3f>()
+                                            : GfVec3f(_Float(n, name, def)));
+    }
+    _Linear Node(const HdMaterialNode2 &n, float def, int depth) {
+        const std::string &t = n.nodeTypeId.GetString();
+        if (depth < 64) {
+            if (TfStringStartsWith(t, "ND_geompropvalue")) {
+                std::string field;
+                int width = 1;
+                GfVec4f outside(0);
+                _PrimvarReader(n, &field, &width, &outside);
+                if (width == 1) {
+                    _Linear r;
+                    r.s = GfVec3f(1);
+                    r.field = TfToken(field);
+                    r.outside = outside[0];
+                    return r;
+                }
+                notes.insert("the field \"" + field + "\" read as a colour or vector");
+                return Const(GfVec3f(def));
+            }
+            if (_Is(&n, "ND_constant_"))
+                return Input(n, "value", 0, depth);
+            if (_Is(&n, "ND_convert_") || _Is(&n, "ND_dot_"))
+                return Input(n, "in", 0, depth);
+            if (_Is(&n, "ND_add_"))
+                return Add(Input(n, "in1", 0, depth), Input(n, "in2", 0, depth));
+            if (_Is(&n, "ND_subtract_"))
+                return Add(Input(n, "in1", 0, depth), Input(n, "in2", 0, depth), -1);
+            if (_Is(&n, "ND_multiply_"))
+                return Mul(Input(n, "in1", 0, depth), Input(n, "in2", 1, depth));
+            if (_Is(&n, "ND_mix_")) {
+                const _Linear m = Input(n, "mix", 0, depth);
+                return Add(Mul(Input(n, "fg", 0, depth), m),
+                           Mul(Input(n, "bg", 0, depth), OneMinus(m)));
+            }
+            if (_Is(&n, "ND_divide_")) {
+                _Linear d = Input(n, "in2", 1, depth);
+                if (d.field.IsEmpty()) {
+                    for (int i = 0; i < 3; ++i)
+                        d.k[i] = d.k[i] != 0 ? 1 / d.k[i] : 0;
+                    return Mul(Input(n, "in1", 0, depth), d);
+                }
+            }
+        }
+        notes.insert(t);
+        return Const(GfVec3f(def));
+    }
+
+    void Scale(_VolumeShading *v, const _Linear &f) {
+        v->absorption = Mul(v->absorption, f);
+        v->emission = Mul(v->emission, f);
+        for (auto &l : v->lobes)
+            l.first = Mul(l.first, f);
+    }
+    _VolumeShading Sum(_VolumeShading a, const _VolumeShading &b) {
+        a.absorption = Add(a.absorption, b.absorption);
+        a.emission = Add(a.emission, b.emission);
+        for (auto const &l : b.lobes) {
+            auto same = std::find_if(a.lobes.begin(), a.lobes.end(),
+                                     [&](auto const &x) { return x.second == l.second; });
+            if (same == a.lobes.end())
+                a.lobes.push_back(l);
+            else
+                same->first = Add(same->first, l.first);
+        }
+        return a;
+    }
+    // The VDF, EDF or volume shader on an input.
+    _VolumeShading Shading(const HdMaterialNode2 &n, const char *input, int depth = 0) {
+        const HdMaterialNode2 *up = net.Upstream(n, TfToken(input));
+        return up && depth < 64 ? Closure(*up, depth + 1) : _VolumeShading();
+    }
+    _VolumeShading Closure(const HdMaterialNode2 &n, int depth = 0) {
+        _VolumeShading r;
+        const bool mix = _Is(&n, "ND_mix_"), add = _Is(&n, "ND_add_"),
+                   multiply = _Is(&n, "ND_multiply_");
+        if (_Is(&n, "ND_volumematerial"))
+            return Shading(n, "volumeshader", depth);
+        if (_Is(&n, "ND_dot_"))
+            return Shading(n, "in", depth);
+        if (_Is(&n, "ND_volume"))
+            return Sum(Shading(n, "vdf", depth), Shading(n, "edf", depth));
+        if (_Is(&n, "ND_absorption_vdf") || _Is(&n, "ND_anisotropic_vdf")) {
+            r.absorption = Input(n, "absorption", 0);
+            if (_Is(&n, "ND_anisotropic_vdf")) {
+                if (net.Upstream(n, TfToken("anisotropy")))
+                    notes.insert("an anisotropy that varies");
+                r.lobes.push_back({Input(n, "scattering", 0),
+                                   std::min(std::max(_Float(n, "anisotropy", 0), -.99f), .99f)});
+            }
+        } else if (_Is(&n, "ND_uniform_edf")) {
+            r.emission = Input(n, "color", 1);
+        } else if (add) {
+            r = Sum(Shading(n, "in1", depth), Shading(n, "in2", depth));
+        } else if (multiply) {
+            r = Shading(n, "in1", depth);
+            Scale(&r, Input(n, "in2", 1));
+        } else if (mix) {
+            const _Linear m = Input(n, "mix", 0);
+            r = Shading(n, "fg", depth);
+            _VolumeShading bg = Shading(n, "bg", depth);
+            Scale(&r, m);
+            Scale(&bg, OneMinus(m));
+            r = Sum(r, bg);
+        } else
+            notes.insert(n.nodeTypeId.GetString());
+        return r;
+    }
+};
+
+GfVec3f _NotNegative(GfVec3f c)
+{
+    for (int i = 0; i < 3; ++i)
+        c[i] = std::isfinite(c[i]) ? std::max(c[i], 0.f) : 0.f;
+    return c;
+}
+
+}  // namespace
+
+// Whether `node` (the network's volume terminal) is MaterialX volume shading. Fills what
+// a Volume prim takes (volumeParams, its fields) and, as `inside`, the evenly filled
+// interior of a mesh.
+static bool _MaterialXVolume(const HdMaterialNetwork2 &net, const HdMaterialNode2 &node,
+                             const std::string &mediumName, HdPunkRayMaterialDesc *d,
+                             HdPunkRayMaterialDesc *inside)
+{
+    if (!_Is(&node, "ND_volume") && node.nodeTypeId.GetString().find("volumeshader") == std::string::npos)
+        return false;
+    _VolumeGraph graph{_Net{net}, {}};
+    const _VolumeShading v = graph.Closure(node);
+    auto luminance = [](const GfVec3f &c) { return .2126f * c[0] + .7152f * c[1] + .0722f * c[2]; };
+    // `coefficient`: a constant + slope x field as the one colour the medium takes.
+    auto shade = [&](auto coefficient, std::string *sigmas, std::string *phase, float *g) {
+        GfVec3f sigS(0);
+        // Two lobes as they are; more are merged from the least different on.
+        std::vector<std::pair<float, float>> lobes;  // anisotropy, weight
+        for (auto const &l : v.lobes) {
+            const GfVec3f c = _NotNegative(coefficient(l.first));
+            sigS += c;
+            if (luminance(c) > 0)
+                lobes.push_back({l.second, luminance(c)});
+        }
+        std::sort(lobes.begin(), lobes.end());
+        if (lobes.size() > 2)
+            graph.notes.insert("more than two anisotropies: the nearest are averaged");
+        while (lobes.size() > 2) {
+            size_t j = 0;
+            for (size_t i = 1; i + 1 < lobes.size(); ++i)
+                if (lobes[i + 1].first - lobes[i].first < lobes[j + 1].first - lobes[j].first)
+                    j = i;
+            const float w = lobes[j].second + lobes[j + 1].second;
+            lobes[j].first = (lobes[j].first * lobes[j].second +
+                              lobes[j + 1].first * lobes[j + 1].second) / w;
+            lobes[j].second = w;
+            lobes.erase(lobes.begin() + j + 1);
+        }
+        *g = lobes.empty() ? 0 : lobes[0].first;
+        if (lobes.size() == 2)
+            *phase = TfStringPrintf(" \"string phase\" \"doublehg\" \"float g2\" %.9g \"float phaseweight\" %.9g",
+                                    lobes[1].first,
+                                    lobes[1].second / (lobes[0].second + lobes[1].second));
+        *sigmas = _MediumSpectrum("sigma_a", _NotNegative(coefficient(v.absorption))) +
+                  _MediumSpectrum("sigma_s", sigS);
+    };
+    std::string sigmas, phase;
+    float g = 0;
+
+    // A mesh: no fields, their defaults count.
+    bool reads = !v.absorption.field.IsEmpty() || !v.emission.field.IsEmpty();
+    for (auto const &l : v.lobes)
+        reads |= !l.first.field.IsEmpty();
+    shade([](const _Linear &c) { return c.k + c.outside * c.s; }, &sigmas, &phase, &g);
+    std::ostringstream m;
+    m << "MakeNamedMedium " << HdPunkRay_Quote(mediumName) << " \"string type\" \"homogeneous\"" << sigmas
+      << " \"float scale\" 1 \"float g\" " << g << phase;
+    const GfVec3f glow = _NotNegative(v.emission.k + v.emission.outside * v.emission.s);
+    if (glow != GfVec3f(0))
+        m << " \"rgb Le\" " << HdPunkRay_Rgb(glow) << " \"bool punkrayglow\" true";
+    m << "\n";
+    inside->type = "interface";
+    inside->writeReflectance = false;
+    inside->mediumName = mediumName;
+    inside->textures = m.str();
+    inside->mediumReadsFields = reads;
+
+    // A volume: what reads no field goes by the density.
+    auto used = [](const _Linear &c) { return c.k != GfVec3f(0) || c.s != GfVec3f(0); };
+    auto fieldOf = [](const _Linear &c) { return c.field.IsEmpty() ? TfToken("density") : c.field; };
+    TfToken field;
+    for (auto const &l : v.lobes)
+        if (used(l.first) && field.IsEmpty())
+            field = fieldOf(l.first);
+    if (field.IsEmpty())
+        field = used(v.absorption) || !used(v.emission) ? fieldOf(v.absorption) : fieldOf(v.emission);
+    auto slope = [&](const _Linear &c) {
+        if (used(c) && !c.field.IsEmpty() && c.k != GfVec3f(0))
+            graph.notes.insert("a constant added to the field \"" + c.field.GetString() + "\"");
+        return c.field.IsEmpty() ? c.k : c.s;
+    };
+    phase.clear();
+    shade([&](const _Linear &c) {
+        if (used(c) && fieldOf(c) != field) {
+            graph.notes.insert("absorption and scattering from different fields (only \"" +
+                               field.GetString() + "\" counts)");
+            return GfVec3f(0);
+        }
+        return slope(c);
+    }, &sigmas, &phase, &g);
+    std::ostringstream os;
+    os << sigmas << " \"float scale\" 1 \"float g\" " << g << " \"bool punkraypyro\" true";
+    d->densityField = field;
+    const GfVec3f e = _NotNegative(slope(v.emission));
+    if (e != GfVec3f(0)) {
+        // Fire of one colour whose strength is the field's value (up to a million).
+        os << " \"bool punkrayfire\" true \"float punkrayfireintscale\" 1e6"
+              " \"float punkrayfireintrange\" [0 1e6] \"integer punkrayfirecolormode\" 0"
+              " \"rgb punkrayfirecolor0\" " << HdPunkRay_Rgb(e)
+           << " \"rgb punkrayfirecolor1\" " << HdPunkRay_Rgb(e);
+        d->fireField = fieldOf(v.emission);
+    }
+    d->volumeParams = os.str();
+    d->volumePhase = phase;
+    d->volumeNotes.assign(graph.notes.begin(), graph.notes.end());
+    d->volumeMaterialX = true;
+    return true;
+}
+
 HdPunkRayMaterial::HdPunkRayMaterial(SdfPath const &id, HdPunkRayRenderDelegate *delegate)
     : HdMaterial(id), _delegate(delegate) {}
 
@@ -2401,12 +2682,18 @@ void HdPunkRayMaterial::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *rend
     // MaterialX nodes. Both versions take the pyro volume from either.
     for (auto *d : {&result, &preview}) {
         const HdPunkRayMaterialDesc &o = d == &result ? preview : result;
-        if (d->volumeParams.empty() && !o.volumeParams.empty()) {
+        if ((d->volumeParams.empty() || (d->volumeMaterialX && !o.volumeMaterialX)) && !o.volumeParams.empty()) {
             d->volumeParams = o.volumeParams;
             d->densityField = o.densityField;
             d->fireField = o.fireField;
+            d->volumePhase = o.volumePhase;
+            d->volumeNotes = o.volumeNotes;
+            d->volumeMaterialX = o.volumeMaterialX;
         }
     }
+    if (!result.volumeNotes.empty())
+        PUNKRAY_WARN("hdPunkRay: %s: not in Punk Ray's volumes: %s", GetId().GetText(),
+                     TfStringJoin(result.volumeNotes, ", ").c_str());
     {
         std::lock_guard<std::mutex> l(_mutex);
         _desc = result;
@@ -2720,34 +3007,19 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
         for (auto const &kv : net2.nodes)
             if (HdPunkRay_PyroVolume(net2, kv.second, GetId(), &volume))
                 break;
-        // Volume-only material (no surface; MaterialX ND_volume with an
-        // absorption_vdf / anisotropic_vdf): an invisible boundary ("interface")
-        // around a homogeneous interior medium, coefficients per unit length.
-        const HdMaterialNode2 *vol = nullptr;
-        if (!surf) {
+        // MaterialX volume shading. Without a surface, a mesh is an invisible
+        // boundary ("interface") around an evenly filled interior.
+        HdPunkRayMaterialDesc inside;
+        bool hasInside = false;
+        if (volume.volumeParams.empty()) {
             auto vt = net2.terminals.find(HdMaterialTerminalTokens->volume);
-            if (vt != net2.terminals.end()) {
-                auto it = net2.nodes.find(vt->second.upstreamNode);
-                if (it != net2.nodes.end() && _Is(&it->second, "ND_volume"))
-                    vol = _Net{net2}.Upstream(it->second, TfToken("vdf"));
-            }
+            if (vt != net2.terminals.end())
+                if (const HdMaterialNode2 *n = _Net{net2}.Node(vt->second.upstreamNode))
+                    hasInside = _MaterialXVolume(net2, *n, TfMakeValidIdentifier(GetId().GetString()) +
+                                                 "_interior", &volume, &inside);
         }
-        if (vol && (_Is(vol, "ND_absorption_vdf") || _Is(vol, "ND_anisotropic_vdf"))) {
-            const bool aniso = _Is(vol, "ND_anisotropic_vdf");
-            const GfVec3f sigA = _Color(*vol, "absorption", GfVec3f(0));
-            const GfVec3f sigS = aniso ? _Color(*vol, "scattering", GfVec3f(0)) : GfVec3f(0);
-            const float g = aniso ? _Float(*vol, "anisotropy", 0) : 0;
-            HdPunkRayMaterialDesc d;
-            d.type = "interface";
-            d.writeReflectance = false;
-            d.mediumName = TfMakeValidIdentifier(GetId().GetString()) + "_interior";
-            std::ostringstream m;
-            m << "MakeNamedMedium " << HdPunkRay_Quote(d.mediumName)
-              << " \"string type\" \"homogeneous\"" << _MediumSpectrum("sigma_a", sigA)
-              << _MediumSpectrum("sigma_s", sigS) << " \"float scale\" 1 \"float g\" "
-              << std::min(std::max(g, -0.99f), 0.99f) << "\n";
-            d.textures = m.str();
-            result = d;
+        if (!surf && hasInside) {
+            result = inside;
         } else if (surf) {
             std::string pfx = TfMakeValidIdentifier(GetId().GetString());
             _Builder b{_Net{net2}, pfx, HdPunkRayMaterialDesc{}, 0, _delegate};
@@ -3481,6 +3753,9 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
     result.volumeParams = volume.volumeParams;
     result.densityField = volume.densityField;
     result.fireField = volume.fireField;
+    result.volumePhase = volume.volumePhase;
+    result.volumeNotes = volume.volumeNotes;
+    result.volumeMaterialX = volume.volumeMaterialX;
     return result;
 }
 
@@ -3682,6 +3957,9 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         d.volumeParams = plain.volumeParams;
         d.densityField = plain.densityField;
         d.fireField = plain.fireField;
+        d.volumePhase = plain.volumePhase;
+        d.volumeNotes = plain.volumeNotes;
+        d.volumeMaterialX = plain.volumeMaterialX;
         if (HdPunkRay_HasEnv("DUMP_MATERIALS"))
             fprintf(stderr, "hdPunkRay layers %s: %s\n", id.c_str(), d.otherParams.c_str());
         return d;

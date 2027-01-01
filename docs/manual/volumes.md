@@ -140,6 +140,27 @@ where the foam is thicker than about a pixel, or where you see it from the side.
 How well this is known: how far light gets in foam was measured for 0.8 to 30% liquid, its absorption for 4 to 20%. Single bubbles don't
 show, and foam only a bubble or two thick is a rough estimate.
 
+## MaterialX volume nodes
+
+Houdini's MtlX Volume (`mtlxvolume`) describes what a volume absorbs, scatters and gives off. Assign it to a volume, or
+to a closed mesh, which it then fills evenly with no surface of its own. Karma renders nothing with these nodes, so there is
+no Karma picture to compare with; Punk Ray follows MaterialX's definition.
+
+- **MtlX Anisotropic VDF** and **MtlX Absorption VDF** (input `vdf`): absorption and scattering per scene unit.
+  Anisotropy bends the scattered light forwards (up to 1) or backwards (down to -1). Two anisotropies added or mixed are
+  kept as two lobes.
+- **MtlX Uniform EDF** (input `edf`): light given off per scene unit. A glowing gas 2 units deep with colour .4 has a
+  brightness of .8. It needs no absorption: a clear gas may glow.
+- **Add, Mix, Multiply** combine them.
+
+**Reading the volume's fields.** MtlX Geometry Property Value reads one by name, such as `density` or `temperature`.
+Multiply it by a colour and connect it to absorption, scattering or glow. What reads no field follows `density`, so a plain
+Anisotropic VDF works on smoke as it is. The glow may follow another field than the smoke, in the same VDB file.
+
+**What doesn't work** is named in a warning: curves, ramps, noise and products of two fields; a constant added to a field;
+absorption and scattering from different fields; colour fields; more than two anisotropies (averaged); other EDFs. For fire by
+temperature, use glowing soot or the Karma Pyro Shader.
+
 ## Volumes that overlap
 
 Overlapping volumes add up: two half-thick smokes in one place look like one full one. A ray can be in 8 at once (fewer in

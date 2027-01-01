@@ -69,6 +69,12 @@ for mu in (1, .7):
     add(f'shadow_cos{mu}', cam(homog('m', flat(1.5)) + filled('m', wide(-1, 0))), f'ref_sun_cos{mu}', np.exp(-1.5 / mu))
     add(f'shadow_grid_cos{mu}', cam(grid(1) + filled('m', box(-5, 5, -5, 5, -1, 0))), f'ref_sun_cos{mu}', np.exp(-tau / mu))
 
+# 1b glow per unit length ("punkrayglow", MaterialX's volume node): by itself, in smoke, and with other smoke over part of it
+glow = lambda sa=0: homog('g', flat(sa), more=f'"spectrum Le" {flat(1)} "float Lescale" .4 "bool punkrayglow" true') + filled('g', wide(-1, 0))
+add('glow_clear', scene(glow(), eye(1)), 'ref_lamp', .4)
+for mu in (1, .5): add(f'glow_smoke_cos{mu}', scene(glow(2), eye(mu)), 'ref_lamp', .2 * (1 - np.exp(-2 / mu)))
+add('glow_overlap', scene(glow() + homog('m', flat(1)) + filled('m', wide(-.7, .3)), eye(1)), 'ref_lamp', .4 * (np.exp(-.3) * (1 - np.exp(-.7)) + .3 * np.exp(-1)))
+
 # 2 scattering slabs under an even half-sky
 for tau2, o, g in ((.5, 1, 0), (2, .9, 0), (2, 1, .8), (8, 1, 0), (8, .99, .8), (2, .9, -.3)):
     for mu in (1, .5):

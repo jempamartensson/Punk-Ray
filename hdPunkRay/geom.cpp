@@ -1033,6 +1033,9 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
     // Transmissive materials with an interior medium (pbrt's volpath).
     if (!mat.mediumName.empty())
         matLine += "  MediumInterface " + HdPunkRay_Quote(mat.mediumName) + " \"\"\n";
+    if (mat.mediumReadsFields)
+        PUNKRAY_WARN("hdPunkRay: %s: its volume material reads fields, but it is a mesh: their "
+                     "defaults fill it evenly. Use a Volume prim.", prim.GetId().GetText());
     // punkrayprimid: Hydra's prim id, streamed back by pbrt for the primId AOV
     // (selection). Alpha cut-outs go on the shapes too.
     std::ostringstream extra;

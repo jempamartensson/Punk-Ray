@@ -303,11 +303,16 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
             sizeFile = file;
             sizeGrid = grid;
             sizeHeld = field->Held();
-        } else if (!temperatureName.IsEmpty() && fd.fieldName == temperatureName) {
+            continue;
+        }
+        // (One field may be both: a glow that goes by the density.)
+        const bool isTemperature = !temperatureName.IsEmpty() && fd.fieldName == temperatureName;
+        if (isTemperature) {
             temperatureFile = file;
             temperatureGrid = grid;
             temperatureHeld = field->Held();
-        } else if (fd.fieldName == densityName || densityFile.empty()) {
+        }
+        if (fd.fieldName == densityName || (!isTemperature && densityFile.empty())) {
             densityFile = file;
             densityGrid = grid;
             densityHeld = field->Held();
@@ -475,16 +480,27 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
     os << "# " << GetId().GetString() << "\nAttributeBegin\n  Transform "
        << HdPunkRay_Matrix(xf) << "\n  MakeNamedMedium " << HdPunkRay_Quote(name)
        << " \"string type\" \"nanovdb\" \"string filename\" " << HdPunkRay_Quote(_nvdb);
-    std::string volumeParams;
+    std::string volumeParams, volumePhase;
+    bool glows = false;
     // (An amount of particles says all a smoke shader would.)
     if (!amount && !GetMaterialId().IsEmpty())
         if (auto *m = static_cast<HdPunkRayMaterial *>(
                 index.GetSprim(HdPrimTypeTokens->material, GetMaterialId())))
-            volumeParams = m->GetDesc().volumeParams;
+        {
+            const HdPunkRayMaterialDesc desc = m->GetDesc();
+            volumeParams = desc.volumeParams;
+            volumePhase = desc.volumePhase;
+            glows = desc.volumeMaterialX && !desc.fireField.IsEmpty();
+        }
     if (!volumeParams.empty()) {
         // Karma pyro material (HdPunkRay_PyroVolume). Fire needs the
         // temperature grid; without it pbrt renders smoke only.
         os << volumeParams;
+        if (_phase.find(" phase\"") == std::string::npos)
+            os << volumePhase;
+        if (glows && !_hasTemperature)
+            PUNKRAY_WARN("hdPunkRay: %s: the field its material's glow reads isn't in the density's "
+                         "file: it doesn't glow.", GetId().GetText());
         // PERFPLAN P6.2: pbrt:fireLights off: the fire isn't a light.
         if (!_delegate->GetSetting<bool>(HdPunkRaySettingsTokens->fireLights, true))
             os << " \"bool punkrayfirelight\" false";
