@@ -34,8 +34,8 @@ colour. To get neutral, use the camera's [white balance](cameras.md#white-balanc
 | `blackbody` | a real glowing body |
 | `band` | a narrow band around Wavelength (nm), as wide as Bandwidth: lasers, LEDs, infrared lamps |
 
-**Real Brightness** also gives such a light the brightness of the real thing: 117 thousand cd/m² for a candle flame's 1800 K,
-51 million at 3200 K. Use it with the camera's ISO, shutter and f-stop, or the picture is far too bright.
+**Real Brightness** also gives such a light the brightness of a black body that hot: 117 thousand cd/m² at
+1800 K, 51 million at 3200 K. (A candle flame is that hot but mostly see-through: about 10 thousand. See [Fire](volumes.md#fire).) Use it with the camera's ISO, shutter and f-stop, or the picture is far too bright.
 
 ## Shaping
 

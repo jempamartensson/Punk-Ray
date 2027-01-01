@@ -467,6 +467,9 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
         {"particleIndex", "float", "particleindex"},
         {"particleAbsorption", "float", "particleabsorption"},
         {"foamLiquid", "float", "foamliquid"},
+        {"fireBrightness", "float", "firebrightness"},
+        {"fireTemperatureScale", "float", "temperaturescale"},
+        {"fireTemperatureOffset", "float", "temperatureoffset"},
         {"particleAmount", "string", "particleamount"},
         {"particleAmountScale", "float", "particleamountscale"}};
     static const TfToken sizeField("pbrt:particleSizeField"), sizeFieldSop("pbrt_particleSizeField"),

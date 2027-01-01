@@ -24,8 +24,24 @@ must then be -1 (no limit) or as high.
 
 ## Fire
 
-Turn on fire in the Karma Pyro Shader and choose its temperature field. The field must be in the same `.vdb` file as the density. The fire lights the
-scene and its own smoke as a real lamp would.
+There are two ways. Both need the temperature field in the same `.vdb` file as the density, and in both the fire lights the scene and its own
+smoke.
+
+**The Karma Pyro Shader.** Turn on fire in the shader and choose its temperature field. Colour and brightness are what you set.
+
+**Real fire: glowing soot.** The yellow light of a flame is hot soot. Give Punk Ray the soot and its temperature, and colour and brightness follow:
+
+1. Set **Density Is** to `soot`. The density field, times **Amount Scale**, is then the share of space that is soot: about 0.000001 (one part in
+   a million) in a candle flame. More soot is brighter, up to the glow of a solid at that heat.
+2. Make the temperature kelvin with **Temperature Scale** and **Temperature Offset**. Many simulations run from 0 to 1 or 2: about 1800 kelvin for
+   the hottest part is a good start for a yellow flame. Below 650 kelvin soot is black smoke; if nothing is hotter, Punk Ray says so.
+3. Set **Metres per Unit**: 0.01 for a scene in centimetres.
+4. Mind the brightness. **Fire Brightness** 1 is real: about 10,000 cd/m2 for a candle, more for hotter fire. Use it with real exposure settings on
+   the camera and lights with [Real Brightness](lights.md), or lower it in a scene whose lights have a brightness of 1.
+
+- Values over 65504 don't fit in half-float picture files: lower Fire Brightness or the exposure, or write 32-bit files.
+- A smoke shader on the volume, Volume Density and the display colour are not used then. Smoke that should be grey needs a volume of its own.
+- The blue foot of a flame is glowing gas, not soot. It is not there.
 
 ## Fog, clouds, rainbows: how a volume scatters
 
@@ -59,6 +75,7 @@ drops or bubbles are. Set **Density Is** (`primvars:pbrt:particleAmount`) and Pu
 | `volumefraction` | the share of space the particles fill: 0.001 is a litre in a cubic metre |
 | `number` | how many there are per cubic centimetre |
 | `foam` | the share of space that is foam: see [below](#piles-of-foam) |
+| `soot` | the share of space that is soot, for fire: see [Fire](#fire) |
 
 1. Set **Phase Function** to `mie` and **Particle** to `water` (drops in air) or `bubble` (air in water).
 2. Set **Particle Diameter**, or name a field with the radius in **Radius Field** (`pbrt:particleSizeField`): in scene units, like

@@ -264,7 +264,14 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
     } else {
         os << " \"rgb sigma_a\" " << HdPunkRay_Rgb(sigmaA) << " \"rgb sigma_s\" "
            << HdPunkRay_Rgb(sigmaS) << " \"float scale\" " << density;
-        if (_hasTemperature && tempScale > 0.f)
+        if (_phase.find("particleamount\" \"soot\"") != std::string::npos) {
+            // CLOSUREPLAN V3: glows by itself; its own scale and offset (in _phase) make kelvin.
+            if (!_hasTemperature)
+                PUNKRAY_WARN("hdPunkRay: %s: soot without a \"temperature\" field in the density's file "
+                             "doesn't glow: it is black smoke.", GetId().GetText());
+            if (!_delegate->GetSetting<bool>(HdPunkRaySettingsTokens->fireLights, true))
+                os << " \"bool firelight\" false";
+        } else if (_hasTemperature && tempScale > 0.f)
             os << " \"float temperaturescale\" " << tempScale;
         else
             os << " \"float Lescale\" 0";

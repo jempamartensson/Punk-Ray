@@ -30,7 +30,7 @@ def scene(world, eye, bands=None, depth=2000, spp=1, size=.5, at='0 0 0'):
     film = f'"string sensor" "punkraybands" "float punkraysensorbands" [{" ".join(f"{b} 4" for b in bands)}]' if bands else ''
     return f'''LookAt {eye} {at} 0 1 0
 Camera "orthographic" "float screenwindow" [{-size} {size} {-size} {size}]
-Film "rgb" {film} "integer xresolution" {N} "integer yresolution" {N} "string filename" "x.pfm" "float maxcomponentvalue" 1e9
+Film "rgb" {film} "integer xresolution" {N} "integer yresolution" {N} "string filename" "x.pfm" "float maxcomponentvalue" 1e9 "bool savefp16" false
 PixelFilter "box" "float xradius" 0.5 "float yradius" 0.5
 Sampler "independent" "integer pixelsamples" {max(1, int(a.spp * spp))}
 Integrator "volpath" "integer maxdepth" {depth}
@@ -108,6 +108,24 @@ if a.vdb:
     for t in (30, .5):
         add(f'glow_vdb_1500K_depth{t}', scene(nano('gas', t / .75, '"string temperaturename" "temperature" "float Lescale" 1') + filled('m', vbox), eye(1), bands), 'ref_bands',
             [Y * (1 - np.exp(-t)) * line(b, lambda l: O.planck(l, 1500)) / O.planck(2.897771955e6 / 1500, 1500) for b in bands])
+
+# 3b fire (V3): soot of one temperature glows with its absorption (Dalzell and Sarofim's index) times Planck, in cd/m2
+def soot_a(l):  # per metre for a share of space of 1
+    t = np.array([[435.8, 1.57, .46], [450, 1.56, .50], [550, 1.57, .53], [650, 1.56, .52], [806.5, 1.57, .49], [2500, 2.04, 1.15]]).T
+    m2 = (np.interp(l, t[0], t[1]) + 1j * np.interp(l, t[0], t[2])) ** 2; return 6 * np.pi * ((m2 - 1) / (m2 + 2)).imag / (np.asarray(l) * 1e-9)
+sooty = lambda f, more='': f'"string particleamount" "soot" "float particleamountscale" {f:.9g} {more}'
+soot_glow = lambda f, T, n, bright=1: [Y * bright * 683.002e-9 * line(b, lambda l: (1 - np.exp(-f * n * soot_a(l))) * O.planck(l, T)) for b in bands]
+for T in (1200, 1800, 2400):
+    for f in (5e-8, 1e-5): add(f'soot_{T}K_{f:g}', scene(homog('m', flat(3), flat(5), 0, sooty(f, f'"float soottemperature" {T}')) + filled('m', wide(-1, 0)), eye(1), bands), 'ref_bands', soot_glow(f, T, 1))
+add('soot_centimetres', scene(homog('m', flat(3), flat(5), 0, sooty(1e-5, '"float soottemperature" 1800 "float particlemetersperunit" .01 "float firebrightness" .5')) + filled('m', wide(-1, 0)), eye(1), bands, spp=4), 'ref_bands', soot_glow(1e-7, 1800, 1, .5))
+if a.vdb:  # (the grid's gas is .75 deep; 1500 K)
+    for f in (5e-8, 1e-5): add(f'soot_vdb_{f:g}', scene(nano('gas', 7, '"string temperaturename" "temperature" ' + sooty(f)) + filled('m', vbox), eye(1), bands, spp=4), 'ref_bands', soot_glow(f, 1500, .75))
+    # a wall it lights: sampled as a light, and only found by chance (the box holds the whole grid: a light shines from outside it too)
+    wall = f'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" {flat(.5)}\n{sheet(-3)}AttributeEnd\n'
+    for n, l in (('ref_soot_wall', 'false'), ('soot_vdb_wall', 'true')):
+        add(n, scene(wall + nano('gas', 7, f'"string temperaturename" "temperature" "bool firelight" {l} ' + sooty(5e-7)) + filled('m', box(-1.05, 1.05, -1.05, 1.05, -1, 0)), '0 0 -1.5', bands, spp=8 if l == 'false' else 2, at='0 0 -3'), 'ref_soot_wall' if l == 'true' else None, 1)
+    # celsius: the scale and offset of the field
+    add('soot_vdb_hotter', scene(nano('gas', 7, '"string temperaturename" "temperature" "float temperaturescale" 1.2 "float temperatureoffset" -100 ' + sooty(5e-8)) + filled('m', vbox), eye(1), bands, spp=4), 'ref_bands', soot_glow(5e-8, 1920, .75))
 
 # 4 pure water: what 1 m and 10 m let through
 wnm, wa = O.WATER.T

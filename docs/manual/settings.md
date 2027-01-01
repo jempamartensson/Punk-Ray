@@ -378,12 +378,24 @@ mie, custom: refractive index against what is around the particles.
 mie, custom: the imaginary part of the index (soot about 0.6).
 
 **Density Is** · `primvars:pbrt:particleAmount`  
-*default `none`; one of `none`, `volumefraction`, `number`, `foam`*  
-For spray, mist, bubbles and foam from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. foam: the density field is the share of space that is foam, bubbles that touch, Particle Diameter across (1000 if not set); Foam Liquid is how wet it is. none: the density is the smoke's thickness.
+*default `none`; one of `none`, `volumefraction`, `number`, `foam`, `soot`*  
+For spray, mist, bubbles and foam from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. foam: the density field is the share of space that is foam, bubbles that touch, Particle Diameter across (1000 if not set); Foam Liquid is how wet it is. soot: the density field is the share of space that is soot, which glows at the heat of the temperature field. none: the density is the smoke's thickness.
 
 **Foam Liquid** · `primvars:pbrt:foamLiquid`  
 *default 0.05; slider 0 to 0.3*  
 Density Is foam: the share of the foam that is liquid. Fresh sea foam 0.1-0.3, drained foam 0.01-0.05. Wetter foam of the same bubbles is whiter.
+
+**Fire Brightness** · `primvars:pbrt:fireBrightness`  
+*default 1; slider 0 to 1*  
+Density Is soot: 1 is the real brightness in cd/m2 (a candle is about 10000), for a camera with real exposure settings. Lower it for a scene lit by lights of brightness 1.
+
+**Temperature Scale** · `primvars:pbrt:fireTemperatureScale`  
+*default 1; slider 0 to 3000*  
+Density Is soot: kelvin for each unit of the temperature field, after the offset is taken off. 1 for a field in kelvin; about 2000 for a simulation where 1 is the hottest.
+
+**Temperature Offset** · `primvars:pbrt:fireTemperatureOffset`  
+*default 0; slider -300 to 300*  
+Density Is soot: taken off the temperature field first; -273.15 for a field in Celsius.
 
 **Amount Scale** · `primvars:pbrt:particleAmountScale`  
 *default 1; slider 0 to 10*  
