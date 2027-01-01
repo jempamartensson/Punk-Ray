@@ -1,0 +1,1527 @@
+From f3ad3af2e93ab40812403239363154f3869ad9a3 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 22:44:24 +0100
+Subject: [PATCH 262/264] Phase functions for media (CLOSUREPLAN V2)
+
+Medium "string phase": hg (default, unchanged), doublehg, rayleigh, droplets
+(Jendersie and d'Eon's fit) and mie, exact for spheres and per wavelength.
+Mie tables are computed when needed and cached (PUNKRAY_PHASE_CACHE). The
+direction is sampled for the first wavelength, the others weighted. Queues
+and kernels for the new kinds exist only when a scene has them. Integrators
+other than volpath and wavefront use 550 nm for all wavelengths and warn.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                    |   6 +
+ src/pbrt/base/medium.h            |  15 +-
+ src/pbrt/cpu/integrators.cpp      |  36 ++--
+ src/pbrt/cpu/punkrayrecord.cpp    |   9 +-
+ src/pbrt/cpu/render.cpp           |  12 ++
+ src/pbrt/media.cpp                |   8 +
+ src/pbrt/media.h                  |  74 +++++++-
+ src/pbrt/punkrayapi.cpp           |   2 +
+ src/pbrt/punkraymie.cpp           | 288 ++++++++++++++++++++++++++++++
+ src/pbrt/punkraymie.h             |  56 ++++++
+ src/pbrt/punkrayphase.cpp         | 116 ++++++++++++
+ src/pbrt/punkrayphase.h           | 253 ++++++++++++++++++++++++++
+ src/pbrt/punkrayphase_test.cpp    | 164 +++++++++++++++++
+ src/pbrt/util/spectrum.h          |   6 +
+ src/pbrt/wavefront/integrator.cpp |  14 +-
+ src/pbrt/wavefront/integrator.h   |   7 +
+ src/pbrt/wavefront/media.cpp      |  34 +++-
+ 17 files changed, 1069 insertions(+), 31 deletions(-)
+ create mode 100644 src/pbrt/punkraymie.cpp
+ create mode 100644 src/pbrt/punkraymie.h
+ create mode 100644 src/pbrt/punkrayphase.cpp
+ create mode 100644 src/pbrt/punkrayphase.h
+ create mode 100644 src/pbrt/punkrayphase_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index da28b5a..7a24332 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -675,6 +675,8 @@ set (PBRT_SOURCE
+   src/pbrt/materials.cpp
+   src/pbrt/media.cpp
+   src/pbrt/punkraymediaset.cpp
++  src/pbrt/punkraymie.cpp
++  src/pbrt/punkrayphase.cpp
+   src/pbrt/options.cpp
+   src/pbrt/paramdict.cpp
+   src/pbrt/parser.cpp
+@@ -732,6 +734,8 @@ set (PBRT_SOURCE_HEADERS
+   src/pbrt/punkraypaths.h
+   src/pbrt/punkraybounces.h
+   src/pbrt/punkraymediaset.h
++  src/pbrt/punkraymie.h
++  src/pbrt/punkrayphase.h
+   src/pbrt/ray.h
+   src/pbrt/samplers.h
+   src/pbrt/scene.h
+@@ -959,6 +963,7 @@ if (PBRT_CUDA_ENABLED OR PBRT_HIP_ENABLED OR PBRT_SYCL_ENABLED)
+    src/pbrt/materials.cpp
+ #   src/pbrt/media.cpp
+    src/pbrt/punkraymediaset.cpp
++   src/pbrt/punkrayphase.cpp
+    src/pbrt/options.cpp
+ #   src/pbrt/paramdict.cpp
+ #   src/pbrt/parser.cpp
+@@ -1475,6 +1480,7 @@ set (PBRT_TEST_SOURCE
+   src/pbrt/lights_test.cpp
+   src/pbrt/lightsamplers_test.cpp
+   src/pbrt/media_test.cpp
++  src/pbrt/punkrayphase_test.cpp
+   src/pbrt/parser_test.cpp
+   src/pbrt/punkrayadaptive_test.cpp
+   src/pbrt/punkrayapi_test.cpp
+diff --git a/src/pbrt/base/medium.h b/src/pbrt/base/medium.h
+index 63348f0..cc630cc 100644
+--- a/src/pbrt/base/medium.h
++++ b/src/pbrt/base/medium.h
+@@ -26,8 +26,12 @@ struct PhaseFunctionSample {
+ 
+ // PhaseFunction Definition
+ class HGPhaseFunction;
++class PunkRayBlendPhaseFunction;  // punkrayphase.h
++class PunkRayTablePhaseFunction;
+ 
+-class PhaseFunction : public TaggedPointer<HGPhaseFunction> {
++class PhaseFunction
++    : public TaggedPointer<HGPhaseFunction, PunkRayBlendPhaseFunction,
++                           PunkRayTablePhaseFunction> {
+   public:
+     // PhaseFunction Interface
+     using TaggedPointer::TaggedPointer;
+@@ -40,6 +44,15 @@ class PhaseFunction : public TaggedPointer<HGPhaseFunction> {
+                                                                      Point2f u) const;
+ 
+     PBRT_CPU_GPU inline Float PDF(Vector3f wo, Vector3f wi) const;
++
++    // Punk Ray (CLOSUREPLAN V2): with the path's wavelengths. Directions are
++    // sampled, and p and PDF's Float given, for lambda[0].
++    PBRT_CPU_GPU inline bool PunkRayIsSpectral() const;
++    PBRT_CPU_GPU inline SampledSpectrum PunkRayP(Vector3f wo, Vector3f wi,
++                                                 const SampledWavelengths &lambda) const;
++    PBRT_CPU_GPU inline pstd::optional<PhaseFunctionSample> PunkRaySample(
++        Vector3f wo, Point2f u, const SampledWavelengths &lambda) const;
++    PBRT_CPU_GPU inline Float PunkRayMeanCosine() const;
+ };
+ 
+ class HomogeneousMedium;
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index e90e068..73af77a 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1295,7 +1295,8 @@ static Float PunkRayGuidedSample(const BSDF &bsdf, Normal3f ns, Vector3f wo,
+ 
+ // Punk Ray (PERFPLAN P5.2): the same for a medium vertex, with the phase
+ // function in place of f cos and a uniform sphere in place of 1 / 2pi.
+-static Float PunkRayGuidedPhase(PhaseFunction phase, Vector3f wo,
++static Float PunkRayGuidedPhase(PhaseFunction phase, const SampledWavelengths &lambda,
++                                Vector3f wo,
+                                 const PunkRayGuiding::Vertex &gv, Float probability,
+                                 Sampler sampler, pstd::optional<PhaseFunctionSample> *ps,
+                                 Float *unguidedRatio) {
+@@ -1310,8 +1311,7 @@ static Float PunkRayGuidedPhase(PhaseFunction phase, Vector3f wo,
+         c[0].pdfField = gv.PDF(c[0].wi);
+     }
+     c[1].wi = gv.Sample(sampler.Get2D(), &c[1].pdfField);
+-    c[1].p = phase.p(wo, c[1].wi);
+-    c[1].pdfPhase = phase.PDF(wo, c[1].wi);
++    c[1].p = c[1].pdfPhase = phase.PunkRayP(wo, c[1].wi, lambda)[0];
+     const Float uSelect = sampler.Get1D();
+     Float sumWeights = 0;
+     for (Candidate &k : c) {
+@@ -1563,8 +1563,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                     gp.NoSample();
+                                 else {
+                                     gp.Volume(p, -ray.d, beta.Average());
+-                                    gMeanCosine = intr.phase.Cast<HGPhaseFunction>()
+-                                                      ->PunkRayMeanCosine();
++                                    gMeanCosine = intr.phase.PunkRayMeanCosine();
+                                     guidedM = gd->FieldReady() && gd->GuideVolumes() &&
+                                               gvm.InitVolume(p, ray.d, gMeanCosine,
+                                                              sampler.Get1D());
+@@ -1586,10 +1585,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                             // Sample new direction at real-scattering event
+                             Point2f u = sampler.Get2D();
+                             pstd::optional<PhaseFunctionSample> ps =
+-                                intr.phase.Sample_p(-ray.d, u);
++                                intr.phase.PunkRaySample(-ray.d, u, lambda);
+                             Float misPdf = 0;
+                             if (guidedM) {
+-                                misPdf = PunkRayGuidedPhase(intr.phase, -ray.d, gvm,
++                                misPdf = PunkRayGuidedPhase(intr.phase, lambda, -ray.d, gvm,
+                                                             gd->Probability(), sampler, &ps,
+                                                             &unguidedRatio);
+                                 if (!(misPdf > 0))
+@@ -1609,6 +1608,18 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                                     r_l = r_u / misPdf;
+                                 else
+                                     r_l = r_u / ps->pdf;
++                                if (intr.phase.PunkRayIsSpectral()) {
++                                    // Punk Ray (CLOSUREPLAN V2): ps is lambda[0]'s; the
++                                    // others by their ratio, as spectral scattering (a
++                                    // guided direction isn't one lambda's: r_u stays).
++                                    const SampledSpectrum pw =
++                                        intr.phase.PunkRayP(-ray.d, ps->wi, lambda);
++                                    if (pw[0] > 0) {
++                                        beta *= pw / pw[0];
++                                        if (!(misPdf > 0))
++                                            r_u *= pw / pw[0];
++                                    }
++                                }
+                                 prevIntrContext = LightSampleContext(intr);
+                                 prevLinkMask = ~uint64_t(0);
+                                 scattered = true;
+@@ -2213,6 +2224,9 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+ 
+     // Evaluate BSDF or phase function for light sample direction
+     Float scatterPDF;
++    // Punk Ray (CLOSUREPLAN V2): the other wavelengths' phase functions against
++    // lambda[0]'s.
++    SampledSpectrum phaseRatio(1.f);
+     SampledSpectrum f_hat;
+     Vector3f wo = intr.wo, wi = ls->wi;
+     if (bsdf) {
+@@ -2233,8 +2247,10 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+         // Update _f_hat_ and _scatterPDF_ accounting for the phase function
+         CHECK(intr.IsMediumInteraction());
+         PhaseFunction phase = intr.AsMedium().phase;
+-        f_hat = SampledSpectrum(phase.p(wo, wi));
+-        scatterPDF = phase.PDF(wo, wi);
++        f_hat = phase.PunkRayP(wo, wi, lambda);
++        scatterPDF = f_hat[0];
++        if (phase.PunkRayIsSpectral() && !guided && scatterPDF > 0)
++            phaseRatio = f_hat / scatterPDF;
+         if (guided)  // Punk Ray (PERFPLAN P5.2): as the guided bounce's misPdf
+             scatterPDF = 0.5f * (scatterPDF + guided->PDF(wi));
+     }
+@@ -2331,7 +2347,7 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+     }
+     // Return path contribution function estimate for direct lighting
+     r_l *= r_p * p_l;
+-    r_u *= r_p * scatterPDF;
++    r_u *= r_p * scatterPDF * phaseRatio;
+     if (IsDeltaLight(light.Type()))
+         return beta * f_hat * T_ray * ls->L / PunkRayMisAverage(r_l, lambda);
+     else
+diff --git a/src/pbrt/cpu/punkrayrecord.cpp b/src/pbrt/cpu/punkrayrecord.cpp
+index 66105d9..9962c75 100644
+--- a/src/pbrt/cpu/punkrayrecord.cpp
++++ b/src/pbrt/cpu/punkrayrecord.cpp
+@@ -173,7 +173,7 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+                         beta *= f * bounceScale;
+                         bounceScale = SampledSpectrum(1.f);
+                         r_u *= f;
+-                        ps = mp.phase.Sample_p(-ray.d, sampler.Get2D());
++                        ps = mp.phase.PunkRaySample(-ray.d, sampler.Get2D(), lambda);
+                     }
+                     if (!ps || ps->pdf == 0 || !beta || !r_u) {
+                         b.End(p);
+@@ -181,6 +181,13 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+                         return;
+                     }
+                     beta *= ps->p / ps->pdf;
++                    if (mp.phase.PunkRayIsSpectral()) {  // as volpath
++                        const SampledSpectrum pw = mp.phase.PunkRayP(-ray.d, ps->wi, lambda);
++                        if (pw[0] > 0) {
++                            beta *= pw / pw[0];
++                            r_u *= pw / pw[0];
++                        }
++                    }
+                     ray.o = p;
+                     ray.d = ps->wi;
+                     scattered = true;
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index b97bae5..f67dd85 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -84,6 +84,18 @@ void RenderCPU(BasicScene &parsedScene) {
+                 "\"bdpt\", or \"mlt\".",
+                 parsedScene.integrator.name);
+ 
++    // Punk Ray: only volpath (and the wavefront integrator) take a phase function per wavelength.
++    if (parsedScene.integrator.name != "volpath")
++        for (const auto &m : media) {
++            auto spectral = [](auto ptr) {
++                return ptr->punkrayPhase && ptr->punkrayPhase.PunkRayIsSpectral();
++            };
++            if (m.second.DispatchCPU(spectral))
++                Warning("%s: the \"%s\" integrator scatters all wavelengths of a \"mie\" medium "
++                        "as 550 nm. Use \"volpath\" for its colors.",
++                        m.first, parsedScene.integrator.name);
++        }
++
+     bool haveLights = !lights.empty();
+     for (const auto &m : media)
+         haveLights |= m.second.IsEmissive();
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 45b847a..f8e9e4d 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -984,6 +984,14 @@ Medium Medium::Create(const std::string &name, const ParameterDictionary &parame
+         auto set = [&](auto ptr) { return ptr->punkrayInDielectric = true; };
+         m.DispatchCPU(set);
+     }
++    if (const PunkRayPhaseSetup s = PunkRayReadPhase(parameters, loc, alloc); s.phase) {
++        auto set = [&](auto ptr) {
++            ptr->punkrayPhase = s.phase;
++            ptr->PunkRayParticleColor(s.scattering, s.absorption);
++            return true;
++        };
++        m.DispatchCPU(set);
++    }
+     if (const std::string own = parameters.GetOneString("punkrayaov", ""); !own.empty()) {
+         const int id = PunkRayLayerNameId(own);
+         auto set = [&](auto ptr) { return ptr->punkrayName = id; };
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 8738ecf..5046ce7 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -8,6 +8,7 @@
+ #ifndef PBRT_MEDIA_H
+ #define PBRT_MEDIA_H
+ 
++#include <pbrt/punkrayphase.h>
+ #include <pbrt/pbrt.h>
+ 
+ #include <pbrt/base/medium.h>
+@@ -61,6 +62,7 @@ bool GetMediumScatteringProperties(const std::string &name, Spectrum *sigma_a,
+ class HGPhaseFunction {
+   public:
+     // HGPhaseFunction Public Methods
++    static constexpr bool PunkRaySpectral = false;
+     HGPhaseFunction() = default;
+     PBRT_CPU_GPU
+     HGPhaseFunction(Float g) : g(g) {}
+@@ -91,6 +93,11 @@ class HGPhaseFunction {
+     Float g;
+ };
+ 
++// The phase function of a medium: what its "phase" parameter made, else its HG.
++PBRT_CPU_GPU inline PhaseFunction PunkRayPhaseOf(PhaseFunction own, const HGPhaseFunction *hg) {
++    return own ? own : PhaseFunction(hg);
++}
++
+ // MediumProperties Definition
+ struct MediumProperties {
+     SampledSpectrum sigma_a, sigma_s;
+@@ -283,6 +290,13 @@ class HomogeneousMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    PhaseFunction punkrayPhase = nullptr;  // "phase" (punkrayphase.h), nullptr: HG
++    void PunkRayParticleColor(Spectrum s, Spectrum a) {
++        if (s)
++            sigma_s_spec.PunkRayMultiply(s);
++        if (a)
++            sigma_a_spec.PunkRayMultiply(a);
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -312,7 +326,7 @@ class HomogeneousMedium {
+         SampledSpectrum sigma_a = sigma_a_spec.Sample(lambda);
+         SampledSpectrum sigma_s = sigma_s_spec.Sample(lambda);
+         SampledSpectrum Le = Le_spec.Sample(lambda);
+-        return MediumProperties{sigma_a, sigma_s, &phase, Le, sss};
++        return MediumProperties{sigma_a, sigma_s, PunkRayPhaseOf(punkrayPhase, &phase), Le, sss};
+     }
+ 
+     // Punk Ray: "punkraysss": the interior of a subsurface-scattering surface.
+@@ -341,6 +355,13 @@ class GridMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    PhaseFunction punkrayPhase = nullptr;  // "phase" (punkrayphase.h), nullptr: HG
++    void PunkRayParticleColor(Spectrum s, Spectrum a) {
++        if (s)
++            sigma_s_spec.PunkRayMultiply(s);
++        if (a)
++            sigma_a_spec.PunkRayMultiply(a);
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -400,7 +421,7 @@ class GridMedium {
+             }
+         }
+ 
+-        return MediumProperties{sigma_a, sigma_s, &phase, Le};
++        return MediumProperties{sigma_a, sigma_s, PunkRayPhaseOf(punkrayPhase, &phase), Le};
+     }
+ 
+     PBRT_CPU_GPU
+@@ -444,6 +465,10 @@ class RGBGridMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    PhaseFunction punkrayPhase = nullptr;  // "phase" (punkrayphase.h), nullptr: HG
++    void PunkRayParticleColor(Spectrum s, Spectrum a) {
++        // (Its colours are its grids'.)
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -490,7 +515,7 @@ class RGBGridMedium {
+             Le = LeScale * LeGrid->Lookup(p, convert);
+         }
+ 
+-        return MediumProperties{sigma_a, sigma_s, &phase, Le};
++        return MediumProperties{sigma_a, sigma_s, PunkRayPhaseOf(punkrayPhase, &phase), Le};
+     }
+ 
+     PBRT_CPU_GPU
+@@ -527,6 +552,13 @@ class CloudMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    PhaseFunction punkrayPhase = nullptr;  // "phase" (punkrayphase.h), nullptr: HG
++    void PunkRayParticleColor(Spectrum s, Spectrum a) {
++        if (s)
++            sigma_s_spec.PunkRayMultiply(s);
++        if (a)
++            sigma_a_spec.PunkRayMultiply(a);
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -568,7 +600,7 @@ class CloudMedium {
+         SampledSpectrum sigma_a = density * sigma_a_spec.Sample(lambda);
+         SampledSpectrum sigma_s = density * sigma_s_spec.Sample(lambda);
+ 
+-        return MediumProperties{sigma_a, sigma_s, &phase, SampledSpectrum(0.f)};
++        return MediumProperties{sigma_a, sigma_s, PunkRayPhaseOf(punkrayPhase, &phase), SampledSpectrum(0.f)};
+     }
+ 
+     PBRT_CPU_GPU
+@@ -853,6 +885,13 @@ class NanoVDBMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    PhaseFunction punkrayPhase = nullptr;  // "phase" (punkrayphase.h), nullptr: HG
++    void PunkRayParticleColor(Spectrum s, Spectrum a) {
++        if (s)
++            sigma_s_spec.PunkRayMultiply(s);
++        if (a)
++            sigma_a_spec.PunkRayMultiply(a);
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -894,13 +933,13 @@ class NanoVDBMedium {
+             if (pyro.densityHi > pyro.densityLo)
+                 d = Clamp((d - pyro.densityLo) / (pyro.densityHi - pyro.densityLo), 0, 1);
+             // With track-length emission (P6) collisions carry none.
+-            MediumProperties mp{sigma_a * d, sigma_s * d, &phase,
++            MediumProperties mp{sigma_a * d, sigma_s * d, PunkRayPhaseOf(punkrayPhase, &phase),
+                                 pyro.trackEmission ? SampledSpectrum(0.f)
+                                                    : PyroLe(p, lambda)};
+             mp.LeIsCoefficient = true;
+             return mp;
+         }
+-        return MediumProperties{sigma_a * d, sigma_s * d, &phase, Le(p, lambda)};
++        return MediumProperties{sigma_a * d, sigma_s * d, PunkRayPhaseOf(punkrayPhase, &phase), Le(p, lambda)};
+     }
+ 
+     PBRT_CPU_GPU
+@@ -1118,6 +1157,29 @@ class NanoVDBMedium {
+     PunkRayPyro pyro;
+ };
+ 
++PBRT_CPU_GPU inline bool PhaseFunction::PunkRayIsSpectral() const {
++    return Is<PunkRayTablePhaseFunction>();
++}
++
++PBRT_CPU_GPU inline SampledSpectrum PhaseFunction::PunkRayP(
++    Vector3f wo, Vector3f wi, const SampledWavelengths &lambda) const {
++    if (Is<PunkRayTablePhaseFunction>())
++        return Cast<PunkRayTablePhaseFunction>()->PunkRayP(wo, wi, lambda);
++    return SampledSpectrum(p(wo, wi));
++}
++
++PBRT_CPU_GPU inline pstd::optional<PhaseFunctionSample> PhaseFunction::PunkRaySample(
++    Vector3f wo, Point2f u, const SampledWavelengths &lambda) const {
++    if (Is<PunkRayTablePhaseFunction>())
++        return Cast<PunkRayTablePhaseFunction>()->PunkRaySample(wo, u, lambda);
++    return Sample_p(wo, u);
++}
++
++PBRT_CPU_GPU inline Float PhaseFunction::PunkRayMeanCosine() const {
++    auto g = [&](auto ptr) { return ptr->PunkRayMeanCosine(); };
++    return Dispatch(g);
++}
++
+ PBRT_CPU_GPU inline Float PhaseFunction::p(Vector3f wo, Vector3f wi) const {
+     auto p = [&](auto ptr) { return ptr->p(wo, wi); };
+     return Dispatch(p);
+diff --git a/src/pbrt/punkrayapi.cpp b/src/pbrt/punkrayapi.cpp
+index 4558e91..3b8253f 100644
+--- a/src/pbrt/punkrayapi.cpp
++++ b/src/pbrt/punkrayapi.cpp
+@@ -1519,6 +1519,8 @@ Scene::Impl::WorldDesc Scene::Impl::Describe() const {
+         DescPiece piece;
+         const size_t at = k.s.size();
+         k.Str(m.type);
++        // (The wavefront has queues only for the phase functions there are.)
++        k.Str(m.params.GetString("phase").value_or("hg"));
+         KeyWriter a;
+         std::swap(a, k);
+         params(m.params);
+diff --git a/src/pbrt/punkraymie.cpp b/src/pbrt/punkraymie.cpp
+new file mode 100644
+index 0000000..93e66be
+--- /dev/null
++++ b/src/pbrt/punkraymie.cpp
+@@ -0,0 +1,288 @@
++// Part of Punk Ray (https://github.com/jempamartensson/Punk-Ray).
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/punkraymie.h>
++
++#include <pbrt/util/parallel.h>
++#include <pbrt/util/print.h>
++
++#include <unistd.h>
++#include <algorithm>
++#include <cmath>
++#include <complex>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <map>
++#include <mutex>
++
++namespace pbrt {
++
++using Complex = std::complex<double>;
++static constexpr double kPi = 3.14159265358979323846;
++
++PunkRayMieResult PunkRayMie(double mRe, double mIm, double x, const std::vector<double> &mu,
++                            double weight, std::vector<double> *phase) {
++    const Complex m(mRe, mIm), z = m * x;
++    const int N = int(x + 4.05 * std::cbrt(x) + 2) + 1;
++    const int top = int(std::max(double(N), std::abs(z))) + 16 + int(std::sqrt(std::abs(z)));
++    // The logarithmic derivative of psi inside, downwards.
++    std::vector<Complex> D(top + 1);
++    for (int i = top; i > 0; --i)
++        D[i - 1] = double(i) / z - 1. / (D[i] + double(i) / z);
++    // psi upwards while that is stable, then by its ratios (found downwards);
++    // chi upwards.
++    std::vector<double> ratio(top + 2), psi(N + 1), chi(N + 1);
++    for (int i = top; i > 0; --i)
++        ratio[i] = 1 / ((2 * i + 1) / x - ratio[i + 1]);
++    psi[0] = std::sin(x);
++    chi[0] = std::cos(x);
++    const int up = int(std::min(double(N), x));
++    for (int i = 1; i <= N; ++i) {
++        psi[i] = i <= up ? (2 * i - 1) / x * psi[i - 1] - (i > 1 ? psi[i - 2] : std::cos(x))
++                         : psi[i - 1] * ratio[i];
++        chi[i] = (2 * i - 1) / x * chi[i - 1] - (i > 1 ? chi[i - 2] : -std::sin(x));
++    }
++    std::vector<Complex> a(N + 1), b(N + 1);
++    double qe = 0, qs = 0, g = 0;
++    for (int n = 1; n <= N; ++n) {
++        const Complex ta = D[n] / m + n / x, tb = m * D[n] + n / x;
++        const Complex xi(psi[n], -chi[n]), xi1(psi[n - 1], -chi[n - 1]);
++        a[n] = (ta * psi[n] - psi[n - 1]) / (ta * xi - xi1);
++        b[n] = (tb * psi[n] - psi[n - 1]) / (tb * xi - xi1);
++        qe += (2 * n + 1) * (a[n] + b[n]).real();
++        qs += (2 * n + 1) * (std::norm(a[n]) + std::norm(b[n]));
++        g += (2. * n + 1) / (double(n) * (n + 1)) * (a[n] * std::conj(b[n])).real();
++        if (n > 1)
++            g += (n - 1.) * (n + 1.) / n *
++                 (a[n - 1] * std::conj(a[n]) + b[n - 1] * std::conj(b[n])).real();
++    }
++    PunkRayMieResult r;
++    r.qext = 2 / (x * x) * qe;
++    r.qsca = 2 / (x * x) * qs;
++    r.g = 4 / (x * x) / r.qsca * g;
++    if (!phase || mu.empty())
++        return r;
++
++    // The two amplitudes at each angle, in blocks that stay in the cache.
++    constexpr int B = 128;
++    const double scale = weight / (2 * kPi * x * x);
++    for (size_t at = 0; at < mu.size(); at += B) {
++        const int k = int(std::min<size_t>(B, mu.size() - at));
++        double c[B], p[B], p1[B], s1r[B], s1i[B], s2r[B], s2i[B];
++        for (int j = 0; j < k; ++j) {
++            c[j] = mu[at + j];
++            p[j] = s1r[j] = s1i[j] = s2r[j] = s2i[j] = 0;
++            p1[j] = 1;
++        }
++        for (int n = 1; n <= N; ++n) {
++            const double f = (2. * n + 1) / (double(n) * (n + 1));
++            const double ar = f * a[n].real(), ai = f * a[n].imag();
++            const double br = f * b[n].real(), bi = f * b[n].imag();
++            const double n1 = n + 1, n21 = 2 * n + 1, inv = 1. / n, nd = n;
++            for (int j = 0; j < k; ++j) {
++                const double tau = nd * c[j] * p1[j] - n1 * p[j];
++                s1r[j] += ar * p1[j] + br * tau;
++                s1i[j] += ai * p1[j] + bi * tau;
++                s2r[j] += ar * tau + br * p1[j];
++                s2i[j] += ai * tau + bi * p1[j];
++                const double next = (n21 * c[j] * p1[j] - n1 * p[j]) * inv;
++                p[j] = p1[j];
++                p1[j] = next;
++            }
++        }
++        for (int j = 0; j < k; ++j)
++            (*phase)[at + j] += scale * (s1r[j] * s1r[j] + s1i[j] * s1i[j] +
++                                         s2r[j] * s2r[j] + s2i[j] * s2i[j]);
++    }
++    return r;
++}
++
++double PunkRayWaterIndex(double nm) {
++    const double s = (nm / 1000) * (nm / 1000);
++    return std::sqrt(1 + 5.684027565e-1 * s / (s - 5.101829712e-3) +
++                     1.726177391e-1 * s / (s - 1.821153936e-2) +
++                     2.086189578e-2 * s / (s - 2.620722293e-2) +
++                     1.130748688e-1 * s / (s - 1.069792721e1));
++}
++
++static PunkRayParticleTable Compute(const PunkRayParticles &q) {
++    PunkRayParticleTable t;
++    t.lambda0 = 360;
++    t.dLambda = 10;
++    t.nLambda = 75;
++    const bool bubble = q.kind == "bubble", water = q.kind == "water";
++    auto index = [&](double nm) {
++        return bubble ? 1 / PunkRayWaterIndex(nm) : water ? PunkRayWaterIndex(nm) : q.index;
++    };
++    auto size = [&](double nm) {  // at the median, 2 pi r / wavelength around it
++        return kPi * q.diameter * 1000 / nm * (bubble ? PunkRayWaterIndex(nm) : 1);
++    };
++
++    // Nodes a tenth of a degree apart, finer towards straight on (diffraction)
++    // and straight back (the glory).
++    std::vector<double> theta;
++    const double step = .1 * kPi / 180;
++    for (int i = 0; i <= 1800; ++i)
++        theta.push_back(i * kPi / 1800);
++    for (double a = .05 / size(360); a * .08 < step; a *= 1.08) {
++        theta.push_back(a);
++        theta.push_back(kPi - a);
++    }
++    std::sort(theta.begin(), theta.end());
++    std::vector<double> cosines;
++    for (double a : theta) {
++        const double h = std::sin(std::min(a, kPi) / 2);
++        const float s = float(std::min(2 * h * h, 2.));
++        if (!t.s.empty() && s <= t.s.back())
++            continue;
++        t.s.push_back(s);
++        cosines.push_back(1 - double(s));
++    }
++    t.s.back() = 2;
++    cosines.back() = -1;
++    t.nNodes = int(t.s.size());
++    const int K = t.nNodes;
++
++    // Sizes close enough together that their interference patterns average out,
++    // each wavelength at its own offset.
++    const bool one = !(q.spread > 0);
++    const int sizes = one ? 1 : Clamp(int(32 * q.spread * size(550)), 41,
++                                      std::max(200, int(1.2e6 / size(550))));
++    std::vector<std::vector<double>> rows(t.nLambda, std::vector<double>(K));
++    std::vector<double> sca(size_t(t.nLambda) * sizes), ext(sca.size());
++    std::mutex mutex;
++    ParallelFor(0, int64_t(t.nLambda) * sizes, [&](int64_t job) {
++        const int l = int(job % t.nLambda), i = int(job / t.nLambda);
++        const double nm = t.lambda0 + l * t.dLambda, golden = l * 0.6180339887498949;
++        const double z = one ? 0 : -3 + 6 * (i + golden - std::floor(golden)) / sizes;
++        const double r = std::exp(q.spread * z), w = std::exp(-z * z / 2) * r * r;
++        std::vector<double> phase(K);
++        const PunkRayMieResult m =
++            PunkRayMie(index(nm), bubble || water ? 0 : q.absorption, size(nm) * r, cosines,
++                       w, &phase);
++        sca[job] = w * m.qsca;
++        ext[job] = w * m.qext;
++        std::lock_guard<std::mutex> lock(mutex);
++        for (int k = 0; k < K; ++k)
++            rows[l][k] += phase[k];
++    });
++
++    t.p.resize(size_t(t.nLambda) * K);
++    t.cdf.resize(t.p.size());
++    for (int l = 0; l < t.nLambda; ++l) {
++        double scattering = 0, extinction = 0, sum = 0, g = 0;
++        for (int i = 0; i < sizes; ++i) {
++            scattering += sca[size_t(i) * t.nLambda + l];
++            extinction += ext[size_t(i) * t.nLambda + l];
++        }
++        t.scattering.push_back(scattering);
++        t.absorption.push_back(std::max(extinction - scattering, 0.));
++        std::vector<double> c(K);
++        const std::vector<double> &p = rows[l];
++        for (int k = 1; k < K; ++k) {
++            const double s0 = t.s[k - 1], h = t.s[k] - s0;
++            c[k] = c[k - 1] + (p[k - 1] + p[k]) / 2 * h;
++            g += h / 6 * ((1 - s0) * p[k - 1] + (1 - s0 - h) * p[k] +
++                          4 * (1 - s0 - h / 2) * (p[k - 1] + p[k]) / 2);
++        }
++        sum = c[K - 1];
++        t.meanCosine.push_back(g / sum);
++        for (int k = 0; k < K; ++k) {
++            t.p[size_t(l) * K + k] = float(p[k] / sum / (2 * kPi));
++            t.cdf[size_t(l) * K + k] = float(c[k] / sum);
++        }
++    }
++    const int ref = int((550 - t.lambda0) / t.dLambda);
++    for (std::vector<double> *v : {&t.scattering, &t.absorption}) {
++        const double at = (*v)[ref];
++        for (double &x : *v)
++            x = at > 0 ? x / at : 1;
++    }
++    return t;
++}
++
++static std::string CacheDir() {
++    if (const char *d = getenv("PUNKRAY_PHASE_CACHE"); d && *d)
++        return strcmp(d, "0") == 0 ? "" : d;
++    if (const char *x = getenv("XDG_CACHE_HOME"); x && *x)
++        return std::string(x) + "/punkray/phase";
++    if (const char *h = getenv("HOME"); h && *h)
++        return std::string(h) + "/.cache/punkray/phase";
++    return "";
++}
++
++// The key heads the file, which ends with its own length: a file cut short or
++// of other particles isn't taken.
++template <typename IO>
++static bool Exchange(PunkRayParticleTable *t, std::string key, IO &&io) {
++    const std::string want = key;
++    int32_t end = 0x50524d49;
++    const int32_t mark = end;
++    if (!io(&key[0], key.size()) || key != want || !io(&t->lambda0, 8) ||
++        !io(&t->dLambda, 8) || !io(&t->nLambda, 4) || !io(&t->nNodes, 4) ||
++        t->nLambda < 1 || t->nLambda > 10000 || t->nNodes < 2 || t->nNodes > 1000000)
++        return false;
++    const size_t K = t->nNodes, L = t->nLambda;
++    t->s.resize(K);
++    for (std::vector<float> *v : {&t->p, &t->cdf})
++        v->resize(K * L);
++    for (std::vector<double> *v : {&t->scattering, &t->absorption, &t->meanCosine})
++        v->resize(L);
++    return io(t->s.data(), K * 4) && io(t->p.data(), K * L * 4) &&
++           io(t->cdf.data(), K * L * 4) && io(t->scattering.data(), L * 8) &&
++           io(t->absorption.data(), L * 8) && io(t->meanCosine.data(), L * 8) &&
++           io(&end, 4) && end == mark;
++}
++
++std::shared_ptr<const PunkRayParticleTable> PunkRayGetParticleTable(
++    const PunkRayParticles &q) {
++    static std::mutex mutex;
++    static std::map<std::string, std::shared_ptr<const PunkRayParticleTable>> tables;
++    auto number = [](double v) {
++        char s[40];
++        snprintf(s, sizeof(s), " %.9g", v);
++        return std::string(s);
++    };
++    std::string key = "PRMIE2 " + q.kind + number(q.diameter) + number(q.spread);
++    if (q.kind == "custom")
++        key += number(q.index) + number(q.absorption);
++    std::lock_guard<std::mutex> lock(mutex);
++    if (auto it = tables.find(key); it != tables.end())
++        return it->second;
++
++    auto t = std::make_shared<PunkRayParticleTable>();
++    const std::string dir = CacheDir();
++    std::string file;
++    if (!dir.empty()) {
++        file = StringPrintf("%s/%s.prmie", dir, key);
++        std::replace(file.begin() + dir.size(), file.end(), ' ', '_');
++        if (FILE *f = fopen(file.c_str(), "rb")) {
++            const bool ok = Exchange(t.get(), key, [&](void *p, size_t n) {
++                return fread(p, 1, n, f) == n;
++            });
++            fclose(f);
++            if (ok)
++                return tables[key] = t;
++        }
++    }
++    *t = Compute(q);
++    if (!file.empty()) {
++        std::error_code ec;
++        std::filesystem::create_directories(dir, ec);
++        const std::string tmp = StringPrintf("%s.%d", file, int(getpid()));
++        if (FILE *f = fopen(tmp.c_str(), "wb")) {
++            const bool ok = Exchange(t.get(), key, [&](void *p, size_t n) {
++                return fwrite(p, 1, n, f) == n;
++            });
++            if (fclose(f) == 0 && ok)
++                std::filesystem::rename(tmp, file, ec);
++            else
++                std::filesystem::remove(tmp, ec);
++        }
++    }
++    return tables[key] = t;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/punkraymie.h b/src/pbrt/punkraymie.h
+new file mode 100644
+index 0000000..500b2ed
+--- /dev/null
++++ b/src/pbrt/punkraymie.h
+@@ -0,0 +1,56 @@
++// Part of Punk Ray (https://github.com/jempamartensson/Punk-Ray).
++// SPDX-License-Identifier: Apache-2.0
++//
++// Mie theory (CLOSUREPLAN 2b.3, V2): what a sphere, or many of a spread of
++// sizes, scatters in which direction (Bohren and Huffman 1983, chapter 4).
++
++#ifndef PBRT_PUNKRAYMIE_H
++#define PBRT_PUNKRAYMIE_H
++
++#include <pbrt/pbrt.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++// A sphere of index m against its surroundings (absorbing: imaginary part > 0)
++// and size x = 2 pi radius / wavelength there. For each cosine, the phase
++// function (1 over the sphere) times qsca is added to phase, times weight.
++struct PunkRayMieResult {
++    double qext, qsca, g;
++};
++PunkRayMieResult PunkRayMie(double mRe, double mIm, double x,
++                            const std::vector<double> &cosines, double weight,
++                            std::vector<double> *phase);
++
++// Water's index against vacuum (Daimon and Masumura 2007, 20 C).
++double PunkRayWaterIndex(double nm);
++
++struct PunkRayParticles {
++    // "water": droplets in air; "bubble": air in water; "custom": index and
++    // absorption (the imaginary part) against what surrounds them.
++    std::string kind = "water";
++    double index = 1.5, absorption = 0;
++    double diameter = 100;  // median, in micrometres
++    double spread = .1;     // of the sizes: lognormal, the logarithm's deviation
++};
++
++// Rows per wavelength (360 to 1100 nm) over nodes in s = 1 - cos, normalized
++// for linear interpolation, and the mean cross sections relative to 550 nm.
++struct PunkRayParticleTable {
++    double lambda0, dLambda;
++    int nLambda, nNodes;
++    std::vector<float> s, p, cdf;
++    std::vector<double> scattering, absorption, meanCosine;
++};
++
++// Kept for the process and in ~/.cache/punkray/phase (PUNKRAY_PHASE_CACHE: another
++// directory, 0: none).
++std::shared_ptr<const PunkRayParticleTable> PunkRayGetParticleTable(
++    const PunkRayParticles &particles);
++
++}  // namespace pbrt
++
++#endif  // PBRT_PUNKRAYMIE_H
+diff --git a/src/pbrt/punkrayphase.cpp b/src/pbrt/punkrayphase.cpp
+new file mode 100644
+index 0000000..cee982b
+--- /dev/null
++++ b/src/pbrt/punkrayphase.cpp
+@@ -0,0 +1,116 @@
++// Part of Punk Ray (https://github.com/jempamartensson/Punk-Ray).
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/punkrayphase.h>
++
++#include <pbrt/media.h>
++#include <pbrt/paramdict.h>
++#include <pbrt/punkraymie.h>
++#include <pbrt/util/error.h>
++#include <pbrt/util/print.h>
++
++#include <cstring>
++
++namespace pbrt {
++
++PunkRayBlendPhaseFunction PunkRayBlendPhaseFunction::Droplets(Float d) {
++    return PunkRayBlendPhaseFunction(
++        std::exp(-0.0990567f / (d - 1.67154f)),
++        std::exp(-2.20679f / (d + 3.91029f) - 0.428934f),
++        std::exp(3.62489f - 8.29288f / (d + 5.52825f)),
++        std::exp(-0.599085f / (d - 0.641583f) - 0.665888f));
++}
++
++std::string PunkRayBlendPhaseFunction::ToString() const {
++    return StringPrintf("[ PunkRayBlendPhaseFunction g: %f g2: %f alpha: %f weight: %f ]", g,
++                        g2, alpha, weight);
++}
++
++std::string PunkRayTablePhaseFunction::ToString() const {
++    return StringPrintf("[ PunkRayTablePhaseFunction nLambda: %d nNodes: %d ]", t->nLambda,
++                        t->nNodes);
++}
++
++PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const FileLoc *loc,
++                                   Allocator alloc) {
++    PunkRayPhaseSetup r;
++    const std::string kind = parameters.GetOneString("phase", "hg");
++    // All are read whatever the kind: one set for another kind isn't an error.
++    // The particles' own colour: "sigma_s" and "sigma_a" then hold at 550 nm.
++    const bool color = parameters.GetOneBool("particlecolor", true);
++    const Float g2 = Clamp(parameters.GetOneFloat("g2", 0), -.999f, .999f),
++                weight = Clamp(parameters.GetOneFloat("phaseweight", .5f), 0, 1);
++    const Float diameter = parameters.GetOneFloat("particlediameter", kind == "mie" ? 100 : 20);
++    PunkRayParticles q;
++    q.kind = parameters.GetOneString("particle", "water");
++    q.spread = Clamp(parameters.GetOneFloat("particlespread", .1f), 0, 1);
++    q.index = parameters.GetOneFloat("particleindex", 1.5f);
++    q.absorption = std::max<Float>(0, parameters.GetOneFloat("particleabsorption", 0));
++    if (kind == "hg")
++        return r;
++    auto spectrum = [&](auto f) -> Spectrum {
++        return alloc.new_object<DenselySampledSpectrum>(
++            DenselySampledSpectrum::SampleFunction(f, Lambda_min, Lambda_max, alloc));
++    };
++    if (kind == "doublehg")
++        r.phase = alloc.new_object<PunkRayBlendPhaseFunction>(
++            Clamp(parameters.GetOneFloat("g", 0), -.999f, .999f), g2, 0, weight);
++    else if (kind == "rayleigh") {
++        r.phase = alloc.new_object<PunkRayBlendPhaseFunction>(0, 0, 1, 1);
++        if (color)
++            r.scattering = spectrum([](Float l) { return Sqr(Sqr(550 / l)); });
++    } else if (kind == "droplets") {
++        const Float d = diameter;
++        if (d < 5 || d > 50)
++            Warning(loc,
++                    "\"droplets\" is a fit for 5 to 50 micrometres across, not %f: the "
++                    "nearest is used (\"mie\" takes any size).",
++                    d);
++        r.phase = alloc.new_object<PunkRayBlendPhaseFunction>(
++            PunkRayBlendPhaseFunction::Droplets(Clamp(d, 5, 50)));
++    } else if (kind == "mie") {
++        q.diameter = diameter;
++        if (q.kind != "water" && q.kind != "bubble" && q.kind != "custom")
++            ErrorExit(loc, "%s: \"particle\" is \"water\", \"bubble\" or \"custom\".", q.kind);
++        if (q.kind == "custom" && !(q.index > 0))
++            ErrorExit(loc, "\"particleindex\" must be positive.");
++        if (!(q.diameter >= .01 && q.diameter <= 2000)) {
++            Warning(loc, "Particles of .01 to 2000 micrometres across, not %f: the nearest is used.",
++                    q.diameter);
++            q.diameter = q.diameter > 2000 ? 2000 : .01;
++        }
++        const auto m = PunkRayGetParticleTable(q);
++        PunkRayPhaseTable *t = alloc.new_object<PunkRayPhaseTable>();
++        auto copy = [&](const std::vector<float> &v) {
++            float *p = alloc.allocate_object<float>(v.size());
++            std::memcpy(p, v.data(), v.size() * sizeof(float));
++            return p;
++        };
++        t->lambda0 = m->lambda0;
++        t->dLambda = m->dLambda;
++        t->nLambda = m->nLambda;
++        t->nNodes = m->nNodes;
++        t->s = copy(m->s);
++        t->p = copy(m->p);
++        t->cdf = copy(m->cdf);
++        t->meanCosine = m->meanCosine[int((550 - m->lambda0) / m->dLambda)];
++        r.phase = alloc.new_object<PunkRayTablePhaseFunction>(t);
++        if (color) {
++            auto ratio = [&](const std::vector<double> &v) {
++                return spectrum([&](Float l) {
++                    Float w;
++                    const int i = t->Row(l, &w);
++                    return Float(Lerp(w, v[i], v[std::min(i + 1, t->nLambda - 1)]));
++                });
++            };
++            r.scattering = ratio(m->scattering);
++            r.absorption = ratio(m->absorption);
++        }
++    } else
++        ErrorExit(loc,
++                  "%s: \"phase\" is \"hg\", \"doublehg\", \"rayleigh\", \"droplets\" or \"mie\".",
++                  kind);
++    return r;
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/punkrayphase.h b/src/pbrt/punkrayphase.h
+new file mode 100644
+index 0000000..48532d5
+--- /dev/null
++++ b/src/pbrt/punkrayphase.h
+@@ -0,0 +1,253 @@
++// Part of Punk Ray (https://github.com/jempamartensson/Punk-Ray).
++// SPDX-License-Identifier: Apache-2.0
++//
++// Phase functions of particles (CLOSUREPLAN 2b.3, V2), beside pbrt's
++// Henyey-Greenstein: a blend of Henyey-Greenstein and Draine lobes (two-lobe
++// HG, Rayleigh, Jendersie and d'Eon's fit to water droplets) and tables per
++// wavelength from Mie theory (punkraymie.h: rainbows, bubbles).
++//
++// Angles are kept as s = 1 - cos(angle scattered by): a droplet's forward peak
++// is narrower than the steps of a float cosine near 1.
++
++#ifndef PBRT_PUNKRAYPHASE_H
++#define PBRT_PUNKRAYPHASE_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/base/medium.h>
++#include <pbrt/util/math.h>
++#include <pbrt/util/spectrum.h>
++#include <pbrt/util/vecmath.h>
++
++#include <algorithm>
++#include <cmath>
++#include <string>
++
++namespace pbrt {
++
++// wo points back along the ray, so straight on is wi = -wo.
++PBRT_CPU_GPU inline Float PunkRayScatterS(Vector3f wo, Vector3f wi) {
++    return Dot(wo, wi) < 0 ? LengthSquared(wo + wi) / 2 : 2 - LengthSquared(wi - wo) / 2;
++}
++
++PBRT_CPU_GPU inline Vector3f PunkRayScatterDirection(Vector3f wo, Float s, Float u) {
++    const Float sinTheta = SafeSqrt(s * (2 - s)), phi = 2 * Pi * u;
++    const Frame frame = Frame::FromZ(-wo);
++    return Normalize(frame.FromLocal(
++        Vector3f(sinTheta * std::cos(phi), sinTheta * std::sin(phi), 1 - s)));
++}
++
++// PunkRayBlendPhaseFunction Definition: (1 - weight) HG(g) + weight Draine(g2, alpha),
++// with Draine = HG(g2) (1 + alpha cos^2) normalized; alpha 0 is HG, g2 0 with
++// alpha 1 Rayleigh. With alpha, g2 is 0 or at least .3 (Sample's closed form).
++class PunkRayBlendPhaseFunction {
++  public:
++    static constexpr bool PunkRaySpectral = false;
++
++    PunkRayBlendPhaseFunction() = default;
++    PBRT_CPU_GPU
++    PunkRayBlendPhaseFunction(Float g, Float g2, Float alpha, Float weight)
++        : g(g), g2(g2), alpha(alpha), weight(weight) {}
++
++    // Water droplets of 5 to 50 micrometres across (Jendersie and d'Eon, "An
++    // Approximate Mie Scattering Function for Fog and Cloud Rendering", 2023).
++    static PunkRayBlendPhaseFunction Droplets(Float diameter);
++
++    PBRT_CPU_GPU
++    Float PunkRayMeanCosine() const {
++        const Float d = g2 * (1 + alpha * (3 + 2 * g2 * g2) / 5) /
++                        (1 + alpha * (1 + 2 * g2 * g2) / 3);
++        return (1 - weight) * g + weight * d;
++    }
++
++    PBRT_CPU_GPU
++    Float p(Vector3f wo, Vector3f wi) const { return PS(PunkRayScatterS(wo, wi)); }
++    PBRT_CPU_GPU
++    Float PDF(Vector3f wo, Vector3f wi) const { return p(wo, wi); }
++
++    PBRT_CPU_GPU
++    pstd::optional<PhaseFunctionSample> Sample_p(Vector3f wo, Point2f u) const {
++        Float s;
++        if (u[0] < weight)
++            s = SampleDraine(std::min(u[0] / weight, OneMinusEpsilon));
++        else
++            s = SampleHG(g, std::min((u[0] - weight) / (1 - weight), OneMinusEpsilon));
++        const Vector3f wi = PunkRayScatterDirection(wo, s, u[1]);
++        const Float pdf = p(wo, wi);
++        return PhaseFunctionSample{pdf, wi, pdf};
++    }
++
++    static const char *Name() { return "Blended lobes"; }
++    std::string ToString() const;
++
++    // The phase function at s, and the share scattered by less than s (tests).
++    PBRT_CPU_GPU
++    Float PS(Float s) const {
++        const Float mu = 1 - s;
++        return (1 - weight) * HG(g, s) +
++               weight * HG(g2, s) * (1 + alpha * mu * mu) /
++                   (1 + alpha * (1 + 2 * g2 * g2) / 3);
++    }
++
++  private:
++    PBRT_CPU_GPU
++    static Float HG(Float g, Float s) {
++        const Float d = Sqr(1 - g) + 2 * g * s;
++        return Inv4Pi * (1 - g * g) / (d * SafeSqrt(d));
++    }
++    // t = sqrt(1 + g^2 - 2 g cos) is what the cumulative distribution is simple in.
++    PBRT_CPU_GPU
++    static Float SampleHG(Float g, Float u) {
++        const Float a = 1 - g, t = a / (1 - u * 2 * g / (1 + g));
++        return Clamp(t * u * (t + a) / (1 + g), 0, 2);
++    }
++    PBRT_CPU_GPU
++    Float SampleDraine(Float u) const {
++        if (alpha == 0)
++            return SampleHG(g2, u);
++        // Solved for the HG lobe's own u, v: dF/dv = (1 + alpha cos^2) / n, so
++        // Newton steps inside a bracket (alpha of 20 or more flattens F near 90
++        // degrees, where they alternate with halving it).
++        const Float n = 1 + alpha * (1 + 2 * g2 * g2) / 3;
++        const Float A = 1 + g2 * g2, a = 1 - g2;
++        auto G = [&](Float t) { return -A * A / t - 2 * A * t + t * t * t / 3; };
++        const Float Ga = g2 != 0 ? G(a) : 0,
++                    k = g2 != 0 ? (1 - g2 * g2) / (8 * g2 * g2 * g2) : 0;
++        Float lo = 0, hi = 1, v = u;
++        for (int i = 0; i < 32; ++i) {
++            const Float mu = 1 - SampleHG(g2, v);
++            const Float m2 = g2 != 0 ? k * (G(a / (1 - v * 2 * g2 / (1 + g2))) - Ga)
++                                     : (1 - mu * mu * mu) / 6;
++            const Float f = (v + alpha * m2) / n - u;
++            if (std::abs(f) < 1e-7f)
++                break;
++            (f > 0 ? hi : lo) = v;
++            const Float next = v - f * n / (1 + alpha * mu * mu);
++            v = next > lo && next < hi ? next : (lo + hi) / 2;
++        }
++        return SampleHG(g2, v);
++    }
++
++    Float g = 0, g2 = 0, alpha = 0, weight = 0;
++};
++
++// PunkRayPhaseTable Definition: phase functions at nLambda evenly spaced
++// wavelengths over nodes in s (ascending, 0 to 2), linear in between: each
++// row's cumulative distribution (share scattered by less than s) is then exact.
++struct PunkRayPhaseTable {
++    Float lambda0 = 0, dLambda = 1;
++    int nLambda = 0, nNodes = 0;
++    const float *s = nullptr, *p = nullptr, *cdf = nullptr;
++    Float meanCosine = 0;  // at 550 nm
++
++    PBRT_CPU_GPU
++    int Row(Float lambda, Float *t) const {
++        const Float x = Clamp((lambda - lambda0) / dLambda, 0, nLambda - 1);
++        const int i = std::min(int(x), std::max(nLambda - 2, 0));
++        *t = nLambda > 1 ? x - i : 0;
++        return i;
++    }
++    PBRT_CPU_GPU
++    int Node(Float x) const {
++        return FindInterval(nNodes, [&](int i) { return s[i] <= x; });
++    }
++    PBRT_CPU_GPU
++    Float Eval(int node, Float x, Float lambda) const {
++        Float t;
++        const int r = Row(lambda, &t);
++        const float *a = p + size_t(r) * nNodes + node;
++        const Float w = Clamp((x - s[node]) / (s[node + 1] - s[node]), 0, 1);
++        const Float v = Lerp(w, a[0], a[1]);
++        return t > 0 ? Lerp(t, v, Lerp(w, a[nNodes], a[nNodes + 1])) : v;
++    }
++    PBRT_CPU_GPU
++    Float Sample(Float u, Float lambda) const {
++        Float t;
++        int r = Row(lambda, &t);
++        // One of the two rows: together they are the blend Eval gives.
++        if (u < t) {
++            u = std::min(u / t, OneMinusEpsilon);
++            ++r;
++        } else
++            u = std::min((u - t) / (1 - t), OneMinusEpsilon);
++        const float *c = cdf + size_t(r) * nNodes, *f = p + size_t(r) * nNodes;
++        const int i = FindInterval(nNodes, [&](int k) { return c[k] <= u; });
++        const Float h = s[i + 1] - s[i], area = (u - c[i]) * Inv2Pi;
++        const Float slope = (f[i + 1] - f[i]) / h;
++        const Float x = 2 * area / (f[i] + SafeSqrt(Sqr(f[i]) + 2 * slope * area));
++        return Clamp(s[i] + (x > 0 ? std::min(x, h) : 0), 0, 2);
++    }
++};
++
++// PunkRayTablePhaseFunction Definition: a different phase function for every
++// wavelength. Directions are sampled for lambda[0]; the integrators carry the
++// others by the ratio to it, as for spectral media (single-sample MIS).
++class PunkRayTablePhaseFunction {
++  public:
++    static constexpr bool PunkRaySpectral = true;
++
++    PunkRayTablePhaseFunction() = default;
++    explicit PunkRayTablePhaseFunction(const PunkRayPhaseTable *t) : t(t) {}
++
++    PBRT_CPU_GPU
++    Float PunkRayMeanCosine() const { return t->meanCosine; }
++
++    PBRT_CPU_GPU
++    SampledSpectrum PunkRayP(Vector3f wo, Vector3f wi,
++                             const SampledWavelengths &lambda) const {
++        const Float s = PunkRayScatterS(wo, wi);
++        const int node = t->Node(s);
++        SampledSpectrum r;
++        for (int i = 0; i < NSpectrumSamples; ++i)
++            r[i] = t->Eval(node, s, lambda[i]);
++        return r;
++    }
++    PBRT_CPU_GPU
++    pstd::optional<PhaseFunctionSample> PunkRaySample(
++        Vector3f wo, Point2f u, const SampledWavelengths &lambda) const {
++        return SampleAt(wo, u, lambda[0]);
++    }
++
++    // Without wavelengths (integrators other than volpath and wavefront): 550 nm.
++    PBRT_CPU_GPU
++    Float p(Vector3f wo, Vector3f wi) const {
++        const Float s = PunkRayScatterS(wo, wi);
++        return t->Eval(t->Node(s), s, 550);
++    }
++    PBRT_CPU_GPU
++    Float PDF(Vector3f wo, Vector3f wi) const { return p(wo, wi); }
++    PBRT_CPU_GPU
++    pstd::optional<PhaseFunctionSample> Sample_p(Vector3f wo, Point2f u) const {
++        return SampleAt(wo, u, 550);
++    }
++
++    static const char *Name() { return "Mie tables"; }
++    std::string ToString() const;
++
++  private:
++    PBRT_CPU_GPU
++    pstd::optional<PhaseFunctionSample> SampleAt(Vector3f wo, Point2f u,
++                                                 Float lambda) const {
++        const Vector3f wi = PunkRayScatterDirection(wo, t->Sample(u[0], lambda), u[1]);
++        const Float s = PunkRayScatterS(wo, wi), pdf = t->Eval(t->Node(s), s, lambda);
++        return PhaseFunctionSample{pdf, wi, pdf};
++    }
++
++    const PunkRayPhaseTable *t = nullptr;
++};
++
++class ParameterDictionary;
++struct FileLoc;
++
++// What a medium's "phase" parameter asks for (nullptr: its own HG), and what its
++// scattering and absorption spectra are multiplied by (nullptr: 1).
++struct PunkRayPhaseSetup {
++    PhaseFunction phase = nullptr;
++    Spectrum scattering = nullptr, absorption = nullptr;
++};
++PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters,
++                                   const FileLoc *loc, Allocator alloc);
++
++}  // namespace pbrt
++
++#endif  // PBRT_PUNKRAYPHASE_H
+diff --git a/src/pbrt/punkrayphase_test.cpp b/src/pbrt/punkrayphase_test.cpp
+new file mode 100644
+index 0000000..8476be0
+--- /dev/null
++++ b/src/pbrt/punkrayphase_test.cpp
+@@ -0,0 +1,164 @@
++// Part of Punk Ray (https://github.com/jempamartensson/Punk-Ray).
++// SPDX-License-Identifier: Apache-2.0
++
++#include <gtest/gtest.h>
++
++#include <pbrt/media.h>
++#include <pbrt/punkraymie.h>
++#include <pbrt/punkrayphase.h>
++#include <pbrt/util/lowdiscrepancy.h>
++#include <pbrt/util/rng.h>
++
++#include <functional>
++#include <vector>
++
++using namespace pbrt;
++
++namespace {
++
++// Bins in s = 1 - cos, dense near 0 and 2, and the share of f in each.
++struct Bins {
++    std::vector<double> edge{0}, share;
++    explicit Bins(const std::function<double(double)> &f, double first) {
++        for (double e = first; e < .1; e *= 1.7)
++            edge.push_back(e);
++        for (int i = 1; i <= 38; ++i)
++            edge.push_back(.1 + 1.8 * i / 38);
++        for (double e = .1; e > first; e /= 1.7)
++            if (2 - e / 1.7 > edge.back())
++                edge.push_back(2 - e / 1.7);
++        edge.push_back(2);
++        for (size_t i = 0; i + 1 < edge.size(); ++i) {
++            const int n = 4000;
++            const double h = (edge[i + 1] - edge[i]) / n;
++            double sum = 0;
++            for (int k = 0; k < n; ++k)
++                sum += f(edge[i] + (k + .5) * h);
++            share.push_back(sum * h * 2 * 3.14159265358979);
++        }
++    }
++};
++
++void CheckSampling(const std::string &what, const std::function<double(double)> &f,
++                   const std::function<pstd::optional<PhaseFunctionSample>(Vector3f, Point2f)>
++                       &sample,
++                   double meanCosine, double first) {
++    SCOPED_TRACE(what);
++    const Bins bins(f, first);
++    double total = 0;
++    for (double s : bins.share)
++        total += s;
++    EXPECT_NEAR(total, 1, 2e-3);
++
++    RNG rng(7);
++    const int n = 1 << 20;
++    std::vector<double> count(bins.share.size());
++    double cosine = 0;
++    for (int i = 0; i < n; ++i) {
++        const Vector3f wo =
++            i % 2 ? Vector3f(0, 0, 1) : Normalize(Vector3f(.3f, -.8f, .52f));
++        pstd::optional<PhaseFunctionSample> ps =
++            sample(wo, {rng.Uniform<Float>(), rng.Uniform<Float>()});
++        ASSERT_TRUE(ps.has_value());
++        ASSERT_GT(ps->pdf, 0);
++        const double s = PunkRayScatterS(wo, ps->wi);
++        ASSERT_NEAR(ps->pdf / f(s), 1, 2e-3);
++        cosine += 1 - s;
++        const size_t b =
++            std::upper_bound(bins.edge.begin(), bins.edge.end(), s) - bins.edge.begin();
++        ++count[std::min(b, count.size()) - 1];
++    }
++    EXPECT_NEAR(cosine / n, meanCosine, 3e-3);
++    // Chi-square, bins with few expected samples together.
++    double chi = 0, want = 0, got = 0;
++    int dof = -1;
++    for (size_t b = 0; b < count.size(); ++b) {
++        want += bins.share[b] / total * n;
++        got += count[b];
++        if (want >= 25) {
++            if (Sqr(got - want) / want > 8)
++                printf("%s: s to %g: %g samples, %g expected\n", what.c_str(), bins.edge[b + 1],
++                       got, want);
++            chi += Sqr(got - want) / want;
++            ++dof;
++            want = got = 0;
++        }
++    }
++    EXPECT_LT(chi, dof + 5 * std::sqrt(2. * dof)) << dof << " degrees of freedom";
++}
++
++}  // namespace
++
++TEST(PunkRayPhase, Blend) {
++    struct Case {
++        const char *name;
++        PunkRayBlendPhaseFunction f;
++    } cases[] = {{"two lobes", {.7f, -.4f, 0, .3f}},
++                 {"one lobe backwards", {-.6f, 0, 0, 0}},
++                 {"isotropic", {0, 0, 0, .5f}},
++                 {"Rayleigh", {0, 0, 1, 1}},
++                 {"droplets 5", PunkRayBlendPhaseFunction::Droplets(5)},
++                 {"droplets 20", PunkRayBlendPhaseFunction::Droplets(20)},
++                 {"droplets 50", PunkRayBlendPhaseFunction::Droplets(50)}};
++    for (const Case &c : cases)
++        CheckSampling(
++            c.name, [&](double s) { return c.f.PS(Float(s)); },
++            [&](Vector3f wo, Point2f u) { return c.f.Sample_p(wo, u); },
++            c.f.PunkRayMeanCosine(), 1e-7);
++    // Rayleigh: 3 / 16 pi (1 + cos^2).
++    const PunkRayBlendPhaseFunction r(0, 0, 1, 1);
++    for (Float mu : {-1.f, -.3f, 0.f, .8f})
++        EXPECT_NEAR(r.PS(1 - mu), 3 / (16 * Pi) * (1 + mu * mu), 1e-6);
++    // As pbrt's HG where that is exact.
++    const PunkRayBlendPhaseFunction hg(.5f, 0, 0, 0);
++    EXPECT_NEAR(hg.p({0, 0, 1}, {0, .6f, -.8f}), HGPhaseFunction(.5f).p({0, 0, 1}, {0, .6f, -.8f}),
++                1e-6);
++}
++
++// Wiscombe's MIEV0 test cases (NCAR/TN-140): Qsca, g.
++TEST(PunkRayPhase, MiePublished) {
++    const double c[][5] = {{.75, 0, 10, 2.232265, .896473},   {.75, 0, 1000, 1.997908, .844944},
++                           {1.5, 0, 10, 2.881999, .742913},   {1.5, 0, 100, 2.094388, .818246},
++                           {1.5, 0, 1000, 2.013945, .827882}, {1.33, 1e-5, 100, 2.096594, .868959}};
++    for (const auto &v : c) {
++        const PunkRayMieResult r = PunkRayMie(v[0], v[1], v[2], {}, 1, nullptr);
++        EXPECT_NEAR(r.qsca, v[3], 2e-6);
++        EXPECT_NEAR(r.g, v[4], 2e-6);
++    }
++}
++
++TEST(PunkRayPhase, MieTables) {
++    setenv("PUNKRAY_PHASE_CACHE", "0", 1);
++    for (const PunkRayParticles &q :
++         {PunkRayParticles{"water", 0, 0, 40, .1}, PunkRayParticles{"bubble", 0, 0, 60, .2},
++          PunkRayParticles{"custom", 1.5, .01, .5, .3}, PunkRayParticles{"custom", 1.5, 0, .02, 0}}) {
++        auto m = PunkRayGetParticleTable(q);
++        PunkRayPhaseTable t;
++        t.lambda0 = m->lambda0;
++        t.dLambda = m->dLambda;
++        t.nLambda = m->nLambda;
++        t.nNodes = m->nNodes;
++        t.s = m->s.data();
++        t.p = m->p.data();
++        t.cdf = m->cdf.data();
++        t.meanCosine = m->meanCosine[19];
++        const PunkRayTablePhaseFunction f(&t);
++        for (Float nm : {550.f, 433.f}) {
++            SampledWavelengths lambda = SampledWavelengths::SampleUniform(.5f, nm, nm);
++            const Float w = (nm - 360) / 10 - std::floor((nm - 360) / 10);
++            const int r = int((nm - 360) / 10);
++            CheckSampling(
++                StringPrintf("%s %f micrometres, %f nm", q.kind, q.diameter, nm),
++                [&](double s) { return t.Eval(t.Node(Float(s)), Float(s), nm); },
++                [&](Vector3f wo, Point2f u) { return f.PunkRaySample(wo, u, lambda); },
++                Lerp(w, m->meanCosine[r], m->meanCosine[r + 1]), 1e-6);
++        }
++        // Tiny particles scatter as Rayleigh's, the shorter the wave the more.
++        if (q.diameter == .02) {
++            for (Float s : {0.f, .5f, 1.f, 2.f})
++                EXPECT_NEAR(t.Eval(t.Node(s), s, 550), 3 / (16 * Pi) * (1 + Sqr(1 - s)), 1e-3);
++            EXPECT_NEAR(m->scattering[4], std::pow(550. / 400, 4), .05);
++        }
++    }
++    unsetenv("PUNKRAY_PHASE_CACHE");
++}
+diff --git a/src/pbrt/util/spectrum.h b/src/pbrt/util/spectrum.h
+index 527ca9d..d10c47e 100644
+--- a/src/pbrt/util/spectrum.h
++++ b/src/pbrt/util/spectrum.h
+@@ -429,6 +429,12 @@ class DenselySampledSpectrum {
+         return s;
+     }
+ 
++    // Punk Ray: by another spectrum, wavelength by wavelength.
++    void PunkRayMultiply(Spectrum s) {
++        for (size_t i = 0; i < values.size(); ++i)
++            values[i] *= s(Float(lambda_min + int(i)));
++    }
++
+     PBRT_CPU_GPU
+     void Scale(Float s) {
+         for (Float &v : values)
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index 9487a81..afafe2c 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -139,6 +139,13 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     // Allocate all of the data structures that represent the scene...
+     std::map<std::string, Medium> media = scene.CreateMedia();
+     punkrayMedia = PunkRayMediaList(media);
++    punkrayHavePhase.fill(false);
++    punkrayHavePhase[PhaseFunction::TypeIndex<HGPhaseFunction>() - 1] = true;
++    for (Medium m : punkrayMedia) {
++        auto phase = [](auto ptr) { return ptr->punkrayPhase; };
++        if (const PhaseFunction p = m.DispatchCPU(phase))
++            punkrayHavePhase[p.Tag() - 1] = true;
++    }
+ 
+     // "haveMedia" is a bit of a misnomer in that determines both whether
+     // queues are allocated for the medium sampling kernels and they are
+@@ -444,13 +451,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+     if (haveMedia) {
+         mediumSampleQueue = queueAlloc.new_object<MediumSampleQueue>(maxQueueSize, queueAlloc);
+ 
+-        // TODO: in the presence of multiple PhaseFunction implementations,
+-        // it could be worthwhile to see which are present in the scene and
+-        // then initialize havePhase accordingly...
+-        pstd::array<bool, PhaseFunction::NumTags()> havePhase;
+-        havePhase.fill(true);
+         mediumScatterQueue =
+-            queueAlloc.new_object<MediumScatterQueue>(maxQueueSize, queueAlloc, havePhase);
++            queueAlloc.new_object<MediumScatterQueue>(maxQueueSize, queueAlloc, punkrayHavePhase);
+     }
+ 
+     stats = queueAlloc.new_object<Stats>(maxDepth, queueAlloc);
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index a41ea75..bf74c29 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -111,6 +111,10 @@ class WavefrontPathIntegrator {
+     void SampleMediumInteraction(int wavefrontDepth);
+     template <bool MediaSets>  // punkraymediaset.h
+     void PunkRaySampleMedia(int wavefrontDepth);
++    template <typename T>
++    bool PunkRayHasPhase() const {
++        return punkrayHavePhase[PhaseFunction::TypeIndex<T>() - 1];
++    }
+     template <typename PhaseFunction>
+     void SampleMediumScattering(int wavefrontDepth);
+     void SampleSubsurface(int wavefrontDepth);
+@@ -369,6 +373,9 @@ class WavefrontPathIntegrator {
+ 
+     MediumSampleQueue *mediumSampleQueue = nullptr;
+     MediumScatterQueue *mediumScatterQueue = nullptr;
++    // Punk Ray (CLOSUREPLAN V2): the phase functions the media have; the others'
++    // kernels don't run and their queues are empty.
++    pstd::array<bool, PhaseFunction::NumTags()> punkrayHavePhase;
+ 
+     EscapedRayQueue *escapedRayQueue = nullptr;
+ 
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 9106dc5..ed31089 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -18,7 +18,8 @@ struct SampleMediumScatteringCallback {
+     WavefrontPathIntegrator *integrator;
+     template <typename PhaseFunction>
+     void operator()() {
+-        integrator->SampleMediumScattering<PhaseFunction>(wavefrontDepth);
++        if (integrator->PunkRayHasPhase<PhaseFunction>())
++            integrator->SampleMediumScattering<PhaseFunction>(wavefrontDepth);
+     }
+ };
+ 
+@@ -471,16 +472,25 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                     ls && !ls->L && PunkRayDeferEmission(punkrayGraphEmitQueue, light);
+                 if (ls && (ls->L || graphL) && ls->pdf > 0) {
+                     Vector3f wi = ls->wi;
+-                    SampledSpectrum beta = betaIn * w.phase->p(wo, wi);
++                    SampledSpectrum beta;
++                    if constexpr (ConcretePhaseFunction::PunkRaySpectral) {
++                        beta = betaIn * w.phase->PunkRayP(wo, wi, w.lambda);
++                    } else
++                        beta = betaIn * w.phase->p(wo, wi);
+ 
+                     PBRT_DBG("Phase phase beta %f %f %f %f\n", beta[0], beta[1], beta[2],
+                              beta[3]);
+ 
+                     // Compute PDFs for direct lighting MIS calculation.
+                     Float lightPDF = ls->pdf * sampledLight->p;
+-                    Float phasePDF =
+-                        IsDeltaLight(light.Type()) ? 0.f : w.phase->PDF(wo, wi);
+-                    SampledSpectrum r_u = w.r_u * phasePDF;
++                    SampledSpectrum r_u;
++                    if constexpr (ConcretePhaseFunction::PunkRaySpectral)
++                        r_u = IsDeltaLight(light.Type())
++                                  ? SampledSpectrum(0.f)
++                                  : w.r_u * w.phase->PunkRayP(wo, wi, w.lambda);
++                    else
++                        r_u = w.r_u *
++                              (IsDeltaLight(light.Type()) ? 0.f : w.phase->PDF(wo, wi));
+                     SampledSpectrum r_l = w.r_u * lightPDF;
+ 
+                     SampledSpectrum Ld = beta * ls->L;
+@@ -510,14 +520,24 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+             }
+ 
+             // Sample indirect lighting.
+-            pstd::optional<PhaseFunctionSample> phaseSample =
+-                w.phase->Sample_p(wo, raySamples.indirect.u);
++            pstd::optional<PhaseFunctionSample> phaseSample;
++            if constexpr (ConcretePhaseFunction::PunkRaySpectral)
++                phaseSample = w.phase->PunkRaySample(wo, raySamples.indirect.u, w.lambda);
++            else
++                phaseSample = w.phase->Sample_p(wo, raySamples.indirect.u);
+             if (!phaseSample || phaseSample->pdf == 0)
+                 return;
+ 
+             SampledSpectrum beta = betaIn * phaseSample->p / phaseSample->pdf;
+             SampledSpectrum r_u = w.r_u;
+             SampledSpectrum r_l = w.r_u / phaseSample->pdf;
++            if constexpr (ConcretePhaseFunction::PunkRaySpectral) {
++                const SampledSpectrum pw = w.phase->PunkRayP(wo, phaseSample->wi, w.lambda);
++                if (pw[0] > 0) {
++                    beta *= pw / pw[0];
++                    r_u *= pw / pw[0];
++                }
++            }
+ 
+             // Russian roulette
+             // TODO: should we even bother? Generally beta is one here,
+-- 
+2.43.0
+
