@@ -108,11 +108,14 @@ def add_material_parms(nodes):
         nodes = [nodes]
     for node in nodes:
         if node.type().category() != hou.vopNodeTypeCategory() or \
-                node.type().nameComponents()[2] not in SHADER_TYPES or node.parm(WATER):
+                node.type().nameComponents()[2] not in SHADER_TYPES:
             continue
         g = node.parmTemplateGroup()
         if node.parm(TOGGLE):  # made before the normal map filter or water
-            for p in ([] if node.parm(FILTER) else [_filter_parm()]) + _water_parms():
+            missing = [p for p in [_filter_parm()] + _water_parms() if not node.parm(p.name())]
+            if not missing:
+                continue
+            for p in missing:
                 g.appendToFolder(g.containingFolder(TOGGLE), p)
         else:
             g.append(_folder())
