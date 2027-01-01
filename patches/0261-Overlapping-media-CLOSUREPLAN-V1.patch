@@ -1,0 +1,1857 @@
+From d44ce20156ce890865efe60d8effefb110015d1c Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Thu, 31 Dec 2026 20:34:13 +0100
+Subject: [PATCH 261/264] Overlapping media (CLOSUREPLAN V1)
+
+A ray carries the set of media it is in instead of one: crossing a
+boundary adds or removes that medium and leaves the others. Collisions are
+drawn with the summed majorant and each belongs to one medium, picked by its
+share. Reflection keeps the ray's media (smoke was lost after bouncing off an
+object with an interior medium). In a nested dielectric only its interior
+and media with "bool punkrayindielectric" are active; the others return
+outside. A subsurface walk's medium is alone while inside it.
+
+Sets are on only when a scene has two or more media and not all of them are
+subsurface walks; otherwise the old code runs. The wavefront and the GPU have
+separate kernels for them. Also: a GridMedium's single-value "Lescale" isn't
+interpolated any more (its glow faded towards the edges).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                       |   3 +
+ src/pbrt/base/medium.h               |   7 +
+ src/pbrt/cpu/integrators.cpp         |  58 +++-
+ src/pbrt/cpu/punkrayrecord.cpp       | 161 ++++++----
+ src/pbrt/cpu/render.cpp              |   5 +
+ src/pbrt/media.cpp                   |   6 +
+ src/pbrt/media.h                     |  13 +-
+ src/pbrt/punkraybounces.h            |   2 +
+ src/pbrt/punkraymediaset.cpp         | 107 +++++++
+ src/pbrt/punkraymediaset.h           | 449 +++++++++++++++++++++++++++
+ src/pbrt/util/taggedptr.h            |   4 +
+ src/pbrt/wavefront/aggregate.cpp     |  64 +++-
+ src/pbrt/wavefront/aggregate.h       |  11 +-
+ src/pbrt/wavefront/integrator.cpp    |   8 +-
+ src/pbrt/wavefront/integrator.h      |   4 +
+ src/pbrt/wavefront/intersect.h       |  60 +++-
+ src/pbrt/wavefront/media.cpp         | 103 ++++--
+ src/pbrt/wavefront/punkrayrecord.cpp |  25 +-
+ src/pbrt/wavefront/surfscatter.cpp   |   9 +-
+ 19 files changed, 956 insertions(+), 143 deletions(-)
+ create mode 100644 src/pbrt/punkraymediaset.cpp
+ create mode 100644 src/pbrt/punkraymediaset.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f725a7f..da28b5a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -674,6 +674,7 @@ set (PBRT_SOURCE
+   src/pbrt/lightsamplers.cpp
+   src/pbrt/materials.cpp
+   src/pbrt/media.cpp
++  src/pbrt/punkraymediaset.cpp
+   src/pbrt/options.cpp
+   src/pbrt/paramdict.cpp
+   src/pbrt/parser.cpp
+@@ -730,6 +731,7 @@ set (PBRT_SOURCE_HEADERS
+   src/pbrt/punkrayclosurebxdf.h
+   src/pbrt/punkraypaths.h
+   src/pbrt/punkraybounces.h
++  src/pbrt/punkraymediaset.h
+   src/pbrt/ray.h
+   src/pbrt/samplers.h
+   src/pbrt/scene.h
+@@ -956,6 +958,7 @@ if (PBRT_CUDA_ENABLED OR PBRT_HIP_ENABLED OR PBRT_SYCL_ENABLED)
+    src/pbrt/lightsamplers.cpp
+    src/pbrt/materials.cpp
+ #   src/pbrt/media.cpp
++   src/pbrt/punkraymediaset.cpp
+    src/pbrt/options.cpp
+ #   src/pbrt/paramdict.cpp
+ #   src/pbrt/parser.cpp
+diff --git a/src/pbrt/base/medium.h b/src/pbrt/base/medium.h
+index d113e0f..63348f0 100644
+--- a/src/pbrt/base/medium.h
++++ b/src/pbrt/base/medium.h
+@@ -92,6 +92,13 @@ class Medium
+ 
+     std::string ToString() const;
+ 
++    // Punk Ray: a set of overlapping media (punkraymediaset.h).
++    PBRT_CPU_GPU static Medium PunkRayFromBits(uint64_t bits) {
++        Medium m;
++        m.PunkRaySetBits(bits);
++        return m;
++    }
++
+     PBRT_CPU_GPU
+     bool IsEmissive() const;
+ 
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index ce606a2..e90e068 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1410,7 +1410,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     // Light without its shadow ray, for the unoccluded expressions.
+     SampledSpectrum ldOpen(0.f), *const wantOpen = exprs && lpeGa->open ? &ldOpen : nullptr;
+     // The own name of the volume the path is in, and the shares of a layered material's layers with one.
+-    auto mediumOwn = [&]() { return exprs && lpeGa->nOwn ? int(lpeGa->ownSlot[PunkRayMediumName(ray.medium)]) : 0; };
++    Medium eventMedium;  // the one a medium's callback is about
++    auto mediumOwn = [&]() { return exprs && lpeGa->nOwn ? int(lpeGa->ownSlot[PunkRayMediumName(eventMedium)]) : 0; };
+     PunkRayOwnF ldOwn, *const wantOwn = exprs && lpeGa->nOwn ? &ldOwn : nullptr;
+     // A light a scattered ray meets that light sampling could have found too.
+     auto met = [&](bool sampled) { return sampled ? PunkRayLpePath::Shadowed : PunkRayLpePath::All; };
+@@ -1426,6 +1427,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+     // the false interfaces passed since the last real surface.
+     PunkRayNestStack nest;
+     int nestSkips = 0;
++    const bool mediaSets = PunkRayMediaSets();
+ 
+     LightSampleContext prevIntrContext;
+     uint64_t prevLinkMask = ~uint64_t(0);  // Punk Ray: light linking at the last vertex
+@@ -1461,8 +1463,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             uint64_t hash1 = Hash(sampler.Get1D());
+             RNG rng(hash0, hash1);
+ 
+-            SampledSpectrum T_maj = SampleT_maj(
+-                ray, tMax, sampler.Get1D(), rng, lambda,
++            SampledSpectrum T_maj = PunkRaySampleT_maj(
++                ray, tMax, sampler.Get1D(), rng, lambda, &eventMedium,
+                 [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+                     SampledSpectrum T_maj) {
+                     // Handle medium scattering event for ray
+@@ -1532,7 +1534,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                         r_u *= T_maj * mp.sigma_s / pdf;
+                         if (firstObject && !mp.sss) {  // P13.5: smoke met first: its limits
+                             firstObject = false;
+-                            if (const int set = PunkRayMediumLimitSet(ray.medium))
++                            if (const int set = PunkRayMediumLimitSet(eventMedium))
+                                 bounces = bounceLimits.Of(set).Start(bounceSeed);
+                         }
+                         if (bounceLimits.on) {  // Punk Ray (PERFPLAN P13)
+@@ -1650,7 +1652,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                     SampledSpectrum r_le(0.f);
+                     if (depth > 0 && !specularBounce)
+                         r_le = r_l * T_maj / T_maj[0] *
+-                               PunkRayFireLightPDF(lightSampler, prevIntrContext, ray.medium, p);
++                               PunkRayFireLightPDF(lightSampler, prevIntrContext, eventMedium, p);
+                     if (r_e) {
+                         const SampledSpectrum c =
+                             dt * betap * Le / PunkRayMisAverage(r_e + r_le, lambda);
+@@ -1733,14 +1735,28 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         Float nestEta = 0;
+         if (isect.punkrayNest >= 0 && isect.material)
+             nestEta = PunkRayNestEta(isect.material, lambda);
+-        if (nestEta > 0) {
++        // Punk Ray (punkraymediaset.h): in a scene with several media, the media
++        // on each side of the surface instead of its own MediumInterface.
++        MediumInterface mediaAcross;
++        const Medium nestInside =
++            nestEta > 0 && isect.mediumInterface ? isect.mediumInterface->inside : Medium();
++        if (nestEta > 0)
+             nestHit = PunkRayNestClassify(nest, isect.punkrayNest);
++        if (mediaSets && (isect.mediumInterface || nestEta > 0)) {
++            const MediumInterface own =
++                isect.mediumInterface ? *isect.mediumInterface : MediumInterface();
++            mediaAcross = nestEta > 0 ? PunkRayCrossMedia(ray.medium, own, isect.n, isect.wo,
++                                                          nest, nestHit)
++                                      : PunkRayCrossMedia(ray.medium, own, isect.n, isect.wo);
++            isect.mediumInterface = &mediaAcross;
++        }
++        if (nestEta > 0) {
+             if (nestHit.falseHit) {
+-                const Medium inside =
+-                    isect.mediumInterface ? isect.mediumInterface->inside : Medium();
+-                PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, inside, ray.medium);
++                PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, nestInside,
++                                 ray.medium);
+                 isect.SkipIntersection(&ray, si->tHit);
+-                ray.medium = nest.CurrentMedium();
++                if (!mediaSets)
++                    ray.medium = nest.CurrentMedium();
+                 if (++nestSkips > 64)
+                     break;
+                 continue;
+@@ -2023,10 +2039,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+         const Medium mediumIn = ray.medium;
+         ray = isect.SpawnRay(ray, bsdf, bs->wi, bs->flags, bs->eta);
+         if (nestEta > 0 && bs->IsTransmission()) {
+-            const Medium inside =
+-                isect.mediumInterface ? isect.mediumInterface->inside : Medium();
+-            PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, inside, mediumIn);
+-            ray.medium = nest.CurrentMedium();
++            PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, nestInside, mediumIn);
++            if (!mediaSets)
++                ray.medium = nest.CurrentMedium();
+         }
+         if (bounceLimits.on)  // Punk Ray (PERFPLAN P13)
+             bounces.Bounce(PunkRaySurfaceBounce(isect, bsdf, *bs, mediumIn, ray, lambda, depth,
+@@ -2089,6 +2104,10 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+             r_u *= bssrdfSample.pdf / bssrdfSample.pdf[0];
+             SurfaceInteraction pi = ssi;
+             pi.wo = bssrdfSample.wo;
++            if (mediaSets) {  // (it leaves into the media it came from)
++                pi.medium = mediumIn;
++                pi.mediumInterface = isect.mediumInterface;
++            }
+             prevIntrContext = LightSampleContext(pi);
+             // Possibly regularize subsurface BSDF
+             BSDF &Sw = bssrdfSample.Sw;
+@@ -2236,11 +2255,20 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+     }
+     SampledSpectrum T_ray(1.f), r_l(1.f), r_u(1.f);
+     RNG rng(Hash(lightRay.o), Hash(lightRay.d));
++    const bool mediaSets = PunkRayMediaSets();
++    Medium eventMedium;
+ 
+     while (lightRay.d != Vector3f(0, 0, 0)) {
+         // Trace ray through media to estimate transmittance
+         const Float shadowTMax = PunkRayShadowTMax(lightRay, ls->pLight.n);
+         pstd::optional<ShapeIntersection> si = Intersect(lightRay, shadowTMax);
++        // Punk Ray (punkraymediaset.h): in a scene with several media, the media
++        // on each side of the surface instead of its own MediumInterface.
++        MediumInterface mediaAcross;
++        if (mediaSets && si && si->intr.mediumInterface) {
++            mediaAcross = PunkRayCrossMedia(lightRay.medium, *si->intr.mediumInterface, si->intr.n, si->intr.wo);
++            si->intr.mediumInterface = &mediaAcross;
++        }
+         // Handle opaque surface along ray's path (Punk Ray: unless shadow
+         // linking says it doesn't block this light; then it's passed through
+         // like a medium boundary)
+@@ -2261,7 +2289,7 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF
+             Float tMax = si ? si->tHit : shadowTMax;
+             Float u = rng.Uniform<Float>();
+             SampledSpectrum T_maj =
+-                SampleT_maj(lightRay, tMax, u, rng, lambda,
++                PunkRaySampleT_maj(lightRay, tMax, u, rng, lambda, &eventMedium,
+                             [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+                                 SampledSpectrum T_maj) {
+                                 // Update ray transmittance estimate at sampled point
+diff --git a/src/pbrt/cpu/punkrayrecord.cpp b/src/pbrt/cpu/punkrayrecord.cpp
+index ebcc22e..66105d9 100644
+--- a/src/pbrt/cpu/punkrayrecord.cpp
++++ b/src/pbrt/cpu/punkrayrecord.cpp
+@@ -138,10 +138,8 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+         bounces = bounceLimits.Of(0).Start(bounceSeed);
+     auto weight = [&]() { return beta / PunkRayMisAverage(r_u, lambda); };
+     // Is the ray inside a subsurface walk's object? No light reaches it there.
+-    auto walk = [&]() {
+-        return ray.medium && ray.medium.Is<HomogeneousMedium>() &&
+-               ray.medium.SamplePoint(ray.o, lambda).sss;
+-    };
++    auto walk = [&]() { return PunkRayInWalk(ray.medium, ray.o, lambda); };
++    const bool mediaSets = PunkRayMediaSets();
+     auto dark = [&]() { return uint8_t(walk() ? kDark : 0); };
+     b.Vertex(kCamera | dark(), ray.o, 0, weight());
+ 
+@@ -160,6 +158,75 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+             Ray r = ray;
+             const Float tMax = (si ? si->tHit : Infinity) * Length(r.d);
+             r.d = Normalize(r.d);
++            // A tentative collision at p with one medium's properties and gray
++            // majorant.
++            auto collide = [&](Point3f p, const MediumProperties &mp, Float sigma, Medium medium) {
++                const Float pAbsorb = mp.sigma_a[0] / sigma, pScatter = mp.sigma_s[0] / sigma;
++                const Float pNull = std::max<Float>(0, 1 - pAbsorb - pScatter);
++                const int mode =
++                    SampleDiscrete({pAbsorb, pScatter, pNull}, rng.Uniform<Float>());
++                if (mode == 1) {
++                    pstd::optional<PhaseFunctionSample> ps;
++                    if (!(mp.sss ? sssSteps++ >= 256
++                                 : bounces.Over() || depth++ >= maxDepth)) {
++                        const SampledSpectrum f = mp.sigma_s / mp.sigma_s[0];
++                        beta *= f * bounceScale;
++                        bounceScale = SampledSpectrum(1.f);
++                        r_u *= f;
++                        ps = mp.phase.Sample_p(-ray.d, sampler.Get2D());
++                    }
++                    if (!ps || ps->pdf == 0 || !beta || !r_u) {
++                        b.End(p);
++                        ended = true;
++                        return;
++                    }
++                    beta *= ps->p / ps->pdf;
++                    ray.o = p;
++                    ray.d = ps->wi;
++                    scattered = true;
++                    if (!mp.sss) {
++                        if (firstObject) {  // P13.5, as volpath
++                            firstObject = false;
++                            if (const int set = PunkRayMediumLimitSet(medium))
++                                bounces = bounceLimits.Of(set).Start(bounceSeed);
++                        }
++                        bounces.Bounce(PunkRayBounceVolume);
++                        link = 0;
++                        b.Vertex(kMedium, p, 0, weight());
++                    }
++                } else {
++                    SampledSpectrum sigma_n(0.f);
++                    if (mode == 2)
++                        sigma_n = ClampZero(SampledSpectrum(sigma) - mp.sigma_a - mp.sigma_s);
++                    if (!(sigma_n[0] > 0)) {  // absorbed
++                        b.End(p);
++                        ended = true;
++                        return;
++                    }
++                    const SampledSpectrum f = sigma_n / sigma_n[0];
++                    if (f.MinComponentValue() == 1 && f.MaxComponentValue() == 1)
++                        return;
++                    beta *= f;
++                    r_u *= f;
++                    if (b.n >= kMaxVertices - 2) {
++                        ++writer->truncated;
++                        b.End(p);
++                        ended = true;
++                    } else if (!mp.sss)
++                        b.Vertex(kPass, p, link, weight());
++                }
++            };
++            if (mediaSets) {
++                Medium medium;
++                PunkRaySampleT_maj(
++                    r, tMax, u, rng, lambda, &medium,
++                    [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
++                        SampledSpectrum) {
++                        collide(p, mp, sigma_maj[0], medium);
++                        return !scattered && !ended;
++                    },
++                    PunkRayGrayMajorant());
++            } else {
+             RayMajorantIterator iter = ray.medium.SampleRay(r, tMax, lambda, scratchBuffer);
+             while (!scattered && !ended) {
+                 pstd::optional<RayMajorantSegment> seg = iter.Next();
+@@ -178,63 +245,10 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+                         break;
+                     tMin = t;
+                     const Point3f p = r(t);
+-                    const MediumProperties mp = ray.medium.SamplePoint(p, lambda);
+-                    const Float pAbsorb = mp.sigma_a[0] / sigma, pScatter = mp.sigma_s[0] / sigma;
+-                    const Float pNull = std::max<Float>(0, 1 - pAbsorb - pScatter);
+-                    const int mode =
+-                        SampleDiscrete({pAbsorb, pScatter, pNull}, rng.Uniform<Float>());
+-                    if (mode == 1) {
+-                        pstd::optional<PhaseFunctionSample> ps;
+-                        if (!(mp.sss ? sssSteps++ >= 256
+-                                     : bounces.Over() || depth++ >= maxDepth)) {
+-                            const SampledSpectrum f = mp.sigma_s / mp.sigma_s[0];
+-                            beta *= f * bounceScale;
+-                            bounceScale = SampledSpectrum(1.f);
+-                            r_u *= f;
+-                            ps = mp.phase.Sample_p(-ray.d, sampler.Get2D());
+-                        }
+-                        if (!ps || ps->pdf == 0 || !beta || !r_u) {
+-                            b.End(p);
+-                            ended = true;
+-                            break;
+-                        }
+-                        beta *= ps->p / ps->pdf;
+-                        ray.o = p;
+-                        ray.d = ps->wi;
+-                        scattered = true;
+-                        if (!mp.sss) {
+-                            if (firstObject) {  // P13.5, as volpath
+-                                firstObject = false;
+-                                if (const int set = PunkRayMediumLimitSet(ray.medium))
+-                                    bounces = bounceLimits.Of(set).Start(bounceSeed);
+-                            }
+-                            bounces.Bounce(PunkRayBounceVolume);
+-                            link = 0;
+-                            b.Vertex(kMedium, p, 0, weight());
+-                        }
+-                    } else {
+-                        SampledSpectrum sigma_n(0.f);
+-                        if (mode == 2)
+-                            sigma_n = ClampZero(SampledSpectrum(sigma) - mp.sigma_a - mp.sigma_s);
+-                        if (!(sigma_n[0] > 0)) {  // absorbed
+-                            b.End(p);
+-                            ended = true;
+-                            break;
+-                        }
+-                        const SampledSpectrum f = sigma_n / sigma_n[0];
+-                        if (f.MinComponentValue() == 1 && f.MaxComponentValue() == 1)
+-                            continue;
+-                        beta *= f;
+-                        r_u *= f;
+-                        if (b.n >= kMaxVertices - 2) {
+-                            ++writer->truncated;
+-                            b.End(p);
+-                            ended = true;
+-                        } else if (!mp.sss)
+-                            b.Vertex(kPass, p, link, weight());
+-                    }
++                    collide(p, ray.medium.SamplePoint(p, lambda), sigma, ray.medium);
+                 }
+             }
++            }
+             if (ended)
+                 break;
+             if (scattered)
+@@ -260,14 +274,26 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+         Float nestEta = 0;
+         if (isect.punkrayNest >= 0 && isect.material)
+             nestEta = PunkRayNestEta(isect.material, lambda);
+-        if (nestEta > 0) {
++        MediumInterface mediaAcross;  // punkraymediaset.h, as volpath
++        const Medium nestInside =
++            nestEta > 0 && isect.mediumInterface ? isect.mediumInterface->inside : Medium();
++        if (nestEta > 0)
+             nestHit = PunkRayNestClassify(nest, isect.punkrayNest);
++        if (mediaSets && (isect.mediumInterface || nestEta > 0)) {
++            const MediumInterface own =
++                isect.mediumInterface ? *isect.mediumInterface : MediumInterface();
++            mediaAcross = nestEta > 0 ? PunkRayCrossMedia(ray.medium, own, isect.n, isect.wo,
++                                                          nest, nestHit)
++                                      : PunkRayCrossMedia(ray.medium, own, isect.n, isect.wo);
++            isect.mediumInterface = &mediaAcross;
++        }
++        if (nestEta > 0) {
+             if (nestHit.falseHit) {
+-                const Medium inside =
+-                    isect.mediumInterface ? isect.mediumInterface->inside : Medium();
+-                PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, inside, ray.medium);
++                PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, nestInside,
++                                 ray.medium);
+                 isect.SkipIntersection(&ray, si->tHit);
+-                ray.medium = nest.CurrentMedium();
++                if (!mediaSets)
++                    ray.medium = nest.CurrentMedium();
+                 if (++nestSkips > 64) {
+                     b.End(isect.p());
+                     break;
+@@ -340,10 +366,9 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+         const Medium mediumIn = ray.medium;
+         ray = isect.SpawnRay(ray, bsdf, bs->wi, bs->flags, bs->eta);
+         if (nestEta > 0 && bs->IsTransmission()) {
+-            const Medium inside =
+-                isect.mediumInterface ? isect.mediumInterface->inside : Medium();
+-            PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, inside, mediumIn);
+-            ray.medium = nest.CurrentMedium();
++            PunkRayNestCross(nest, nestHit, isect.punkrayNest, nestEta, nestInside, mediumIn);
++            if (!mediaSets)
++                ray.medium = nest.CurrentMedium();
+         }
+         if (bounceLimits.on)
+             bounces.Bounce(PunkRaySurfaceBounce(isect, bsdf, *bs, mediumIn, ray, lambda, depth,
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index 2f13a17..b97bae5 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -17,6 +17,7 @@
+ #include <pbrt/lights.h>
+ #include <pbrt/materials.h>
+ #include <pbrt/media.h>
++#include <pbrt/punkraymediaset.h>
+ #include <pbrt/samplers.h>
+ #include <pbrt/scene.h>
+ #include <pbrt/shapes.h>
+@@ -165,7 +166,9 @@ void RenderCPU(BasicScene &parsedScene) {
+     }
+ 
+     // Render!
++    PunkRaySetMedia(PunkRayMediaList(media));
+     integrator->Render();
++    PunkRayReportMedia();
+ 
+     LOG_VERBOSE("Memory used after rendering: %s", GetCurrentRSS());
+ 
+@@ -591,7 +594,9 @@ void PunkRayRenderCPUWorld(BasicScene &scene, PunkRayCPUWorld *world) {
+     VolPathIntegrator *volpath = dynamic_cast<VolPathIntegrator *>(integrator.get());
+     if (volpath)
+         volpath->PunkRayTakeGuiding(&world->guiding);
++    PunkRaySetMedia(PunkRayMediaList(world->media));
+     integrator->Render();
++    PunkRayReportMedia();
+     if (volpath)
+         volpath->PunkRayGiveGuiding(&world->guiding);
+ }
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 91715b5..45b847a 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -162,6 +162,8 @@ bool Medium::IsEmissive() const {
+ std::string Medium::ToString() const {
+     if (!ptr())
+         return "(nullptr)";
++    if (Tag() > MaxTag())  // Punk Ray (punkraymediaset.h)
++        return StringPrintf("[ media set %x ]", PunkRayBits());
+ 
+     auto ts = [&](auto ptr) { return ptr->ToString(); };
+     return DispatchCPU(ts);
+@@ -978,6 +980,10 @@ Medium Medium::Create(const std::string &name, const ParameterDictionary &parame
+         auto set = [&](auto ptr) { return ptr->punkrayLimitSet = limitSet; };
+         m.DispatchCPU(set);
+     }
++    if (parameters.GetOneBool("punkrayindielectric", false)) {
++        auto set = [&](auto ptr) { return ptr->punkrayInDielectric = true; };
++        m.DispatchCPU(set);
++    }
+     if (const std::string own = parameters.GetOneString("punkrayaov", ""); !own.empty()) {
+         const int id = PunkRayLayerNameId(own);
+         auto set = [&](auto ptr) { return ptr->punkrayName = id; };
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 69a6ee1..8738ecf 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -283,6 +283,7 @@ class HomogeneousMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // HomogeneousMedium Public Type Definitions
+@@ -316,6 +317,7 @@ class HomogeneousMedium {
+ 
+     // Punk Ray: "punkraysss": the interior of a subsurface-scattering surface.
+     void SetSSS(bool s) { sss = s; }
++    bool PunkRayIsSSS() const { return sss; }
+ 
+     PBRT_CPU_GPU
+     HomogeneousMajorantIterator SampleRay(Ray ray, Float tMax,
+@@ -339,6 +341,7 @@ class GridMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // GridMedium Public Type Definitions
+@@ -376,7 +379,12 @@ class GridMedium {
+         // Compute grid emission _Le_ at _p_
+         SampledSpectrum Le(0.f);
+         if (isEmissive) {
+-            Float scale = LeScale.Lookup(p);
++            // Punk Ray: one value ("Lescale" left out) holds everywhere. pbrt
++            // interpolated it against the 0 outside the grid, so the glow
++            // faded from the middle of the box.
++            Float scale = LeScale.XSize() * LeScale.YSize() * LeScale.ZSize() == 1
++                              ? LeScale.Lookup(Point3i(0, 0, 0))
++                              : LeScale.Lookup(p);
+             if (scale > 0) {
+                 // Compute emitted radiance using _temperatureGrid_ or _Le_spec_
+                 if (temperatureGrid) {
+@@ -436,6 +444,7 @@ class RGBGridMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // RGBGridMedium Public Type Definitions
+@@ -518,6 +527,7 @@ class CloudMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     // CloudMedium Public Type Definitions
+@@ -843,6 +853,7 @@ class NanoVDBMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+     int punkrayLimitSet = 0;
++    bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+     using MajorantIterator = DDAMajorantIterator;
+diff --git a/src/pbrt/punkraybounces.h b/src/pbrt/punkraybounces.h
+index 5abb3d6..93980d8 100644
+--- a/src/pbrt/punkraybounces.h
++++ b/src/pbrt/punkraybounces.h
+@@ -13,6 +13,7 @@
+ 
+ #include <pbrt/base/bxdf.h>
+ #include <pbrt/media.h>
++#include <pbrt/punkraymediaset.h>
+ #include <pbrt/util/hash.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/vecmath.h>
+@@ -128,6 +129,7 @@ PBRT_CPU_GPU inline int PunkRayMediumLimitSet(Medium m) {
+ // Is a point in medium m inside a subsurface walk's object? No light reaches
+ // it there.
+ PBRT_CPU_GPU inline bool PunkRayInWalk(Medium m, Point3f p, const SampledWavelengths &lambda) {
++    m = PunkRayWalkMedium(m);
+     return m && m.Is<HomogeneousMedium>() &&
+            m.Cast<HomogeneousMedium>()->SamplePoint(p, lambda).sss;
+ }
+diff --git a/src/pbrt/punkraymediaset.cpp b/src/pbrt/punkraymediaset.cpp
+new file mode 100644
+index 0000000..be8d7dd
+--- /dev/null
++++ b/src/pbrt/punkraymediaset.cpp
+@@ -0,0 +1,107 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <pbrt/punkraymediaset.h>
++
++#ifdef PBRT_BUILD_GPU_RENDERER
++#include <pbrt/gpu/backend.h>
++#endif
++
++#include <pbrt/options.h>
++#include <pbrt/util/error.h>
++
++#include <algorithm>
++#include <mutex>
++
++namespace pbrt {
++
++PunkRayMediaTable *punkrayMediaTable = nullptr;
++#ifdef PBRT_BUILD_GPU_RENDERER
++#if defined(PBRT_GPU_SYCL)
++PBRT_GPU_GLOBAL_DEF(void *, punkrayMediaTableGPU);
++#else
++PBRT_GPU PunkRayMediaTable *punkrayMediaTableGPU;
++#endif
++#endif
++
++// Memory that kernels read too on GPU runs.
++template <typename T>
++static T *PunkRayShared(size_t n) {
++#ifdef PBRT_BUILD_GPU_RENDERER
++    if (Options->useGPU) {
++        T *p;
++        GPU_CHECK(gpuMallocManaged(&p, n * sizeof(T)));
++        return p;
++    }
++#endif
++    return static_cast<T *>(::operator new(n * sizeof(T)));
++}
++
++std::vector<Medium> PunkRayMediaList(const std::map<std::string, Medium> &media) {
++    std::vector<Medium> list;
++    for (const auto &[name, m] : media)
++        if (m)
++            list.push_back(m);
++    return list;
++}
++
++void PunkRaySetMedia(const std::vector<Medium> &media) {
++    using Entry = PunkRayMediaTable::Entry;
++    static std::mutex mutex;
++    static Entry *entries = nullptr;
++    static size_t capacity = 0;
++    std::lock_guard<std::mutex> lock(mutex);
++    if (!punkrayMediaTable) {
++        PunkRayMediaTable *t = PunkRayShared<PunkRayMediaTable>(1);
++        new (t) PunkRayMediaTable;
++#ifdef PBRT_BUILD_GPU_RENDERER
++        if (Options->useGPU) {
++#if defined(PBRT_GPU_SYCL)
++            void *gt = t;
++#else
++            PunkRayMediaTable *gt = t;
++#endif
++            GPU_CHECK(gpuMemcpyToSymbol(punkrayMediaTableGPU, &gt, sizeof(gt)));
++        }
++#endif
++        punkrayMediaTable = t;
++    }
++    std::vector<Entry> list;
++    bool overlap = false;
++    for (Medium m : media) {
++        Entry e{m, false, false};
++        if (m.Is<HomogeneousMedium>())
++            e.sss = m.Cast<HomogeneousMedium>()->PunkRayIsSSS();
++        auto in = [](auto ptr) { return ptr->punkrayInDielectric; };
++        e.inDielectric = m.DispatchCPU(in);
++        overlap |= !e.sss;
++        list.push_back(e);
++    }
++    std::sort(list.begin(), list.end(),
++              [](const Entry &a, const Entry &b) { return a.medium < b.medium; });
++
++    PunkRayMediaTable &t = *punkrayMediaTable;
++    // Objects of subsurface walks alone stay as they were: one medium at a time.
++    t.on = overlap && list.size() > 1;
++    t.n = int(list.size());
++    t.dropped = 0;
++    t.indexBits = 1;
++    while ((size_t(1) << t.indexBits) <= list.size())  // (0 is an empty slot)
++        ++t.indexBits;
++    t.slots = std::min(PunkRayMediumSet::kMax, 56 / t.indexBits);
++    if (list.size() > capacity) {  // (a smaller block stays: a kernel may still read it)
++        capacity = std::max<size_t>(64, 2 * list.size());
++        entries = PunkRayShared<Entry>(capacity);
++    }
++    std::copy(list.begin(), list.end(), entries);
++    t.entries = entries;
++}
++
++void PunkRayReportMedia() {
++    if (!punkrayMediaTable || !punkrayMediaTable->on || !punkrayMediaTable->dropped)
++        return;
++    Warning("More than %d media overlap somewhere; the ones beyond that were left out there.",
++            punkrayMediaTable->slots);
++}
++
++}  // namespace pbrt
+diff --git a/src/pbrt/punkraymediaset.h b/src/pbrt/punkraymediaset.h
+new file mode 100644
+index 0000000..c9cc19d
+--- /dev/null
++++ b/src/pbrt/punkraymediaset.h
+@@ -0,0 +1,449 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (CLOSUREPLAN 2b.2, V1): overlapping media. Where several media
++// overlap, their coefficients and emission add and the phase function is the
++// mixture of theirs, weighted by scattering.
++//
++// In a scene with several media a ray's Medium is a set: a Medium whose tag no
++// medium type has and whose bits hold indices into the scene's media, so rays,
++// queues and interactions stay as they are. Crossing a MediumInterface takes
++// out the medium on the side the ray leaves and puts in the one on the side
++// it enters; the others stay. Scenes with one medium never see a set.
++//
++// Tracking uses that the collisions of a sum of media are the union of the
++// collisions of each: tentative collisions are drawn with the summed majorant,
++// each belongs to one medium (chosen by its share of the majorant), and that
++// medium's own coefficients decide between absorption, scattering and a null
++// collision. The callbacks are pbrt's, and see one medium at a time.
++//
++// A subsurface walk's medium ("punkraysss") is alone while the ray is in it:
++// smoke around an object isn't inside it. In a nested dielectric
++// (punkraynest.h) only the object's own interior and media with "bool
++// punkrayindielectric" (bubbles, sediment) are there; the others come back
++// outside.
++
++#ifndef PBRT_PUNKRAYMEDIASET_H
++#define PBRT_PUNKRAYMEDIASET_H
++
++#include <pbrt/pbrt.h>
++
++#include <pbrt/base/medium.h>
++#include <pbrt/media.h>
++#include <pbrt/punkraynest.h>
++#include <pbrt/ray.h>
++#include <pbrt/util/rng.h>
++#include <pbrt/util/sampling.h>
++#include <pbrt/util/spectrum.h>
++
++#include <limits>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace pbrt {
++
++// The media of the scene being rendered. One for the process, as node graphs'
++// tracer: the integrators set it before they render.
++struct PunkRayMediaTable {
++    struct Entry {
++        Medium medium;
++        bool sss, inDielectric;
++    };
++    bool on = false;  // rays carry sets
++    int n = 0;
++    int indexBits = 1, slots = 1;  // a set's layout: bits per index, media at most
++    const Entry *entries = nullptr;  // sorted by the medium's bits
++    int dropped = 0;  // a ray was in more media than a set holds
++};
++
++extern PunkRayMediaTable *punkrayMediaTable;
++#if defined(PBRT_BUILD_GPU_RENDERER) && defined(PBRT_GPU_LANG)
++#if defined(PBRT_GPU_SYCL)
++extern PBRT_GPU_GLOBAL(void *, punkrayMediaTableGPU);
++#else
++extern PBRT_GPU PunkRayMediaTable *punkrayMediaTableGPU;
++#endif
++#endif
++
++// Before a render, on the host.
++void PunkRaySetMedia(const std::vector<Medium> &media);
++std::vector<Medium> PunkRayMediaList(const std::map<std::string, Medium> &media);
++// After it: warns if rays were in too many media.
++void PunkRayReportMedia();
++
++PBRT_CPU_GPU inline PunkRayMediaTable *PunkRayMedia() {
++#ifdef PBRT_IS_GPU_CODE
++#if defined(PBRT_GPU_SYCL)
++    void *t = punkrayMediaTableGPU;
++    return static_cast<PunkRayMediaTable *>(t);
++#else
++    return punkrayMediaTableGPU;
++#endif
++#else
++    return punkrayMediaTable;
++#endif
++}
++
++// Do this scene's rays carry sets?
++PBRT_CPU_GPU inline bool PunkRayMediaSets() {
++    const PunkRayMediaTable *t = PunkRayMedia();
++    return t && t->on;
++}
++
++// A set, unpacked. The bits: slots of indexBits (index + 1; 0: empty) from
++// the bottom, kDielectric above them.
++struct PunkRayMediumSet {
++    static constexpr int kMax = 8;
++    static constexpr uint64_t kTag = 127;
++    static constexpr uint64_t kDielectric = 1ull << 56;
++
++    int index[kMax];        // in the order they were entered
++    int n = 0;
++    bool dielectric = false;  // in a nested dielectric, whose interior is:
++    int interior = -1;
++
++    PBRT_CPU_GPU static bool Is(Medium m) { return m.Tag() == kTag; }
++
++    PBRT_CPU_GPU static int IndexOf(const PunkRayMediaTable &t, Medium m) {
++        if (!m)
++            return -1;
++        int lo = 0, hi = t.n - 1;
++        while (lo <= hi) {
++            const int mid = (lo + hi) / 2;
++            if (t.entries[mid].medium == m)
++                return mid;
++            if (t.entries[mid].medium < m)
++                lo = mid + 1;
++            else
++                hi = mid - 1;
++        }
++        return -1;
++    }
++
++    PBRT_CPU_GPU PunkRayMediumSet(const PunkRayMediaTable &t, Medium m) {
++        if (!Is(m)) {  // one medium (a camera's), or none
++            if (const int i = IndexOf(t, m); i >= 0)
++                index[n++] = i;
++            return;
++        }
++        uint64_t bits = m.PunkRayBits();
++        const uint64_t mask = (1ull << t.indexBits) - 1;
++        dielectric = bits & kDielectric;
++        for (int s = 0; s < t.slots; ++s, bits >>= t.indexBits) {
++            const int i = int(bits & mask) - 1;
++            if (s == 0 && dielectric)
++                interior = i;
++            else if (i >= 0)
++                index[n++] = i;
++        }
++    }
++
++    PBRT_CPU_GPU Medium Pack(PunkRayMediaTable &t) const {
++        if (n == 0 && !dielectric)
++            return Medium();
++        uint64_t bits = dielectric ? kDielectric | uint64_t(interior + 1) : 0;
++        int s = dielectric ? 1 : 0;
++        for (int i = 0; i < n; ++i, ++s) {
++            if (s >= t.slots) {
++                t.dropped = 1;
++                break;
++            }
++            bits |= uint64_t(index[i] + 1) << (s * t.indexBits);
++        }
++        return Medium::PunkRayFromBits(bits | (kTag << 57));
++    }
++
++    PBRT_CPU_GPU void Remove(int i) {
++        if (dielectric && interior == i) {  // (left without its nesting stack)
++            interior = -1;
++            dielectric = false;
++            return;
++        }
++        for (int k = 0; k < n; ++k)
++            if (index[k] == i) {
++                for (; k + 1 < n; ++k)
++                    index[k] = index[k + 1];
++                --n;
++                return;
++            }
++    }
++    PBRT_CPU_GPU void Add(PunkRayMediaTable &t, int i) {
++        for (int k = 0; k < n; ++k)
++            if (index[k] == i)
++                return;
++        if (n < kMax)
++            index[n++] = i;
++        else
++            t.dropped = 1;
++    }
++
++    // Leaves only the media that are really where the ray is.
++    PBRT_CPU_GPU void KeepActive(const PunkRayMediaTable &t) {
++        if (dielectric) {
++            int k = 0;
++            for (int i = 0; i < n; ++i)
++                if (t.entries[index[i]].inDielectric && index[i] != interior)
++                    index[k++] = index[i];
++            n = k;
++            if (interior >= 0 && n < kMax)
++                index[n++] = interior;
++        }
++        for (int i = n - 1; i >= 0; --i)
++            if (t.entries[index[i]].sss) {
++                index[0] = index[i];
++                n = 1;
++                break;
++            }
++    }
++};
++
++// Is any medium really where a ray with medium m is?
++PBRT_CPU_GPU inline bool PunkRayAnyMedium(Medium m) {
++    if (!m || !PunkRayMediumSet::Is(m))
++        return bool(m);
++    const PunkRayMediaTable &t = *PunkRayMedia();
++    PunkRayMediumSet s(t, m);
++    s.KeepActive(t);
++    return s.n > 0;
++}
++
++// The subsurface walk's medium a ray is in, else m itself.
++PBRT_CPU_GPU inline Medium PunkRayWalkMedium(Medium m) {
++    if (!PunkRayMediumSet::Is(m))
++        return m;
++    const PunkRayMediaTable &t = *PunkRayMedia();
++    PunkRayMediumSet s(t, m);
++    s.KeepActive(t);
++    return s.n == 1 ? t.entries[s.index[0]].medium : Medium();
++}
++
++// The interior of the nested dielectric a set is in (none: no medium).
++PBRT_CPU_GPU inline Medium PunkRayInteriorOf(Medium m) {
++    if (!PunkRayMediumSet::Is(m))
++        return Medium();
++    const PunkRayMediaTable &t = *PunkRayMedia();
++    const PunkRayMediumSet s(t, m);
++    return s.interior >= 0 ? t.entries[s.interior].medium : Medium();
++}
++
++// What a ray in `current` that hit a surface has on each side of it: current on
++// the side of wo, and on the other the set after crossing. The interactions
++// and work items take this in place of the surface's own MediumInterface.
++PBRT_CPU_GPU inline MediumInterface PunkRayCrossMedia(Medium current, const MediumInterface &mi,
++                                                      Normal3f n, Vector3f wo) {
++    PunkRayMediaTable &t = *PunkRayMedia();
++    const bool front = Dot(wo, n) > 0;
++    PunkRayMediumSet s(t, current);
++    Medium here = current;
++    if (current && !PunkRayMediumSet::Is(current))
++        here = s.Pack(t);
++    if (!mi.IsMediumTransition())
++        return MediumInterface(here);
++    const int from = PunkRayMediumSet::IndexOf(t, front ? mi.outside : mi.inside),
++              to = PunkRayMediumSet::IndexOf(t, front ? mi.inside : mi.outside);
++    if (from >= 0)
++        s.Remove(from);
++    if (to >= 0)
++        s.Add(t, to);
++    const Medium there = s.Pack(t);
++    return front ? MediumInterface(there, here) : MediumInterface(here, there);
++}
++
++// The same for a nested dielectric with `h` from PunkRayNestClassify, before
++// the stack changes. Its MediumInterface only gives its interior.
++PBRT_CPU_GPU inline MediumInterface PunkRayCrossMedia(Medium current, const MediumInterface &mi,
++                                                      Normal3f n, Vector3f wo,
++                                                      const PunkRayNestStack &stack,
++                                                      const PunkRayNestHit &h) {
++    PunkRayMediaTable &t = *PunkRayMedia();
++    const bool front = Dot(wo, n) > 0;
++    PunkRayMediumSet s(t, current);
++    Medium here = current;
++    if (current && !PunkRayMediumSet::Is(current))
++        here = s.Pack(t);
++    Medium interior;
++    if (h.index < 0 && !h.falseHit && stack.n < PunkRayNestStack::kMax) {
++        s.dielectric = true;
++        interior = mi.IsMediumTransition() ? mi.inside : Medium();
++    } else {
++        const int top = stack.Top(h.index);
++        s.dielectric = top >= 0;
++        interior = top >= 0 ? stack.e[top].medium : Medium();
++    }
++    s.interior = PunkRayMediumSet::IndexOf(t, interior);
++    const Medium there = s.Pack(t);
++    return front ? MediumInterface(there, here) : MediumInterface(here, there);
++}
++
++// One medium's majorants along a ray.
++struct PunkRayMajorantRun {
++    int index;
++    bool live = false, dda = false;
++    HomogeneousMajorantIterator homogeneous;
++    DDAMajorantIterator grid;
++    RayMajorantSegment seg;
++
++    // To the first segment that ends after t.
++    PBRT_CPU_GPU void Advance(Float t, bool gray, const SampledWavelengths &lambda) {
++        while (!live || seg.tMax <= t) {
++            pstd::optional<RayMajorantSegment> next = dda ? grid.Next() : homogeneous.Next();
++            if (!next) {
++                live = false;
++                return;
++            }
++            seg = *next;
++            live = true;
++        }
++        if (gray)
++            seg.sigma_maj =
++                SampledSpectrum(lambda.SecondaryTerminated() ? seg.sigma_maj[0]
++                                                             : seg.sigma_maj.MaxComponentValue());
++    }
++};
++
++// SampleT_maj for a ray whose medium may be a set. *which is the medium that
++// `callback` or `emission` is called for.
++template <typename F, typename E = PunkRayNoTrackEmission>
++PBRT_CPU_GPU SampledSpectrum PunkRaySampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
++                                                const SampledWavelengths &lambda, Medium *which,
++                                                F callback, E emission = E()) {
++    if (!PunkRayMediumSet::Is(ray.medium)) {
++        *which = ray.medium;
++        return SampleT_maj(ray, tMax, u, rng, lambda, callback, emission);
++    }
++    const PunkRayMediaTable &table = *PunkRayMedia();
++    PunkRayMediumSet set(table, ray.medium);
++    set.KeepActive(table);
++    if (set.n == 0)
++        return SampledSpectrum(1.f);
++    if (set.n == 1) {
++        *which = ray.medium = table.entries[set.index[0]].medium;
++        return SampleT_maj(ray, tMax, u, rng, lambda, callback, emission);
++    }
++
++    tMax *= Length(ray.d);
++    ray.d = Normalize(ray.d);
++    constexpr bool gray = std::is_same_v<E, PunkRayGrayMajorant>;
++    PunkRayMajorantRun runs[PunkRayMediumSet::kMax];
++    // Track-length emission (PunkRayTrackRun), over the pieces of every medium
++    // with fire: one point picked uniformly over their total length.
++    constexpr bool track = !std::is_base_of_v<PunkRayNoTrackEmission, E>;
++    Float len = 0, lenMax = Infinity, tEmit = 0;
++    int emitter = -1;
++    SampledSpectrum TEmit(0.f);
++    for (int i = 0; i < set.n; ++i) {
++        PunkRayMajorantRun &r = runs[i];
++        r.index = set.index[i];
++        auto start = [&](auto medium) {
++            using M = typename std::remove_const_t<std::remove_reference_t<decltype(*medium)>>;
++            if constexpr (std::is_same_v<typename M::MajorantIterator, DDAMajorantIterator>) {
++                r.dda = true;
++                r.grid = medium->SampleRay(ray, tMax, lambda);
++            } else
++                r.homogeneous = medium->SampleRay(ray, tMax, lambda);
++            if constexpr (track && std::is_same_v<M, NanoVDBMedium>)
++                lenMax = std::min(lenMax, medium->PunkRayTrackMergeLength());
++        };
++        table.entries[r.index].medium.Dispatch(start);
++        r.Advance(0, gray, lambda);
++    }
++    auto flush = [&]() {
++        if constexpr (track) {
++            if (!(len > 0))
++                return;
++            const Medium m = table.entries[runs[emitter].index].medium;
++            const Point3f p = ray(tEmit);
++            const SampledSpectrum Le = m.Cast<NanoVDBMedium>()->PunkRayTrackLe(p, lambda);
++            *which = m;
++            if (Le)
++                emission(p, Le, len, TEmit);
++            len = 0;
++        }
++    };
++
++    SampledSpectrum T_maj(1.f);
++    Float t = 0;
++    while (true) {
++        // Where the majorants change next, and their sum up to there
++        Float tEnd = Infinity;
++        bool live = false;
++        SampledSpectrum sigma_maj(0.f);
++        for (int i = 0; i < set.n; ++i) {
++            const PunkRayMajorantRun &r = runs[i];
++            if (!r.live)
++                continue;
++            live = true;
++            if (r.seg.tMin > t)
++                tEnd = std::min(tEnd, r.seg.tMin);
++            else {
++                tEnd = std::min(tEnd, r.seg.tMax);
++                sigma_maj += r.seg.sigma_maj;
++            }
++        }
++        if (!live || len >= lenMax)
++            flush();
++        if (!live)
++            return T_maj;
++
++        // Up to the next collision, or the end of this piece
++        while (true) {
++            Float tc = Infinity;
++            if (sigma_maj[0] > 0) {
++                tc = t + SampleExponential(u, sigma_maj[0]);
++                u = rng.Uniform<Float>();
++            }
++            const bool collision = tc < tEnd;
++            const Float tb = collision ? tc : tEnd;
++            if constexpr (track)
++                for (int i = 0; i < set.n; ++i) {
++                    const PunkRayMajorantRun &r = runs[i];
++                    const Float dt = tb - t;
++                    if (!r.live || r.seg.tMin > t || !r.seg.emissive || !(dt > 0) || IsInf(dt))
++                        continue;
++                    len += dt;
++                    const Float x = rng.Uniform<Float>() * len;
++                    if (x < dt) {
++                        emitter = i;
++                        tEmit = t + std::min(x, OneMinusEpsilon * dt);
++                        TEmit = T_maj * FastExp(-(tEmit - t) * sigma_maj);
++                    }
++                }
++            Float dt = tb - t;
++            if (IsInf(dt))
++                dt = std::numeric_limits<Float>::max();
++            T_maj *= FastExp(-dt * sigma_maj);
++            t = tb;
++            if (!collision)
++                break;
++            flush();
++            // Whose collision it is
++            Float pick = rng.Uniform<Float>() * sigma_maj[0];
++            int hit = -1;
++            for (int i = 0; i < set.n; ++i) {
++                const PunkRayMajorantRun &r = runs[i];
++                if (!r.live || r.seg.tMin > t || !(r.seg.sigma_maj[0] > 0))
++                    continue;
++                hit = i;
++                pick -= r.seg.sigma_maj[0];
++                if (pick < 0)
++                    break;
++            }
++            const PunkRayMajorantRun &r = runs[hit];
++            *which = table.entries[r.index].medium;
++            const MediumProperties mp = which->SamplePoint(ray(t), lambda);
++            if (!callback(ray(t), mp, r.seg.sigma_maj, T_maj))
++                return SampledSpectrum(1.f);
++            T_maj = SampledSpectrum(1.f);
++        }
++        if (IsInf(t))
++            return T_maj;
++        for (int i = 0; i < set.n; ++i)
++            if (runs[i].live)
++                runs[i].Advance(t, gray, lambda);
++    }
++}
++
++}  // namespace pbrt
++
++#endif  // PBRT_PUNKRAYMEDIASET_H
+diff --git a/src/pbrt/util/taggedptr.h b/src/pbrt/util/taggedptr.h
+index a430d57..71cc7fc 100644
+--- a/src/pbrt/util/taggedptr.h
++++ b/src/pbrt/util/taggedptr.h
+@@ -784,6 +784,10 @@ class TaggedPointer {
+     PBRT_CPU_GPU
+     explicit operator bool() const { return (bits & ptrMask) != 0; }
+ 
++    // Punk Ray (punkraymediaset.h): values under a tag no type has.
++    PBRT_CPU_GPU uint64_t PunkRayBits() const { return bits; }
++    PBRT_CPU_GPU void PunkRaySetBits(uint64_t b) { bits = b; }
++
+     PBRT_CPU_GPU
+     bool operator<(const TaggedPointer &tp) const { return bits < tp.bits; }
+ 
+diff --git a/src/pbrt/wavefront/aggregate.cpp b/src/pbrt/wavefront/aggregate.cpp
+index 87c3f6e..4c081a1 100644
+--- a/src/pbrt/wavefront/aggregate.cpp
++++ b/src/pbrt/wavefront/aggregate.cpp
+@@ -540,6 +540,24 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                                     MaterialEvalQueue *universalEvalMaterialQueue,
+                                     MediumSampleQueue *mediumSampleQueue,
+                                     RayQueue *nextRayQueue) const {
++    if (PunkRayMediaSets())
++        PunkRayIntersectClosest<true>(maxRays, rayQueue, escapedRayQueue, hitAreaLightQueue,
++                                      basicEvalMaterialQueue, universalEvalMaterialQueue,
++                                      mediumSampleQueue, nextRayQueue);
++    else
++        PunkRayIntersectClosest<false>(maxRays, rayQueue, escapedRayQueue, hitAreaLightQueue,
++                                       basicEvalMaterialQueue, universalEvalMaterialQueue,
++                                       mediumSampleQueue, nextRayQueue);
++}
++
++template <bool MediaSets>
++void CPUAggregate::PunkRayIntersectClosest(int maxRays, const RayQueue *rayQueue,
++                                           EscapedRayQueue *escapedRayQueue,
++                                           HitAreaLightQueue *hitAreaLightQueue,
++                                           MaterialEvalQueue *basicEvalMaterialQueue,
++                                           MaterialEvalQueue *universalEvalMaterialQueue,
++                                           MediumSampleQueue *mediumSampleQueue,
++                                           RayQueue *nextRayQueue) const {
+     // _CPUAggregate::IntersectClosest()_ method implementation
+ #if defined(PBRT_GPU_OPTIX)
+     const PunkRayTracer aggregate = PunkRayTracePass(
+@@ -571,7 +589,9 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+             pstd::optional<ShapeIntersection> si = aggregate.IntersectQueued(r.ray, Infinity, index);
+             // Punk Ray (GPUPLAN L5): a Gaussian splat (outside media) is emission
+             // only, as in volpath: add it (never light-sampled: no MIS), end.
+-            if (si && si->intr.punkraySplatCS && !r.ray.medium && splatPixels) {
++            const bool splatInMedium =
++                MediaSets ? PunkRayAnyMedium(r.ray.medium) : bool(r.ray.medium);
++            if (si && si->intr.punkraySplatCS && !splatInMedium && splatPixels) {
+                 const SurfaceInteraction &in = si->intr;
+                 SampledSpectrum Le =
+                     RGBIlluminantSpectrum(*in.punkraySplatCS, in.punkraySplatRGB).Sample(r.lambda);
+@@ -602,7 +622,7 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+                 EnqueueWorkAfterMiss(r, mediumSampleQueue, escapedRayQueue);
+             else
+                 // FIXME? Second arg r.ray.medium doesn't match OptiX path
+-                EnqueueWorkAfterIntersection(r, r.ray.medium, si->tHit, si->intr,
++                EnqueueWorkAfterIntersection<MediaSets>(r, r.ray.medium, si->tHit, si->intr,
+                                              mediumSampleQueue, nextRayQueue,
+                                              hitAreaLightQueue, basicEvalMaterialQueue,
+                                              universalEvalMaterialQueue, nestStacks);
+@@ -613,14 +633,14 @@ void CPUAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
+ // surfaces outside the light's shadow-link set (patch 9) and thin walls (27).
+ // TextureEvaluator: the graph one when thin walls may have node graphs (GPUPLAN
+ // L17), in kernels of their own.
+-template <typename TextureEvaluator>
++template <typename TextureEvaluator, bool MediaSets = false>
+ PBRT_CPU_GPU_LOCAL static void PunkRayTraceTransmittance(PunkRayTracer aggregate, bool thinWalls,
+                                                  const ShadowRayWorkItem &w,
+                                                  SOA<PixelSampleState> *pixelSampleState,
+                                                  int index) {
+     pstd::optional<ShapeIntersection> si;
+     bool first = true;  // (the queue's own ray; the ones past a surface aren't)
+-    TraceTransmittance(
++    TraceTransmittance<MediaSets>(
+         w, pixelSampleState,
+         [&](Ray ray, Float tMax) -> TransmittanceTraceResult {
+             si = first ? aggregate.IntersectQueued(ray, tMax, index)
+@@ -635,7 +655,17 @@ PBRT_CPU_GPU_LOCAL static void PunkRayTraceTransmittance(PunkRayTracer aggregate
+                     si->intr, ray.d, w.lambda, &r.passWeight, &r.passProb, &r.cut);
+             return r;
+         },
+-        [&](Point3f p) -> Ray { return si->intr.SpawnRayTo(p); });
++        [&](Point3f p, Medium medium = Medium()) -> Ray {
++            if constexpr (MediaSets) {
++                if (si->intr.mediumInterface) {
++                    const MediumInterface across = PunkRayCrossMedia(
++                        medium, *si->intr.mediumInterface, si->intr.n, si->intr.wo);
++                    si->intr.mediumInterface = &across;
++                    return si->intr.SpawnRayTo(p);
++                }
++            }
++            return si->intr.SpawnRayTo(p);
++        });
+ }
+ 
+ template <typename TextureEvaluator>
+@@ -679,7 +709,7 @@ void CPUAggregate::IntersectShadow(int maxRays, ShadowRayQueue *shadowRayQueue,
+                                                            pixelSampleState);
+ }
+ 
+-template <typename TextureEvaluator>
++template <typename TextureEvaluator, bool MediaSets>
+ void CPUAggregate::PunkRayIntersectShadowTr(int maxRays, ShadowRayQueue *shadowRayQueue,
+                                      SOA<PixelSampleState> *pixelSampleState) const {
+ #if defined(PBRT_GPU_OPTIX)
+@@ -699,19 +729,27 @@ void CPUAggregate::PunkRayIntersectShadowTr(int maxRays, ShadowRayQueue *shadowR
+         PBRT_CPU_GPU_LAMBDA() { return shadowRayQueue->Size(); },
+         PBRT_CPU_GPU_LAMBDA(int index) {
+             const ShadowRayWorkItem w = (*shadowRayQueue)[index];
+-            PunkRayTraceTransmittance<TextureEvaluator>(aggregate, thinWalls, w,
+-                                                            pixelSampleState, index);
++            PunkRayTraceTransmittance<TextureEvaluator, MediaSets>(aggregate, thinWalls, w,
++                                                                   pixelSampleState, index);
+         });
+ }
+ 
+ void CPUAggregate::IntersectShadowTr(int maxRays, ShadowRayQueue *shadowRayQueue,
+                                    SOA<PixelSampleState> *pixelSampleState) const {
+-    if (punkrayThinWalls && punkrayGraphs)
+-        PunkRayIntersectShadowTr<PunkRayGraphTextureEvaluator>(maxRays, shadowRayQueue,
+-                                                              pixelSampleState);
++    const bool graphs = punkrayThinWalls && punkrayGraphs;
++    if (PunkRayMediaSets()) {
++        if (graphs)
++            PunkRayIntersectShadowTr<PunkRayGraphTextureEvaluator, true>(
++                maxRays, shadowRayQueue, pixelSampleState);
++        else
++            PunkRayIntersectShadowTr<UniversalTextureEvaluator, true>(maxRays, shadowRayQueue,
++                                                                      pixelSampleState);
++    } else if (graphs)
++        PunkRayIntersectShadowTr<PunkRayGraphTextureEvaluator, false>(maxRays, shadowRayQueue,
++                                                                      pixelSampleState);
+     else
+-        PunkRayIntersectShadowTr<UniversalTextureEvaluator>(maxRays, shadowRayQueue,
+-                                                           pixelSampleState);
++        PunkRayIntersectShadowTr<UniversalTextureEvaluator, false>(maxRays, shadowRayQueue,
++                                                                   pixelSampleState);
+ }
+ 
+ // Punk Ray (GPUPLAN L10.2): occlusion rays of the first hits recorded by
+diff --git a/src/pbrt/wavefront/aggregate.h b/src/pbrt/wavefront/aggregate.h
+index 388476c..ac337f4 100644
+--- a/src/pbrt/wavefront/aggregate.h
++++ b/src/pbrt/wavefront/aggregate.h
+@@ -118,6 +118,15 @@ class CPUAggregate : public WavefrontAggregate {
+                           MaterialEvalQueue *universalEvalMaterialQueue,
+                           MediumSampleQueue *mediumSampleQueue,
+                           RayQueue *nextRayQueue) const;
++    // Punk Ray (punkraymediaset.h): with rays that carry sets of media or not.
++    template <bool MediaSets>
++    void PunkRayIntersectClosest(int maxRays, const RayQueue *rayQueue,
++                                 EscapedRayQueue *escapedRayQueue,
++                                 HitAreaLightQueue *hitAreaLightQueue,
++                                 MaterialEvalQueue *basicEvalMaterialQueue,
++                                 MaterialEvalQueue *universalEvalMaterialQueue,
++                                 MediumSampleQueue *mediumSampleQueue,
++                                 RayQueue *nextRayQueue) const;
+ 
+     void IntersectShadow(int maxRays, ShadowRayQueue *shadowRayQueue,
+                          SOA<PixelSampleState> *pixelSampleState) const;
+@@ -129,7 +138,7 @@ class CPUAggregate : public WavefrontAggregate {
+     template <typename TextureEvaluator>
+     void PunkRayIntersectShadow(int maxRays, ShadowRayQueue *shadowRayQueue,
+                                 SOA<PixelSampleState> *pixelSampleState) const;
+-    template <typename TextureEvaluator>
++    template <typename TextureEvaluator, bool MediaSets>
+     void PunkRayIntersectShadowTr(int maxRays, ShadowRayQueue *shadowRayQueue,
+                                   SOA<PixelSampleState> *pixelSampleState) const;
+ 
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index ed2c464..9487a81 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -138,6 +138,7 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
+ 
+     // Allocate all of the data structures that represent the scene...
+     std::map<std::string, Medium> media = scene.CreateMedia();
++    punkrayMedia = PunkRayMediaList(media);
+ 
+     // "haveMedia" is a bit of a misnomer in that determines both whether
+     // queues are allocated for the medium sampling kernels and they are
+@@ -645,6 +646,7 @@ int PunkRayQueueSize(RayQueue *q) {
+ 
+ Float WavefrontPathIntegrator::Render() {
+     aggregate->PunkRayBindShadeTracer();
++    PunkRaySetMedia(punkrayMedia);
+     Bounds2i pixelBounds = film.PixelBounds();
+     Vector2i resolution = pixelBounds.Diagonal();
+ 
+@@ -869,7 +871,10 @@ Float WavefrontPathIntegrator::Render() {
+                     }
+ 
+                     if (punkrayLog) {  // Punk Ray (PERFPLAN P14)
+-                        PunkRayRecordMedia(wavefrontDepth);
++                        if (PunkRayMediaSets())
++                            PunkRayRecordMedia<true>(wavefrontDepth);
++                        else
++                            PunkRayRecordMedia<false>(wavefrontDepth);
+                         PunkRayRecordEscapes();
+                         PunkRayRecordAllHits();
+                         EvaluateMaterialsAndBSDFs(wavefrontDepth, cameraMotion);
+@@ -984,6 +989,7 @@ Float WavefrontPathIntegrator::Render() {
+     if (Options->useGPU)
+         GPUWait();
+ #endif  // PBRT_BUILD_GPU_RENDERER
++    PunkRayReportMedia();
+     Float seconds = timer.ElapsedSeconds();
+     LOG_VERBOSE("Punk Ray timing: render: samples done at %.4f s", seconds);
+     punkraySamplesReached = punkrayReached;
+diff --git a/src/pbrt/wavefront/integrator.h b/src/pbrt/wavefront/integrator.h
+index e2f44f0..a41ea75 100644
+--- a/src/pbrt/wavefront/integrator.h
++++ b/src/pbrt/wavefront/integrator.h
+@@ -109,6 +109,8 @@ class WavefrontPathIntegrator {
+ 
+     void TraceShadowRays(int wavefrontDepth);
+     void SampleMediumInteraction(int wavefrontDepth);
++    template <bool MediaSets>  // punkraymediaset.h
++    void PunkRaySampleMedia(int wavefrontDepth);
+     template <typename PhaseFunction>
+     void SampleMediumScattering(int wavefrontDepth);
+     void SampleSubsurface(int wavefrontDepth);
+@@ -136,6 +138,7 @@ class WavefrontPathIntegrator {
+     void PunkRayRecordInit(BasicScene &scene, Allocator alloc);
+     void PunkRayRecordStart(int firstSample);
+     void PunkRayRecordCameraRays();
++    template <bool MediaSets>
+     void PunkRayRecordMedia(int wavefrontDepth);
+     void PunkRayScatterMedia(int wavefrontDepth);
+     void PunkRayRecordEscapes();
+@@ -352,6 +355,7 @@ class WavefrontPathIntegrator {
+     // Punk Ray (GPUPLAN L13): the nested dielectrics each path is inside,
+     // when the scene has nested shapes (else nullptr).
+     PunkRayNestStack *punkrayNest = nullptr;
++    std::vector<Medium> punkrayMedia;  // the scene's (punkraymediaset.h)
+     // Punk Ray (GPUPLAN L10.2): first hits waiting for occlusion rays, when the
+     // film has punkray:occlusion (else nullptr); traced after each material
+     // evaluation (camera rays may reach their first hit past interfaces).
+diff --git a/src/pbrt/wavefront/intersect.h b/src/pbrt/wavefront/intersect.h
+index a69110a..f99eba2 100644
+--- a/src/pbrt/wavefront/intersect.h
++++ b/src/pbrt/wavefront/intersect.h
+@@ -10,6 +10,7 @@
+ #include <pbrt/pbrt.h>
+ 
+ #include <pbrt/lights.h>
++#include <pbrt/punkraymediaset.h>
+ #include <pbrt/punkraynest.h>
+ 
+ #include <pbrt/util/spectrum.h>
+@@ -87,6 +88,22 @@ PBRT_CPU_GPU inline bool PunkRayNestPass(PunkRayNestStack *stacks, int pixelInde
+     return true;
+ }
+ 
++// Punk Ray (punkraymediaset.h): in a scene with several media, the media on
++// each side of a hit surface, from the ray's and the surface's own interface.
++PBRT_CPU_GPU inline MediumInterface PunkRayMediaAcross(const PunkRayNestStack *stacks,
++                                                       int pixelIndex, int nest,
++                                                       Material material,
++                                                       const SampledWavelengths &lambda,
++                                                       const MediumInterface &own, Medium rayMedium,
++                                                       Normal3f n, Vector3f wo) {
++    if (stacks && nest >= 0 && material && PunkRayNestEta(material, lambda) > 0)
++        return PunkRayCrossMedia(rayMedium, own, n, wo, stacks[pixelIndex],
++                                 PunkRayNestClassify(stacks[pixelIndex], nest));
++    return PunkRayCrossMedia(rayMedium, own, n, wo);
++}
++
++// MediaSets: rays carry sets of media (kernels of their own).
++template <bool MediaSets = false>
+ inline PBRT_CPU_GPU void EnqueueWorkAfterIntersection(
+     RayWorkItem r, Medium rayMedium, float tMax, SurfaceInteraction intr,
+     MediumSampleQueue *mediumSampleQueue, RayQueue *nextRayQueue,
+@@ -94,8 +111,14 @@ inline PBRT_CPU_GPU void EnqueueWorkAfterIntersection(
+     MaterialEvalQueue *universalEvalMaterialQueue, PunkRayNestStack *nestStacks = nullptr) {
+     MediumInterface mediumInterface =
+         intr.mediumInterface ? *intr.mediumInterface : MediumInterface(rayMedium);
++    bool inMedium = bool(rayMedium);
++    if constexpr (MediaSets) {
++        if (!intr.mediumInterface)
++            mediumInterface = MediumInterface(r.ray.medium);
++        inMedium = PunkRayAnyMedium(rayMedium);
++    }
+ 
+-    if (rayMedium) {
++    if (inMedium) {
+         assert(mediumSampleQueue);
+         PBRT_DBG("Enqueuing into medium sample queue\n");
+         mediumSampleQueue->Push(MediumSampleWorkItem{r.ray,
+@@ -146,6 +169,13 @@ inline PBRT_CPU_GPU void EnqueueWorkAfterIntersection(
+         mix = material.CastOrNullptr<MixMaterial>();
+     }
+ 
++    const MediumInterface own = mediumInterface;
++    if constexpr (MediaSets) {
++        mediumInterface = PunkRayMediaAcross(nestStacks, r.pixelIndex, intr.punkrayNest, material,
++                                             r.lambda, own, r.ray.medium, intr.n, intr.wo);
++        intr.mediumInterface = &mediumInterface;
++    }
++
+     if (!material) {
+         if (PunkRayInterfaceEmitterEndsPath(intr.areaLight, r.depth)) {
+             hitAreaLightQueue->Push(HitAreaLightWorkItem{
+@@ -166,9 +196,10 @@ inline PBRT_CPU_GPU void EnqueueWorkAfterIntersection(
+     // Punk Ray (GPUPLAN L13): pass a nested dielectric's false interface.
+     Float etaOuter = 1;
+     if (Medium m; PunkRayNestPass(nestStacks, r.pixelIndex, intr.punkrayNest, material,
+-                                  r.lambda, mediumInterface, rayMedium, &etaOuter, &m)) {
++                                  r.lambda, own, rayMedium, &etaOuter, &m)) {
+         Ray newRay = intr.SpawnRay(r.ray.d);
+-        newRay.medium = m;
++        if constexpr (!MediaSets)
++            newRay.medium = m;
+         nextRayQueue->PushIndirectRay(newRay, r.depth, r.prevIntrCtx, r.beta, r.r_u,
+                                       r.r_l, r.lambda, r.etaScale, r.specularBounce,
+                                       r.anyNonSpecularBounces, r.pixelIndex, r.sssSteps);
+@@ -297,7 +328,8 @@ PBRT_CPU_GPU inline bool PunkRayShadowPassThrough(const SurfaceInteraction &si,
+     return bxdf.PassThrough(bsdf.PunkRayLocalWo(-d), weight, prob);
+ }
+ 
+-template <typename T, typename S>
++// MediaSets: as above; spawnTo then takes the ray's media too.
++template <bool MediaSets = false, typename T, typename S>
+ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
+                                             SOA<PixelSampleState> *pixelSampleState,
+                                             T trace, S spawnTo) {
+@@ -339,10 +371,8 @@ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
+             Float tEnd = !result.hit
+                              ? tMax
+                              : (Distance(ray.o, Point3f(result.pHit)) / Length(ray.d));
+-            SampledSpectrum T_maj = SampleT_maj(
+-                ray, tEnd, rng.Uniform<Float>(), rng, lambda,
+-                [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+-                    SampledSpectrum T_maj) {
++            auto collision = [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
++                                 SampledSpectrum T_maj) {
+                     SampledSpectrum sigma_n =
+                         ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
+ 
+@@ -376,7 +406,14 @@ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
+                         return false;
+ 
+                     return true;
+-                });
++                };
++            SampledSpectrum T_maj;
++            if constexpr (MediaSets) {
++                Medium which;
++                T_maj = PunkRaySampleT_maj(ray, tEnd, rng.Uniform<Float>(), rng, lambda, &which,
++                                           collision);
++            } else
++                T_maj = SampleT_maj(ray, tEnd, rng.Uniform<Float>(), rng, lambda, collision);
+             T_ray *= T_maj / T_maj[0];
+             r_l *= T_maj / T_maj[0];
+             r_u *= T_maj / T_maj[0];
+@@ -387,7 +424,10 @@ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
+             break;
+ 
+         const Medium medium = ray.medium;
+-        ray = spawnTo(pLight);
++        if constexpr (MediaSets)
++            ray = spawnTo(pLight, medium);
++        else
++            ray = spawnTo(pLight);
+         if (result.cut)
+             ray.medium = medium;
+     }
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 176ae61..9106dc5 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -8,6 +8,7 @@
+ #include <pbrt/wavefront/intersect.h>
+ 
+ #include <pbrt/media.h>
++#include <pbrt/punkraymediaset.h>
+ 
+ namespace pbrt {
+ 
+@@ -25,7 +26,14 @@ struct SampleMediumScatteringCallback {
+ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+     if (!haveMedia)
+         return;
++    if (PunkRayMediaSets())
++        PunkRaySampleMedia<true>(wavefrontDepth);
++    else
++        PunkRaySampleMedia<false>(wavefrontDepth);
++}
+ 
++template <bool MediaSets>
++void WavefrontPathIntegrator::PunkRaySampleMedia(int wavefrontDepth) {
+     RayQueue *nextRayQueue = NextRayQueue(wavefrontDepth);
+     ForAllQueued(
+         "Sample medium interaction", mediumSampleQueue, maxQueueSize,
+@@ -63,8 +71,33 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+             Float uDist = rng.Uniform<Float>();
+             Float uMode = rng.Uniform<Float>();
+ 
+-            SampledSpectrum T_maj = SampleT_maj(
+-                ray, tMax, uDist, rng, lambda,
++            // The medium a callback is about, and (with several) the emission so
++            // far filed under the name of the medium it came from.
++            Medium which = ray.medium, emitted;
++            auto file = [&]() {
++                SampledSpectrum Lp = pixelSampleState.L[w.pixelIndex];
++                pixelSampleState.L[w.pixelIndex] = Lp + L;
++                if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
++                    PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
++                    s.Add(w.depth - s.skip, false, L, 0, PunkRayGroupSums(w.pixelIndex),
++                          &punkrayGroupAovs, PunkRayLpeEndEmission, false,
++                          punkrayGroupAovs.nOwn
++                              ? punkrayGroupAovs.ownSlot[PunkRayMediumName(
++                                    MediaSets ? emitted : ray.medium)]
++                              : 0);
++                }
++            };
++            auto emits = [&]() {
++                if constexpr (MediaSets) {
++                    if (emitted != which && L) {
++                        file();
++                        L = SampledSpectrum(0.f);
++                    }
++                    emitted = which;
++                }
++            };
++
++            auto collision =
+                 [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+                     SampledSpectrum T_maj) {
+                     PBRT_DBG("Medium event T_maj %f %f %f %f sigma_a %f %f %f %f sigma_s "
+@@ -82,6 +115,8 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                         SampledSpectrum r_e = r_u * sigma_maj * T_maj / pr;
+ 
+                         // Update _L_ for medium emission
++                        if (r_e)
++                            emits();
+                         if (r_e)
+                             // Punk Ray (W6, patch 35): Karma pyro fire's Le is
+                             // already a coefficient.
+@@ -113,13 +148,18 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                         r_u *= T_maj * mp.sigma_s / pr;
+ 
+                         // Enqueue medium scattering work.
++                        const Medium hit = which;
+                         auto enqueue = [=](auto ptr) {
+                             using PhaseFunction = typename std::remove_const_t<
+                                 std::remove_reference_t<decltype(*ptr)>>;
+                             mediumScatterQueue->Push(MediumScatterWorkItem<PhaseFunction>{
+                                 p, w.depth, lambda, beta, r_u, ptr, -ray.d, ray.time,
+                                 w.etaScale, ray.medium, w.pixelIndex, w.sssSteps,
+-                                int(mp.sss)});
++                                MediaSets ? int(mp.sss) | (PunkRayMediumSet::IndexOf(
++                                                               *PunkRayMedia(), hit) +
++                                                           1)
++                                                              << 1
++                                          : int(mp.sss)});
+                         };
+                         DCHECK_RARE(1e-6f, !beta);
+                         if (beta && r_u)
+@@ -145,7 +185,8 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+ 
+                         return beta && r_u;
+                     }
+-                },
++                };
++            auto fire =
+                 // Punk Ray (PERFPLAN P6): pyro fire emission by track length
+                 // (as volpath's).
+                 [&](Point3f p, const SampledSpectrum &Le, Float dt,
+@@ -157,11 +198,18 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                     SampledSpectrum r_le(0.f);
+                     if (w.depth > 0 && !w.specularBounce)
+                         r_le = r_l * T_maj / T_maj[0] *
+-                               PunkRayFireLightPDF(lightSampler, w.prevIntrCtx, ray.medium, p);
++                               PunkRayFireLightPDF(lightSampler, w.prevIntrCtx, which, p);
++                    if (r_e)
++                        emits();
+                     if (r_e)
+                         L += dt * beta * Le * T_maj /
+                              (T_maj[0] * PunkRayMisAverage(r_e + r_le, lambda));
+-                });
++                };
++            SampledSpectrum T_maj;
++            if constexpr (MediaSets)
++                T_maj = PunkRaySampleT_maj(ray, tMax, uDist, rng, lambda, &which, collision, fire);
++            else
++                T_maj = SampleT_maj(ray, tMax, uDist, rng, lambda, collision, fire);
+             if (!scattered && beta) {
+                 beta *= T_maj / T_maj[0];
+                 r_u *= T_maj / T_maj[0];
+@@ -176,14 +224,7 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+ 
+             // Add any emission found to its pixel sample's L value.
+             if (L) {
+-                SampledSpectrum Lp = pixelSampleState.L[w.pixelIndex];
+-                pixelSampleState.L[w.pixelIndex] = Lp + L;
+-                if (punkrayLpe) {  // Punk Ray (GPUPLAN L15.3)
+-                    PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+-                    s.Add(w.depth - s.skip, false, L, 0, PunkRayGroupSums(w.pixelIndex),
+-                          &punkrayGroupAovs, PunkRayLpeEndEmission, false,
+-                          punkrayGroupAovs.nOwn ? punkrayGroupAovs.ownSlot[PunkRayMediumName(ray.medium)] : 0);
+-                }
++                file();
+                 PBRT_DBG("Added emitted radiance %f %f %f %f at pixel index %d\n", L[0],
+                          L[1], L[2], L[3], w.pixelIndex);
+             }
+@@ -221,6 +262,11 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+                 mix = material.CastOrNullptr<MixMaterial>();
+             }
+ 
++            const MediumInterface own = w.mediumInterface;
++            if constexpr (MediaSets)
++                w.mediumInterface = PunkRayMediaAcross(punkrayNest, w.pixelIndex, w.nest, material,
++                                                       lambda, own, ray.medium, w.n, w.wo);
++
+             if (!material) {
+                 // Punk Ray (W5): emitting interface shapes end the path.
+                 if (PunkRayInterfaceEmitterEndsPath(w.areaLight, w.depth)) {
+@@ -243,10 +289,12 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+             // Punk Ray (GPUPLAN L13): pass a nested dielectric's false interface.
+             Float etaOuter = 1;
+             if (Medium m; PunkRayNestPass(punkrayNest, w.pixelIndex, w.nest, material, lambda,
+-                                          w.mediumInterface, ray.medium, &etaOuter, &m)) {
++                                          own, ray.medium, &etaOuter, &m)) {
+                 Interaction intr(w.pi, w.n);
++                intr.mediumInterface = &w.mediumInterface;
+                 Ray newRay = intr.SpawnRay(ray.d);
+-                newRay.medium = m;
++                if constexpr (!MediaSets)
++                    newRay.medium = m;
+                 nextRayQueue->PushIndirectRay(
+                     newRay, w.depth, w.prevIntrCtx, beta, r_u, r_l, lambda,
+                     w.etaScale, w.specularBounce, w.anyNonSpecularBounces, w.pixelIndex,
+@@ -343,18 +391,21 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+             // path (volpath: depth++ >= maxDepth), by the ray's own depth. In a
+             // subsurface walk (W16, patch 23) the walk's own budget of 256
+             // steps counts instead, and there's no light sampling.
+-            if (w.sss ? w.sssSteps >= 256 : w.depth >= maxDepth)
++            if ((w.sss & 1) ? w.sssSteps >= 256 : w.depth >= maxDepth)
+                 return;
+             // Punk Ray (PERFPLAN P13): as volpath.
+             SampledSpectrum betaIn = w.beta;
+-            if (!w.sss)
++            // (punkraymediaset.h: the one of the ray's media that scattered.)
++            const Medium medium =
++                w.sss >> 1 ? PunkRayMedia()->entries[(w.sss >> 1) - 1].medium : w.medium;
++            if (!(w.sss & 1))
+                 punkrayRayTypes[w.pixelIndex] = 5;  // (for node graphs: after a volume)
+             PunkRayBouncePath *bounces =
+-                punkrayBounces && !w.sss ? &punkrayBounces[w.pixelIndex] : nullptr;
++                punkrayBounces && !(w.sss & 1) ? &punkrayBounces[w.pixelIndex] : nullptr;
+             if (bounces) {
+                 if (bounces->set >= 0) {  // P13.5: smoke met before any surface: its limits
+                     const int set =
+-                        punkrayBounceSetCount > 1 ? PunkRayMediumLimitSet(w.medium) : 0;
++                        punkrayBounceSetCount > 1 ? PunkRayMediumLimitSet(medium) : 0;
+                     if (w.depth == 0 && set > 0 && set < punkrayBounceSetCount)
+                         bounces->state = punkrayBounceSets[set].Start(bounces->seed);
+                     bounces->set = -1;
+@@ -371,13 +422,13 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                 bounces->state.Bounce(PunkRayBounceVolume);
+             }
+             // Punk Ray (GPUPLAN L15.2): punkray:pathDepth (a walk's steps don't count).
+-            if (initializeVisibleSurface && !w.sss)
++            if (initializeVisibleSurface && !(w.sss & 1))
+                 pixelSampleState.visibleSurface.punkrayPathDepth[w.pixelIndex] = w.depth + 1;
+             // Punk Ray (GPUPLAN L15.3): a medium scatter first: a volume path;
+             // a walk step: its exit isn't a vertex of its own.
+             if (punkrayLpe) {
+                 PunkRayLpeState &s = punkrayLpe[w.pixelIndex];
+-                if (w.sss)
++                if ((w.sss & 1))
+                     s.walk = 1;
+                 else {
+                     if (s.kind == PunkRayLpeKindCamera)
+@@ -388,7 +439,7 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+                     s.neeVertex = w.depth + 1 - s.skip;
+                     if (punkrayGroupAovs.nMachines) {
+                         s.path.Step(punkrayGroupAovs, PunkRayLpeEvent::V, 0, 0,
+-                                    punkrayGroupAovs.nOwn ? punkrayGroupAovs.ownSlot[PunkRayMediumName(w.medium)] : 0);
++                                    punkrayGroupAovs.nOwn ? punkrayGroupAovs.ownSlot[PunkRayMediumName(medium)] : 0);
+                         s.neePath = s.path;
+                         s.exprVertex = 0;
+                         s.exprOwn = nullptr;
+@@ -407,7 +458,7 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+ 
+             // Punk Ray (W16): no light sampling inside a subsurface walk (its
+             // boundary blocks every light), as volpath.
+-            if (sampledLight && !w.sss) {
++            if (sampledLight && !(w.sss & 1)) {
+                 Light light = sampledLight->light;
+                 if (punkrayLpe)  // PERFPLAN P11: the shadow ray's light group
+                     punkrayLpe[w.pixelIndex].neeGroup = PunkRayLightGroup(light),
+@@ -493,10 +544,10 @@ void WavefrontPathIntegrator::SampleMediumScattering(int wavefrontDepth) {
+ 
+             // Spawn indirect ray.
+             // Punk Ray (W16): a subsurface walk step doesn't count as a bounce.
+-            nextRayQueue->PushIndirectRay(ray, w.sss ? w.depth : w.depth + 1, ctx, beta, r_u,
++            nextRayQueue->PushIndirectRay(ray, (w.sss & 1) ? w.depth : w.depth + 1, ctx, beta, r_u,
+                                           r_l, w.lambda, w.etaScale, specularBounce,
+                                           anyNonSpecularBounces, w.pixelIndex,
+-                                          w.sss ? w.sssSteps + 1 : w.sssSteps);
++                                          (w.sss & 1) ? w.sssSteps + 1 : w.sssSteps);
+             PBRT_DBG("Enqueuing indirect medium ray at depth %d pixel index %d\n",
+                      w.depth + 1, w.pixelIndex);
+         });
+diff --git a/src/pbrt/wavefront/punkrayrecord.cpp b/src/pbrt/wavefront/punkrayrecord.cpp
+index 89bf685..b380f6d 100644
+--- a/src/pbrt/wavefront/punkrayrecord.cpp
++++ b/src/pbrt/wavefront/punkrayrecord.cpp
+@@ -202,6 +202,7 @@ void WavefrontPathIntegrator::PunkRayRecordRays(int wavefrontDepth) {
+ 
+ // SampleMediumInteraction's counterpart: a gray majorant, no emission, and
+ // null collisions that change the throughput become vertices.
++template <bool MediaSets>
+ void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
+     if (!haveMedia)
+         return;
+@@ -219,8 +220,8 @@ void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
+             const Float uDist = rng.Uniform<Float>();
+             Float uMode = rng.Uniform<Float>();
+             bool ended = false;
+-            SampleT_maj(
+-                ray, w.tMax, uDist, rng, lambda,
++            Medium which = ray.medium;
++            auto collision =
+                 [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj, SampledSpectrum) {
+                     const Float sigma = sigma_maj[0];  // gray
+                     const Float pAbsorb = mp.sigma_a[0] / sigma, pScatter = mp.sigma_s[0] / sigma;
+@@ -231,13 +232,18 @@ void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
+                         beta *= f;
+                         r_u *= f;
+                         log->End(w.pixelIndex, p);  // (if it doesn't scatter on)
++                        const Medium hit = which;
+                         auto enqueue = [=](auto ptr) {
+                             using PhaseFunction = typename std::remove_const_t<
+                                 std::remove_reference_t<decltype(*ptr)>>;
+                             mediumScatterQueue->Push(MediumScatterWorkItem<PhaseFunction>{
+                                 p, w.depth, lambda, beta, r_u, ptr, -ray.d, ray.time,
+                                 w.etaScale, ray.medium, w.pixelIndex, w.sssSteps,
+-                                int(mp.sss)});
++                                MediaSets ? int(mp.sss) | (PunkRayMediumSet::IndexOf(
++                                                               *PunkRayMedia(), hit) +
++                                                           1)
++                                                              << 1
++                                          : int(mp.sss)});
+                         };
+                         if (beta && r_u)
+                             mp.phase.Dispatch(enqueue);
+@@ -263,8 +269,12 @@ void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
+                                      weight, pixelSampleState.cameraRayWeight[w.pixelIndex]);
+                     }
+                     return true;
+-                },
+-                PunkRayGrayMajorant());
++                };
++            if constexpr (MediaSets)
++                PunkRaySampleT_maj(ray, w.tMax, uDist, rng, lambda, &which, collision,
++                                   PunkRayGrayMajorant());
++            else
++                SampleT_maj(ray, w.tMax, uDist, rng, lambda, collision, PunkRayGrayMajorant());
+             if (ended)
+                 return;
+             if (w.tMax == Infinity) {
+@@ -307,13 +317,16 @@ void WavefrontPathIntegrator::PunkRayRecordMedia(int wavefrontDepth) {
+             r.etaScale = w.etaScale;
+             r.specularBounce = w.specularBounce;
+             r.anyNonSpecularBounces = w.anyNonSpecularBounces;
+-            EnqueueWorkAfterIntersection(r, nullptr, w.tMax, intr, mediumSampleQueue,
++            EnqueueWorkAfterIntersection<MediaSets>(r, nullptr, w.tMax, intr, mediumSampleQueue,
+                                          nextRayQueue, hitAreaLightQueue, basicEvalMaterialQueue,
+                                          universalEvalMaterialQueue, punkrayNest);
+         });
+     PunkRayScatterMedia(wavefrontDepth);
+ }
+ 
++template void WavefrontPathIntegrator::PunkRayRecordMedia<false>(int);
++template void WavefrontPathIntegrator::PunkRayRecordMedia<true>(int);
++
+ // Between iterations: makes room for the next one's vertices.
+ void WavefrontPathIntegrator::PunkRayRecordMakeRoom() {
+     const int capacity = PunkRayLogCapacity(maxQueueSize);
+diff --git a/src/pbrt/wavefront/surfscatter.cpp b/src/pbrt/wavefront/surfscatter.cpp
+index d6caa39..7d5cabc 100644
+--- a/src/pbrt/wavefront/surfscatter.cpp
++++ b/src/pbrt/wavefront/surfscatter.cpp
+@@ -524,12 +524,17 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
+                             if (punkrayNest && w.nest >= 0 && bsdfSample->IsTransmission()) {
+                                 PunkRayNestStack &s = punkrayNest[w.pixelIndex];
+                                 const MediumInterface &mi = w.mediumInterface;
++                                // (With sets of media, punkraymediaset.h, mi has
++                                // the media on each side already.)
++                                const bool sets = PunkRayMediaSets();
+                                 PunkRayNestCross(
+                                     s, PunkRayNestClassify(s, w.nest), w.nest,
+                                     w.material->PunkRayEta(lambda),
+-                                    mi.IsMediumTransition() ? mi.inside : Medium(),
++                                    sets ? PunkRayInteriorOf(ray.medium)
++                                         : mi.IsMediumTransition() ? mi.inside : Medium(),
+                                     Dot(wo, w.n) > 0 ? mi.outside : mi.inside);
+-                                ray.medium = s.CurrentMedium();
++                                if (!sets)
++                                    ray.medium = s.CurrentMedium();
+                             }
+                         }
+ 
+-- 
+2.43.0
+
