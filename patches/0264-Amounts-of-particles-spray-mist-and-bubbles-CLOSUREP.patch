@@ -1,0 +1,646 @@
+From cae9d12b25aeb4762aa878f494e4e1e71409d28a Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 1 Jan 2027 09:02:33 +0100
+Subject: [PATCH 264/264] Amounts of particles: spray, mist and bubbles
+ (CLOSUREPLAN V5)
+
+"particleamount" on a medium: its density is the share of space particles
+fill, or their number per cubic centimetre; what it scatters and absorbs per
+metre follows from Mie theory. "particlesizegrid" gives nanovdb media a size
+at every point: a mixture of the two nearest of sizes 1.5 apart.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/media.cpp        | 134 +++++++++++++++++++++++++++++++++++++-
+ src/pbrt/media.h          | 110 +++++++++++++++++++++++++++++++
+ src/pbrt/punkraymie.cpp   |  19 +++++-
+ src/pbrt/punkraymie.h     |   3 +
+ src/pbrt/punkrayphase.cpp | 127 +++++++++++++++++++++++++-----------
+ src/pbrt/punkrayphase.h   |  11 ++++
+ src/pbrt/util/spectrum.h  |   5 ++
+ 7 files changed, 369 insertions(+), 40 deletions(-)
+
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index 85488b3..a11d068 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -677,6 +677,18 @@ NanoVDBMedium *NanoVDBMedium::Create(const ParameterDictionary &parameters,
+         renderFromMedium, sigma_a, sigma_s, sigmaScale, g, std::move(densityGrid),
+         std::move(temperatureGrid), LeScale, temperatureOffset, temperatureScale, alloc);
+ 
++    // CLOSUREPLAN V5: the particles' diameter ("particlesizescale" x its values
++    // are micrometres).
++    const std::string sizeName = parameters.GetOneString("particlesizegrid", "");
++    if (!sizeName.empty() && parameters.GetOneString("particleamount", "none") != "none") {
++        auto sizeGrid = readGrid<NanoVDBBuffer>(filename, sizeName, loc, alloc);
++        if (sizeGrid)
++            m->PunkRaySetSizeGrid(std::move(sizeGrid));
++        else
++            Warning(loc, "%s: no \"%s\" grid: \"particlediameter\" holds everywhere.", filename,
++                    sizeName);
++    }
++
+     // Punk Ray: Karma pyro shader ("bool punkraypyro"). Smoke comes from sigma_a,
+     // sigma_s and scale as usual, the density optionally remapped by
+     // "punkraydensityrange" [lo hi]; with "bool punkrayfire" the temperature grid
+@@ -956,6 +968,109 @@ void NanoVDBMedium::PunkRaySetFireCellVolume() {
+     fireLength = std::cbrt(fireCellVolume);
+ }
+ 
++void NanoVDBMedium::PunkRaySetSizeGrid(nanovdb::GridHandle<NanoVDBBuffer> g) {
++    sizeGrid = std::move(g);
++    sizeFloatGrid = PunkRayMediumGrid(sizeGrid);
++    if (!sizeFloatGrid)
++        ErrorExit("nanovdb: the size grid isn't float, half bits (int16), Fp16 or FpN.");
++}
++
++void NanoVDBMedium::PunkRaySetSizes(const PunkRayPhaseSetup &setup, Float toMicrometres,
++                                    Allocator alloc) {
++    if (!(toMicrometres > 0))
++        ErrorExit("\"particlesizescale\" must be positive.");
++    sizes.toMicrometres = toMicrometres;
++    sizes.otherwise = setup.particles.diameter;
++
++    // The sizes in each of the majorant's cells that has particles.
++    const Point3i res = majorantGrid.res;
++    const int cells = res.x * res.y * res.z;
++    std::vector<float> least(cells, Infinity), most(cells, 0);
++    ParallelFor(0, cells, [&](int64_t index) {
++        const int x = index % res.x, y = (index / res.x) % res.y, z = index / (res.x * res.y);
++        if (majorantGrid.Lookup(x, y, z) <= 0)
++            return;
++        nanovdb::Coord lo, hi;
++        for (int c = 0; c < 8; ++c) {
++            const Point3f p = majorantGrid.bounds.Lerp(Point3f(Float(x + (c & 1)) / res.x,
++                                                               Float(y + ((c >> 1) & 1)) / res.y,
++                                                               Float(z + (c >> 2)) / res.z));
++            const auto i = sizeFloatGrid.worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z));
++            for (int k = 0; k < 3; ++k) {
++                const int a = int(std::floor(i[k])) - 1, b = int(std::floor(i[k])) + 2;
++                lo[k] = c == 0 ? a : std::min(lo[k], a);
++                hi[k] = c == 0 ? b : std::max(hi[k], b);
++            }
++        }
++        sizeFloatGrid.PositiveRange(lo, hi, sizes.otherwise / toMicrometres, &least[index],
++                                    &most[index]);
++        least[index] *= toMicrometres * (1 - 1e-5f);
++        most[index] *= toMicrometres * (1 + 1e-5f);
++    });
++    float all[2] = {Infinity, 0};
++    for (int i = 0; i < cells; ++i) {
++        all[0] = std::min(all[0], least[i]);
++        all[1] = std::max(all[1], most[i]);
++    }
++    if (all[1] <= 0)
++        all[0] = all[1] = sizes.otherwise;
++
++    // Always the same sizes, 1.5 apart, so that their tables serve every frame.
++    std::vector<double> use;
++    for (double d = 2000; d > .05; d /= 1.5) {
++        if (d >= all[1])
++            use.clear();
++        use.push_back(d);
++        if (d <= all[0])
++            break;
++    }
++    std::reverse(use.begin(), use.end());
++    const int n = int(use.size());
++    Float *diameter = alloc.allocate_object<Float>(n);
++    auto *a = alloc.allocate_object<DenselySampledSpectrum>(n);
++    auto *s = alloc.allocate_object<DenselySampledSpectrum>(n);
++    PhaseFunction *f = alloc.allocate_object<PhaseFunction>(n);
++    std::vector<double> at550(n);
++    for (int i = 0; i < n; ++i) {
++        const PunkRayPhaseSetup one = PunkRayParticlesOfSize(setup, use[i], alloc);
++        diameter[i] = use[i];
++        alloc.construct(&a[i], one.absorption, alloc);
++        alloc.construct(&s[i], one.scattering, alloc);
++        alloc.construct(&f[i], one.phase);
++        at550[i] = one.absorption(550) + one.scattering(550);
++    }
++    // The majorant: the cells hold the density x the largest coefficient at 550
++    // nm, the spectrum how much more it can be at other wavelengths.
++    sigma_s_spec.PunkRaySet(alloc.new_object<DenselySampledSpectrum>(
++        DenselySampledSpectrum::SampleFunction(
++            [&](Float l) {
++                Float m = 0;
++                for (int i = 0; i < n; ++i)
++                    if (at550[i] > 0)
++                        m = std::max<Float>(m, (a[i](l) + s[i](l)) / at550[i]);
++                return m * (1 + 1e-5f);
++            },
++            Lambda_min, Lambda_max, alloc)));
++    sigma_a_spec.Scale(0);
++    sizes.diameter = diameter;
++    sizes.sigma_a = a;
++    sizes.sigma_s = s;
++    sizes.phase = f;
++    sizes.n = n;
++    for (int index = 0; index < cells; ++index) {
++        if (most[index] <= 0)
++            continue;
++        const int x = index % res.x, y = (index / res.x) % res.y, z = index / (res.x * res.y);
++        Float share, scale;
++        const int i0 = sizes.Find(least[index], &share, &scale);
++        const int i1 = std::min(sizes.Find(most[index], &share, &scale) + 1, n - 1);
++        double top = 0;
++        for (int i = i0; i <= i1; ++i)
++            top = std::max(top, at550[i]);
++        majorantGrid.Set(x, y, z, majorantGrid.Lookup(x, y, z) * top);
++    }
++}
++
+ Medium Medium::Create(const std::string &name, const ParameterDictionary &parameters,
+                       const Transform &renderFromMedium, const FileLoc *loc,
+                       Allocator alloc) {
+@@ -987,13 +1102,28 @@ Medium Medium::Create(const std::string &name, const ParameterDictionary &parame
+         auto set = [&](auto ptr) { return ptr->punkrayInDielectric = true; };
+         m.DispatchCPU(set);
+     }
+-    if (const PunkRayPhaseSetup s = PunkRayReadPhase(parameters, loc, alloc); s.phase) {
++    if (const PunkRayPhaseSetup s = PunkRayReadPhase(parameters, loc, alloc); s.phase || s.amount) {
+         auto set = [&](auto ptr) {
+             ptr->punkrayPhase = s.phase;
+-            ptr->PunkRayParticleColor(s.scattering, s.absorption);
++            if (!s.amount)
++                ptr->PunkRayParticleColor(s.scattering, s.absorption);
+             return true;
+         };
+         m.DispatchCPU(set);
++        const Float sizeScale = parameters.GetOneFloat("particlesizescale", 1);
++        if (s.amount) {
++            if (HomogeneousMedium *h = m.CastOrNullptr<HomogeneousMedium>())
++                h->PunkRaySetParticles(s.scattering, s.absorption);
++            else if (GridMedium *g = m.CastOrNullptr<GridMedium>())
++                g->PunkRaySetParticles(s.scattering, s.absorption);
++            else if (NanoVDBMedium *v = m.CastOrNullptr<NanoVDBMedium>()) {
++                v->PunkRaySetParticles(s.scattering, s.absorption);
++                if (v->PunkRayHasSizeGrid())
++                    v->PunkRaySetSizes(s, sizeScale, alloc);
++            } else
++                ErrorExit(loc, "%s: \"particleamount\" needs a homogeneous, uniformgrid or "
++                               "nanovdb medium.", name);
++        }
+     }
+     if (const std::string own = parameters.GetOneString("punkrayaov", ""); !own.empty()) {
+         const int id = PunkRayLayerNameId(own);
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 5046ce7..9e25a76 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -297,6 +297,10 @@ class HomogeneousMedium {
+         if (a)
+             sigma_a_spec.PunkRayMultiply(a);
+     }
++    void PunkRaySetParticles(Spectrum s, Spectrum a) {  // "particleamount"
++        sigma_s_spec.PunkRaySet(s);
++        sigma_a_spec.PunkRaySet(a);
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -362,6 +366,10 @@ class GridMedium {
+         if (a)
+             sigma_a_spec.PunkRayMultiply(a);
+     }
++    void PunkRaySetParticles(Spectrum s, Spectrum a) {  // "particleamount"
++        sigma_s_spec.PunkRaySet(s);
++        sigma_a_spec.PunkRaySet(a);
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -829,6 +837,47 @@ class PunkRayMediumGrid {
+         }
+     }
+ 
++    // Trilinear among the voxels with a value above 0 (a size outside the
++    // particles isn't a size); otherwise, where all eight have none.
++    PBRT_CPU_GPU Float SamplePositive(nanovdb::Vec3<float> p, Float otherwise) const {
++        return Visit([&](const auto *g) {
++            const auto acc = g->getAccessor();
++            const int x = int(std::floor(p[0])), y = int(std::floor(p[1])),
++                      z = int(std::floor(p[2]));
++            const Float f[3] = {p[0] - x, p[1] - y, p[2] - z};
++            Float sum = 0, weight = 0;
++            for (int c = 0; c < 8; ++c) {
++                const int i = c & 1, j = (c >> 1) & 1, k = c >> 2;
++                const Float v = ToFloat(acc.getValue(nanovdb::Coord(x + i, y + j, z + k)));
++                const Float w = (i ? f[0] : 1 - f[0]) * (j ? f[1] : 1 - f[1]) *
++                                (k ? f[2] : 1 - f[2]);
++                if (v > 0 && w > 0) {
++                    sum += w * v;
++                    weight += w;
++                }
++            }
++            return weight > 0 ? sum / weight : otherwise;
++        });
++    }
++    // What SamplePositive gives between lo and hi (inclusive): from *least to *most.
++    void PositiveRange(const nanovdb::Coord &lo, const nanovdb::Coord &hi, float otherwise,
++                       float *least, float *most) const {
++        Visit([&](const auto *g) {
++            const auto acc = g->getAccessor();
++            *least = Infinity;
++            *most = 0;
++            for (int z = lo[2]; z <= hi[2]; ++z)
++                for (int y = lo[1]; y <= hi[1]; ++y)
++                    for (int x = lo[0]; x <= hi[0]; ++x) {
++                        const float v = ToFloat(acc.getValue({x, y, z}));
++                        const float d = v > 0 ? v : otherwise;
++                        *least = std::min(*least, d);
++                        *most = std::max(*most, d);
++                    }
++            return 0;
++        });
++    }
++
+     // The largest voxel value in [lo, hi] (inclusive) and init.
+     float Max(const nanovdb::Coord &lo, const nanovdb::Coord &hi, float init) const {
+         auto scan = [&](const auto &acc, auto value) {
+@@ -856,6 +905,7 @@ class PunkRayMediumGrid {
+         return kind == Kind::Float ? As<float>() : nullptr;
+     }
+ 
++    PBRT_CPU_GPU static float ToFloat(float v) { return v; }
+     PBRT_CPU_GPU static float ToFloat(int16_t v) {
+ #if defined(__F16C__) && !defined(PBRT_BUILD_GPU_RENDERER)
+         // Exact, as Half's (CPU-only builds: the HIP compiler can't take
+@@ -881,6 +931,31 @@ class PunkRayMediumGrid {
+     Kind kind = Kind::None;
+ };
+ 
++// CLOSUREPLAN V5: particles whose size a grid gives. At a point they are a
++// mixture of the two nearest of n sizes, each with its own coefficients (for a
++// density of 1) and phase function.
++struct PunkRayParticleSizes {
++    int n = 0;
++    const Float *diameter = nullptr;  // ascending, micrometres
++    const DenselySampledSpectrum *sigma_a = nullptr, *sigma_s = nullptr;
++    const PhaseFunction *phase = nullptr;
++    Float toMicrometres = 1, otherwise = 100;  // of the grid's values; a diameter
++
++    // The share of size i + 1, linear in 1 / diameter as the coefficients of a
++    // volume of large particles are; *scale: past the largest size.
++    PBRT_CPU_GPU int Find(Float d, Float *share, Float *scale) const {
++        *scale = d > diameter[n - 1] ? diameter[n - 1] / d : 1;
++        d = Clamp(d, diameter[0], diameter[n - 1]);
++        if (n == 1) {
++            *share = 0;
++            return 0;
++        }
++        const int i = FindInterval(n, [&](int k) { return diameter[k] <= d; });
++        *share = Clamp((1 / diameter[i] - 1 / d) / (1 / diameter[i] - 1 / diameter[i + 1]), 0, 1);
++        return i;
++    }
++};
++
+ class NanoVDBMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+@@ -892,6 +967,10 @@ class NanoVDBMedium {
+         if (a)
+             sigma_a_spec.PunkRayMultiply(a);
+     }
++    void PunkRaySetParticles(Spectrum s, Spectrum a) {  // "particleamount"
++        sigma_s_spec.PunkRaySet(s);
++        sigma_a_spec.PunkRaySet(a);
++    }
+     bool punkrayInDielectric = false;  // "punkrayindielectric" (punkraymediaset.h)
+     int punkrayName = 0;  // its own name in light path expressions, "punkrayaov" (PunkRayLayerNameId)
+ 
+@@ -913,6 +992,11 @@ class NanoVDBMedium {
+         return temperatureFloatGrid && (pyro.on ? pyro.fire : LeScale > 0);
+     }
+ 
++    // CLOSUREPLAN V5: "particlesizegrid" (after construction, before rendering).
++    void PunkRaySetSizeGrid(nanovdb::GridHandle<NanoVDBBuffer> g);
++    bool PunkRayHasSizeGrid() const { return bool(sizeFloatGrid); }
++    void PunkRaySetSizes(const PunkRayPhaseSetup &setup, Float toMicrometres, Allocator alloc);
++
+     // Punk Ray: Karma pyro mode (after construction, before rendering).
+     void SetPyro(const PunkRayPyro &p);
+ 
+@@ -929,6 +1013,21 @@ class NanoVDBMedium {
+             densityFloatGrid.worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z));
+         Float d = densityFloatGrid.Sample(pIndex);
+ 
++        if (sizes.n > 0) {
++            // One of the two sizes, by their shares: as the collisions of the
++            // mixture are on average (each size's own stay below the majorant).
++            if (d <= 0)
++                return MediumProperties{SampledSpectrum(0.f), SampledSpectrum(0.f),
++                                        PunkRayPhaseOf(punkrayPhase, &phase), SampledSpectrum(0.f)};
++            Float share, scale;
++            int i = sizes.Find(PunkRayDiameter(p), &share, &scale);
++            if (Float(Hash(p.x, p.y, p.z) >> 40) * Float(1. / (1 << 24)) < share)
++                ++i;
++            d *= scale;
++            return MediumProperties{d * sizes.sigma_a[i].Sample(lambda),
++                                    d * sizes.sigma_s[i].Sample(lambda),
++                                    PunkRayPhaseOf(sizes.phase[i], &phase), SampledSpectrum(0.f)};
++        }
+         if (pyro.on) {
+             if (pyro.densityHi > pyro.densityLo)
+                 d = Clamp((d - pyro.densityLo) / (pyro.densityHi - pyro.densityLo), 0, 1);
+@@ -1051,6 +1150,14 @@ class NanoVDBMedium {
+     void PunkRaySetFireCellVolume();
+ 
+   private:
++    // In micrometres, at a point in the medium's space.
++    PBRT_CPU_GPU
++    Float PunkRayDiameter(Point3f p) const {
++        const Float v = sizeFloatGrid.SamplePositive(
++            sizeFloatGrid.worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z)), 0);
++        return v > 0 ? v * sizes.toMicrometres : sizes.otherwise;
++    }
++
+     PBRT_CPU_GPU
+     SampledSpectrum PyroLe(Point3f p, const SampledWavelengths &lambda) const {
+         if (!pyro.fire || !temperatureFloatGrid)
+@@ -1155,6 +1262,9 @@ class NanoVDBMedium {
+     PunkRayMediumGrid temperatureFloatGrid;
+     Float LeScale, temperatureOffset, temperatureScale;
+     PunkRayPyro pyro;
++    nanovdb::GridHandle<NanoVDBBuffer> sizeGrid;
++    PunkRayMediumGrid sizeFloatGrid;
++    PunkRayParticleSizes sizes;
+ };
+ 
+ PBRT_CPU_GPU inline bool PhaseFunction::PunkRayIsSpectral() const {
+diff --git a/src/pbrt/punkraymie.cpp b/src/pbrt/punkraymie.cpp
+index 93e66be..8e933a7 100644
+--- a/src/pbrt/punkraymie.cpp
++++ b/src/pbrt/punkraymie.cpp
+@@ -195,6 +195,21 @@ static PunkRayParticleTable Compute(const PunkRayParticles &q) {
+         }
+     }
+     const int ref = int((550 - t.lambda0) / t.dLambda);
++    // Over the same sizes: pi R^2 sum(w Q) against 4/3 pi R^3 sum(w r), w = the
++    // share of a size times r^2.
++    {
++        const double golden = ref * 0.6180339887498949, R = q.diameter / 2;
++        double number = 0, volume = 0;
++        for (int i = 0; i < sizes; ++i) {
++            const double z = one ? 0 : -3 + 6 * (i + golden - std::floor(golden)) / sizes;
++            const double g = std::exp(-z * z / 2);
++            number += g;
++            volume += g * std::exp(3 * q.spread * z);
++        }
++        t.meanVolume = 4 * kPi / 3 * R * R * R * volume / number;
++        t.scatteringPerVolume = 3 * t.scattering[ref] / (4 * R * volume);
++        t.absorptionPerVolume = 3 * t.absorption[ref] / (4 * R * volume);
++    }
+     for (std::vector<double> *v : {&t.scattering, &t.absorption}) {
+         const double at = (*v)[ref];
+         for (double &x : *v)
+@@ -233,6 +248,8 @@ static bool Exchange(PunkRayParticleTable *t, std::string key, IO &&io) {
+     return io(t->s.data(), K * 4) && io(t->p.data(), K * L * 4) &&
+            io(t->cdf.data(), K * L * 4) && io(t->scattering.data(), L * 8) &&
+            io(t->absorption.data(), L * 8) && io(t->meanCosine.data(), L * 8) &&
++           io(&t->scatteringPerVolume, 8) && io(&t->absorptionPerVolume, 8) &&
++           io(&t->meanVolume, 8) &&
+            io(&end, 4) && end == mark;
+ }
+ 
+@@ -245,7 +262,7 @@ std::shared_ptr<const PunkRayParticleTable> PunkRayGetParticleTable(
+         snprintf(s, sizeof(s), " %.9g", v);
+         return std::string(s);
+     };
+-    std::string key = "PRMIE2 " + q.kind + number(q.diameter) + number(q.spread);
++    std::string key = "PRMIE3 " + q.kind + number(q.diameter) + number(q.spread);
+     if (q.kind == "custom")
+         key += number(q.index) + number(q.absorption);
+     std::lock_guard<std::mutex> lock(mutex);
+diff --git a/src/pbrt/punkraymie.h b/src/pbrt/punkraymie.h
+index 500b2ed..e96b320 100644
+--- a/src/pbrt/punkraymie.h
++++ b/src/pbrt/punkraymie.h
+@@ -44,6 +44,9 @@ struct PunkRayParticleTable {
+     int nLambda, nNodes;
+     std::vector<float> s, p, cdf;
+     std::vector<double> scattering, absorption, meanCosine;
++    // At 550 nm, of a cubic micrometre of particles: cross sections in square
++    // micrometres; and a particle's mean volume in cubic micrometres.
++    double scatteringPerVolume = 0, absorptionPerVolume = 0, meanVolume = 0;
+ };
+ 
+ // Kept for the process and in ~/.cache/punkray/phase (PUNKRAY_PHASE_CACHE: another
+diff --git a/src/pbrt/punkrayphase.cpp b/src/pbrt/punkrayphase.cpp
+index cee982b..1bf6f9a 100644
+--- a/src/pbrt/punkrayphase.cpp
++++ b/src/pbrt/punkrayphase.cpp
+@@ -31,10 +31,65 @@ std::string PunkRayTablePhaseFunction::ToString() const {
+                         t->nNodes);
+ }
+ 
++static PhaseFunction TablePhase(const PunkRayParticleTable &m, Allocator alloc) {
++    PunkRayPhaseTable *t = alloc.new_object<PunkRayPhaseTable>();
++    auto copy = [&](const std::vector<float> &v) {
++        float *p = alloc.allocate_object<float>(v.size());
++        std::memcpy(p, v.data(), v.size() * sizeof(float));
++        return p;
++    };
++    t->lambda0 = m.lambda0;
++    t->dLambda = m.dLambda;
++    t->nLambda = m.nLambda;
++    t->nNodes = m.nNodes;
++    t->s = copy(m.s);
++    t->p = copy(m.p);
++    t->cdf = copy(m.cdf);
++    t->meanCosine = m.meanCosine[int((550 - m.lambda0) / m.dLambda)];
++    return alloc.new_object<PunkRayTablePhaseFunction>(t);
++}
++
++// A column of the table, times scale.
++static Spectrum ByWavelength(const PunkRayParticleTable &m, const std::vector<double> &v,
++                             double scale, Allocator alloc) {
++    return alloc.new_object<DenselySampledSpectrum>(DenselySampledSpectrum::SampleFunction(
++        [&](Float l) {
++            const double x = Clamp((l - m.lambda0) / m.dLambda, 0., m.nLambda - 1.);
++            const int i = std::min(int(x), std::max(m.nLambda - 2, 0));
++            const double w = x - i;
++            return Float(scale * ((1 - w) * v[i] + w * v[std::min(i + 1, m.nLambda - 1)]));
++        },
++        Lambda_min, Lambda_max, alloc));
++}
++
++static void CheckParticles(PunkRayParticles *particles, const FileLoc *loc) {
++    PunkRayParticles &q = *particles;
++    if (q.kind != "water" && q.kind != "bubble" && q.kind != "custom")
++        ErrorExit(loc, "%s: \"particle\" is \"water\", \"bubble\" or \"custom\".", q.kind);
++    if (q.kind == "custom" && !(q.index > 0))
++        ErrorExit(loc, "\"particleindex\" must be positive.");
++    if (!(q.diameter >= .01 && q.diameter <= 2000)) {
++        Warning(loc, "Particles of .01 to 2000 micrometres across, not %f: the nearest is used.",
++                q.diameter);
++        q.diameter = q.diameter > 2000 ? 2000 : .01;
++    }
++}
++
+ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const FileLoc *loc,
+                                    Allocator alloc) {
+     PunkRayPhaseSetup r;
+-    const std::string kind = parameters.GetOneString("phase", "hg");
++    // How many particles there are ("none": "sigma_s", "sigma_a" and "scale" say
++    // what the medium does): the density, times "particleamountscale", is the
++    // share of space they fill, or their number per cubic centimetre.
++    const std::string amount = parameters.GetOneString("particleamount", "none");
++    if (amount != "none" && amount != "volumefraction" && amount != "number")
++        ErrorExit(loc, "%s: \"particleamount\" is \"none\", \"volumefraction\" or \"number\".",
++                  amount);
++    const Float amountScale = std::max<Float>(0, parameters.GetOneFloat("particleamountscale", 1));
++    const Float metres = parameters.GetOneFloat("particlemetersperunit", 1);
++    if (!(metres > 0))
++        ErrorExit(loc, "\"particlemetersperunit\" must be positive.");
++    const std::string kind = parameters.GetOneString("phase", amount == "none" ? "hg" : "mie");
+     // All are read whatever the kind: one set for another kind isn't an error.
+     // The particles' own colour: "sigma_s" and "sigma_a" then hold at 550 nm.
+     const bool color = parameters.GetOneBool("particlecolor", true);
+@@ -46,13 +101,17 @@ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const
+     q.spread = Clamp(parameters.GetOneFloat("particlespread", .1f), 0, 1);
+     q.index = parameters.GetOneFloat("particleindex", 1.5f);
+     q.absorption = std::max<Float>(0, parameters.GetOneFloat("particleabsorption", 0));
+-    if (kind == "hg")
++    if (kind == "hg" && amount == "none")
+         return r;
+     auto spectrum = [&](auto f) -> Spectrum {
+         return alloc.new_object<DenselySampledSpectrum>(
+             DenselySampledSpectrum::SampleFunction(f, Lambda_min, Lambda_max, alloc));
+     };
+-    if (kind == "doublehg")
++    q.diameter = diameter;
++    if (amount != "none" || kind == "mie")
++        CheckParticles(&q, loc);
++    if (kind == "hg") {
++    } else if (kind == "doublehg")
+         r.phase = alloc.new_object<PunkRayBlendPhaseFunction>(
+             Clamp(parameters.GetOneFloat("g", 0), -.999f, .999f), g2, 0, weight);
+     else if (kind == "rayleigh") {
+@@ -69,47 +128,41 @@ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const
+         r.phase = alloc.new_object<PunkRayBlendPhaseFunction>(
+             PunkRayBlendPhaseFunction::Droplets(Clamp(d, 5, 50)));
+     } else if (kind == "mie") {
+-        q.diameter = diameter;
+-        if (q.kind != "water" && q.kind != "bubble" && q.kind != "custom")
+-            ErrorExit(loc, "%s: \"particle\" is \"water\", \"bubble\" or \"custom\".", q.kind);
+-        if (q.kind == "custom" && !(q.index > 0))
+-            ErrorExit(loc, "\"particleindex\" must be positive.");
+-        if (!(q.diameter >= .01 && q.diameter <= 2000)) {
+-            Warning(loc, "Particles of .01 to 2000 micrometres across, not %f: the nearest is used.",
+-                    q.diameter);
+-            q.diameter = q.diameter > 2000 ? 2000 : .01;
+-        }
+         const auto m = PunkRayGetParticleTable(q);
+-        PunkRayPhaseTable *t = alloc.new_object<PunkRayPhaseTable>();
+-        auto copy = [&](const std::vector<float> &v) {
+-            float *p = alloc.allocate_object<float>(v.size());
+-            std::memcpy(p, v.data(), v.size() * sizeof(float));
+-            return p;
+-        };
+-        t->lambda0 = m->lambda0;
+-        t->dLambda = m->dLambda;
+-        t->nLambda = m->nLambda;
+-        t->nNodes = m->nNodes;
+-        t->s = copy(m->s);
+-        t->p = copy(m->p);
+-        t->cdf = copy(m->cdf);
+-        t->meanCosine = m->meanCosine[int((550 - m->lambda0) / m->dLambda)];
+-        r.phase = alloc.new_object<PunkRayTablePhaseFunction>(t);
++        r.phase = TablePhase(*m, alloc);
++        r.mie = true;
+         if (color) {
+-            auto ratio = [&](const std::vector<double> &v) {
+-                return spectrum([&](Float l) {
+-                    Float w;
+-                    const int i = t->Row(l, &w);
+-                    return Float(Lerp(w, v[i], v[std::min(i + 1, t->nLambda - 1)]));
+-                });
+-            };
+-            r.scattering = ratio(m->scattering);
+-            r.absorption = ratio(m->absorption);
++            r.scattering = ByWavelength(*m, m->scattering, 1, alloc);
++            r.absorption = ByWavelength(*m, m->absorption, 1, alloc);
+         }
+     } else
+         ErrorExit(loc,
+                   "%s: \"phase\" is \"hg\", \"doublehg\", \"rayleigh\", \"droplets\" or \"mie\".",
+                   kind);
++    if (amount != "none") {
++        // f: a volume fraction; per micrometre = 1e6 per metre. A number per
++        // cubic centimetre is 1e6 per cubic metre, a cubic micrometre 1e-18.
++        r.amount = true;
++        r.particles = q;
++        r.number = amount == "number";
++        r.perVolume = double(amountScale) * metres * (r.number ? 1e6 * 1e-18 : 1) * 1e6;
++        const PunkRayPhaseSetup own = PunkRayParticlesOfSize(r, q.diameter, alloc);
++        r.scattering = own.scattering;
++        r.absorption = own.absorption;
++    }
++    return r;
++}
++
++PunkRayPhaseSetup PunkRayParticlesOfSize(const PunkRayPhaseSetup &setup, double diameter,
++                                         Allocator alloc) {
++    PunkRayPhaseSetup r = setup;
++    r.particles.diameter = diameter;
++    const auto m = PunkRayGetParticleTable(r.particles);
++    const double f = r.perVolume * (r.number ? m->meanVolume : 1);
++    r.scattering = ByWavelength(*m, m->scattering, f * m->scatteringPerVolume, alloc);
++    r.absorption = ByWavelength(*m, m->absorption, f * m->absorptionPerVolume, alloc);
++    if (setup.mie)
++        r.phase = TablePhase(*m, alloc);
+     return r;
+ }
+ 
+diff --git a/src/pbrt/punkrayphase.h b/src/pbrt/punkrayphase.h
+index 48532d5..c2bf2fa 100644
+--- a/src/pbrt/punkrayphase.h
++++ b/src/pbrt/punkrayphase.h
+@@ -15,6 +15,7 @@
+ #include <pbrt/pbrt.h>
+ 
+ #include <pbrt/base/medium.h>
++#include <pbrt/punkraymie.h>
+ #include <pbrt/util/math.h>
+ #include <pbrt/util/spectrum.h>
+ #include <pbrt/util/vecmath.h>
+@@ -244,9 +245,19 @@ struct FileLoc;
+ struct PunkRayPhaseSetup {
+     PhaseFunction phase = nullptr;
+     Spectrum scattering = nullptr, absorption = nullptr;
++    // "particleamount": scattering and absorption are then the medium's whole
++    // coefficients, per scene unit for a density of 1 (not factors).
++    bool amount = false;
++    bool mie = false;  // the phase function is the particles' own table
++    PunkRayParticles particles;
++    double perVolume = 0;  // coefficients = cross sections per volume x this
++    bool number = false;   // ... x a particle's mean volume
+ };
+ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters,
+                                    const FileLoc *loc, Allocator alloc);
++// The coefficients and phase function of an amount's particles of another size.
++PunkRayPhaseSetup PunkRayParticlesOfSize(const PunkRayPhaseSetup &setup, double diameter,
++                                         Allocator alloc);
+ 
+ }  // namespace pbrt
+ 
+diff --git a/src/pbrt/util/spectrum.h b/src/pbrt/util/spectrum.h
+index d10c47e..9cc4250 100644
+--- a/src/pbrt/util/spectrum.h
++++ b/src/pbrt/util/spectrum.h
+@@ -429,6 +429,11 @@ class DenselySampledSpectrum {
+         return s;
+     }
+ 
++    void PunkRaySet(Spectrum s) {
++        for (size_t i = 0; i < values.size(); ++i)
++            values[i] = s(Float(lambda_min + int(i)));
++    }
++
+     // Punk Ray: by another spectrum, wavelength by wavelength.
+     void PunkRayMultiply(Spectrum s) {
+         for (size_t i = 0; i < values.size(); ++i)
+-- 
+2.43.0
+
