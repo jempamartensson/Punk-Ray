@@ -1,0 +1,327 @@
+From d42de2e19982dc846a38e52e2ca3889817cb178a Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 1 Jan 2027 15:44:40 +0100
+Subject: [PATCH] Fire: glowing soot (CLOSUREPLAN V3)
+
+"particleamount" "soot": a medium's density is the share of space that is
+soot. It absorbs by Dalzell and Sarofim's index for propane soot and glows by
+Planck's law at the temperature grid's heat ("temperaturescale",
+"temperatureoffset" make kelvin) or, in homogeneous media, at
+"soottemperature", in cd/m^2 times "firebrightness". The fire is sampled along
+rays and as a light ("firelight"), as the Karma pyro fire is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt              |  1 +
+ src/pbrt/media.cpp          | 48 ++++++++++++++++++++++++++++++-------
+ src/pbrt/media.h            | 36 ++++++++++++++++++++++++++++
+ src/pbrt/punkrayphase.cpp   | 24 ++++++++++++++++---
+ src/pbrt/punkrayphase.h     |  4 ++++
+ src/pbrt/util/punkraysoot.h | 48 +++++++++++++++++++++++++++++++++++++
+ 6 files changed, 150 insertions(+), 11 deletions(-)
+ create mode 100644 src/pbrt/util/punkraysoot.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a3787de..88cd739 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -870,6 +870,7 @@ SET (PBRT_UTIL_SOURCE_HEADERS
+   src/pbrt/util/memory.h
+   src/pbrt/util/punkrayclosure.h
+   src/pbrt/util/punkrayfoam.h
++  src/pbrt/util/punkraysoot.h
+   src/pbrt/util/punkraylean.h
+   src/pbrt/util/punkraylpe.h
+   src/pbrt/util/punkraypart.h
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index be08c5d..c8f0d21 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -737,6 +737,28 @@ NanoVDBMedium *NanoVDBMedium::Create(const ParameterDictionary &parameters,
+     return m;
+ }
+ 
++void NanoVDBMedium::PunkRaySetSoot(const PunkRayPhaseSetup &setup, const FileLoc *loc) {
++    if (pyro.on)
++        ErrorExit(loc, "\"particleamount\" \"soot\" and \"punkraypyro\" exclude each other.");
++    if (!temperatureFloatGrid || setup.brightness <= 0)
++        return;  // (cold: smoke)
++    if (!(temperatureScale > 0))
++        ErrorExit(loc, "\"temperaturescale\" must be positive.");
++    PunkRayPyro p;
++    p.on = p.fire = p.soot = true;
++    p.fireLight = setup.fireLight;
++    p.intScale = setup.brightness;
++    p.tempScale = temperatureScale;
++    p.tempOffset = temperatureOffset;
++    SetPyro(p);
++    bool glows = !pyro.trackEmission;
++    for (size_t i = 0; i < emissiveGrid.voxels.size(); ++i)
++        glows |= emissiveGrid.voxels[i] > 0;
++    if (!glows)
++        Warning(loc, "soot: the temperature never reaches %f K, so nothing glows. Is the field in "
++                     "kelvin (\"temperaturescale\", \"temperatureoffset\")?", PunkRayGlowMin);
++}
++
+ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+     pyro = p;
+     if (!temperatureFloatGrid)
+@@ -792,10 +814,12 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+             int nz1 = std::min(int(i1[2] + 1), bbox.max()[2]);
+             float tMax = temperatureFloatGrid.Max({nx0, ny0, nz0}, {nx1, ny1, nz1},
+                                                   -Infinity);
+-            if (tMax > pyro.intLo) {
++            // (Hot soot glows; where there is none nothing does. pyro.tempScale > 0.)
++            if (pyro.soot ? v > 0 && (tMax - pyro.tempOffset) * pyro.tempScale > PunkRayGlowMin
++                          : tMax > pyro.intLo) {
+                 if (pyro.trackEmission) {
+                     emissiveGrid.Set(x, y, z, 1);
+-                    const RGB c = PyroRGB(tMax);
++                    const RGB c = pyro.soot ? RGB(1, 1, 1) : PyroRGB(tMax);
+                     fireWeight[index] = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+                 } else
+                     v = std::max<Float>(v, 1);
+@@ -835,9 +859,7 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+                     const nanovdb::Vec3<float> q =
+                         cellPoint(x, y, z, (s % 4 + 0.5f) / 4, ((s / 4) % 4 + 0.5f) / 4,
+                                   (s / 16 + 0.5f) / 4);
+-                    const RGB c = PyroRGB(
+-                        temperatureFloatGrid.Sample(temperatureFloatGrid.worldToIndexF(q)));
+-                    sum += 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
++                    sum += PunkRayFireWeight(q);
+                 }
+                 weights[k] = Float(sum / 64);
+             });
+@@ -1117,13 +1139,23 @@ Medium Medium::Create(const std::string &name, const ParameterDictionary &parame
+         m.DispatchCPU(set);
+         const Float sizeScale = parameters.GetOneFloat("particlesizescale", 1);
+         if (s.amount) {
+-            if (HomogeneousMedium *h = m.CastOrNullptr<HomogeneousMedium>())
++            if (HomogeneousMedium *h = m.CastOrNullptr<HomogeneousMedium>()) {
+                 h->PunkRaySetParticles(s.scattering, s.absorption);
+-            else if (GridMedium *g = m.CastOrNullptr<GridMedium>())
++                if (s.soot && s.temperature > 0) {
++                    DenselySampledSpectrum glow = DenselySampledSpectrum::SampleFunction(
++                        [&](Float l) {
++                            return Blackbody(l, s.temperature) * PunkRayPlanckToNits * s.brightness;
++                        },
++                        Lambda_min, Lambda_max);
++                    h->PunkRaySetGlow(&glow);
++                }
++            } else if (GridMedium *g = m.CastOrNullptr<GridMedium>())
+                 g->PunkRaySetParticles(s.scattering, s.absorption);
+             else if (NanoVDBMedium *v = m.CastOrNullptr<NanoVDBMedium>()) {
+                 v->PunkRaySetParticles(s.scattering, s.absorption);
+-                if (v->PunkRayHasSizeGrid())
++                if (s.soot)
++                    v->PunkRaySetSoot(s, loc);
++                else if (v->PunkRayHasSizeGrid())
+                     v->PunkRaySetSizes(s, sizeScale, alloc);
+             } else
+                 ErrorExit(loc, "%s: \"particleamount\" needs a homogeneous, uniformgrid or "
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 9e25a76..43475d4 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -20,6 +20,7 @@
+ #include <pbrt/util/memory.h>
+ #include <pbrt/util/parallel.h>
+ #include <pbrt/util/print.h>
++#include <pbrt/util/punkraysoot.h>
+ #include <pbrt/util/pstd.h>
+ #include <pbrt/util/sampling.h>
+ #include <pbrt/util/scattering.h>
+@@ -118,6 +119,10 @@ struct PunkRayPyro {
+     Float densityLo = 0, densityHi = 0;  // remap when hi > lo
+     Float intLo = 0, intHi = 1, intScale = 1;
+     int colorMode = 0;  // 0: ramp c0..c1 over colorLo..colorHi, 1: blackbody(T x tempScale)
++    // CLOSUREPLAN V3: soot, glowing by Planck's law: absorption x black body x
++    // intScale, in cd/m^2; kelvin = (T - tempOffset) x tempScale.
++    bool soot = false;
++    Float tempOffset = 0;
+     Float colorLo = 0, colorHi = 1, tempScale = 2500;
+     RGB c0, c1;
+     Float nullSigma = 0;  // majorant floor in fire cells (collision emission only)
+@@ -324,6 +329,7 @@ class HomogeneousMedium {
+ 
+     PBRT_CPU_GPU
+     bool IsEmissive() const { return Le_spec.MaxValue() > 0; }
++    void PunkRaySetGlow(Spectrum s) { Le_spec.PunkRaySet(s); }  // soot of one temperature
+ 
+     PBRT_CPU_GPU
+     MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
+@@ -999,6 +1005,8 @@ class NanoVDBMedium {
+ 
+     // Punk Ray: Karma pyro mode (after construction, before rendering).
+     void SetPyro(const PunkRayPyro &p);
++    // CLOSUREPLAN V3: "particleamount" "soot", after PunkRaySetParticles.
++    void PunkRaySetSoot(const PunkRayPhaseSetup &setup, const FileLoc *loc);
+ 
+     PBRT_CPU_GPU
+     MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
+@@ -1164,6 +1172,19 @@ class NanoVDBMedium {
+             return SampledSpectrum(0.f);
+         nanovdb::Vec3<float> pIndex =
+             temperatureFloatGrid.worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z));
++        if (pyro.soot) {
++            const Float k = (temperatureFloatGrid.Sample(pIndex) - pyro.tempOffset) * pyro.tempScale;
++            if (k < PunkRayGlowMin)
++                return SampledSpectrum(0.f);
++            const Float d = densityFloatGrid.Sample(
++                densityFloatGrid.worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z)));
++            if (d <= 0)
++                return SampledSpectrum(0.f);
++            SampledSpectrum Le = (d * pyro.intScale * PunkRayPlanckToNits) * sigma_a_spec.Sample(lambda);
++            for (int i = 0; i < NSpectrumSamples; ++i)
++                Le[i] *= Blackbody(lambda[i], k);
++            return Le;
++        }
+         const RGB c = PyroRGB(temperatureFloatGrid.Sample(pIndex));
+         if (c.r <= 0 && c.g <= 0 && c.b <= 0)
+             return SampledSpectrum(0.f);
+@@ -1171,6 +1192,21 @@ class NanoVDBMedium {
+                RGBIlluminantSpectrum(*pyro.colorSpace, c).Sample(lambda);
+     }
+ 
++    // How strongly grid-space point q glows, for choosing fire cells.
++    Float PunkRayFireWeight(nanovdb::Vec3<float> q) const {
++        const Float T = temperatureFloatGrid.Sample(temperatureFloatGrid.worldToIndexF(q));
++        if (!pyro.soot) {
++            const RGB c = PyroRGB(T);
++            return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
++        }
++        const Float k = (T - pyro.tempOffset) * pyro.tempScale;
++        if (k < PunkRayGlowMin)
++            return 0;
++        // (580 nm: where the eye gets most from fire.)
++        return std::max<Float>(0, densityFloatGrid.Sample(densityFloatGrid.worldToIndexF(q))) *
++               sigma_a_spec(580) * Blackbody(580, k) * PunkRayPlanckToNits * pyro.intScale;
++    }
++
+     // Fire color x intensity at temperature T (before the illuminant spectrum).
+     PBRT_CPU_GPU
+     RGB PyroRGB(Float T) const {
+diff --git a/src/pbrt/punkrayphase.cpp b/src/pbrt/punkrayphase.cpp
+index 837f80d..6a40c6e 100644
+--- a/src/pbrt/punkrayphase.cpp
++++ b/src/pbrt/punkrayphase.cpp
+@@ -9,6 +9,7 @@
+ #include <pbrt/punkraywater.h>
+ #include <pbrt/util/error.h>
+ #include <pbrt/util/punkrayfoam.h>
++#include <pbrt/util/punkraysoot.h>
+ #include <pbrt/util/print.h>
+ 
+ #include <cstring>
+@@ -84,10 +85,11 @@ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const
+     // what the medium does): the density, times "particleamountscale", is the
+     // share of space they fill, or their number per cubic centimetre.
+     const std::string amount = parameters.GetOneString("particleamount", "none");
+-    if (amount != "none" && amount != "volumefraction" && amount != "number" && amount != "foam")
++    if (amount != "none" && amount != "volumefraction" && amount != "number" && amount != "foam" &&
++        amount != "soot")
+         ErrorExit(loc,
+-                  "%s: \"particleamount\" is \"none\", \"volumefraction\", \"number\" or "
+-                  "\"foam\".",
++                  "%s: \"particleamount\" is \"none\", \"volumefraction\", \"number\", "
++                  "\"foam\" or \"soot\".",
+                   amount);
+     const Float amountScale = std::max<Float>(0, parameters.GetOneFloat("particleamountscale", 1));
+     const Float metres = parameters.GetOneFloat("particlemetersperunit", 1);
+@@ -109,8 +111,24 @@ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const
+     q.spread = Clamp(parameters.GetOneFloat("particlespread", .1f), 0, 1);
+     q.index = parameters.GetOneFloat("particleindex", 1.5f);
+     q.absorption = std::max<Float>(0, parameters.GetOneFloat("particleabsorption", 0));
++    const Float sootTemperature = parameters.GetOneFloat("soottemperature", 0);
++    const Float brightness = std::max<Float>(0, parameters.GetOneFloat("firebrightness", 1));
++    const bool fireLight = parameters.GetOneBool("firelight", true);
+     if (kind == "hg" && amount == "none")
+         return r;
++    if (amount == "soot") {
++        r.amount = r.soot = true;
++        r.temperature = sootTemperature;
++        r.brightness = brightness;
++        r.fireLight = fireLight;
++        const double scale = double(amountScale) * metres;
++        r.absorption = alloc.new_object<DenselySampledSpectrum>(
++            DenselySampledSpectrum::SampleFunction(
++                [&](Float l) { return Float(scale * PunkRaySootAbsorption(l)); }, Lambda_min,
++                Lambda_max, alloc));
++        r.scattering = alloc.new_object<ConstantSpectrum>(0.f);
++        return r;
++    }
+     if (foam) {
+         // The density, times "particleamountscale", is the share of space that
+         // is foam; "foamliquid" the liquid's share of the foam.
+diff --git a/src/pbrt/punkrayphase.h b/src/pbrt/punkrayphase.h
+index 7b28257..e3a519f 100644
+--- a/src/pbrt/punkrayphase.h
++++ b/src/pbrt/punkrayphase.h
+@@ -255,6 +255,10 @@ struct PunkRayPhaseSetup {
+     // "foam" (CLOSUREPLAN V6): bubbles that touch, particles.diameter across.
+     bool foam = false;
+     Float foamLiquid = .05f, foamG = .8f;
++    // "soot" (CLOSUREPLAN V3): glows at the medium's temperature, or at this one (K; homogeneous media).
++    bool soot = false;
++    Float temperature = 0, brightness = 1;
++    bool fireLight = true;
+ };
+ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters,
+                                    const FileLoc *loc, Allocator alloc);
+diff --git a/src/pbrt/util/punkraysoot.h b/src/pbrt/util/punkraysoot.h
+new file mode 100644
+index 0000000..8f81545
+--- /dev/null
++++ b/src/pbrt/util/punkraysoot.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (CLOSUREPLAN V3): the light of fire is the glow of hot soot. "particleamount" "soot" (punkrayphase.cpp): the
++// density is the share of space that is soot.
++//
++// Absorption: soot grains (20-50 nm) are far smaller than the wavelength: per metre and share of space it is
++// 6 pi E(m) / wavelength, E(m) = Im((m^2 - 1) / (m^2 + 2)). The index m is Dalzell and Sarofim's for propane soot (1969;
++// table D-2 of thermalradiation.net/webappendix/webappendixDSoot1.html), linear in between; nothing was measured from
++// 0.81 to 2.5 micrometres, and below 0.436 the first value holds. Later work puts E(m) higher, .32 or more against .26
++// here (the review doi:10.1080/02786826.2019.1676878, read as a summary only): the same light then takes less soot.
++// Scattering is left out: it is tiny for single grains; clusters of them, as in old smoke, do scatter some.
++//
++// Emission: what absorbs, glows (Kirchhoff): absorption x Planck's law, in real units: a picture's value is cd/m^2.
++
++#ifndef PBRT_UTIL_PUNKRAYSOOT_H
++#define PBRT_UTIL_PUNKRAYSOOT_H
++
++#include <pbrt/pbrt.h>
++
++#include <complex>
++
++namespace pbrt {
++
++// W / (m^2 sr m) to the renderer's units, in which the luminance integral has no 683 lm/W and is over nanometres.
++constexpr Float PunkRayPlanckToNits = 683.002e-9f;
++// Below this (K) soot has no light worth following (under 1e-4 cd/m^2).
++constexpr Float PunkRayGlowMin = 650;
++
++// Per metre, for a share of space of 1. lambda in nm.
++inline double PunkRaySootAbsorption(double lambda) {
++    static const double table[][3] = {{435.8, 1.57, .46}, {450, 1.56, .50}, {550, 1.57, .53},
++                                      {650, 1.56, .52},   {806.5, 1.57, .49}, {2500, 2.04, 1.15}};
++    constexpr int n = 6;
++    std::complex<double> m(table[0][1], table[0][2]);
++    for (int i = 0; i + 1 < n; ++i)
++        if (lambda > table[i][0]) {
++            const double t = std::min((lambda - table[i][0]) / (table[i + 1][0] - table[i][0]), 1.);
++            m = {table[i][1] + t * (table[i + 1][1] - table[i][1]),
++                 table[i][2] + t * (table[i + 1][2] - table[i][2])};
++        }
++    const std::complex<double> m2 = m * m;
++    return 6 * 3.14159265358979 * ((m2 - 1.) / (m2 + 2.)).imag() / (lambda * 1e-9);
++}
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYSOOT_H
+-- 
+2.43.0
+
