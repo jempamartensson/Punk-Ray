@@ -1,0 +1,406 @@
+From a4873d0316b875669fc31a58ab2670e008e3250e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 1 Jan 2027 12:31:18 +0100
+Subject: [PATCH] Foam: a volume, and a layer on a surface (CLOSUREPLAN V6)
+
+"particleamount" "foam": a medium's density is the share of space that is
+foam. How far light gets follows from the bubbles' diameter and the share of
+liquid (Vera, Saint-Jalmes and Durian 2001), what it absorbs from the path in
+the liquid (Gittings et al. 2004). The closure node "foam" is the same as a
+layer's medium. Closure inputs that are numbers may be spectra, and a surface
+whose index varies with wavelength ends the other wavelengths.
+
+A walk through layers gives up after 65536 steps, not 4096: 100 mm of foam
+lost 3-4% of the light.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                   |  1 +
+ src/pbrt/materials.cpp           | 18 ++++++++++-
+ src/pbrt/media.cpp               |  5 ++++
+ src/pbrt/paramdict.cpp           |  8 +++++
+ src/pbrt/paramdict.h             |  2 ++
+ src/pbrt/punkrayclosurebxdf.cpp  | 13 ++++----
+ src/pbrt/punkrayphase.cpp        | 51 ++++++++++++++++++++++++++++++--
+ src/pbrt/punkrayphase.h          |  3 ++
+ src/pbrt/util/punkrayclosure.cpp |  4 ++-
+ src/pbrt/util/punkrayclosure.h   |  4 ++-
+ src/pbrt/util/punkrayfoam.h      | 36 ++++++++++++++++++++++
+ src/pbrt/util/spectrum.cpp       |  4 +++
+ 12 files changed, 138 insertions(+), 11 deletions(-)
+ create mode 100644 src/pbrt/util/punkrayfoam.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d7c1b5d..a3787de 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -869,6 +869,7 @@ SET (PBRT_UTIL_SOURCE_HEADERS
+   src/pbrt/util/math.h
+   src/pbrt/util/memory.h
+   src/pbrt/util/punkrayclosure.h
++  src/pbrt/util/punkrayfoam.h
+   src/pbrt/util/punkraylean.h
+   src/pbrt/util/punkraylpe.h
+   src/pbrt/util/punkraypart.h
+diff --git a/src/pbrt/materials.cpp b/src/pbrt/materials.cpp
+index 9adcb3e..fe6ddfe 100644
+--- a/src/pbrt/materials.cpp
++++ b/src/pbrt/materials.cpp
+@@ -14,6 +14,7 @@
+ #include <pbrt/media.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/textures.h>
++#include <pbrt/util/punkrayfoam.h>
+ #include <pbrt/util/color.h>
+ #include <pbrt/util/colorspace.h>
+ #include <pbrt/util/error.h>
+@@ -1026,7 +1027,8 @@ PunkRayClosureMaterial *PunkRayClosureMaterial::Create(const TextureParameterDic
+         Input r;
+         if (in.texture >= 0) {
+             const std::string name = "input" + std::to_string(in.texture);
+-            const bool isFloat = !in.color;
++            // (A number may be a spectrum: an index or an absorption per wavelength.)
++            const bool isFloat = !in.color && !parameters.PunkRayOnlySpectrum(name);
+             const SpectrumType type = unbounded[i] ? SpectrumType::Unbounded : SpectrumType::Albedo;
+             if (isFloat)
+                 r.value = parameters.GetFloatTextureOrNull(name, alloc);
+@@ -1181,6 +1183,9 @@ PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator
+         case PunkRayLobeType::Dielectric:  // weight tint ior roughness retro film filmIor N T distribution mode
+             o.tint = ClampZero(in(1));
+             o.x = std::max<Float>(in(2)[0], 1e-2f);
++            // An index that changes with the wavelength ("spectrum", water's): each bends its own way.
++            if (int(closure.inputs[lobe.in[10]].v[0]) != 0 && in(2).MaxComponentValue() != in(2).MinComponentValue())
++                lambda.TerminateSecondary();
+             alpha(3);
+             o.y = std::max<Float>(in(5)[0], 0);
+             o.z = in(6)[0];
+@@ -1231,6 +1236,17 @@ PBRT_CPU_GPU PunkRayClosureBxDF PunkRayClosureMaterial::GetBxDF(TextureEvaluator
+         for (int i = lev.medium; i < lev.medium + lev.nMedium; ++i) {
+             const PunkRayClosureLobe &v = closure.lobes[closure.choices[i].level];
+             SampledSpectrum share = ClampZero(closure.Product(closure.choices[i].weight, false, value));
++            if (v.type == PunkRayLobeType::Foam) {  // absorption diameter liquid anisotropy
++                const Float liquid = PunkRayFoamLiquid(value(v.in[2])[0]), d = value(v.in[1])[0];
++                const Float fg = Clamp(value(v.in[3])[0], 0, .99f);
++                sa += share * ClampZero(value(v.in[0])) * PunkRayFoamPath(liquid);
++                if (d > 0) {
++                    const SampledSpectrum s = share * PunkRayFoamScattering(d, liquid, fg);
++                    ss += s;
++                    g += s.Average() * fg;
++                }
++                continue;
++            }
+             sa += share * ClampZero(value(v.in[0]));
+             if (v.type == PunkRayLobeType::Anisotropic) {
+                 SampledSpectrum s = share * ClampZero(value(v.in[1]));
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index a11d068..be08c5d 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -1025,6 +1025,11 @@ void NanoVDBMedium::PunkRaySetSizes(const PunkRayPhaseSetup &setup, Float toMicr
+             break;
+     }
+     std::reverse(use.begin(), use.end());
++    if (setup.foam) {  // scattering goes as 1 / diameter, absorption doesn't change: two sizes do
++        use = {all[0]};
++        if (all[1] > all[0])
++            use.push_back(all[1]);
++    }
+     const int n = int(use.size());
+     Float *diameter = alloc.allocate_object<Float>(n);
+     auto *a = alloc.allocate_object<DenselySampledSpectrum>(n);
+diff --git a/src/pbrt/paramdict.cpp b/src/pbrt/paramdict.cpp
+index 02ee9e8..d06fcf7 100644
+--- a/src/pbrt/paramdict.cpp
++++ b/src/pbrt/paramdict.cpp
+@@ -907,6 +907,14 @@ FloatTexture TextureParameterDictionary::GetFloatTexture(const std::string &name
+     return tex ? tex : alloc.new_object<FloatConstantTexture>(defaultValue);
+ }
+ 
++bool TextureParameterDictionary::PunkRayOnlySpectrum(const std::string &name) const {
++    for (const ParsedParameter *p : dict->params)
++        if (p->name == name && p->type == "texture" && p->strings.size() == 1)
++            return !textures->floatTextures.count(p->strings[0]) &&
++                   textures->unboundedSpectrumTextures.count(p->strings[0]);
++    return false;
++}
++
+ FloatTexture TextureParameterDictionary::GetFloatTextureOrNull(const std::string &name,
+                                                                Allocator alloc) const {
+     for (const ParsedParameter *p : dict->params) {
+diff --git a/src/pbrt/paramdict.h b/src/pbrt/paramdict.h
+index 8dc595f..bc04ed2 100644
+--- a/src/pbrt/paramdict.h
++++ b/src/pbrt/paramdict.h
+@@ -270,6 +270,8 @@ class TextureParameterDictionary {
+     FloatTexture GetFloatTexture(const std::string &name, Float defaultValue,
+                                  Allocator alloc) const;
+     FloatTexture GetFloatTextureOrNull(const std::string &name, Allocator alloc) const;
++    // Punk Ray: the parameter names a texture that only exists as a spectrum.
++    bool PunkRayOnlySpectrum(const std::string &name) const;
+ 
+     void ReportUnused() const;
+ 
+diff --git a/src/pbrt/punkrayclosurebxdf.cpp b/src/pbrt/punkrayclosurebxdf.cpp
+index 983c582..c05c65a 100644
+--- a/src/pbrt/punkrayclosurebxdf.cpp
++++ b/src/pbrt/punkrayclosurebxdf.cpp
+@@ -24,6 +24,10 @@ PBRT_CPU_GPU Float Share(Float p, Float q) {
+     return p > q ? 1 / (1 + Sqr(q / p)) : Sqr(p / q) / (1 + Sqr(p / q));
+ }
+ 
++// Where a walk through the layers gives up. Only a thick, white medium gets there: 100 mm of foam with bubbles of 1 mm
++// (an optical depth of 120-250) lost 3-4% of the light at 4096 steps (CLOSUREPLAN V6).
++constexpr int MostSteps = 65536;
++
+ // What a film reflects between two media, from either side. All relative to the medium above: eta below, the film's
+ // index and its thickness (nm).
+ struct Film {
+@@ -837,8 +841,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo,
+     Float z = 0;
+     // Of the way up so far: the walk's part of the balance, and the density with which it took its last direction.
+     Float mis = 1, p = Certain;
+-    const int most = 4096;
+-    for (int depth = 0; depth < most; ++depth) {
++    for (int depth = 0; depth < MostSteps; ++depth) {
+         const int k = walk.k;
+         const LobeBxDF &lobe = walk.lobe[k];
+         const bool above = w.z < 0;  // light comes from above
+@@ -931,7 +934,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRayClosureBxDF::Estimate(int root, Vector3f wo,
+                     closure->lobes[walk.Level().lobe].aov & ~PunkRayPartBits);
+             pstd::optional<PhaseFunctionSample> ps =
+                 phase.Sample_p(-w, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+-            if (!ps || ps->pdf == 0 || ps->wi.z == 0 || !beta || ++depth >= most) {
++            if (!ps || ps->pdf == 0 || ps->wi.z == 0 || !beta || ++depth >= MostSteps) {
+                 lost = true;
+                 break;
+             }
+@@ -1225,7 +1228,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo
+     Vector3f w = -wo;
+     bool specular = true, soft = false;
+     uint8_t part = PunkRayPartSpecular;  // of the lobe that last sent it back up
+-    for (int depth = 0; depth < 4096; ++depth) {
++    for (int depth = 0; depth < MostSteps; ++depth) {
+         const LobeBxDF &lobe = walk.lobe[walk.k];
+         const bool above = w.z < 0;
+         pstd::optional<BSDFSample> bs = lobe.Sample(-w, rng, mode, BxDFReflTransFlags::All, &even, walk.Level().nBelow == 0);
+@@ -1258,7 +1261,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> PunkRayClosureBxDF::Sample_f(Vector3f wo
+             while (walk.Travel(&z, w, &beta)) {
+                 pstd::optional<PhaseFunctionSample> ps = HGPhaseFunction(g[walk.level[walk.k]])
+                     .Sample_p(-w, Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+-                if (!ps || ps->pdf == 0 || ps->wi.z == 0 || !beta || ++depth > 4096)
++                if (!ps || ps->pdf == 0 || ps->wi.z == 0 || !beta || ++depth >= MostSteps)
+                     return {};
+                 beta *= ps->p / ps->pdf;
+                 w = ps->wi;
+diff --git a/src/pbrt/punkrayphase.cpp b/src/pbrt/punkrayphase.cpp
+index 1bf6f9a..837f80d 100644
+--- a/src/pbrt/punkrayphase.cpp
++++ b/src/pbrt/punkrayphase.cpp
+@@ -6,7 +6,9 @@
+ #include <pbrt/media.h>
+ #include <pbrt/paramdict.h>
+ #include <pbrt/punkraymie.h>
++#include <pbrt/punkraywater.h>
+ #include <pbrt/util/error.h>
++#include <pbrt/util/punkrayfoam.h>
+ #include <pbrt/util/print.h>
+ 
+ #include <cstring>
+@@ -82,8 +84,10 @@ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const
+     // what the medium does): the density, times "particleamountscale", is the
+     // share of space they fill, or their number per cubic centimetre.
+     const std::string amount = parameters.GetOneString("particleamount", "none");
+-    if (amount != "none" && amount != "volumefraction" && amount != "number")
+-        ErrorExit(loc, "%s: \"particleamount\" is \"none\", \"volumefraction\" or \"number\".",
++    if (amount != "none" && amount != "volumefraction" && amount != "number" && amount != "foam")
++        ErrorExit(loc,
++                  "%s: \"particleamount\" is \"none\", \"volumefraction\", \"number\" or "
++                  "\"foam\".",
+                   amount);
+     const Float amountScale = std::max<Float>(0, parameters.GetOneFloat("particleamountscale", 1));
+     const Float metres = parameters.GetOneFloat("particlemetersperunit", 1);
+@@ -95,7 +99,11 @@ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const
+     const bool color = parameters.GetOneBool("particlecolor", true);
+     const Float g2 = Clamp(parameters.GetOneFloat("g2", 0), -.999f, .999f),
+                 weight = Clamp(parameters.GetOneFloat("phaseweight", .5f), 0, 1);
+-    const Float diameter = parameters.GetOneFloat("particlediameter", kind == "mie" ? 100 : 20);
++    const bool foam = amount == "foam";
++    const Float diameter = parameters.GetOneFloat("particlediameter",
++                                                  foam ? 1000 : kind == "mie" ? 100 : 20);
++    const Float liquid = parameters.GetOneFloat("foamliquid", .05f);
++    const Float foamG = Clamp(parameters.GetOneFloat("foamanisotropy", .8f), 0, .99f);
+     PunkRayParticles q;
+     q.kind = parameters.GetOneString("particle", "water");
+     q.spread = Clamp(parameters.GetOneFloat("particlespread", .1f), 0, 1);
+@@ -103,6 +111,38 @@ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters, const
+     q.absorption = std::max<Float>(0, parameters.GetOneFloat("particleabsorption", 0));
+     if (kind == "hg" && amount == "none")
+         return r;
++    if (foam) {
++        // The density, times "particleamountscale", is the share of space that
++        // is foam; "foamliquid" the liquid's share of the foam.
++        r.amount = r.foam = true;
++        r.foamLiquid = PunkRayFoamLiquid(liquid);
++        if (liquid < .008f || liquid > .36f)
++            Warning(loc,
++                    "\"foamliquid\" %f: foam's light scattering was measured from .008 to .3; "
++                    "above .36 bubbles don't touch (\"volumefraction\" of \"bubble\"s).",
++                    liquid);
++        if (!(diameter > 0))
++            ErrorExit(loc, "\"particlediameter\" must be positive.");
++        r.foamG = foamG;
++        r.particles = q;
++        r.particles.diameter = diameter;
++        r.perVolume = double(amountScale) * metres;
++        r.phase = alloc.new_object<PunkRayBlendPhaseFunction>(foamG, foamG, 0, .5f);
++        PunkRayWater w;
++        w.type = parameters.GetOneString("watertype", "pure");
++        if (!PunkRayIsWaterType(w.type))
++            ErrorExit(loc, "%s: unknown \"watertype\".", w.type);
++        w.chlorophyll = std::max<Float>(0, parameters.GetOneFloat("chlorophyll", 0));
++        w.dissolved = std::max<Float>(0, parameters.GetOneFloat("dissolved", 0));
++        w.sediment = std::max<Float>(0, parameters.GetOneFloat("sediment", 0));
++        const double path = PunkRayFoamPath(r.foamLiquid);
++        r.absorption = alloc.new_object<DenselySampledSpectrum>(
++            DenselySampledSpectrum::SampleFunction(
++                [&](Float l) { return Float(r.perVolume * path * w.Absorption(l)); }, Lambda_min,
++                Lambda_max, alloc));
++        r.scattering = PunkRayParticlesOfSize(r, diameter, alloc).scattering;
++        return r;
++    }
+     auto spectrum = [&](auto f) -> Spectrum {
+         return alloc.new_object<DenselySampledSpectrum>(
+             DenselySampledSpectrum::SampleFunction(f, Lambda_min, Lambda_max, alloc));
+@@ -157,6 +197,11 @@ PunkRayPhaseSetup PunkRayParticlesOfSize(const PunkRayPhaseSetup &setup, double
+                                          Allocator alloc) {
+     PunkRayPhaseSetup r = setup;
+     r.particles.diameter = diameter;
++    if (r.foam) {
++        r.scattering = alloc.new_object<ConstantSpectrum>(
++            r.perVolume * PunkRayFoamScattering(diameter * 1e-6, r.foamLiquid, r.foamG));
++        return r;
++    }
+     const auto m = PunkRayGetParticleTable(r.particles);
+     const double f = r.perVolume * (r.number ? m->meanVolume : 1);
+     r.scattering = ByWavelength(*m, m->scattering, f * m->scatteringPerVolume, alloc);
+diff --git a/src/pbrt/punkrayphase.h b/src/pbrt/punkrayphase.h
+index c2bf2fa..7b28257 100644
+--- a/src/pbrt/punkrayphase.h
++++ b/src/pbrt/punkrayphase.h
+@@ -252,6 +252,9 @@ struct PunkRayPhaseSetup {
+     PunkRayParticles particles;
+     double perVolume = 0;  // coefficients = cross sections per volume x this
+     bool number = false;   // ... x a particle's mean volume
++    // "foam" (CLOSUREPLAN V6): bubbles that touch, particles.diameter across.
++    bool foam = false;
++    Float foamLiquid = .05f, foamG = .8f;
+ };
+ PunkRayPhaseSetup PunkRayReadPhase(const ParameterDictionary &parameters,
+                                    const FileLoc *loc, Allocator alloc);
+diff --git a/src/pbrt/util/punkrayclosure.cpp b/src/pbrt/util/punkrayclosure.cpp
+index 9d5f65c..d767a30 100644
+--- a/src/pbrt/util/punkrayclosure.cpp
++++ b/src/pbrt/util/punkrayclosure.cpp
+@@ -42,6 +42,8 @@ const std::vector<P> &PunkRayClosureParams(T type) {
+          {P::Geometry, "curve_direction", {}, nullptr}},
+         {absorption},
+         {absorption, {P::Vector, "scattering", {0, 0, 0}, nullptr}, g},
++        {absorption, {P::Float, "diameter", {.001f, .001f, .001f}, nullptr}, {P::Float, "liquid", {.05f, .05f, .05f}, nullptr},
++         {P::Float, "anisotropy", {.8f, .8f, .8f}, nullptr}},
+         {white},
+         {white, N, {P::Float, "inner_angle", {60, 60, 60}, nullptr}, {P::Float, "outer_angle", {0, 0, 0}, nullptr}},
+         {{P::Color, "color0", {1, 1, 1}, nullptr}, {P::Color, "color90", {1, 1, 1}, nullptr}, {P::Float, "exponent", {5, 5, 5}, nullptr}},
+@@ -76,7 +78,7 @@ const std::map<std::string, T> &LobeNames() {
+         {"oren_nayar_diffuse", T::OrenNayar}, {"burley_diffuse", T::Burley}, {"translucent", T::Translucent},
+         {"dielectric", T::Dielectric}, {"conductor", T::Conductor}, {"generalized_schlick", T::GeneralizedSchlick},
+         {"subsurface", T::Subsurface}, {"sheen", T::Sheen}, {"chiang_hair", T::Hair}, {"absorption", T::Absorption},
+-        {"anisotropic", T::Anisotropic}, {"uniform", T::UniformEdf}, {"conical", T::ConicalEdf},
++        {"anisotropic", T::Anisotropic}, {"foam", T::Foam}, {"uniform", T::UniformEdf}, {"conical", T::ConicalEdf},
+         {"generalized_schlick_edf", T::SchlickEdf}};
+     return m;
+ }
+diff --git a/src/pbrt/util/punkrayclosure.h b/src/pbrt/util/punkrayclosure.h
+index 31e2d9a..8b0e8df 100644
+--- a/src/pbrt/util/punkrayclosure.h
++++ b/src/pbrt/util/punkrayclosure.h
+@@ -21,6 +21,8 @@
+ //  - add(A, B) with something below: A over B over it, when both let light through. Otherwise the sum of both.
+ //  - layer(A, vdf): the medium below A, down to the next lobe. "thickness" scales its coefficients, which are
+ //    otherwise optical depths between two lobes.
++//  - foam (a vdf of ours, V6): bubbles "diameter" across with a share "liquid" of liquid between them, whose absorption is
++//    "absorption" (util/punkrayfoam.h). All per metre with the layer's thickness in metres (or any other one unit).
+ //  - internal_reflection=K on a diffuse or translucent lobe: its color C is what is seen through the smooth border
+ //    above (OpenPBR's base_color), which sends K of the diffuse light from below back down. The lobe's own albedo is
+ //    then C / (1 - K (1 - C)): (1 - K) a / (1 - K a) = C. 0 (default): color is the albedo, as MaterialX's.
+@@ -47,7 +49,7 @@ namespace pbrt {
+ 
+ enum class PunkRayLobeType : uint8_t {
+     OrenNayar, Burley, Translucent, Dielectric, Conductor, GeneralizedSchlick, Subsurface, Sheen, Hair,  // BSDFs
+-    Absorption, Anisotropic,                                                                             // VDFs
++    Absorption, Anisotropic, Foam,                                                                       // VDFs
+     UniformEdf, ConicalEdf, SchlickEdf,                                                                  // EDFs
+ };
+ 
+diff --git a/src/pbrt/util/punkrayfoam.h b/src/pbrt/util/punkrayfoam.h
+new file mode 100644
+index 0000000..080ef01
+--- /dev/null
++++ b/src/pbrt/util/punkrayfoam.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 Jens Mårtensson. Part of Punk Ray, based on pbrt-v4.
++// SPDX-License-Identifier: Apache-2.0
++
++// Punk Ray (CLOSUREPLAN V6): light in foam, bubbles that touch, with little liquid between them. Used by the medium
++// ("particleamount" "foam", punkrayphase.cpp) and by layers on a surface (closure "foam", materials.cpp).
++//
++// Scattering: the distance after which light has lost its direction is l* = D (.14 / e + 1.5), D the bubbles' diameter
++// and e the liquid's share of the foam: Vera, Saint-Jalmes and Durian, "Scattering optics of foam", Applied Optics 40,
++// 4210 (2001), measured for e = .008 to .3 (as quoted in arXiv:0806.2972). The same at all wavelengths: bubbles are far
++// larger. One step is l* (1 - g): only l* was measured; g = .8 suits slabs of packed bubbles traced by ray optics
++// (tests/volumes/foam/bubbles.cpp) from about 2 bubbles thick.
++//
++// Absorption: the liquid's share f of light's path is more than its share of space, as total reflection holds light in
++// the liquid: f = e / (e + r (1 - e)), r = .75 = 1 / index, measured for e = .04 to .2 by Gittings, Bandyopadhyay and
++// Durian, Europhys. Lett. 65, 414 (2004) (as quoted in arXiv:cond-mat/0505406).
++
++#ifndef PBRT_UTIL_PUNKRAYFOAM_H
++#define PBRT_UTIL_PUNKRAYFOAM_H
++
++#include <pbrt/pbrt.h>
++#include <pbrt/util/math.h>
++
++namespace pbrt {
++
++// A usable liquid fraction; the formulas hold from .008 to about .3.
++PBRT_CPU_GPU inline Float PunkRayFoamLiquid(Float e) { return Clamp(e, .001f, .5f); }
++// Scattering per unit length, for bubbles `diameter` units across.
++PBRT_CPU_GPU inline Float PunkRayFoamScattering(Float diameter, Float liquid, Float g) {
++    return 1 / (diameter * (.14f / liquid + 1.5f) * (1 - g));
++}
++// The liquid's share of light's path.
++PBRT_CPU_GPU inline Float PunkRayFoamPath(Float liquid) { return liquid / (liquid + .75f * (1 - liquid)); }
++
++}  // namespace pbrt
++
++#endif  // PBRT_UTIL_PUNKRAYFOAM_H
+diff --git a/src/pbrt/util/spectrum.cpp b/src/pbrt/util/spectrum.cpp
+index 27cb809..b29f392 100644
+--- a/src/pbrt/util/spectrum.cpp
++++ b/src/pbrt/util/spectrum.cpp
+@@ -2669,9 +2669,13 @@ void Init(Allocator alloc) {
+         waterEta.push_back(PunkRayWaterSurfaceIndex(l));
+     }
+     Spectrum watereta = alloc.new_object<PiecewiseLinearSpectrum>(waterNm, waterEta, alloc);
++    Spectrum waterabsorption = alloc.new_object<DenselySampledSpectrum>(  // pure water, 1 / m
++        DenselySampledSpectrum::SampleFunction([](Float l) { return Float(PunkRayWater().Absorption(l)); },
++                                               Lambda_min, Lambda_max, alloc));
+ 
+     namedSpectra = {
+         {"water", watereta},
++        {"water-absorption", waterabsorption},
+         {"glass-BK7", glassbk7eta},
+         {"glass-BAF10", glassbaf10eta},
+         {"glass-FK51A", glassfk51aeta},
+-- 
+2.43.0
+
