@@ -1446,6 +1446,7 @@ std::string HdPunkRayRenderDelegate::GetVolumeQuantize() const
 
 bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::string &densityGrid,
                                       const std::string &temperatureGrid,
+                                      const std::string &sizeGrid,
                                       const std::string &quantize, std::string *nvdb,
                                       GfRange3d *bbox)
 {
@@ -1455,7 +1456,7 @@ bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::stri
         return false;
     }
     const std::string key = vdb + "@" + std::to_string((long long)st.st_mtime) + "@" +
-                            densityGrid + "@" + temperatureGrid + "@" + quantize;
+                            densityGrid + "@" + temperatureGrid + "@" + sizeGrid + "@" + quantize;
     std::lock_guard<std::mutex> l(_texMutex);
     auto it = _nanoVdbCache.find(key);
     if (it == _nanoVdbCache.end()) {
@@ -1468,8 +1469,10 @@ bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::stri
             args.push_back(quantize);
         }
         args.insert(args.end(), {vdb, out, densityGrid});
-        if (!temperatureGrid.empty())
+        if (!temperatureGrid.empty() || !sizeGrid.empty())
             args.push_back(temperatureGrid);
+        if (!sizeGrid.empty())
+            args.push_back(sizeGrid);
         GfRange3d range;
         bool ok = _RunTool(args, NewTempPath("vdb2nvdb", ".log"));
         // PERFPLAN P6a.2: quantization is lossy; say by how much.

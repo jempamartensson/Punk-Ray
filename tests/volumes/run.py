@@ -12,7 +12,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import optics as O
 ap = argparse.ArgumentParser(); ap.add_argument('out'); ap.add_argument('--modes', default='volpath,wavefront,gpu')
 ap.add_argument('--only', default=''); ap.add_argument('--vdb', default='')  # (from make_vdb.py)
-ap.add_argument('--converter', default='punkray_vdb2nvdb'); ap.add_argument('--spp', type=int, default=1); ap.add_argument('--jobs', type=int, default=6)
+ap.add_argument('--converter', default='punkray_vdb2nvdb'); ap.add_argument('--from', dest='made', default='', help='judge pictures another machine made (NAME.pfm) instead of rendering'); ap.add_argument('--scenes', action='store_true', help='only write the scenes'); ap.add_argument('--spp', type=int, default=1); ap.add_argument('--jobs', type=int, default=6)
 a = ap.parse_args(); out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True); modes = a.modes.split(',')
 B = os.path.expanduser('~/dev/pbrt_hydra/build'); PB = os.environ.get('PUNKRAY_BIN')
 EXE = lambda m: (f'{PB}/punkray-hip' if m == 'gpu' else f'{PB}/punkray') if PB else (f'{B}/pbrt-hip/punkray-hip' if m == 'gpu' else f'{B}/pbrt/punkray')
@@ -189,6 +189,38 @@ for inside, tag in (('', 'smoke'), ('"bool punkrayindielectric" true', 'bubbles'
     add(f'ref_tank_{tag}', scene(L + media + filled('b', ball(1)) + filled('ab' if inside else 'a', ball(.6), 'b'), eye(1, 3), size=1.05), None, 0)
     add(f'overlap_tank_{tag}', scene(L + media + filled('b', ball(1)) + tank(''), eye(1, 3), size=1.05), f'ref_tank_{tag}', 1)
 
+# 10 amounts of particles (V5): the beam through a share of space, or a number per cubic centimetre, of spheres 1 deep
+am = (640, 550, 450)
+def coefficients(kind, d, s, nm, mu=(0.,), **more):  # per metre for a share of space of 1: scattered, absorbed; the phase function
+    P, sca, ab_ = O.particles(float(nm), kind, d, s, np.array(mu), sizes=301, **more); n = 4000; z = (np.arange(n) + .5) / n * 6 - 3
+    f = .75 / (d / 2 * 1e-6) / np.mean(np.exp(-z * z / 2 + 3 * s * z)); return sca * f, ab_ * f, P
+def size_at(q): return coefficients('bubble', q[0], .2, q[1], (np.cos(np.radians(138)),))
+def ball_volume(d, s): z = (np.arange(4000) + .5) / 4000 * 6 - 3; return np.pi / 6 * (d * 1e-6) ** 3 * np.average(np.exp(3 * s * z), weights=np.exp(-z * z / 2))
+amount = lambda kind, d, s, how, f, more='': f'"string particle" "{kind}" "float particlediameter" {d} "float particlespread" {s} "string particleamount" "{how}" "float particleamountscale" {f:.9g} {more}'
+for tag, kind, d, s, how, f, mpu, more in (('bubbles', 'bubble', 40, .2, 'volumefraction', 1e-5, 1, {}), ('fog', 'water', 12, .3, 'number', 200, 1, {}), ('spray', 'water', 200, .4, 'volumefraction', 1e-4, 1, {}),
+                                           ('soot', 'custom', .2, .2, 'volumefraction', 1e-7, 1, dict(index=1.8, absorption=.6)), ('centimetres', 'bubble', 40, .2, 'volumefraction', 1e-3, .01, {})):
+    if not re.search(a.only, f'amount_{tag}'): continue
+    text = amount(kind, d, s, how, f, ' '.join(f'"float particle{k}" {v}' for k, v in more.items()) + f' "float particlemetersperunit" {mpu}')
+    share = f * 1e6 * ball_volume(d, s) if how == 'number' else f
+    add(f'amount_{tag}', scene(lamp(-20) + homog('m', flat(3), flat(5), 0, text) + filled('m', wide(-1, 0)), eye(1), am, depth=0, spp=4), 'ref_water_visible', [np.exp(-share * mpu * sum(coefficients(kind, d, s, b, **more)[:2])) for b in am])
+if a.vdb and re.search(a.only, 'amount_sizes amount_sizes_scattered'):  # an amount and a size that change with depth, in a VDB (make_vdb.py)
+    subprocess.run([a.converter, a.vdb, f'{out}/bubbles.nvdb', 'bubbles', '', 'radius'], check=True)
+    D = np.concatenate([[0], np.random.default_rng(3).random(14) * 4, [0]]) * 1e-5; R = 1e-5 * 6 ** np.linspace(0, 1, 16); R[[0, 1, -1]] = 0
+    z = (np.arange(1600) + .5) / 100 - .5; i = np.floor(z).astype(int); w = z - i; pad = lambda v, k: np.where((k >= 0) & (k < 16), v[np.clip(k, 0, 15)], 0)
+    f = pad(D, i) * (1 - w) + pad(D, i + 1) * w; r0, r1 = pad(R, i), pad(R, i + 1); share = (1 - w) * (r0 > 0) + w * (r1 > 0)
+    d = np.where(share > 0, 2e6 * ((1 - w) * r0 + w * r1) / np.maximum(share, 1e-9), 30.)  # (voxels without a size don't count; 30 where all are)
+    at = np.geomspace(d.min() * .999, d.max() * 1.001, 14); m_ = np.cos(np.radians(21)); beam, back = [], []
+    with ProcessPoolExecutor(8) as ex: mies = list(ex.map(size_at, [(x, b) for b in am for x in at]))
+    for k in range(3):
+        c = mies[14 * k:14 * k + 14]
+        ss = np.exp(np.interp(np.log(d), np.log(at), np.log([x[0] for x in c]))) * f; P = np.interp(np.log(d), np.log(at), [x[2][0] for x in c])
+        tau = np.cumsum(ss[::-1])[::-1] / 1600 - ss / 3200; beam.append(np.exp(-ss.sum() / 1600)); back.append((ss * P * np.exp(-2 * tau / m_)).sum() / 1600 / m_ / (m_ * .5 / np.pi))
+    med = f'MakeNamedMedium "m" "string type" "nanovdb" "string filename" "{out}/bubbles.nvdb" ' + amount('bubble', 30, .2, 'volumefraction', 1e-5, '"string particlesizegrid" "size" "float particlesizescale" 20') + '\n' + filled('m', box(-1.1, 1.1, -1.1, 1.1, -1.1, .1))
+    add('amount_sizes', scene(lamp(-20) + med, eye(1), am, depth=0, spp=4), 'ref_water_visible', beam)
+    sn = f'LightSource "distant" "point3 from" [{-np.tan(np.radians(21)):.9g} 0 1] "point3 to" [0 0 0]\n'
+    add('ref_amount_scattered', scene(sn + 'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" [200 .5 1200 .5]\n' + sheet(0) + 'AttributeEnd\n', eye(m_), am, size=.05), None, 0)
+    add('amount_sizes_scattered', scene(sn + med, eye(m_), am, depth=1, size=.05, spp=4), 'ref_amount_scattered', back)
+
 # 8 particles (V2). Light scattered once by a slab under a sun, in directions such as the rainbow's (138 degrees); then the light
 # that comes back from and through slabs that scatter it many times, where the phase function is smooth enough to do by hand
 par = lambda kind, d, s, more='': f'"string phase" "mie" "string particle" "{kind}" "float particlediameter" {d} "float particlespread" {s} {more}'
@@ -224,7 +256,12 @@ if not pick: sys.exit(f'no case matches {a.only}')
 need = {c[2] for c in pick}; cases = [c for c in cases if c[0] in {p[0] for p in pick} | need]
 for c in cases: open(f'{out}/{c[0]}.pbrt', 'w').write(c[1])
 B8 = lambda i: i.mean(2).reshape(8, N // 8, 8, N // 8)
+if a.scenes: print(len(cases), 'scenes'); sys.exit()
 def render(name, m):
+    if a.made:
+        if not os.path.exists(f'{a.made}/{name}.pfm'): return 'FAILED no picture'
+        i = pfm(f'{a.made}/{name}.pfm')
+        return 'FAILED invalid pixels' if not np.isfinite(i).all() else (i.mean((0, 1)), i.std((0, 1)) / N, B8(i).mean((1, 3)), B8(i).std((1, 3)) / (N // 8))
     p = f'{out}/{name}.{m}'
     r = subprocess.run([EXE(m), '--quiet', '--seed', '1', '--nthreads', '5', *FLAG[m], '--outfile', p + '.pfm', f'{out}/{name}.pbrt'], capture_output=True, text=True)
     msg = (r.stdout + r.stderr).strip()

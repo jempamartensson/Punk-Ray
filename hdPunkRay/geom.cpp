@@ -465,8 +465,14 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
         {"particleDiameter", "float", "particlediameter"},
         {"particleSpread", "float", "particlespread"},
         {"particleIndex", "float", "particleindex"},
-        {"particleAbsorption", "float", "particleabsorption"}};
-    std::string phase;
+        {"particleAbsorption", "float", "particleabsorption"},
+        {"particleAmount", "string", "particleamount"},
+        {"particleAmountScale", "float", "particleamountscale"}};
+    static const TfToken sizeField("pbrt:particleSizeField"), sizeFieldSop("pbrt_particleSizeField"),
+        meters("pbrt:particleMetersPerUnit"), metersSop("pbrt_particleMetersPerUnit");
+    std::string phase, sizes;
+    bool amount = false, bubbles = false;
+    float perUnit = 1;
     for (HdInterpolation interp :
          {HdInterpolationConstant, HdInterpolationUniform, HdInterpolationVarying,
           HdInterpolationVertex, HdInterpolationFaceVarying})
@@ -478,6 +484,15 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
                 name = _Text(_GetFlat(sd, id, pv.name));
                 continue;
             }
+            if (pv.name == sizeField || pv.name == sizeFieldSop) {
+                sizes = _Text(_GetFlat(sd, id, pv.name));
+                continue;
+            }
+            if (pv.name == meters || pv.name == metersSop) {
+                const float m = _Scalar(_GetFlat(sd, id, pv.name), 1.f);
+                perUnit = m > 0 ? m : 1;
+                continue;
+            }
             if (s[4] == ':' || s[4] == '_')
                 for (const auto &p : phaseNames)
                     if (s.compare(5, std::string::npos, p[0]) == 0 &&
@@ -486,7 +501,14 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
                         std::ostringstream os;
                         os << " \"" << p[1] << " " << p[2] << "\" ";
                         if (p[1][0] == 's')
-                            os << HdPunkRay_Quote(_Text(v));
+                        {
+                            const std::string text = _Text(v);
+                            os << HdPunkRay_Quote(text);
+                            if (std::string(p[2]) == "particleamount")
+                                amount = !text.empty() && text != "none";
+                            else if (std::string(p[2]) == "particle")
+                                bubbles = text == "bubble";
+                        }
                         else
                             os << _Scalar(v, 0.f);
                         phase += os.str();
@@ -504,8 +526,12 @@ void HdPunkRayGeom::_SyncOverrides(HdSceneDelegate *sd)
     _ownXformSamples = any(1);
     _ownGeoSamples = any(2);
     _ownName = name;
-    _insideDielectrics = own(8) > 0;
+    // Bubbles in water are in the water.
+    _insideDielectrics = own(8) > 0 || (own(8) < 0 && amount && bubbles);
     _phase = phase;
+    _particleAmount = amount;
+    _sizeField = sizes;
+    _particleMeters = perUnit;
     for (int t = 0; t < 5; ++t) {
         _ownLimits[t] = own(3 + t);
         _ownKarmaLimits[t] = v[3 + t][2];

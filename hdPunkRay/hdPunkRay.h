@@ -675,6 +675,11 @@ protected:
     // Primvar pbrt:insideDielectrics: this volume is also inside nested glass and liquids
     // (bubbles, sediment); without it their interiors replace it (CLOSUREPLAN V1).
     bool _insideDielectrics = false;
+    // CLOSUREPLAN V5: pbrt:particleAmount is on (the density is an amount of particles);
+    // the field with their radius in scene units, and metres per scene unit.
+    bool _particleAmount = false;
+    std::string _sizeField;
+    float _particleMeters = 1;
     std::string _phase;  // a volume's phase function (pbrt:phaseFunction, ...), medium parameters
     // This object's shutter ({0, 0}: no blur, it stands at the frame), and the times its
     // motion is sampled at (one time without blur). With _mutex held.
@@ -1027,6 +1032,7 @@ private:
     mutable std::string _nvdb;       // converted density (+ temperature) grids
     mutable GfRange3d _bbox;         // density's active voxels, volume object space
     mutable bool _hasTemperature = false;
+    mutable bool _hasSize = false;  // _nvdb has the particles' sizes (_sizeField)
     const int _slot;  // which size its box has (HdPunkRayRenderDelegate::VolumeSlot)
 };
 
@@ -1185,7 +1191,8 @@ public:
     // "fpn:<tolerance>" (PERFPLAN P6a.2, punkray_vdb2nvdb --quantize; the error
     // is printed per grid).
     bool GetNanoVDB(const std::string &vdb, const std::string &densityGrid,
-                    const std::string &temperatureGrid, const std::string &quantize,
+                    const std::string &temperatureGrid, const std::string &sizeGrid,
+                    const std::string &quantize,
                     std::string *nvdb, GfRange3d *bbox);
     // pbrt:volumeQuantize (+ tolerance) as GetNanoVDB's quantize argument.
     std::string GetVolumeQuantize() const;

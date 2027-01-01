@@ -406,12 +406,12 @@ int main(int argc, char **argv)
     if (argc < 4) {
         fprintf(stderr,
                 "usage: %s [--float] [--quantize fp16|fpn[:tol]] in.vdb out.nvdb densityGrid "
-                "[temperatureGrid]\n",
+                "[temperatureGrid|\"\" [sizeGrid]]\n",
                 argv[0]);
         return 2;
     }
     const std::string in = argv[1], out = argv[2], dname = argv[3],
-                      tname = argc > 4 ? argv[4] : "";
+                      tname = argc > 4 ? argv[4] : "", sname = argc > 5 ? argv[5] : "";
     try {
         openvdb::initialize();
         openvdb::io::File file(in);
@@ -423,6 +423,7 @@ int main(int argc, char **argv)
             return 1;
         }
         openvdb::FloatGrid::Ptr temperature = readFloatGrid(file, tname);
+        openvdb::FloatGrid::Ptr size = readFloatGrid(file, sname);
         file.close();
 
         std::vector<nanovdb::GridHandle<nanovdb::HostBuffer>> handles;
@@ -432,6 +433,12 @@ int main(int argc, char **argv)
             temperature->setName("temperature");
             handles.push_back(mediumGrid(*temperature));
         }
+        if (size) {  // (of the particles: CLOSUREPLAN V5; where there are none it isn't used)
+            size->setName("size");
+            handles.push_back(mediumGrid(*size));
+        } else if (!sname.empty())
+            fprintf(stderr, "punkray_vdb2nvdb: %s: no float grid \"%s\"\n", in.c_str(),
+                    sname.c_str());
         nanovdb::io::writeGrids(out, handles);
 
         // World-space bounds of the active voxels as pbrt samples them (linear

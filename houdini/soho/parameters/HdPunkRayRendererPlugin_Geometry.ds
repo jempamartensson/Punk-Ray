@@ -381,6 +381,113 @@
     }
 
     parm {
+        name    "xn__primvarspbrtparticleAmount_control_iwbe"
+        label   "Density Is"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleAmount_hjbe"
+        label   "Density Is"
+        type    string
+        size    1
+        default { "none" }
+        menu {
+            "none" "none"
+            "volumefraction" "volumefraction"
+            "number" "number"
+        }
+        help    "For spray, mist and bubbles from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. none: the density is the smoke's thickness."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "token" }
+        disablewhen "{ xn__primvarspbrtparticleAmount_control_iwbe == block } { xn__primvarspbrtparticleAmount_control_iwbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticleAmountScale_control_n4be"
+        label   "Amount Scale"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleAmountScale_mrbe"
+        label   "Amount Scale"
+        type    float
+        size    1
+        default { 1.0 }
+        range   { 0 10 }
+        help    "Multiplies the amount, for a field that is not in those units."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtparticleAmountScale_control_n4be == block } { xn__primvarspbrtparticleAmountScale_control_n4be == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticleSizeField_control_e1be"
+        label   "Radius Field"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'string')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleSizeField_dobe"
+        label   "Radius Field"
+        type    string
+        size    1
+        default { "" }
+        help    "With an amount: the volume's field that holds the particles' radius in scene units (pscale), in the same VDB file. Where it is 0, and without it, Particle Diameter holds."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "string" }
+        disablewhen "{ xn__primvarspbrtparticleSizeField_control_e1be == block } { xn__primvarspbrtparticleSizeField_control_e1be == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtparticleMetersPerUnit_control_w7be"
+        label   "Metres per Unit"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtparticleMetersPerUnit_vube"
+        label   "Metres per Unit"
+        type    float
+        size    1
+        default { 1.0 }
+        range   { 0 1 }
+        help    "With an amount: how long a scene unit is, 0.01 for centimetres."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtparticleMetersPerUnit_control_w7be == block } { xn__primvarspbrtparticleMetersPerUnit_control_w7be == none }"
+    }
+
+    parm {
         name    "xn__primvarspbrtlightGroup_control_zpbe"
         label   "Light Group"
         type    string

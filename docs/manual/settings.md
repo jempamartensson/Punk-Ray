@@ -377,6 +377,22 @@ mie, custom: refractive index against what is around the particles.
 *default 0; slider 0 to 1*  
 mie, custom: the imaginary part of the index (soot about 0.6).
 
+**Density Is** · `primvars:pbrt:particleAmount`  
+*default `none`; one of `none`, `volumefraction`, `number`*  
+For spray, mist and bubbles from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. none: the density is the smoke's thickness.
+
+**Amount Scale** · `primvars:pbrt:particleAmountScale`  
+*default 1; slider 0 to 10*  
+Multiplies the amount, for a field that is not in those units.
+
+**Radius Field** · `primvars:pbrt:particleSizeField`  
+*default empty*  
+With an amount: the volume's field that holds the particles' radius in scene units (pscale), in the same VDB file. Where it is 0, and without it, Particle Diameter holds.
+
+**Metres per Unit** · `primvars:pbrt:particleMetersPerUnit`  
+*default 1; slider 0 to 1*  
+With an amount: how long a scene unit is, 0.01 for centimetres.
+
 ### Object settings: AOVs
 
 **Light Group** · `primvars:pbrt:lightGroup`  

@@ -131,7 +131,7 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
             }
         }
     }
-    std::string densityFile, densityGrid, temperatureFile, temperatureGrid;
+    std::string densityFile, densityGrid, temperatureFile, temperatureGrid, sizeFile, sizeGrid;
     for (const HdVolumeFieldDescriptor &fd : _fields) {
         auto *field = dynamic_cast<HdPunkRayField *>(index.GetBprim(fd.fieldPrimType, fd.fieldId));
         if (!field)
@@ -140,7 +140,10 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         field->Get(&file, &grid);
         if (grid.empty())
             grid = fd.fieldName.GetString();
-        if (!temperatureName.IsEmpty() && fd.fieldName == temperatureName) {
+        if (_particleAmount && !_sizeField.empty() && fd.fieldName == _sizeField) {
+            sizeFile = file;
+            sizeGrid = grid;
+        } else if (!temperatureName.IsEmpty() && fd.fieldName == temperatureName) {
             temperatureFile = file;
             temperatureGrid = grid;
         } else if (fd.fieldName == densityName || densityFile.empty()) {
@@ -150,13 +153,13 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
     }
     const std::string quantize = _delegate->GetVolumeQuantize();
     std::string key = densityFile + '\n' + densityGrid + '\n' + temperatureFile + '\n' +
-                      temperatureGrid + '\n' + quantize;
+                      temperatureGrid + '\n' + sizeFile + '\n' + sizeGrid + '\n' + quantize;
     if (key == _fieldKey)
         return;
     _fieldKey = std::move(key);
     std::string nvdb;
     GfRange3d bbox;
-    bool hasTemperature = false;
+    bool hasTemperature = false, hasSize = false;
     if (densityFile.rfind("op:", 0) == 0) {
         PUNKRAY_WARN("hdPunkRay: %s: in-memory Houdini volumes (%s) aren't supported; write the "
                 "VDB to disk (e.g. with a File Cache) to render it", GetId().GetText(),
@@ -165,13 +168,19 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         // The temperature grid only goes along when it's in the same file.
         const bool sameFile = !temperatureFile.empty() && temperatureFile == densityFile;
         hasTemperature = sameFile;
+        hasSize = !sizeFile.empty() && sizeFile == densityFile;
+        if (_particleAmount && !_sizeField.empty() && !hasSize)
+            PUNKRAY_WARN("hdPunkRay: %s: the size field \"%s\" isn't a field of the volume in the "
+                         "density's file; the particle diameter is used everywhere.",
+                         GetId().GetText(), _sizeField.c_str());
         if (!_delegate->GetNanoVDB(densityFile, densityGrid, sameFile ? temperatureGrid : "",
-                                   quantize, &nvdb, &bbox))
+                                   hasSize ? sizeGrid : "", quantize, &nvdb, &bbox))
             nvdb.clear();
     }
     _nvdb = nvdb;
     _bbox = bbox;
     _hasTemperature = hasTemperature && !nvdb.empty();
+    _hasSize = hasSize && !nvdb.empty();
 }
 
 void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVector const &renderTags,
@@ -240,7 +249,8 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
        << HdPunkRay_Matrix(xf) << "\n  MakeNamedMedium " << HdPunkRay_Quote(name)
        << " \"string type\" \"nanovdb\" \"string filename\" " << HdPunkRay_Quote(_nvdb);
     std::string volumeParams;
-    if (!GetMaterialId().IsEmpty())
+    // (An amount of particles says all a smoke shader would.)
+    if (!_particleAmount && !GetMaterialId().IsEmpty())
         if (auto *m = static_cast<HdPunkRayMaterial *>(
                 index.GetSprim(HdPrimTypeTokens->material, GetMaterialId())))
             volumeParams = m->GetDesc().volumeParams;
@@ -264,6 +274,12 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
     if (!_ownName.empty())
         os << " \"string punkrayaov\" " << HdPunkRay_Quote(_ownName);
     os << _phase;
+    if (_particleAmount) {
+        os << " \"float particlemetersperunit\" " << _particleMeters;
+        if (_hasSize)  // a radius in scene units
+            os << " \"string particlesizegrid\" \"size\" \"float particlesizescale\" "
+               << 2e6 * _particleMeters;
+    }
     if (_insideDielectrics)
         os << " \"bool punkrayindielectric\" true";
     os << "\n  MediumInterface " << HdPunkRay_Quote(name) << " \"\"\n  Material \"interface\"\n"

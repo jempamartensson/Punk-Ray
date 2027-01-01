@@ -48,6 +48,34 @@ The bow is around the point opposite the sun, so keep the sun behind the camera.
 - `rayleigh` and `mie` also colour the volume as the particles do: small ones scatter blue most. Volume Albedo and the display colour
   then hold for green light (550 nm), so leave the display colour white.
 
+## Spray, mist and bubbles from a simulation
+
+A smoke density says how thick a volume looks. A simulation knows something better: how much water or air is there, and how big the
+drops or bubbles are. Set **Density Is** (`primvars:pbrt:particleAmount`) and Punk Ray works out the rest from the particles:
+
+| Density Is | The density field holds |
+|---|---|
+| `none` (default) | how thick the smoke is |
+| `volumefraction` | the share of space the particles fill: 0.001 is a litre in a cubic metre |
+| `number` | how many there are per cubic centimetre |
+
+1. Set **Phase Function** to `mie` and **Particle** to `water` (drops in air) or `bubble` (air in water).
+2. Set **Particle Diameter**, or name a field with the radius in **Radius Field** (`pbrt:particleSizeField`): in scene units, like
+   `pscale`, and in the same VDB file as the density. Where it is 0, Particle Diameter holds.
+3. Set **Metres per Unit**: 0.01 for a scene in centimetres.
+
+Typical amounts, as a share of space: cloud 3e-7, sea spray 1e-6 to 1e-4, bubbles under a breaking wave 1e-4 to 1e-2. Small particles do
+far more than large ones: the same water in drops half the size scatters twice as much.
+
+- Volume Density, Volume Albedo, the display colour and a smoke shader on the volume are not used then. **Amount Scale** multiplies the
+  amount, for a field in other units.
+- Bubbles are also inside liquids with a [dielectric priority](materials.md#liquid-in-a-glass), without turning on Inside Dielectrics. Keep the
+  field inside the water.
+- Houdini's Convert VDB drops values below about 0.00001. Store thin amounts larger (say times 100000) and put the inverse in Amount Scale.
+- Light meets each particle alone. Foam, where bubbles touch (more than a few percent of space), is not right yet.
+- With a Radius Field, sizes from 0.05 to 2000 micrometres across have their own scattering pattern; larger ones use that of 2000.
+- The first render computes a table for each size it meets, once: with a Radius Field that can take a few minutes.
+
 ## Volumes that overlap
 
 Overlapping volumes add up: two half-thick smokes in one place look like one full one. A ray can be in 8 at once (fewer in
