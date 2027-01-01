@@ -1,0 +1,117 @@
+From 53b6ff632ed250156ee575c993d60ed14465da72 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Fri, 1 Jan 2027 20:31:25 +0100
+Subject: [PATCH] Glow per unit length in even media (CLOSUREPLAN V7)
+
+"bool punkrayglow" on a homogeneous medium: "Le" is radiance emitted per
+unit length, as MaterialX's volume node means it, instead of times sigma_a,
+so a clear gas may glow. Sampled by track length like fire, also where media
+overlap.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/media.cpp         |  2 ++
+ src/pbrt/media.h           | 26 ++++++++++++++++++++------
+ src/pbrt/punkraymediaset.h |  4 +++-
+ 3 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index c8f0d21..ff8cda1 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -206,6 +206,8 @@ HomogeneousMedium *HomogeneousMedium::Create(const ParameterDictionary &paramete
+     HomogeneousMedium *m =
+         alloc.new_object<HomogeneousMedium>(sig_a, sig_s, sigmaScale, Le, LeScale, g, alloc);
+     m->SetSSS(parameters.GetOneBool("punkraysss", false));
++    if (parameters.GetOneBool("punkrayglow", false))
++        m->PunkRaySetGlowPerLength();
+     return m;
+ }
+ 
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index 43475d4..dd8d967 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -156,8 +156,11 @@ class HomogeneousMajorantIterator {
+     PBRT_CPU_GPU
+     HomogeneousMajorantIterator() : called(true) {}
+     PBRT_CPU_GPU
+-    HomogeneousMajorantIterator(Float tMin, Float tMax, SampledSpectrum sigma_maj)
+-        : seg{tMin, tMax, sigma_maj}, called(false) {}
++    HomogeneousMajorantIterator(Float tMin, Float tMax, SampledSpectrum sigma_maj,
++                                bool emissive = false)
++        : seg{tMin, tMax, sigma_maj}, called(false) {
++        seg.emissive = emissive;
++    }
+ 
+     PBRT_CPU_GPU
+     pstd::optional<RayMajorantSegment> Next() {
+@@ -331,11 +334,21 @@ class HomogeneousMedium {
+     bool IsEmissive() const { return Le_spec.MaxValue() > 0; }
+     void PunkRaySetGlow(Spectrum s) { Le_spec.PunkRaySet(s); }  // soot of one temperature
+ 
++    // Punk Ray: "bool punkrayglow": "Le" is emitted per unit length (MaterialX's volume node), not
++    // times sigma_a: a clear gas may glow. By track length, as fire (PunkRayTrackRun).
++    void PunkRaySetGlowPerLength() { glowPerLength = true; }
++    PBRT_CPU_GPU
++    Float PunkRayTrackMergeLength() const { return Infinity; }
++    PBRT_CPU_GPU
++    SampledSpectrum PunkRayTrackLe(Point3f, const SampledWavelengths &lambda) const {
++        return Le_spec.Sample(lambda);
++    }
++
+     PBRT_CPU_GPU
+     MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
+         SampledSpectrum sigma_a = sigma_a_spec.Sample(lambda);
+         SampledSpectrum sigma_s = sigma_s_spec.Sample(lambda);
+-        SampledSpectrum Le = Le_spec.Sample(lambda);
++        SampledSpectrum Le = glowPerLength ? SampledSpectrum(0.f) : Le_spec.Sample(lambda);
+         return MediumProperties{sigma_a, sigma_s, PunkRayPhaseOf(punkrayPhase, &phase), Le, sss};
+     }
+ 
+@@ -348,7 +361,7 @@ class HomogeneousMedium {
+                                           const SampledWavelengths &lambda) const {
+         SampledSpectrum sigma_a = sigma_a_spec.Sample(lambda);
+         SampledSpectrum sigma_s = sigma_s_spec.Sample(lambda);
+-        return HomogeneousMajorantIterator(0, tMax, sigma_a + sigma_s);
++        return HomogeneousMajorantIterator(0, tMax, sigma_a + sigma_s, glowPerLength);
+     }
+ 
+     std::string ToString() const;
+@@ -357,7 +370,7 @@ class HomogeneousMedium {
+     // HomogeneousMedium Private Data
+     DenselySampledSpectrum sigma_a_spec, sigma_s_spec, Le_spec;
+     HGPhaseFunction phase;
+-    bool sss = false;
++    bool sss = false, glowPerLength = false;
+ };
+ 
+ // GridMedium Definition
+@@ -1409,7 +1422,8 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+ // piece, as before P6.3).
+ template <typename ConcreteMedium, typename E>
+ struct PunkRayTrackRun {
+-    static constexpr bool active = std::is_same_v<ConcreteMedium, NanoVDBMedium> &&
++    static constexpr bool active = (std::is_same_v<ConcreteMedium, NanoVDBMedium> ||
++                                    std::is_same_v<ConcreteMedium, HomogeneousMedium>) &&
+                                    !std::is_base_of_v<PunkRayNoTrackEmission, E>;
+     Float len = 0, t = 0;
+     SampledSpectrum T;
+diff --git a/src/pbrt/punkraymediaset.h b/src/pbrt/punkraymediaset.h
+index c9cc19d..e0e6e26 100644
+--- a/src/pbrt/punkraymediaset.h
++++ b/src/pbrt/punkraymediaset.h
+@@ -354,7 +354,9 @@ PBRT_CPU_GPU SampledSpectrum PunkRaySampleT_maj(Ray ray, Float tMax, Float u, RN
+                 return;
+             const Medium m = table.entries[runs[emitter].index].medium;
+             const Point3f p = ray(tEmit);
+-            const SampledSpectrum Le = m.Cast<NanoVDBMedium>()->PunkRayTrackLe(p, lambda);
++            const SampledSpectrum Le = m.Is<HomogeneousMedium>()
++                                           ? m.Cast<HomogeneousMedium>()->PunkRayTrackLe(p, lambda)
++                                           : m.Cast<NanoVDBMedium>()->PunkRayTrackLe(p, lambda);
+             *which = m;
+             if (Le)
+                 emission(p, Le, len, TEmit);
+-- 
+2.43.0
+
