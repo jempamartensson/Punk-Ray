@@ -991,6 +991,20 @@ bool HdPunkRay_IsNamedCameraSensor(std::string const &name);
 
 // ---------------------------------------------------------------------------
 // A volume field (openvdbAsset, or houdiniFieldAsset with a file on disk).
+// CLOSUREPLAN V7: a grid in Houdini's memory (an "op:" path), held from the field's sync
+// on. id: another one whenever its voxels or its place change. Null outside Houdini.
+struct HdPunkRayHeldGrid {
+    void *grid = nullptr;
+    unsigned long long id = 0;
+    bool empty = false;
+    ~HdPunkRayHeldGrid();
+};
+std::shared_ptr<HdPunkRayHeldGrid> HdPunkRay_HoldGrid(
+    const std::string &path, const std::string &name, int index,
+    const std::shared_ptr<HdPunkRayHeldGrid> &last);
+bool HdPunkRay_WriteHeld(const std::string &file, const std::vector<const HdPunkRayHeldGrid *> &grids,
+                         const std::vector<std::string> &names);
+
 class HdPunkRayField final : public HdField {
 public:
     explicit HdPunkRayField(SdfPath const &id);
@@ -1002,10 +1016,18 @@ public:
         *filePath = _filePath;
         *gridName = _gridName;
     }
+    // Houdini's memory again: a volume moved in SOPs only changes its extent, not its fields.
+    void Hold();
+    std::shared_ptr<HdPunkRayHeldGrid> Held() const {
+        std::lock_guard<std::mutex> l(_mutex);
+        return _held;
+    }
 
 private:
     mutable std::mutex _mutex;
     std::string _filePath, _gridName;
+    int _index = -1;
+    std::shared_ptr<HdPunkRayHeldGrid> _held;
 };
 
 // ---------------------------------------------------------------------------
@@ -1040,6 +1062,8 @@ private:
     // CLOSUREPLAN V7: the simulation field the volume's fields name (an index into
     // volume.cpp's kSimFields), or -1. Under _mutex.
     mutable int _simField = -1;
+    mutable std::string _heldKey;  // the held grids _nvdb is made of
+    mutable std::vector<std::string> _heldFiles;
     mutable bool _hasSize = false;  // _nvdb has the particles' sizes (_sizeField)
     const int _slot;  // which size its box has (HdPunkRayRenderDelegate::VolumeSlot)
 };

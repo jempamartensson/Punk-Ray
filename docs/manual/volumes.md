@@ -117,8 +117,10 @@ In Houdini, the SOP **Punk Ray Simulation Fields** makes them:
 3. Set how much there is. A whitewater simulation doesn't know this, its `pscale` is only the distance between particles, so the tool asks:
    **Air Where Packed** is the share of air where the particles are as close as they get. Judge it by eye.
 4. For fire, set **Kelvin per Unit** and **Soot at Density 1**.
-5. Bring it into Solaris with a SOP Import: each kind becomes a volume of its own. Save the scene with a USD ROP and render that with husk. Punk
-   Ray can't read volumes from Houdini's memory, so for the viewport write a `.vdb` and load it with a Volume LOP.
+5. Bring it into Solaris with a SOP Import: each kind becomes a volume of its own, and the viewport shows it.
+
+**Volumes straight from SOPs** work in the viewport, VDBs and Houdini's own volumes alike, without a file on disk. An edit in SOPs arrives by
+itself. husk runs on its own and can't see Houdini's memory: save the scene with a USD ROP, which writes the volumes next to it.
 
 ## Piles of foam
 

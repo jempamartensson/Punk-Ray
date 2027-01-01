@@ -167,6 +167,16 @@ if(PUNKRAY_FLAVOR STREQUAL "houdini" AND PBRT_SOURCE AND EXISTS ${HFS}/dsolib/li
   target_link_libraries(punkray_vdb2nvdb PRIVATE ${HFS}/dsolib/libopenvdb_sesi.so ${HFS}/dsolib/libtbb.so)
   set_target_properties(punkray_vdb2nvdb PROPERTIES INSTALL_RPATH "${HFS}/dsolib" BUILD_RPATH "${HFS}/dsolib")
   install(TARGETS punkray_vdb2nvdb DESTINATION .)
+  # CLOSUREPLAN V7: volumes from Houdini's memory (loaded by the plugin, in Houdini).
+  add_library(punkray_houvdb MODULE tools/houvdb.cpp)
+  target_include_directories(punkray_houvdb SYSTEM BEFORE PRIVATE ${HFS}/toolkit/include)
+  target_compile_options(punkray_houvdb PRIVATE -Wno-deprecated -Wno-deprecated-declarations)
+  get_source_file_property(_hdk hdPunkRay/houdiniPoints.cpp COMPILE_DEFINITIONS)
+  set_source_files_properties(tools/houvdb.cpp PROPERTIES COMPILE_DEFINITIONS "${_hdk}" COMPILE_OPTIONS "-faligned-new")
+  target_link_libraries(punkray_houvdb PRIVATE ${HFS}/dsolib/libHoudiniUT.so ${HFS}/dsolib/libHoudiniGEO.so
+    ${HFS}/dsolib/libopenvdb_sesi.so ${HFS}/dsolib/libtbb.so)
+  set_target_properties(punkray_houvdb PROPERTIES PREFIX "" INSTALL_RPATH "${HFS}/dsolib" BUILD_RPATH "${HFS}/dsolib")
+  install(TARGETS punkray_houvdb DESTINATION .)
 endif()
 
 configure_file(plugInfo.json.in ${CMAKE_BINARY_DIR}/plugInfo.json @ONLY)

@@ -1474,6 +1474,7 @@ bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::stri
         if (!sizeGrid.empty())
             args.push_back(sizeGrid);
         GfRange3d range;
+        bool nothing = false;  // (an empty grid: no spray in this frame)
         bool ok = _RunTool(args, NewTempPath("vdb2nvdb", ".log"));
         // PERFPLAN P6a.2: quantization is lossy; say by how much.
         if (ok && !quantize.empty())
@@ -1498,12 +1499,14 @@ bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::stri
                            &v[5]) == 6) {
                     range = GfRange3d(GfVec3d(v[0], v[1], v[2]), GfVec3d(v[3], v[4], v[5]));
                     ok = !range.IsEmpty();
+                    nothing = !ok;
                 }
                 fclose(f);
             }
         }
         if (!ok) {
-            PUNKRAY_WARN("hdPunkRay: converting grid \"%s\" of %s to NanoVDB failed (%s)",
+            if (!nothing)
+                PUNKRAY_WARN("hdPunkRay: converting grid \"%s\" of %s to NanoVDB failed (%s)",
                     densityGrid.c_str(), vdb.c_str(), tool.c_str());
             out.clear();
         }

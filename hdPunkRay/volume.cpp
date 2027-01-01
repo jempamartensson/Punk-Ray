@@ -13,11 +13,100 @@
 
 #include <cstring>
 #include <iterator>
+#include <dlfcn.h>
+
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-TF_DEFINE_PRIVATE_TOKENS(_tokens, (density)(temperature));
+TF_DEFINE_PRIVATE_TOKENS(_tokens, (density)(temperature)(fieldIndex)(openvdbAsset)(houdiniFieldAsset));
+
+// --- volumes in Houdini's memory (CLOSUREPLAN V7) ------------------------------
+//
+// SOP Import's fields point at "op:/path.sop.volumes...". Houdini's USD_SopVol.so finds the
+// grid; punkray_houvdb.so, next to this plugin, holds it and writes it for the converter.
+
+namespace {
+struct HouVdb {
+    void *(*find)(const char *, const char *, int) = nullptr;
+    void *(*findOwn)(const char *, const char *, int) = nullptr;  // (Houdini's own volumes)
+    void *(*hold)(void *, int) = nullptr;
+    void (*release)(void *) = nullptr;
+    int (*same)(const void *, const void *) = nullptr;
+    int (*empty)(const void *) = nullptr;
+    int (*write)(const char *, const void *const *, const char *const *, int) = nullptr;
+    bool ok = false;
+    HouVdb()
+    {
+#ifdef PUNKRAY_HOUDINI
+        const char *hfs = getenv("HFS");
+        Dl_info info;
+        if (!hfs || !dladdr((void *)&HdPunkRay_HoldGrid, &info) || !info.dli_fname)
+            return;
+        const std::string dir = std::filesystem::path(info.dli_fname).parent_path().string();
+        void *sop = dlopen((std::string(hfs) + "/houdini/dso/USD_SopVol.so").c_str(), RTLD_NOW);
+        void *own = dlopen((dir + "/punkray_houvdb.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!sop || !own) {
+            const char *why = dlerror();
+            PUNKRAY_WARN("hdPunkRay: no volumes from Houdini's memory: %s", why ? why : "?");
+            return;
+        }
+        find = (decltype(find))dlsym(sop, "SOPgetVDBVolumePrimitiveWithIndex");
+        findOwn = (decltype(findOwn))dlsym(sop, "SOPgetHoudiniVolumePrimitive");
+        hold = (decltype(hold))dlsym(own, "punkray_vdb_hold");
+        release = (decltype(release))dlsym(own, "punkray_vdb_release");
+        same = (decltype(same))dlsym(own, "punkray_vdb_same");
+        empty = (decltype(empty))dlsym(own, "punkray_vdb_empty");
+        write = (decltype(write))dlsym(own, "punkray_vdb_write");
+        ok = find && hold && release && same && empty && write;
+#endif
+    }
+};
+const HouVdb &_HouVdb()
+{
+    static const HouVdb v;
+    return v;
+}
+}  // namespace
+
+HdPunkRayHeldGrid::~HdPunkRayHeldGrid()
+{
+    if (grid)
+        _HouVdb().release(grid);
+}
+
+std::shared_ptr<HdPunkRayHeldGrid> HdPunkRay_HoldGrid(
+    const std::string &path, const std::string &name, int index,
+    const std::shared_ptr<HdPunkRayHeldGrid> &last)
+{
+    const HouVdb &v = _HouVdb();
+    void *grid = v.ok ? v.hold(v.find(path.c_str(), name.c_str(), index), 1) : nullptr;
+    if (!grid && v.ok && v.findOwn)
+        grid = v.hold(v.findOwn(path.c_str(), name.c_str(), index), 0);
+    if (!grid)
+        return nullptr;
+    static std::atomic<unsigned long long> count{0};
+    auto held = std::make_shared<HdPunkRayHeldGrid>();
+    held->grid = grid;
+    held->empty = v.empty(grid);
+    held->id = last && v.same(last->grid, grid) ? last->id : ++count;
+    return held;
+}
+
+bool HdPunkRay_WriteHeld(const std::string &file, const std::vector<const HdPunkRayHeldGrid *> &grids,
+                         const std::vector<std::string> &names)
+{
+    std::vector<const void *> g;
+    std::vector<const char *> n;
+    for (size_t i = 0; i < grids.size(); ++i) {
+        g.push_back(grids[i]->grid);
+        n.push_back(names[i].c_str());
+    }
+    return !g.empty() && _HouVdb().write(file.c_str(), g.data(), n.data(), int(g.size()));
+}
 
 // --- field ------------------------------------------------------------------
 
@@ -43,16 +132,40 @@ void HdPunkRayField::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
             grid = fn.UncheckedGet<TfToken>().GetString();
         else if (fn.IsHolding<std::string>())
             grid = fn.UncheckedGet<std::string>();
-        std::lock_guard<std::mutex> l(_mutex);
-        _filePath = path;
-        _gridName = grid;
+        int index = -1;
+        if (const VtValue v = sd->Get(GetId(), _tokens->fieldIndex); v.IsHolding<int>())
+            index = v.UncheckedGet<int>();
+        {
+            std::lock_guard<std::mutex> l(_mutex);
+            _filePath = path;
+            _gridName = grid;
+            _index = index;
+        }
+        Hold();
         if (renderParam)
             static_cast<HdPunkRayRenderParam *>(renderParam)->Edit();
     }
     *dirtyBits = Clean;
 }
 
+void HdPunkRayField::Hold()
+{
+    std::lock_guard<std::mutex> l(_mutex);
+    _held = _filePath.rfind("op:", 0) == 0 ? HdPunkRay_HoldGrid(_filePath, _gridName, _index, _held)
+                                           : nullptr;
+}
+
 // --- volume -----------------------------------------------------------------
+
+// (A field that turns from a VDB into a Houdini volume, or back, in a live session is still
+// announced as what it was.)
+static HdPunkRayField *_Field(HdRenderIndex &index, const HdVolumeFieldDescriptor &fd)
+{
+    for (const TfToken &type : {fd.fieldPrimType, _tokens->openvdbAsset, _tokens->houdiniFieldAsset})
+        if (auto *field = dynamic_cast<HdPunkRayField *>(index.GetBprim(type, fd.fieldId)))
+            return field;
+    return nullptr;
+}
 
 HdPunkRayVolume::HdPunkRayVolume(SdfPath const &id, HdPunkRayRenderDelegate *delegate)
     : HdVolume(id), HdPunkRayGeom(delegate), _slot(delegate->VolumeSlot())
@@ -103,6 +216,10 @@ void HdPunkRayVolume::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
         std::lock_guard<std::mutex> lock(_mutex);
         _fields = sceneDelegate->GetVolumeFieldDescriptors(id);
         _fieldKey.clear();
+        if (*dirtyBits & (HdChangeTracker::DirtyExtent | HdChangeTracker::DirtyVolumeField))
+            for (const HdVolumeFieldDescriptor &fd : _fields)
+                if (auto *field = _Field(sceneDelegate->GetRenderIndex(), fd))
+                    field->Hold();
         _ResolveFields(sceneDelegate->GetRenderIndex());
     }
 
@@ -173,8 +290,9 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         }
     }
     std::string densityFile, densityGrid, temperatureFile, temperatureGrid, sizeFile, sizeGrid;
+    std::shared_ptr<HdPunkRayHeldGrid> densityHeld, temperatureHeld, sizeHeld;
     for (const HdVolumeFieldDescriptor &fd : _fields) {
-        auto *field = dynamic_cast<HdPunkRayField *>(index.GetBprim(fd.fieldPrimType, fd.fieldId));
+        auto *field = _Field(index, fd);
         if (!field)
             continue;
         std::string file, grid;
@@ -184,27 +302,80 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         if (!sizeName.IsEmpty() && fd.fieldName == sizeName) {
             sizeFile = file;
             sizeGrid = grid;
+            sizeHeld = field->Held();
         } else if (!temperatureName.IsEmpty() && fd.fieldName == temperatureName) {
             temperatureFile = file;
             temperatureGrid = grid;
+            temperatureHeld = field->Held();
         } else if (fd.fieldName == densityName || densityFile.empty()) {
             densityFile = file;
             densityGrid = grid;
+            densityHeld = field->Held();
         }
     }
     const std::string quantize = _delegate->GetVolumeQuantize();
+    if (getenv("PUNKRAY_DEBUG"))
+        fprintf(stderr, "hdPunkRay volume %s: %zu fields, density %s \"%s\" %s, temperature %s\n", GetId().GetText(),
+                _fields.size(), densityFile.substr(0, 60).c_str(), densityGrid.c_str(),
+                !densityHeld ? "not held" : densityHeld->empty ? "empty" : "held", temperatureHeld ? "held" : "-");
     std::string key = densityFile + '\n' + densityGrid + '\n' + temperatureFile + '\n' +
                       temperatureGrid + '\n' + sizeFile + '\n' + sizeGrid + '\n' + quantize;
+    auto id = [](const std::shared_ptr<HdPunkRayHeldGrid> &h) { return std::to_string(h ? h->id : 0); };
+    const std::string heldKey = id(densityHeld) + ' ' + id(temperatureHeld) + ' ' + id(sizeHeld);
+    key += '\n' + heldKey;
     if (key == _fieldKey)
         return;
     _fieldKey = std::move(key);
     std::string nvdb;
     GfRange3d bbox;
     bool hasTemperature = false, hasSize = false;
-    if (densityFile.rfind("op:", 0) == 0) {
-        PUNKRAY_WARN("hdPunkRay: %s: in-memory Houdini volumes (%s) aren't supported; write the "
-                "VDB to disk (e.g. with a File Cache) to render it", GetId().GetText(),
-                densityFile.c_str());
+    if (densityHeld) {
+        // All from Houdini's memory, whichever node each comes from. Converted again only
+        // when one has changed (the volume is synced for much less).
+        hasTemperature = temperatureHeld != nullptr;
+        hasSize = sizeHeld != nullptr;
+        if (densityHeld->empty) {
+            // (No spray in this frame: nothing to say.)
+        } else if (_heldKey == heldKey + quantize && !_nvdb.empty()) {
+            nvdb = _nvdb;
+            bbox = _bbox;
+        } else {
+            std::vector<const HdPunkRayHeldGrid *> grids = {densityHeld.get()};
+            std::vector<std::string> names = {"density"};
+            if (hasTemperature) {
+                grids.push_back(temperatureHeld.get());
+                names.push_back("temperature");
+            }
+            if (hasSize) {
+                grids.push_back(sizeHeld.get());
+                names.push_back("size");
+            }
+            const std::string file = _delegate->NewTempPath("houdini", ".vdb");
+            if (!HdPunkRay_WriteHeld(file, grids, names) ||
+                !_delegate->GetNanoVDB(file, "density", hasTemperature ? "temperature" : "",
+                                       hasSize ? "size" : "", quantize, &nvdb, &bbox))
+                nvdb.clear();
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+            _heldKey = heldKey + quantize;
+            // A live session converts at every edit and frame: only the last files stay (a
+            // render that starts may still read the one before).
+            if (!nvdb.empty())
+                _heldFiles.push_back(nvdb);
+            while (_heldFiles.size() > 3) {
+                std::filesystem::remove(_heldFiles.front(), ec);
+                std::filesystem::remove(_heldFiles.front() + ".bbox", ec);
+                _heldFiles.erase(_heldFiles.begin());
+            }
+        }
+        if (!_sizeField.empty() && !sizeName.IsEmpty() && !hasSize)
+            PUNKRAY_WARN("hdPunkRay: %s: the size field \"%s\" isn't a field of the volume; the "
+                         "particle diameter is used everywhere.", GetId().GetText(),
+                         _sizeField.c_str());
+    } else if (densityFile.rfind("op:", 0) == 0) {
+        PUNKRAY_WARN("hdPunkRay: %s: the volume isn't in Houdini's memory (%s). husk needs the "
+                     "scene saved with a USD ROP, which writes its volumes to disk.",
+                     GetId().GetText(), densityFile.c_str());
     } else if (!densityFile.empty()) {
         // The temperature grid only goes along when it's in the same file.
         const bool sameFile = !temperatureFile.empty() && temperatureFile == densityFile;
