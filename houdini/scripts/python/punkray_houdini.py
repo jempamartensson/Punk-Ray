@@ -28,6 +28,7 @@ IR = 'hdpbrt_irReflectance'
 EDGE = 'hdpbrt_irEdge'
 FILTER = 'punkray_filterNormals'
 WATER = 'punkray_water'
+FOAM = 'punkray_foamAmount'
 IR_DEFAULT, IR_OFF, EDGE_DEFAULT = 0.6, -1.0, 720.0
 
 # A parm at its default value isn't written to USD, and Houdini's activation
@@ -76,6 +77,28 @@ def _water_parms():
           'How long a scene unit is: 0.01 for centimetres. Water\'s colour depends on real depth.')]
 
 
+def _foam_parms():
+    hide = {hou.parmCondType.HideWhen: '{ %s == 0 }' % FOAM}
+    f = lambda name, label, usd, default, top, text, **more: hou.FloatParmTemplate(
+        'punkray_' + name, label, 1, default_value=(default,), min=0, max=top,
+        tags=_shader_tags('pbrt:' + usd), help=text, **more)
+    return [
+        f('foamAmount', 'Foam', 'foamAmount', 0, 1,
+          'The share of the surface that foam covers: bubbles that touch, lying on it as a thin layer. '
+          'For piles of foam use a volume instead (Density Is: foam).'),
+        hou.StringParmTemplate(
+            'punkray_foamAttribute', 'Foam Attribute', 1, default_value=('',), conditionals=hide,
+            tags=_shader_tags('pbrt:foamAttribute', 'string'),
+            help='A point attribute from 0 to 1, say from a simulation, that multiplies Foam.'),
+        f('foamThickness', 'Foam Thickness (mm)', 'foamThickness', 5, 50,
+          'How thick the foam is where it lies. Thin foam lets the surface show through.', conditionals=hide),
+        f('foamBubbleSize', 'Bubble Size (mm)', 'foamBubbleSize', 1, 10,
+          'How large the bubbles are across. Smaller bubbles are whiter.', conditionals=hide),
+        f('foamLiquid', 'Foam Liquid', 'foamLiquid', .05, .3,
+          'The share of the foam that is water: fresh 0.1-0.3, drained 0.01-0.05. Wetter is whiter.',
+          conditionals=hide)]
+
+
 def _folder():
     f = hou.FolderParmTemplate(FOLDER, 'Punk Ray', folder_type=hou.folderType.Collapsible)
     f.addParmTemplate(hou.ToggleParmTemplate(
@@ -97,7 +120,7 @@ def _folder():
         help='Where the reflectance switches to the infrared value (60 nm wide transition; '
              'pbrt:irEdge). Vegetation: about 700-730.'))
     f.addParmTemplate(_filter_parm())
-    for p in _water_parms():
+    for p in _water_parms() + _foam_parms():
         f.addParmTemplate(p)
     return f
 
@@ -112,7 +135,7 @@ def add_material_parms(nodes):
             continue
         g = node.parmTemplateGroup()
         if node.parm(TOGGLE):  # made before the normal map filter or water
-            missing = [p for p in [_filter_parm()] + _water_parms() if not node.parm(p.name())]
+            missing = [p for p in [_filter_parm()] + _water_parms() + _foam_parms() if not node.parm(p.name())]
             if not missing:
                 continue
             for p in missing:

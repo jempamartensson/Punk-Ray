@@ -58,6 +58,7 @@ drops or bubbles are. Set **Density Is** (`primvars:pbrt:particleAmount`) and Pu
 | `none` (default) | how thick the smoke is |
 | `volumefraction` | the share of space the particles fill: 0.001 is a litre in a cubic metre |
 | `number` | how many there are per cubic centimetre |
+| `foam` | the share of space that is foam: see [below](#piles-of-foam) |
 
 1. Set **Phase Function** to `mie` and **Particle** to `water` (drops in air) or `bubble` (air in water).
 2. Set **Particle Diameter**, or name a field with the radius in **Radius Field** (`pbrt:particleSizeField`): in scene units, like
@@ -72,9 +73,28 @@ far more than large ones: the same water in drops half the size scatters twice a
 - Bubbles are also inside liquids with a [dielectric priority](materials.md#liquid-in-a-glass), without turning on Inside Dielectrics. Keep the
   field inside the water.
 - Houdini's Convert VDB drops values below about 0.00001. Store thin amounts larger (say times 100000) and put the inverse in Amount Scale.
-- Light meets each particle alone. Foam, where bubbles touch (more than a few percent of space), is not right yet.
+- Light meets each particle alone. Where bubbles touch, use `foam`. In between, from a few percent of
+  space up to there, neither is exact.
 - With a Radius Field, sizes from 0.05 to 2000 micrometres across have their own scattering pattern; larger ones use that of 2000.
 - The first render computes a table for each size it meets, once: with a Radius Field that can take a few minutes.
+
+## Piles of foam
+
+Foam is bubbles that touch, with a little water between them. For foam that is deep or has a shape of its own, use a volume:
+
+1. Set **Density Is** to `foam`. The density field is 1 in the foam and 0 outside, with values in between at a soft edge.
+2. Set **Particle Diameter** to the size of the bubbles in micrometres (1000 is a millimetre, and what you get if it isn't set), or use a
+   **Radius Field**.
+3. Set **Foam Liquid** to how wet it is: 0.1 to 0.3 for fresh foam, 0.01 to 0.05 for foam that has drained.
+4. Set **Metres per Unit**, and raise **Max Depth** to 100 or more: light bounces around in foam many times.
+
+Smaller bubbles and wetter foam are whiter. Foam is white in visible light and darkens in the near infrared, where its water absorbs.
+
+For a thin layer on water or sand, use [foam on a surface](materials.md#foam) instead: it is faster and needs no field. Use the volume
+where the foam is thicker than about a pixel, or where you see it from the side.
+
+How well this is known: how far light gets in foam was measured for 0.8 to 30% liquid, its absorption for 4 to 20%. Single bubbles don't
+show, and foam only a bubble or two thick is a rough estimate.
 
 ## Volumes that overlap
 

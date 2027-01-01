@@ -402,12 +402,39 @@
             "none" "none"
             "volumefraction" "volumefraction"
             "number" "number"
+            "foam" "foam"
         }
-        help    "For spray, mist and bubbles from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. none: the density is the smoke's thickness."
+        help    "For spray, mist, bubbles and foam from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. foam: the density field is the share of space that is foam, bubbles that touch, Particle Diameter across (1000 if not set); Foam Liquid is how wet it is. none: the density is the smoke's thickness."
         parmtag { "spare_category" "Volume" }
         parmtag { "uiscope" "viewport" }
         parmtag { "usdvaluetype" "token" }
         disablewhen "{ xn__primvarspbrtparticleAmount_control_iwbe == block } { xn__primvarspbrtparticleAmount_control_iwbe == none }"
+    }
+
+    parm {
+        name    "xn__primvarspbrtfoamLiquid_control_zpbe"
+        label   "Foam Liquid"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtfoamLiquid_ycbe"
+        label   "Foam Liquid"
+        type    float
+        size    1
+        default { 0.05 }
+        range   { 0 0.3 }
+        help    "Density Is foam: the share of the foam that is liquid. Fresh sea foam 0.1-0.3, drained foam 0.01-0.05. Wetter foam of the same bubbles is whiter."
+        parmtag { "spare_category" "Volume" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtfoamLiquid_control_zpbe == block } { xn__primvarspbrtfoamLiquid_control_zpbe == none }"
     }
 
     parm {

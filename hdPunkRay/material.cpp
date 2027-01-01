@@ -2441,6 +2441,8 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::GetDesc() const
         std::string layering = _layering;
         if (layering.empty() && _delegate)
             layering = _delegate->GetSetting<std::string>(HdPunkRaySettingsTokens->layering, "exact");
+        if (_desc.foamAmount > 0)
+            layering = "exact";  // (foam is a layer that light is followed through)
         if (!preview && (layering == "exact" || layering == "albedo")) {
             // (The GPU takes smaller materials than the CPU.)
             std::string device = HdPunkRay_Getenv("DEVICE");
@@ -3432,6 +3434,13 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                             result.water = p.second.UncheckedGet<TfToken>().GetString();
                         continue;
                     }
+                    if (p.first == "pbrt:foamAttribute") {  // CLOSUREPLAN V6
+                        if (p.second.IsHolding<std::string>())
+                            result.foamAttribute = p.second.UncheckedGet<std::string>();
+                        else if (p.second.IsHolding<TfToken>())
+                            result.foamAttribute = p.second.UncheckedGet<TfToken>().GetString();
+                        continue;
+                    }
                     if (p.first == "pbrt:reflectanceSpectrum") {  // GPUPLAN L9.2
                         if (p.second.IsHolding<SdfAssetPath>()) {
                             const SdfAssetPath &a = p.second.UncheckedGet<SdfAssetPath>();
@@ -3449,6 +3458,14 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
                         result.irReflectance = f;
                     else if (p.first == "pbrt:irEdge")
                         result.irEdge = std::min(std::max(f, 400.f), 1100.f);
+                    else if (p.first == "pbrt:foamAmount")
+                        result.foamAmount = std::min(std::max(f, 0.f), 1.f);
+                    else if (p.first == "pbrt:foamThickness")
+                        result.foamThickness = std::max(f, 0.f);
+                    else if (p.first == "pbrt:foamBubbleSize" && f > 0)
+                        result.foamBubbleSize = f;
+                    else if (p.first == "pbrt:foamLiquid")
+                        result.foamLiquid = f;
                     else if (p.first == "pbrt:waterChlorophyll")
                         water << " \"float chlorophyll\" " << std::max(f, 0.f);
                     else if (p.first == "pbrt:waterDissolved")
@@ -3467,12 +3484,40 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_Build(VtValue const &res) const
     return result;
 }
 
+// CLOSUREPLAN V6: patches of foam over a surface: bubbles with a little water between them, as a layer.
+static std::string _AddFoam(_ClosureWriter *w, std::string const &base, HdPunkRayMaterialDesc const &d)
+{
+    _Builder &b = w->b;
+    auto num = [](float v) { return _ClosureWriter::Number(v); };
+    std::string amount = num(d.foamAmount);
+    if (!d.foamAttribute.empty()) {
+        std::string tex = b.PrimvarTexture(d.foamAttribute, 1, GfVec4f(0.f), "foam", false);
+        if (d.foamAmount != 1) {
+            b.desc.textures += "Texture " + HdPunkRay_Quote(tex + "_amount") + " \"float\" \"scale\" \"texture tex\" " +
+                               HdPunkRay_Quote(tex) + " \"float scale\" " + num(d.foamAmount) + "\n";
+            tex += "_amount";
+        }
+        amount = w->TextureInput(tex);
+    }
+    const std::string liquid = b.prefix + "_foamwater";
+    b.desc.textures += "Texture " + HdPunkRay_Quote(liquid) +
+                       " \"spectrum\" \"constant\" \"spectrum value\" \"water-absorption\"\n";
+    // (An index of 1: nothing but the top that a medium needs.) Metres, as the absorption is per metre.
+    const std::string air = w->Emit("dielectric", " ior=1 roughness=0,0 scatter_mode=RT"),
+                      foam = w->Emit("foam", " absorption=" + w->TextureInput(liquid) + " diameter=" +
+                                                 num(d.foamBubbleSize * 1e-3f) + " liquid=" + num(d.foamLiquid)),
+                      layer = w->Emit("layer", " top=" + air + " base=" + foam + " thickness=" + num(d.foamThickness * 1e-3f)),
+                      over = w->Emit("layer", " top=" + layer + " base=" + base);
+    return w->Emit("mix", " fg=" + over + " bg=" + base + " mix=" + amount);
+}
+
 HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPunkRayMaterialDesc const &plain,
                                                  std::string const &layering, bool gpu) const
 {
     if (!res.IsHolding<HdMaterialNetworkMap>() || plain.type == "interface" || plain.type == "hair" ||
-        (!plain.water.empty() && plain.type == "dielectric"))
+        (!plain.water.empty() && plain.type == "dielectric" && plain.foamAmount <= 0))
         return plain;
+    const bool water = !plain.water.empty() && plain.type == "dielectric";
     HdMaterialNetworkMap const &map = res.UncheckedGet<HdMaterialNetworkMap>();
     const HdMaterialNetwork2 net = HdConvertToHdMaterialNetwork2(map);
     // The surface shader, behind an ND_surfacematerial or not.
@@ -3488,8 +3533,11 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
     SdfPath top = term->second.upstreamNode;
     const HdMaterialNode2 *surf = shader(net, &top);
     // (A UsdPreviewSurface has no such graph, and an unlit surface no layers.)
-    if (!surf || !TfStringStartsWith(surf->nodeTypeId.GetString(), "ND_") || _Is(surf, "ND_surface_unlit"))
+    if (!surf || !TfStringStartsWith(surf->nodeTypeId.GetString(), "ND_") || _Is(surf, "ND_surface_unlit")) {
+        if (plain.foamAmount > 0)
+            PUNKRAY_WARN("hdPunkRay: %s: foam needs a MaterialX surface; ignored.", GetId().GetText());
         return plain;
+    }
     const std::string id = GetId().GetString(), type = surf->nodeTypeId.GetString();
     auto standard = [&](const std::string &why) {
         PUNKRAY_WARN("hdPunkRay: %s: rendered with the standard material, not as layers: %s", id.c_str(), why.c_str());
@@ -3536,7 +3584,22 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         w.observed = walk && (_Is(surf, "ND_open_pbr_surface") || _Is(surf, "ND_standard_surface"));
         std::string root;
         try {
-            root = w.Child(*s, "bsdf", true, 1);
+            if (water) {
+                // The same surface as _MakeWater's: water's index per wavelength, the shader's roughness.
+                static const std::regex rough("\"float roughness\" ([-+.eE0-9]+)");
+                std::smatch m;
+                const std::string r = std::regex_search(plain.otherParams, m, rough) ? m[1].str() : "0";
+                if (plain.otherParams.find("\"texture roughness\"") != std::string::npos)
+                    w.Note("water with foam on it is smooth: a roughness that varies isn't supported there");
+                const std::string n = b.prefix + "_water";
+                b.desc.textures += "Texture " + HdPunkRay_Quote(n) +
+                                   " \"spectrum\" \"constant\" \"spectrum value\" \"water\"\n";
+                root = w.Emit("dielectric", " ior=" + w.TextureInput(n) + " roughness=" + r + "," + r + " scatter_mode=RT");
+                w.seeThrough = w.refracts = true;
+            } else
+                root = w.Child(*s, "bsdf", true, 1);
+            if (plain.foamAmount > 0)
+                root = _AddFoam(&w, root, plain);
         } catch (const _ClosureWriter::Unsupported &u) {
             return standard(u.what + " isn't supported in layers");
         }
@@ -3561,7 +3624,7 @@ HdPunkRayMaterialDesc HdPunkRayMaterial::_BuildClosure(VtValue const &res, HdPun
         if (layering == "albedo")
             d.otherParams += " \"string layering\" \"albedo\"";
         w.Interior(&b.desc);
-        if (filled && b.desc.mediumName.empty()) {
+        if ((filled || water) && b.desc.mediumName.empty()) {
             std::istringstream lines(plain.textures);
             for (std::string line; std::getline(lines, line);)
                 if (TfStringStartsWith(line, "MakeNamedMedium " + HdPunkRay_Quote(plain.mediumName)))

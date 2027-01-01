@@ -378,8 +378,12 @@ mie, custom: refractive index against what is around the particles.
 mie, custom: the imaginary part of the index (soot about 0.6).
 
 **Density Is** · `primvars:pbrt:particleAmount`  
-*default `none`; one of `none`, `volumefraction`, `number`*  
-For spray, mist and bubbles from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. none: the density is the smoke's thickness.
+*default `none`; one of `none`, `volumefraction`, `number`, `foam`*  
+For spray, mist, bubbles and foam from a simulation. volumefraction: the density field is the share of space the particles fill. number: how many there are per cubic centimetre. How much the volume scatters and absorbs then follows from the particles (Volume Density, Volume Albedo, the display colour and a smoke shader are not used), and Phase Function should be mie. foam: the density field is the share of space that is foam, bubbles that touch, Particle Diameter across (1000 if not set); Foam Liquid is how wet it is. none: the density is the smoke's thickness.
+
+**Foam Liquid** · `primvars:pbrt:foamLiquid`  
+*default 0.05; slider 0 to 0.3*  
+Density Is foam: the share of the foam that is liquid. Fresh sea foam 0.1-0.3, drained foam 0.01-0.05. Wetter foam of the same bubbles is whiter.
 
 **Amount Scale** · `primvars:pbrt:particleAmountScale`  
 *default 1; slider 0 to 10*  

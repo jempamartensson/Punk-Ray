@@ -189,6 +189,29 @@ for inside, tag in (('', 'smoke'), ('"bool punkrayindielectric" true', 'bubbles'
     add(f'ref_tank_{tag}', scene(L + media + filled('b', ball(1)) + filled('ab' if inside else 'a', ball(.6), 'b'), eye(1, 3), size=1.05), None, 0)
     add(f'overlap_tank_{tag}', scene(L + media + filled('b', ball(1)) + tank(''), eye(1, 3), size=1.05), f'ref_tank_{tag}', 1)
 
+# 11 foam (V6): the beam through it, with little scattering and infrared light for what its water absorbs; then a sheet of it as a
+# layer on a surface ("foam" in a closure) against the same sheet as a volume over that surface: paper, and water
+foam_scattering = lambda D, e, g=.8: 1 / (D * (.14 / e + 1.5) * (1 - g))  # per metre: Vera et al. 2001
+foam_path = lambda e: e / (e + .75 * (1 - e))  # Gittings et al. 2004
+foam = lambda d, e, f=1, more='': f'"string particleamount" "foam" "float particleamountscale" {f:.9g} "float particlediameter" {d:.9g} "float foamliquid" {e} {more}'
+add('foam_beam', scene(lamp(-20) + homog('m', flat(3), flat(5), 0, foam(5000, .05, .01)) + filled('m', wide(-1, 0)), eye(1), (640, 550, 450), depth=0, spp=4), 'ref_water_visible',
+    [line(b, lambda l: np.exp(-.01 * (foam_scattering(.005, .05) + foam_path(.05) * O.water_a(l)))) for b in (640, 550, 450)])
+add('foam_infrared', scene(lamp(-20) + homog('m', flat(3), flat(5), 0, foam(1e6, .3)) + filled('m', wide(-1, 0)), eye(1), (850, 750, 700), depth=0, spp=4), 'ref_water_infrared',
+    [line(b, lambda l: np.exp(-(foam_scattering(1, .3) + foam_path(.3) * O.water_a(l)))) for b in (850, 750, 700)])
+sky = 'LightSource "distant" "point3 from" [-1 .3 1] "point3 to" [0 0 0]\nLightSource "infinite" "spectrum L" ' + flat(.3) + '\n'
+for base, under, lobe, tree in (('paper', 'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" ' + flat(.5) + '\n' + sheet(0) + 'AttributeEnd\n', '', 'b = oren_nayar_diffuse color=.5'),
+                                ('water', 'AttributeBegin\nMaterial "dielectric" "float eta" 1.333\n' + sheet(0) + 'AttributeEnd\n' + dark(-1), dark(-1), 'b = dielectric ior=1.333 roughness=0,0 scatter_mode=RT')):
+    for t in (.1, .5):
+        add(f'ref_foam_{base}_{t}', scene(sky + under + homog('m', flat(0), flat(0), 0, foam(1e5, .1)) + filled('m', wide(1e-3, t)), eye(.8), (850, 750, 550), spp=2), None, 0)
+        add(f'foam_layer_{base}_{t}', scene(sky + lobe + 'Texture "wa" "spectrum" "constant" "spectrum value" "water-absorption"\nAttributeBegin\n' +
+            f'Material "punkrayclosure" "string closure" "a = dielectric ior=1 roughness=0,0 scatter_mode=RT; v = foam absorption=$0 diameter=.1 liquid=.1; f = layer top=a base=v thickness={t - 1e-3}; {tree}; m = layer top=f base=b; out bsdf=m" "texture input0" "wa"\n' + sheet(0) + 'AttributeEnd\n',
+            eye(.8), (850, 750, 550), spp=2), f'ref_foam_{base}_{t}', 1)
+# Furnace: foam that absorbs nothing on white paper under an even sky disappears, whatever its thickness, its wetness or how much it covers.
+for t, e, c in ((.002, .05, 1), (.02, .05, 1), (.02, .3, 1), (.02, .05, .4), (.1, .05, 1), (.1, .3, 1)):
+    add(f'foam_furnace_{t}_{e}_{c}', scene(SKY + 'AttributeBegin\nMaterial "punkrayclosure" "string closure" "a = dielectric ior=1 roughness=0,0 scatter_mode=RT; '
+        f'v = foam absorption=0 diameter=.001 liquid={e}; f = layer top=a base=v thickness={t}; b = oren_nayar_diffuse color=1; m = layer top=f base=b; x = mix fg=m bg=b mix={c}; out bsdf=x"\n' + sheet(0) + 'AttributeEnd\n',
+        eye(.6), spp=2), 'ref_sky', 1)
+
 # 10 amounts of particles (V5): the beam through a share of space, or a number per cubic centimetre, of spheres 1 deep
 am = (640, 550, 450)
 def coefficients(kind, d, s, nm, mu=(0.,), **more):  # per metre for a share of space of 1: scattered, absorbed; the phase function
@@ -203,7 +226,7 @@ for tag, kind, d, s, how, f, mpu, more in (('bubbles', 'bubble', 40, .2, 'volume
     text = amount(kind, d, s, how, f, ' '.join(f'"float particle{k}" {v}' for k, v in more.items()) + f' "float particlemetersperunit" {mpu}')
     share = f * 1e6 * ball_volume(d, s) if how == 'number' else f
     add(f'amount_{tag}', scene(lamp(-20) + homog('m', flat(3), flat(5), 0, text) + filled('m', wide(-1, 0)), eye(1), am, depth=0, spp=4), 'ref_water_visible', [np.exp(-share * mpu * sum(coefficients(kind, d, s, b, **more)[:2])) for b in am])
-if a.vdb and re.search(a.only, 'amount_sizes amount_sizes_scattered'):  # an amount and a size that change with depth, in a VDB (make_vdb.py)
+if a.vdb and re.search(a.only, 'amount_sizes amount_sizes_scattered foam_sizes'):  # an amount and a size that change with depth, in a VDB (make_vdb.py)
     subprocess.run([a.converter, a.vdb, f'{out}/bubbles.nvdb', 'bubbles', '', 'radius'], check=True)
     D = np.concatenate([[0], np.random.default_rng(3).random(14) * 4, [0]]) * 1e-5; R = 1e-5 * 6 ** np.linspace(0, 1, 16); R[[0, 1, -1]] = 0
     z = (np.arange(1600) + .5) / 100 - .5; i = np.floor(z).astype(int); w = z - i; pad = lambda v, k: np.where((k >= 0) & (k < 16), v[np.clip(k, 0, 15)], 0)
@@ -217,6 +240,8 @@ if a.vdb and re.search(a.only, 'amount_sizes amount_sizes_scattered'):  # an amo
         tau = np.cumsum(ss[::-1])[::-1] / 1600 - ss / 3200; beam.append(np.exp(-ss.sum() / 1600)); back.append((ss * P * np.exp(-2 * tau / m_)).sum() / 1600 / m_ / (m_ * .5 / np.pi))
     med = f'MakeNamedMedium "m" "string type" "nanovdb" "string filename" "{out}/bubbles.nvdb" ' + amount('bubble', 30, .2, 'volumefraction', 1e-5, '"string particlesizegrid" "size" "float particlesizescale" 20') + '\n' + filled('m', box(-1.1, 1.1, -1.1, 1.1, -1.1, .1))
     add('amount_sizes', scene(lamp(-20) + med, eye(1), am, depth=0, spp=4), 'ref_water_visible', beam)
+    foamed = f'MakeNamedMedium "m" "string type" "nanovdb" "string filename" "{out}/bubbles.nvdb" ' + foam(30, .05, 1e-5, '"string particlesizegrid" "size" "float particlesizescale" 20') + '\n' + filled('m', box(-1.1, 1.1, -1.1, 1.1, -1.1, .1))
+    add('foam_sizes', scene(lamp(-20) + foamed, eye(1), am, depth=0, spp=4), 'ref_water_visible', np.exp(-(f * foam_scattering(d * 1e-6, .05)).sum() / 1600))
     sn = f'LightSource "distant" "point3 from" [{-np.tan(np.radians(21)):.9g} 0 1] "point3 to" [0 0 0]\n'
     add('ref_amount_scattered', scene(sn + 'AttributeBegin\nMaterial "diffuse" "spectrum reflectance" [200 .5 1200 .5]\n' + sheet(0) + 'AttributeEnd\n', eye(m_), am, size=.05), None, 0)
     add('amount_sizes_scattered', scene(sn + med, eye(m_), am, depth=1, size=.05, spp=4), 'ref_amount_scattered', back)

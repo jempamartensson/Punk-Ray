@@ -106,6 +106,27 @@ Add to any of them:
 - Murky water scatters light many times: raise Max Depth (30 and more), or it turns too dark.
 - Water in a glass: see below.
 
+### Foam
+
+Foam that lies on a surface is a setting of the material, in the **Punk Ray** folder. It works on water, and on any other MaterialX
+surface such as wet sand or rock.
+
+| Setting | What it is |
+|---|---|
+| **Foam** (`pbrt:foamAmount`) | The share of the surface that foam covers, 0 to 1 |
+| **Foam Attribute** (`pbrt:foamAttribute`) | A point attribute from 0 to 1, say from a simulation, that multiplies Foam |
+| **Foam Thickness (mm)** (`pbrt:foamThickness`) | Thin foam lets the surface show through |
+| **Bubble Size (mm)** (`pbrt:foamBubbleSize`) | Smaller bubbles are whiter |
+| **Foam Liquid** (`pbrt:foamLiquid`) | How wet it is: fresh 0.1 to 0.3, drained 0.01 to 0.05 |
+
+Partly covered means patches too small to see. To see the patches themselves, give the attribute sharp edges.
+
+- The foam has no thickness of its own in the scene: no edges, and no shadow on the water beside it. For piles of foam, use a
+  [volume](volumes.md#piles-of-foam).
+- Light comes out where it went in. That holds while the foam is thinner than about a pixel. Very thick layers (100 mm) are also slow.
+- Water with foam on it has one roughness; a roughness map is ignored there, and Punk Ray says so.
+- Materials with foam always use exact [layers](#layers).
+
 ### Liquid in a glass
 
 Where a liquid meets its glass, don't try to make the surfaces match. Let the liquid overlap the glass wall a little and give each

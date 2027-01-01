@@ -271,6 +271,10 @@ struct HdPunkRayMaterialDesc {
     bool writeReflectance = true;    // false: no "reflectance" (conductor with eta/k)
     std::string mediumName;          // interior medium (defined in `textures`), or empty
     std::string water;               // CLOSUREPLAN V4: the shader input pbrt:water (a type), or empty
+    // CLOSUREPLAN V6: foam on the surface, shader inputs pbrt:foam*. Lengths in mm; the attribute
+    // (a primvar, 0..1) multiplies the amount, the share of the surface that is covered.
+    float foamAmount = 0, foamThickness = 5, foamBubbleSize = 1, foamLiquid = 0.05f;
+    std::string foamAttribute;
     std::string textures;            // Texture directives this material needs
     GfVec3f emission{0, 0, 0};
     // Varying emission (image or primvar; color x weight): a spectrum texture
