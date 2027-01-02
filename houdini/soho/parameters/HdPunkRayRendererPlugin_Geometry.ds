@@ -696,6 +696,32 @@
     }
 
     parm {
+        name    "xn__primvarspbrtvelocityBlurScale_control_e1be"
+        label   "Volume Velocity Scale"
+        type    string
+        default { "none" }
+        menujoin {
+            [ "import loputils" ]
+            [ "return loputils.createEditPropertiesControlMenu(kwargs, 'float')" ]
+            language python
+        }
+        parmtag { "sidefx::look" "icon" }
+    }
+    parm {
+        name    "xn__primvarspbrtvelocityBlurScale_dobe"
+        label   "Volume Velocity Scale"
+        type    float
+        size    1
+        default { 1.0 }
+        range   { 0 4 }
+        help    "How far a volume moves with its velocity field (vel) while the shutter is open: 1 is its real speed, 0 turns this blur off. Without it Karma's Volume Velocity Blur Scale is read."
+        parmtag { "spare_category" "Motion Blur" }
+        parmtag { "uiscope" "viewport" }
+        parmtag { "usdvaluetype" "float" }
+        disablewhen "{ xn__primvarspbrtvelocityBlurScale_control_e1be == block } { xn__primvarspbrtvelocityBlurScale_control_e1be == none }"
+    }
+
+    parm {
         name    "xn__primvarspbrtmaxDiffuse_control_zpbe"
         label   "Max Diffuse Bounces"
         type    string

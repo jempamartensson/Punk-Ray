@@ -78,6 +78,14 @@ for p in made.prims():
 for kind, share in (('bubble', .8 * .001), ('foam', .3 * .01), ('spray', .6 * .0002)):
     want = 8000 * .05 ** 3 * share; check(f'{kind}: {got[kind + "_fraction"]:.5g} of space, the particles hold {want:.5g}', abs(got[kind + '_fraction'] / want - 1) < .005)
 check('soot and kelvin', abs(got['soot_fraction'] / 1e-6 - 1) < .01 and abs(got['temperature'] / 1500 - 1) < .01)
+# Velocities: the particles' v, the simulation's vel; none without them, or switched off.
+check('no velocities without a v', 'vel' not in [p.attribValue('name') for p in made.prims()])
+fast = node('punkray::sim_fields', node('attribwrangle', points, snippet='v@v = set(3, -12, 10 * @P.x);'), node('merge', gas, *[node('volume', name='vel.' + i, initialval1=2.) for i in 'xyz']))
+at = node('attribwrangle', node('add'), fast, snippet='''for (int i = 0; i < nprimitives(1); i++) if (prim(1, "name", i) == "vel") append(v[]@moves, volumesamplev(1, i, {.3, .5, .1}));'''); at.parm('class').set('detail')
+moves = np.array(at.geometry().attribValue('moves')).reshape(-1, 3); names = [p.attribValue('name') for p in fast.geometry().prims()]
+check(f'the particles\' velocities: {moves.round(2).tolist()}', moves.shape == (3, 3) and abs(moves - [3, -12, 3]).max() < .3)
+check('the velocities of the pyro simulation', {'vel.x', 'vel.y', 'vel.z'} <= set(names))
+fast.parm('velocities').set(0); check('switched off', not any(p.attribValue('name').startswith('vel') for p in fast.geometry().prims()))
 # A radius in metres, and the same fields under a plain name.
 radius = node('attribwrangle', node('blast', tool, group='@name=bubble_fraction', negate=1), snippet='s@name = "bubble_radius"; s@path = s@usdvolumepath + "/bubble_radius";'); radius.parm('class').set('primitive')
 sized = node('volumewrangle', radius, snippet='f@bubble_radius = .0003;')

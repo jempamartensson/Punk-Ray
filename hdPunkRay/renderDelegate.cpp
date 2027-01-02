@@ -218,11 +218,23 @@ void HdPunkRay_ClearProblems()
     _problemCount = 0;
 }
 
+// Velocities are in units per second, sampled at times in frames (sceneIndexPlugin.cpp).
+static void _HostFps(TfToken const &key, VtValue const &value)
+{
+    static const TfToken houdiniFps("houdini:fps");
+    if (key != houdiniFps)
+        return;
+    const VtValue fps = VtValue::Cast<double>(value);
+    HdPunkRay_SetHostFps(fps.IsEmpty() ? 0 : fps.UncheckedGet<double>());
+}
+
 HdPunkRayRenderDelegate::HdPunkRayRenderDelegate() : HdRenderDelegate() { _Init(); }
 
 HdPunkRayRenderDelegate::HdPunkRayRenderDelegate(HdRenderSettingsMap const &settingsMap)
     : HdRenderDelegate(settingsMap)
 {
+    for (auto const &kv : settingsMap)
+        _HostFps(kv.first, kv.second);
     if (HdPunkRay_HasEnv("DEBUG"))
         for (auto const &kv : settingsMap)
             fprintf(stderr, "hdPunkRay: initial setting %s = %s\n", kv.first.GetText(),
@@ -544,6 +556,7 @@ void HdPunkRayRenderDelegate::SetRenderSetting(TfToken const &key, VtValue const
     const bool isDevice = k == HdPunkRaySettingsTokens->device;
     const std::string device = isDevice ? GetSetting<std::string>(k, "cpu") : std::string();
     HdRenderDelegate::SetRenderSetting(k, value);
+    _HostFps(k, value);
     if (layers && layering != GetSetting<std::string>(k, "exact"))
         _renderParam->Edit();
     // (What fits the CPU may be too large for the GPU, HdPunkRayMaterial::GetDesc.)
@@ -1447,8 +1460,8 @@ std::string HdPunkRayRenderDelegate::GetVolumeQuantize() const
 bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::string &densityGrid,
                                       const std::string &temperatureGrid,
                                       const std::string &sizeGrid,
-                                      const std::string &quantize, std::string *nvdb,
-                                      GfRange3d *bbox)
+                                      const std::string &quantize, const std::string &velocity,
+                                      std::string *nvdb, GfRange3d *bbox)
 {
     struct stat st;
     if (stat(vdb.c_str(), &st) != 0) {
@@ -1456,7 +1469,7 @@ bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::stri
         return false;
     }
     const std::string key = vdb + "@" + std::to_string((long long)st.st_mtime) + "@" +
-                            densityGrid + "@" + temperatureGrid + "@" + sizeGrid + "@" + quantize;
+                            densityGrid + "@" + temperatureGrid + "@" + sizeGrid + "@" + quantize + "@" + velocity;
     std::lock_guard<std::mutex> l(_texMutex);
     auto it = _nanoVdbCache.find(key);
     if (it == _nanoVdbCache.end()) {
@@ -1467,6 +1480,11 @@ bool HdPunkRayRenderDelegate::GetNanoVDB(const std::string &vdb, const std::stri
         if (!quantize.empty()) {
             args.push_back("--quantize");
             args.push_back(quantize);
+        }
+        if (!velocity.empty()) {
+            const size_t b = velocity.rfind(' '), a = velocity.rfind(' ', b - 1);
+            args.insert(args.end(), {"--velocity", velocity.substr(0, a),
+                                     velocity.substr(a + 1, b - a - 1), velocity.substr(b + 1)});
         }
         args.insert(args.end(), {vdb, out, densityGrid});
         if (!temperatureGrid.empty() || !sizeGrid.empty())

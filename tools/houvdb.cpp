@@ -20,9 +20,9 @@ using Held = openvdb::GridBase::ConstPtr;
 
 static void *Hold(const openvdb::GridBase &g)
 {
-    if (!g.isType<openvdb::FloatGrid>())
+    if (!g.isType<openvdb::FloatGrid>() && !g.isType<openvdb::Vec3SGrid>())  // (velocities)
         return nullptr;
-    return new Held(static_cast<const openvdb::FloatGrid &>(g).copyGrid());
+    return new Held(g.copyGrid());
 }
 
 // prim: what SOPgetVDBVolumePrimitiveWithIndex (vdb) or SOPgetHoudiniVolumePrimitive of

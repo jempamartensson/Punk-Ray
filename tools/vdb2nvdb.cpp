@@ -25,6 +25,12 @@
 // values is measured on every voxel and written to out.nvdb.stats, one line per
 // grid: name kind floatBytes bytes maxAbsError maxError/range rmsError/range.
 //
+// --velocity names open close (motion blur of volumes): one vector grid, or the
+// names of three float grids "x,y,z", written as "velocity": kept where the
+// density or temperature has voxels, and carried on outwards (each layer the mean
+// of its neighbours further in) as far as they move between `open` and `close`
+// (seconds from the frame, times any scale), which the box in .bbox covers too.
+//
 // --grid (GPUPLAN L12.1, volume sampling in shaders): one grid, float (or
 // double, written as float) or vector (Vec3s/Vec3d, as Vec3f), written as
 // "value"; the grid's class (fog volume, level set) doesn't matter.
@@ -44,6 +50,9 @@
 #include <openvdb/points/PointDataGrid.h>
 #include <openvdb/points/PointGroup.h>
 #include <openvdb/tools/Count.h>
+#include <openvdb/tools/Interpolation.h>
+#include <openvdb/tools/Morphology.h>
+#include <openvdb/tree/LeafManager.h>
 #include <nanovdb/util/IO.h>
 #include <nanovdb/util/OpenToNanoVDB.h>
 
@@ -113,6 +122,8 @@ static bool useHalf = true;
 
 // --quantize: 0 off, 1 Fp16, 2 FpN.
 static int quantize = 0;
+static std::string velocityNames;  // --velocity
+static double velocityTimes[2] = {0, 0};
 static float quantizeTolerance = 0.005f;
 static std::string statsText;
 
@@ -195,6 +206,167 @@ static openvdb::FloatGrid::Ptr readFloatGrid(openvdb::io::File &file, const std:
     if (!grid)
         fprintf(stderr, "punkray_vdb2nvdb: grid \"%s\" is not a float grid\n", name.c_str());
     return grid;
+}
+
+template <typename To, typename From>
+static typename To::Ptr castGrid(const From &g);
+
+// The velocities of --velocity (see the top of the file).
+static openvdb::Vec3SGrid::Ptr velocityGrid(openvdb::io::File &file, const std::string &names,
+                                            const std::vector<openvdb::FloatGrid::Ptr> &smoke,
+                                            double seconds)
+{
+    using openvdb::Vec3d;
+    using openvdb::Vec3s;
+    std::vector<std::string> name;
+    for (size_t a = 0, b; a <= names.size(); a = b + 1) {
+        b = std::min(names.find(',', a), names.size());
+        name.push_back(names.substr(a, b - a));
+    }
+    openvdb::Vec3SGrid::Ptr v;
+    openvdb::FloatGrid::Ptr c[3];
+    if (name.size() == 3) {
+        for (int k = 0; k < 3; ++k)
+            if (!(c[k] = readFloatGrid(file, name[k])))
+                return nullptr;
+    } else {
+        if (!file.hasGrid(names))
+            return nullptr;
+        openvdb::GridBase::Ptr base = file.readGrid(names);
+        v = openvdb::gridPtrCast<openvdb::Vec3SGrid>(base);
+        if (auto d = openvdb::gridPtrCast<openvdb::Vec3DGrid>(base))
+            v = castGrid<openvdb::Vec3SGrid>(*d);
+        if (!v)
+            return nullptr;
+        if (base->getGridClass() == openvdb::GRID_STAGGERED)
+            v->setGridClass(openvdb::GRID_STAGGERED);
+    }
+    const openvdb::math::Transform &from = v ? v->transform() : c[0]->transform();
+    // Its own voxels, or larger ones when things move many of them.
+    double most = 0;
+    if (v) {
+        for (auto it = v->cbeginValueOn(); it; ++it)
+            most = std::max(most, double(it->length()));
+    } else {
+        double m2 = 0;
+        for (int k = 0; k < 3; ++k) {
+            const openvdb::math::MinMax<float> mm = openvdb::tools::minMax(c[k]->tree());
+            const double m = std::max(std::abs(mm.min()), std::abs(mm.max()));
+            m2 += m * m;
+        }
+        most = std::sqrt(m2);
+    }
+    const Vec3d size = from.voxelSize();
+    const double voxel = std::min({size.x(), size.y(), size.z()});
+    int larger = 1;
+    while (most * seconds / (voxel * larger) > 12 && larger < 64)
+        larger *= 2;
+    openvdb::math::Transform::Ptr to = from.copy();
+    if (larger > 1) {
+        to->preScale(double(larger));
+        // (Voxel centres: a large one's is the middle of the small ones'.)
+        to->preTranslate(Vec3d((larger - 1) / (2.0 * larger)));
+    }
+    auto out = openvdb::Vec3SGrid::create(Vec3s(0.f));
+    out->setTransform(to);
+    for (const openvdb::FloatGrid::Ptr &g : smoke) {
+        if (!g)
+            continue;
+        // Every voxel of `out` that a lookup between two active voxels can read.
+        auto mask = openvdb::BoolGrid::create(false);
+        auto acc = mask->getAccessor();
+        auto mark = [&](const openvdb::CoordBBox &box) {
+            openvdb::BBoxd w;
+            for (int i = 0; i < 8; ++i)
+                w.expand(to->worldToIndex(g->transform().indexToWorld(
+                    Vec3d((i & 1) ? box.max().x() + 1 : box.min().x() - 1,
+                          (i & 2) ? box.max().y() + 1 : box.min().y() - 1,
+                          (i & 4) ? box.max().z() + 1 : box.min().z() - 1))));
+            const openvdb::CoordBBox r(openvdb::Coord::floor(w.min()), openvdb::Coord::ceil(w.max()));
+            if (r.volume() > 4096)
+                mask->sparseFill(r, true, true);
+            else
+                for (auto it = r.begin(); it; ++it)
+                    acc.setValueOn(*it, true);
+        };
+        // (Leaves as a whole where they are full: most of a volume.)
+        for (auto it = g->cbeginValueOn(); it; ++it)
+            if (!it.isVoxelValue())
+                mark(it.getBoundingBox());
+        for (auto l = g->tree().cbeginLeaf(); l; ++l) {
+            if (l->isDense())
+                mark(l->getNodeBoundingBox());
+            else
+                for (auto it = l->cbeginValueOn(); it; ++it)
+                    mark(openvdb::CoordBBox(it.getCoord(), it.getCoord()));
+        }
+        mask->tree().voxelizeActiveTiles();
+        out->tree().topologyUnion(mask->tree());
+    }
+    out->tree().voxelizeActiveTiles();
+    {
+        openvdb::tree::LeafManager<openvdb::Vec3STree> leaves(out->tree());
+        leaves.foreach([&](openvdb::Vec3STree::LeafNodeType &leaf, size_t) {
+            using Box = openvdb::tools::BoxSampler;
+            using Staggered = openvdb::tools::StaggeredBoxSampler;
+            auto va = v ? std::make_unique<openvdb::Vec3SGrid::ConstAccessor>(v->getConstAccessor()) : nullptr;
+            const bool staggered = v && v->getGridClass() == openvdb::GRID_STAGGERED;
+            for (auto it = leaf.beginValueOn(); it; ++it) {
+                const Vec3d w = to->indexToWorld(it.getCoord());
+                Vec3s x(0.f);
+                if (v) {
+                    const Vec3d i = v->transform().worldToIndex(w);
+                    if (staggered)
+                        Staggered::sample(*va, i, x);
+                    else
+                        Box::sample(*va, i, x);
+                } else
+                    for (int k = 0; k < 3; ++k) {
+                        float s = 0;
+                        Box::sample(c[k]->tree(), c[k]->transform().worldToIndex(w), s);
+                        x[k] = s;
+                    }
+                for (int k = 0; k < 3; ++k)
+                    if (!std::isfinite(x[k]))
+                        x[k] = 0;
+                it.setValue(x);
+            }
+        });
+    }
+    // Outwards, as far as anything moves (and the lookup's own voxel).
+    double moves = 0;
+    for (auto it = out->cbeginValueOn(); it; ++it)
+        moves = std::max(moves, double(it->length()));
+    const int layers = moves == 0 ? 0 : int(std::ceil(moves * seconds / (voxel * larger))) + 2;
+    for (int n = 0; n < layers; ++n) {
+        const openvdb::BoolTree before(out->tree(), false, openvdb::TopologyCopy());
+        openvdb::tools::dilateActiveValues(out->tree(), 1, openvdb::tools::NN_FACE_EDGE_VERTEX,
+                                           openvdb::tools::EXPAND_TILES);
+        const openvdb::Vec3STree &read = out->tree();
+        openvdb::tree::LeafManager<openvdb::Vec3STree> leaves(out->tree());
+        leaves.foreach([&](openvdb::Vec3STree::LeafNodeType &leaf, size_t) {
+            openvdb::tree::ValueAccessor<const openvdb::BoolTree> was(before);
+            openvdb::tree::ValueAccessor<const openvdb::Vec3STree> value(read);
+            for (auto it = leaf.beginValueOn(); it; ++it) {
+                const openvdb::Coord p = it.getCoord();
+                if (was.isValueOn(p))
+                    continue;
+                Vec3s sum(0.f);
+                int count = 0;
+                for (int q = 0; q < 27; ++q) {
+                    const openvdb::Coord o = p.offsetBy(q % 3 - 1, (q / 3) % 3 - 1, q / 9 - 1);
+                    if (was.isValueOn(o)) {
+                        sum += value.getValue(o);
+                        ++count;
+                    }
+                }
+                if (count)
+                    it.setValue(sum / float(count));
+            }
+        });
+    }
+    out->setName("velocity");
+    return out;
 }
 
 // A grid with another value type (double -> float, Vec3d -> Vec3s): active
@@ -400,6 +572,12 @@ int main(int argc, char **argv)
             }
             argc -= 2;
             argv += 2;
+        } else if (argc > 4 && std::string(argv[1]) == "--velocity") {
+            velocityNames = argv[2];
+            velocityTimes[0] = std::stod(argv[3]);
+            velocityTimes[1] = std::stod(argv[4]);
+            argc -= 4;
+            argv += 4;
         } else
             break;
     }
@@ -424,6 +602,14 @@ int main(int argc, char **argv)
         }
         openvdb::FloatGrid::Ptr temperature = readFloatGrid(file, tname);
         openvdb::FloatGrid::Ptr size = readFloatGrid(file, sname);
+        openvdb::Vec3SGrid::Ptr velocity;
+        if (!velocityNames.empty()) {
+            velocity = velocityGrid(file, velocityNames, {density, temperature},
+                                    std::max(std::abs(velocityTimes[0]), std::abs(velocityTimes[1])));
+            if (!velocity)
+                fprintf(stderr, "punkray_vdb2nvdb: %s: no velocity grid \"%s\"\n", in.c_str(),
+                        velocityNames.c_str());
+        }
         file.close();
 
         std::vector<nanovdb::GridHandle<nanovdb::HostBuffer>> handles;
@@ -439,6 +625,16 @@ int main(int argc, char **argv)
         } else if (!sname.empty())
             fprintf(stderr, "punkray_vdb2nvdb: %s: no float grid \"%s\"\n", in.c_str(),
                     sname.c_str());
+        openvdb::Vec3d movesLo(0.0), movesHi(0.0);
+        if (velocity && velocity->activeVoxelCount() > 0) {
+            handles.push_back(nanovdb::openToNanoVDB(*velocity));
+            for (auto it = velocity->cbeginValueOn(); it; ++it)
+                for (int k = 0; k < 3; ++k)
+                    for (double t : velocityTimes) {
+                        movesLo[k] = std::min(movesLo[k], t * (*it)[k]);
+                        movesHi[k] = std::max(movesHi[k], t * (*it)[k]);
+                    }
+        }
         nanovdb::io::writeGrids(out, handles);
 
         // World-space bounds of the active voxels as pbrt samples them (linear
@@ -459,6 +655,8 @@ int main(int argc, char **argv)
                 wb.expand(g->transform().indexToWorld(p));
             }
         }
+        if (!wb.empty())
+            wb = openvdb::BBoxd(wb.min() + movesLo, wb.max() + movesHi);
         if (quantize) {
             FILE *sf = fopen((out + ".stats").c_str(), "w");
             if (!sf)

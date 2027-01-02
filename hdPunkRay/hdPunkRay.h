@@ -1021,6 +1021,9 @@ public:
         std::lock_guard<std::mutex> l(_mutex);
         *filePath = _filePath;
         *gridName = _gridName;
+        // Several grids of one name in a file: OpenVDB calls them name[0], name[1], ...
+        if (_index > 0 && !_gridName.empty() && _filePath.rfind("op:", 0) != 0)
+            *gridName += "[" + std::to_string(_index) + "]";
     }
     // Houdini's memory again: a volume moved in SOPs only changes its extent, not its fields.
     void Hold();
@@ -1071,6 +1074,9 @@ private:
     mutable std::string _heldKey;  // the held grids _nvdb is made of
     mutable std::vector<std::string> _heldFiles;
     mutable bool _hasSize = false;  // _nvdb has the particles' sizes (_sizeField)
+    // Motion blur: from a velocity field, `_velocityScale` x it in units per second.
+    float _velocityScale = 1.f;
+    mutable float _velocityPerFrame = 0.f;  // (the scale for ray times, which are frames; 0: none)
     const int _slot;  // which size its box has (HdPunkRayRenderDelegate::VolumeSlot)
 };
 
@@ -1137,6 +1143,8 @@ private:
     bool _pending = false;
     double _changeTime = 0, _lastStart = 0;
 };
+
+void HdPunkRay_SetHostFps(double fps);  // sceneIndexPlugin.cpp
 
 // ---------------------------------------------------------------------------
 class HdPunkRayRenderDelegate final : public HdRenderDelegate {
@@ -1227,10 +1235,10 @@ public:
                              const std::string &attrib, const std::string &radattrib);
     // quantize: "" (float, or lossless half for grids saved as half), "fp16" or
     // "fpn:<tolerance>" (PERFPLAN P6a.2, punkray_vdb2nvdb --quantize; the error
-    // is printed per grid).
+    // is printed per grid). velocity: "" or "grids open close" (--velocity).
     bool GetNanoVDB(const std::string &vdb, const std::string &densityGrid,
                     const std::string &temperatureGrid, const std::string &sizeGrid,
-                    const std::string &quantize,
+                    const std::string &quantize, const std::string &velocity,
                     std::string *nvdb, GfRange3d *bbox);
     // pbrt:volumeQuantize (+ tolerance) as GetNanoVDB's quantize argument.
     std::string GetVolumeQuantize() const;

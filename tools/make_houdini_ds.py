@@ -320,6 +320,9 @@ GEOMETRY_SETTINGS = [
     ('primvars:pbrt:geoSamples', 'Deformation Motion Samples', 'int', 2, (1, 16), 'Motion Blur',
      'Point-position keys over the shutter for these objects (1 = no deformation blur); '
      'overrides the render setting. Without it Karma\'s Geometry Time Samples is read.'),
+    ('primvars:pbrt:velocityBlurScale', 'Volume Velocity Scale', 'float', 1.0, (0, 4), 'Motion Blur',
+     'How far a volume moves with its velocity field (vel) while the shutter is open: 1 is its '
+     'real speed, 0 turns this blur off. Without it Karma\'s Volume Velocity Blur Scale is read.'),
     ('primvars:pbrt:maxDiffuse', 'Max Diffuse Bounces', 'float', -1.0, (-1, 16), 'Limits',
      "Diffuse bounces for paths that start on these objects; overrides the render setting (-1 = the "
      "render setting). As in Karma, the first object the camera sees, be it a mirror, glass or "

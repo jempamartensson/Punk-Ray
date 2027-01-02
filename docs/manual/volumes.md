@@ -117,7 +117,8 @@ In Houdini, the SOP **Punk Ray Simulation Fields** makes them:
 3. Set how much there is. A whitewater simulation doesn't know this, its `pscale` is only the distance between particles, so the tool asks:
    **Air Where Packed** is the share of air where the particles are as close as they get. Judge it by eye.
 4. For fire, set **Kelvin per Unit** and **Soot at Density 1**.
-5. Bring it into Solaris with a SOP Import: each kind becomes a volume of its own, and the viewport shows it.
+5. **Velocities** brings `vel` along for [motion blur](#motion-blur): from the particles' `v`, and from the simulation's `vel`.
+6. Bring it into Solaris with a SOP Import: each kind becomes a volume of its own, and the viewport shows it.
 
 **Volumes straight from SOPs** work in the viewport, VDBs and Houdini's own volumes alike, without a file on disk. An edit in SOPs arrives by
 itself. husk runs on its own and can't see Houdini's memory: save the scene with a USD ROP, which writes the volumes next to it.
@@ -161,6 +162,24 @@ Anisotropic VDF works on smoke as it is. The glow may follow another field than 
 absorption and scattering from different fields; colour fields; more than two anisotropies (averaged); other EDFs. For fire by
 temperature, use glowing soot or the Karma Pyro Shader.
 
+## Motion blur
+
+Turn on motion blur in the render settings, as for everything else. A volume then blurs in two ways, which add up:
+
+- **With its velocities.** Give the volume a field named `vel` (or `velocity`, `v`), in scene units per second, in the same `.vdb` file as the
+  density. One vector field or three (`vel.x`, `vel.y`, `vel.z`) both work. Density, temperature and particle size all move with it. A volume only
+  sees its own fields: with several volumes, each needs a `vel` of its own.
+- **With its own transform**, when the volume prim itself is animated. It blurs along the path, turning included.
+
+**Volume Velocity Scale** (Motion Blur) makes the first kind stronger or weaker; 0 turns it off. Karma's **Volume Velocity Blur Scale** is read too.
+**Motion Blur** on the prim turns both off for that volume.
+
+Each ray sees the smoke as it was at that ray's moment: shadows, the light fire gives and the smoke's own glow are all blurred the right way, in
+every rendering mode. Every voxel moves in a straight line at its own speed while the shutter is open, and its density stays the same. In a tight,
+fast swirl with a long shutter a real path would bend, and this doesn't.
+
+It costs memory for the velocities and some time. Only the velocities where there is smoke or heat are used.
+
 ## Volumes that overlap
 
 Overlapping volumes add up: two half-thick smokes in one place look like one full one. A ray can be in 8 at once (fewer in
@@ -171,8 +190,8 @@ bottle. For bubbles or sediment *in* the water, turn on **Inside Dielectrics** o
 
 ## Keep in mind
 
-- Keep the camera outside the volume's box: Punk Ray assumes it starts in clear air.
-- Volumes don't blur with motion and can't be instanced.
+- Keep the camera outside the volume's box: Punk Ray assumes it starts in clear air. With motion blur the box holds the whole move.
+- Volumes can't be instanced.
 - They aren't in the depth pass and can't be picked in the viewport.
 - Path guiding (`volume` or `both`) helps where light reaches fog through a small opening.
 - Light links don't apply to smoke: every light lights it.

@@ -8,14 +8,21 @@
 // Spheres, cylinders, cones and capsules stay implicit: HdPunkRayImplicit writes
 // them as exact pbrt shapes (USD's meshes for them are coarse Catmull-Clark
 // cages that subdivision shrinks).
+#include "hdPunkRay.h"
+
 #include "pxr/pxr.h"
+#include "pxr/imaging/hd/filteringSceneIndex.h"
+#include "pxr/imaging/hd/overlayContainerDataSource.h"
 #include "pxr/imaging/hd/retainedDataSource.h"
+#include "pxr/imaging/hd/sceneGlobalsSchema.h"
 #include "pxr/imaging/hd/sceneIndexPlugin.h"
 #include "pxr/imaging/hd/sceneIndexPluginRegistry.h"
 #include "pxr/imaging/hd/tokens.h"
 #include "pxr/imaging/hdsi/implicitSurfaceSceneIndex.h"
 #include "pxr/imaging/hdsi/lightLinkingSceneIndex.h"
 #include "pxr/imaging/hdsi/velocityMotionResolvingSceneIndex.h"
+
+#include <atomic>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -50,6 +57,58 @@ protected:
     }
 };
 
+// The host's frame rate (Houdini's setting houdini:fps; 0: it didn't say).
+static std::atomic<double> _hostFps{0.0};
+void HdPunkRay_SetHostFps(double fps) { _hostFps = fps; }
+
+// husk leaves the scene's timeCodesPerSecond at 24 whatever the stage's is, and gives the
+// real one as a setting only: put it into the scene globals, where velocities look for it.
+TF_DECLARE_REF_PTRS(HdPunkRay_FrameRateSceneIndex);
+class HdPunkRay_FrameRateSceneIndex : public HdSingleInputFilteringSceneIndexBase {
+public:
+    static HdPunkRay_FrameRateSceneIndexRefPtr New(const HdSceneIndexBaseRefPtr &input)
+    {
+        return TfCreateRefPtr(new HdPunkRay_FrameRateSceneIndex(input));
+    }
+    HdSceneIndexPrim GetPrim(const SdfPath &path) const override
+    {
+        HdSceneIndexPrim prim = _GetInputSceneIndex()->GetPrim(path);
+        const double fps = _hostFps;
+        if (fps > 0 && path == HdSceneGlobalsSchema::GetDefaultPrimPath())
+            prim.dataSource = HdOverlayContainerDataSource::OverlayedContainerDataSources(
+                HdRetainedContainerDataSource::New(
+                    HdSceneGlobalsSchema::GetSchemaToken(),
+                    HdRetainedContainerDataSource::New(
+                        HdSceneGlobalsSchemaTokens->timeCodesPerSecond,
+                        HdRetainedTypedSampledDataSource<double>::New(fps))),
+                prim.dataSource);
+        return prim;
+    }
+    SdfPathVector GetChildPrimPaths(const SdfPath &path) const override
+    {
+        return _GetInputSceneIndex()->GetChildPrimPaths(path);
+    }
+
+protected:
+    explicit HdPunkRay_FrameRateSceneIndex(const HdSceneIndexBaseRefPtr &input)
+        : HdSingleInputFilteringSceneIndexBase(input) {}
+    void _PrimsAdded(const HdSceneIndexBase &,
+                     const HdSceneIndexObserver::AddedPrimEntries &entries) override
+    {
+        _SendPrimsAdded(entries);
+    }
+    void _PrimsRemoved(const HdSceneIndexBase &,
+                       const HdSceneIndexObserver::RemovedPrimEntries &entries) override
+    {
+        _SendPrimsRemoved(entries);
+    }
+    void _PrimsDirtied(const HdSceneIndexBase &,
+                       const HdSceneIndexObserver::DirtiedPrimEntries &entries) override
+    {
+        _SendPrimsDirtied(entries);
+    }
+};
+
 // Velocity motion blur: resolves points velocities/accelerations (and point
 // instancer velocities) into time samples, using the stage's
 // timeCodesPerSecond, so the usual deformation and instance blur applies to
@@ -62,7 +121,8 @@ protected:
     HdSceneIndexBaseRefPtr _AppendSceneIndex(const HdSceneIndexBaseRefPtr &inputScene,
                                              const HdContainerDataSourceHandle &) override
     {
-        return HdsiVelocityMotionResolvingSceneIndex::New(inputScene, nullptr);
+        return HdsiVelocityMotionResolvingSceneIndex::New(
+            HdPunkRay_FrameRateSceneIndex::New(inputScene), nullptr);
     }
 };
 

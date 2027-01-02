@@ -25,8 +25,7 @@ def make(kind, name, *inputs, **parms):
         else: n.parm(k).set(v)
     return n
 
-NAMES = '''string kind = split(s@name, "_")[0];
-s@usdvolumepath = chs("../usdpath") + "/" + kind;
+NAMES = '''s@usdvolumepath = chs("../usdpath") + "/" + kind;
 s@path = s@usdvolumepath + "/" + s@name;'''
 nothing = make('add', 'nothing')  # (so that an input may be left empty)
 points = make('merge', 'whitewater', nothing, water)
@@ -36,10 +35,11 @@ for kind in ('bubble', 'foam', 'spray'):
     share.parm('snippet').set(f'''// A packed simulation has one particle per pscale^3.
 float share = (hasattrib(0, "point", "{kind}") ? f@{kind} : 0) * chf("../{kind}amount");
 if (!chi("../{kind}on") || share <= 0 || f@pscale <= 0) removepoint(0, @ptnum);
-f@density = share;''')
-    vdb = make('volumerasterizeattributes', kind + '_vdb', share, attributes='density', voxelsize='=ch("../voxelsize")')
-    name = make('attribwrangle', kind + '_name', vdb, **{'class': 'primitive'})
-    name.parm('snippet').set(f's@name = "{kind}_fraction";\n{NAMES}')
+f@density = share;
+v@v = v@v * chi("../velocities");  // (units per second; 0 without a v)''')
+    vdb = make('volumerasterizeattributes', kind + '_vdb', share, attributes='density v', voxelsize='=ch("../voxelsize")')
+    name = make('attribwrangle', kind + '_name', vdb, points, **{'class': 'primitive'})
+    name.parm('snippet').set(f'if (s@name == "v" && (!chi("../velocities") || !haspointattrib(1, "v"))) {{ removeprim(0, @primnum, 1); return; }}\nstring kind = "{kind}";\ns@name = s@name == "v" ? "vel" : "{kind}_fraction";\n{NAMES}')
     most = make('volumewrangle', kind + '_most', name)
     most.parm('snippet').set(f'f@{kind}_fraction = clamp(f@{kind}_fraction, 0, 1);')
     ends.append(most)
@@ -47,8 +47,9 @@ volumes = make('merge', 'pyro', nothing, pyro)
 vdbs = make('convertvdb', 'pyro_vdb', volumes, conversion='vdb')
 keep = make('attribwrangle', 'pyro_name', vdbs, **{'class': 'primitive'})
 keep.parm('snippet').set(f'''string soot = chs("../sootfield"), heat = chs("../heatfield");
-if (!chi("../sooton") || (s@name != soot && s@name != heat)) {{ removeprim(0, @primnum, 1); return; }}
-s@name = s@name == soot ? "soot_fraction" : "temperature";
+int moves = chi("../velocities") && (s@name == "vel" || match("vel.?", s@name));
+if (!chi("../sooton") || (s@name != soot && s@name != heat && !moves)) {{ removeprim(0, @primnum, 1); return; }}
+if (!moves) s@name = s@name == soot ? "soot_fraction" : "temperature";
 s@usdvolumepath = chs("../usdpath") + "/soot";
 s@path = s@usdvolumepath + "/" + s@name;''')
 units = make('volumewrangle', 'pyro_units', keep)
@@ -67,6 +68,7 @@ def number(name, label, value, top, text, unless=None, low=0):
     if unless: p.setConditional(hou.parmCondType.DisableWhen, '{ %s == 0 }' % unless)
     return p
 group.append(S('usdpath', 'USD Path', 1, ('/sim',), help='Each kind becomes a volume under this path: /sim/bubble, /sim/foam, /sim/spray, /sim/soot.'))
+group.append(T('velocities', 'Velocities', True, help="vel, for motion blur: from the particles' v and the simulation's vel, in units per second."))
 folder('ww', 'Whitewater',
        number('voxelsize', 'Voxel Size', .05, 1, 'About the whitewater scale of the solver, or half of it. The amounts do not depend on it.', low=.001),
        T('bubbleon', 'Bubbles', True, help='bubble_fraction: air in water. Put it inside the water surface.'),

@@ -83,6 +83,22 @@ place.parm('tx').set(0); tool.parm('sootamount').set(1e-7); head.parm('usdsource
 own = node('convertvdb', place, conversion='volume'); imp.parm('soppath').set(own.path()); print('now', {p.type().name() for p in own.geometry().prims()})
 vol = picture(same(), "Houdini's own volumes"); check(f'the same fire as Houdini volumes: {100 * (vol.mean() / first.mean() - 1):+.2f}%', abs(vol.mean() / first.mean() - 1) < .01)
 imp.parm('soppath').set(place.path())
+# Velocities, from memory: a vector VDB, Houdini's own three volumes, and (below) a file.
+# They go through the tool, which gives each kind its own. (The first line of the fire's fields: merge, with them.)
+blank = node('volume', samplediv=12); blank.parm('rank').set('vector'); blank.parm('name').set('vel'); blank.parmTuple('size').set((1.6, 1.6, 1.6))
+wind = node('volumewrangle', blank, snippet='v@vel = set(12, 3, 0);')
+vel = node('vdbvectormerge', node('convertvdb', wind, conversion='vdb'), xgroup='@name=vel.x', ygroup='@name=vel.y', zgroup='@name=vel.z', merge_name='vel')
+head.parm('usdsource').set(look.replace('    float focalLength', '    double shutter:open = -0.25\n    double shutter:close = 0.25\n    float focalLength'))
+open_ = picture(same(), 'shutter open, no velocities'); check(f'nothing moves without velocities: {100 * far(first, open_):.2f}%', far(first, open_) < 1e-3)
+pyro = node('merge', ball, heat, vel); tool.setInput(1, pyro); print('now', [(p.attribValue('name'), p.attribValue('usdvolumepath')) for p in place.geometry().prims()], tool.errors())
+blur = picture(same(), 'with velocities'); check(f'velocities arrive: {100 * far(first, blur):.0f}%', far(first, blur) > .1)
+wind.parm('snippet').set('v@vel = set(0, 12, 0);'); up = picture(same(), 'upwards'); check(f'an edit of the velocities arrives: {100 * far(blur, up):.0f}%', far(blur, up) > .1)
+wind.parm('snippet').set('v@vel = set(12, 3, 0);')
+pyro.setInput(2, wind); print('now', [p.attribValue('name') for p in place.geometry().prims()])
+split = picture(same(), 'three volumes'); check(f'the same as one vector field: {100 * far(blur, split):.2f}%', far(blur, split) < .01)
+pyro.setInput(2, vel)
+points.parm('snippet').set(points.parm('snippet').eval() + ' v@v = set(0, -12, 0);'); foam = picture(same(), 'particles that fall'); check(f'the particles\' own velocities arrive: {100 * far(blur, foam):.2f}%', far(blur, foam) > .001)
+first = foam
 place.geometry().saveToFile(D + '/same.vdb')
 layer = head.stage().Flatten(); flat = Usd.Stage.Open(layer)
 for p in flat.Traverse():

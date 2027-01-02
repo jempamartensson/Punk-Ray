@@ -429,6 +429,10 @@ Transform keys over the shutter for these objects (more than 2 follow curved mot
 *default 2; slider 1 to 16*  
 Point-position keys over the shutter for these objects (1 = no deformation blur); overrides the render setting. Without it Karma's Geometry Time Samples is read.
 
+**Volume Velocity Scale** · `primvars:pbrt:velocityBlurScale`  
+*default 1; slider 0 to 4*  
+How far a volume moves with its velocity field (vel) while the shutter is open: 1 is its real speed, 0 turns this blur off. Without it Karma's Volume Velocity Blur Scale is read.
+
 ### Object settings: Limits
 
 **Max Diffuse Bounces** · `primvars:pbrt:maxDiffuse`  

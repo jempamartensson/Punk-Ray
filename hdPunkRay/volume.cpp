@@ -10,7 +10,11 @@
 #include "pxr/imaging/hd/renderIndex.h"
 #include "pxr/imaging/hd/tokens.h"
 #include "pxr/usd/sdf/assetPath.h"
+#include "pxr/base/gf/matrix3d.h"
+#include "pxr/imaging/hd/sceneGlobalsSchema.h"
+#include "pxr/imaging/hd/sceneIndex.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <dlfcn.h>
@@ -206,8 +210,23 @@ void HdPunkRayVolume::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
             _UpdateVisibility(sceneDelegate, dirtyBits);
         _visible = IsVisible();
     }
-    if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id))
+    if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, id)) {
         _SyncDisplayColor(sceneDelegate);
+        float scale = 1.f;
+        for (const char *name : {"pbrt:velocityBlurScale", "pbrt_velocityBlurScale",
+                                 "karma:object:volumevblurscale"}) {
+            const HdPunkRayPrimvar pv = HdPunkRay_FindPrimvar(sceneDelegate, id, {TfToken(name)});
+            if (!pv.valid)
+                continue;
+            if (pv.value.IsHolding<VtFloatArray>() && !pv.value.UncheckedGet<VtFloatArray>().empty())
+                scale = pv.value.UncheckedGet<VtFloatArray>()[0];
+            else if (VtValue v = VtValue::Cast<float>(pv.value); !v.IsEmpty())
+                scale = v.UncheckedGet<float>();
+            break;
+        }
+        std::lock_guard<std::mutex> lock(_mutex);
+        _velocityScale = scale;
+    }
 
     // Fields: their bindings, resolved now and again when the scene is
     // written (_ResolveFields). Always converted again here: a field's file
@@ -244,6 +263,20 @@ const SimField kSimFields[] = {
     {"foam_fraction", "foam", "", "foam_bubble_radius", 1000},
     {"soot_fraction", "soot", "", "", 0}};
 }  // namespace
+
+// A velocity field: 3 for a vector, 0-2 for one axis of it, else -1.
+static int _VelocityAxis(const std::string &name)
+{
+    for (const char *v : {"vel", "velocity", "v"}) {
+        if (name == v)
+            return 3;
+        const size_t n = std::strlen(v);
+        if (name.size() == n + 2 && name.compare(0, n, v) == 0 && (name[n] == '.' || name[n] == '_') &&
+            name[n + 1] >= 'x' && name[n + 1] <= 'z')
+            return name[n + 1] - 'x';
+    }
+    return -1;
+}
 
 // The density field is the one named "density", or the first; "temperature"
 // is optional. A Karma pyro material names its own density and fire (emission)
@@ -291,6 +324,9 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
     }
     std::string densityFile, densityGrid, temperatureFile, temperatureGrid, sizeFile, sizeGrid;
     std::shared_ptr<HdPunkRayHeldGrid> densityHeld, temperatureHeld, sizeHeld;
+    // Velocities: one vector field, or one for each axis (Houdini's own volumes).
+    std::string velocityFile[3], velocityGrid[3];
+    std::shared_ptr<HdPunkRayHeldGrid> velocityHeld[3];
     for (const HdVolumeFieldDescriptor &fd : _fields) {
         auto *field = _Field(index, fd);
         if (!field)
@@ -299,6 +335,17 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
         field->Get(&file, &grid);
         if (grid.empty())
             grid = fd.fieldName.GetString();
+        if (const int axis = _VelocityAxis(fd.fieldName.GetString());
+            axis >= 0 && fd.fieldName != densityName && fd.fieldName != temperatureName &&
+            fd.fieldName != sizeName) {
+            const int k = axis % 3;
+            if (axis == 3)  // (the vector field is all three)
+                velocityFile[1] = velocityFile[2] = velocityGrid[1] = velocityGrid[2] = "";
+            velocityFile[k] = file;
+            velocityGrid[k] = grid;
+            velocityHeld[k] = field->Held();
+            continue;
+        }
         if (!sizeName.IsEmpty() && fd.fieldName == sizeName) {
             sizeFile = file;
             sizeGrid = grid;
@@ -318,15 +365,57 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
             densityHeld = field->Held();
         }
     }
+    // Motion blur from the velocities. Ray times are frames from this one.
+    const GfVec2f shutter = _Shutter();
+    std::string velocity;
+    float perFrame = 0;
+    double seconds[2] = {0, 0};
+    const bool threeVelocities = !velocityGrid[1].empty() && !velocityGrid[2].empty();
+    if (shutter[0] < shutter[1] && _velocityScale != 0 && !velocityGrid[0].empty()) {
+        // (husk leaves the scene's rate at 24 and gives the real one as a setting.)
+        static const TfToken houdiniFps("houdini:fps");
+        const VtValue rate = VtValue::Cast<double>(_delegate->GetRenderSetting(houdiniFps));
+        double fps = rate.IsEmpty() ? 0 : rate.UncheckedGet<double>();
+        if (HdSceneIndexBaseRefPtr si = fps > 0 ? nullptr : index.GetTerminalSceneIndex())
+            if (HdSceneGlobalsSchema globals = HdSceneGlobalsSchema::GetFromSceneIndex(si))
+                if (HdDoubleDataSourceHandle ds = globals.GetTimeCodesPerSecond())
+                    fps = ds->GetTypedValue(0);
+        if (!(fps > 0))
+            fps = 24;  // (USD's own)
+        perFrame = float(_velocityScale / fps);
+        for (int k = 0; k < 2; ++k)
+            seconds[k] = shutter[k] * double(perFrame);
+        bool together = densityHeld ? velocityHeld[0] != nullptr : velocityFile[0] == densityFile;
+        if (threeVelocities)
+            for (int k = 1; k < 3; ++k)
+                together &= densityHeld ? velocityHeld[k] != nullptr : velocityFile[k] == densityFile;
+        if (!together)
+            PUNKRAY_WARN("hdPunkRay: %s: its velocities aren't in the density's file (or aren't "
+                         "floats): it doesn't blur with them.", GetId().GetText());
+        else if (densityHeld)
+            velocity = threeVelocities ? "velocity.x,velocity.y,velocity.z" : "velocity";
+        else
+            velocity = velocityGrid[0] + (threeVelocities ? "," + velocityGrid[1] + "," + velocityGrid[2] : "");
+    }
+    if (velocity.empty())
+        perFrame = 0;
+    else {
+        char times[80];
+        snprintf(times, sizeof(times), " %.9g %.9g", seconds[0], seconds[1]);
+        velocity += times;
+    }
+    _velocityPerFrame = perFrame;
     const std::string quantize = _delegate->GetVolumeQuantize();
     if (getenv("PUNKRAY_DEBUG"))
         fprintf(stderr, "hdPunkRay volume %s: %zu fields, density %s \"%s\" %s, temperature %s\n", GetId().GetText(),
                 _fields.size(), densityFile.substr(0, 60).c_str(), densityGrid.c_str(),
                 !densityHeld ? "not held" : densityHeld->empty ? "empty" : "held", temperatureHeld ? "held" : "-");
     std::string key = densityFile + '\n' + densityGrid + '\n' + temperatureFile + '\n' +
-                      temperatureGrid + '\n' + sizeFile + '\n' + sizeGrid + '\n' + quantize;
+                      temperatureGrid + '\n' + sizeFile + '\n' + sizeGrid + '\n' + quantize + '\n' + velocity;
     auto id = [](const std::shared_ptr<HdPunkRayHeldGrid> &h) { return std::to_string(h ? h->id : 0); };
-    const std::string heldKey = id(densityHeld) + ' ' + id(temperatureHeld) + ' ' + id(sizeHeld);
+    std::string heldKey = id(densityHeld) + ' ' + id(temperatureHeld) + ' ' + id(sizeHeld);
+    if (!velocity.empty())
+        heldKey += ' ' + id(velocityHeld[0]) + ' ' + id(velocityHeld[1]) + ' ' + id(velocityHeld[2]) + velocity;
     key += '\n' + heldKey;
     if (key == _fieldKey)
         return;
@@ -355,10 +444,15 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
                 grids.push_back(sizeHeld.get());
                 names.push_back("size");
             }
+            if (!velocity.empty())
+                for (int k = 0; k < (threeVelocities ? 3 : 1); ++k) {
+                    grids.push_back(velocityHeld[k].get());
+                    names.push_back(threeVelocities ? std::string("velocity.") + "xyz"[k] : "velocity");
+                }
             const std::string file = _delegate->NewTempPath("houdini", ".vdb");
             if (!HdPunkRay_WriteHeld(file, grids, names) ||
                 !_delegate->GetNanoVDB(file, "density", hasTemperature ? "temperature" : "",
-                                       hasSize ? "size" : "", quantize, &nvdb, &bbox))
+                                       hasSize ? "size" : "", quantize, velocity, &nvdb, &bbox))
                 nvdb.clear();
             std::error_code ec;
             std::filesystem::remove(file, ec);
@@ -391,7 +485,7 @@ void HdPunkRayVolume::_ResolveFields(HdRenderIndex &index) const
                          "density's file; the particle diameter is used everywhere.",
                          GetId().GetText(), _sizeField.c_str());
         if (!_delegate->GetNanoVDB(densityFile, densityGrid, sameFile ? temperatureGrid : "",
-                                   hasSize ? sizeGrid : "", quantize, &nvdb, &bbox))
+                                   hasSize ? sizeGrid : "", quantize, velocity, &nvdb, &bbox))
             nvdb.clear();
     }
     _nvdb = nvdb;
@@ -418,8 +512,29 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
         return;
     }
     // A pbrt medium lives in the coordinate system current at MakeNamedMedium:
-    // the volume's transform (at shutter open; media don't move).
-    const GfMatrix4d xf = HdPunkRay_XformAt(_xform, _Shutter()[0]);
+    // the volume's transform at shutter open. Its own move from there goes along as
+    // matrices; its box stands still and holds all of the move.
+    const std::vector<float> times = _MotionTimes(HdPunkRaySettingsTokens->xformSamples, _ownXformSamples);
+    const GfMatrix4d xf = HdPunkRay_XformAt(_xform, times[0]);
+    std::vector<GfMatrix4d> moves;
+    for (float t : times)
+        moves.push_back(HdPunkRay_XformAt(_xform, t) * xf.GetInverse());
+    if (std::all_of(moves.begin(), moves.end(),
+                    [](const GfMatrix4d &m) { return GfIsClose(m, GfMatrix4d(1), 1e-9); }))
+        moves.clear();
+    GfRange3d bbox = _bbox;
+    if (!moves.empty()) {
+        GfVec3d turn(0);
+        for (int c = 0; c < 8; ++c)
+            for (size_t i = 0; i < moves.size(); ++i) {
+                const GfVec3d p = moves[i].Transform(_bbox.GetCorner(c));
+                bbox.UnionWith(p);
+                // Between two samples a corner goes along an arc: less than half of its chord away.
+                if (i && !GfIsClose(moves[i].ExtractRotationMatrix(), moves[i - 1].ExtractRotationMatrix(), 1e-9))
+                    turn = GfVec3d(std::max(turn[0], .5 * (p - moves[i - 1].Transform(_bbox.GetCorner(c))).GetLength()));
+            }
+        bbox = GfRange3d(bbox.GetMin() - turn, bbox.GetMax() + turn);
+    }
     const float density =
         _delegate->GetSetting<float>(HdPunkRaySettingsTokens->volumeDensity, 1.f);
     const float albedo = std::min(
@@ -436,12 +551,12 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
     // two faces in one place only meets one of them (it goes on a little past it):
     // it would miss a volume. So each box is a little larger than the one before.
     // The grid is empty out there: the picture stays the same.
-    GfVec3d lo = _bbox.GetMin(), hi = _bbox.GetMax();
+    GfVec3d lo = bbox.GetMin(), hi = bbox.GetMax();
     if (_slot > 0) {
         GfRange3d world;
         double far = 0;
         for (int i = 0; i < 8; ++i) {
-            const GfVec3d p = xf.Transform(_bbox.GetCorner(i));
+            const GfVec3d p = xf.Transform(bbox.GetCorner(i));
             world.UnionWith(p);
             for (int k = 0; k < 3; ++k)
                 far = std::max(far, std::abs(p[k]));
@@ -480,6 +595,26 @@ void HdPunkRayVolume::Write(std::ostream &os, HdRenderIndex &index, TfTokenVecto
     os << "# " << GetId().GetString() << "\nAttributeBegin\n  Transform "
        << HdPunkRay_Matrix(xf) << "\n  MakeNamedMedium " << HdPunkRay_Quote(name)
        << " \"string type\" \"nanovdb\" \"string filename\" " << HdPunkRay_Quote(_nvdb);
+    if (_velocityPerFrame != 0) {
+        const GfVec2f shutter = _Shutter();
+        char text[160];
+        snprintf(text, sizeof(text), " \"float velocityscale\" %.9g \"float punkrayshutter\" [%.9g %.9g]",
+                 _velocityPerFrame, shutter[0], shutter[1]);
+        os << text;
+    }
+    if (!moves.empty()) {
+        os << " \"float punkraymotiontimes\" [";
+        for (float t : times)
+            os << ' ' << t;
+        os << " ] \"float punkraymotion\" [";
+        for (const GfMatrix4d &m : moves)
+            for (int i = 0; i < 16; ++i) {
+                char number[32];
+                snprintf(number, sizeof(number), " %.9g", m.data()[i]);
+                os << number;
+            }
+        os << " ]";
+    }
     std::string volumeParams, volumePhase;
     bool glows = false;
     // (An amount of particles says all a smoke shader would.)
