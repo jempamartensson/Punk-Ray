@@ -1,0 +1,767 @@
+From 136be708e73ed642d4771ca2aef63352c94bb25e Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 2 Jan 2027 10:36:19 +0100
+Subject: [PATCH] Motion blur for volumes
+
+nanovdb media: velocity grids (punkrayshutter, velocityscale, velocityname,
+punkrayreference) and moves of their own (punkraymotion, punkraymotiontimes).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/base/medium.h         |   3 +-
+ src/pbrt/cpu/integrators.cpp   |   2 +-
+ src/pbrt/cpu/punkrayrecord.cpp |   2 +-
+ src/pbrt/lights.h              |   8 +-
+ src/pbrt/media.cpp             | 244 +++++++++++++++++++++++++++++++--
+ src/pbrt/media.h               | 141 ++++++++++++++++---
+ src/pbrt/punkraymediaset.h     |   6 +-
+ src/pbrt/wavefront/media.cpp   |   2 +-
+ 8 files changed, 364 insertions(+), 44 deletions(-)
+
+diff --git a/src/pbrt/base/medium.h b/src/pbrt/base/medium.h
+index cc630cc..e1504b3 100644
+--- a/src/pbrt/base/medium.h
++++ b/src/pbrt/base/medium.h
+@@ -116,7 +116,8 @@ class Medium
+     bool IsEmissive() const;
+ 
+     PBRT_CPU_GPU
+-    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const;
++    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda,
++                                 Float time = 0) const;
+ 
+     // Medium Public Methods
+     RayMajorantIterator SampleRay(Ray ray, Float tMax, const SampledWavelengths &lambda,
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index 73af77a..aa6bb51 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -1663,7 +1663,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
+                     SampledSpectrum r_le(0.f);
+                     if (depth > 0 && !specularBounce)
+                         r_le = r_l * T_maj / T_maj[0] *
+-                               PunkRayFireLightPDF(lightSampler, prevIntrContext, eventMedium, p);
++                               PunkRayFireLightPDF(lightSampler, prevIntrContext, eventMedium, p, ray.time);
+                     if (r_e) {
+                         const SampledSpectrum c =
+                             dt * betap * Le / PunkRayMisAverage(r_e + r_le, lambda);
+diff --git a/src/pbrt/cpu/punkrayrecord.cpp b/src/pbrt/cpu/punkrayrecord.cpp
+index 9962c75..6d32ded 100644
+--- a/src/pbrt/cpu/punkrayrecord.cpp
++++ b/src/pbrt/cpu/punkrayrecord.cpp
+@@ -252,7 +252,7 @@ void PunkRayPathRecorder::EvaluatePixelSample(Point2i pPixel, int sampleIndex, S
+                         break;
+                     tMin = t;
+                     const Point3f p = r(t);
+-                    collide(p, ray.medium.SamplePoint(p, lambda), sigma, ray.medium);
++                    collide(p, ray.medium.SamplePoint(p, lambda, ray.time), sigma, ray.medium);
+                 }
+             }
+             }
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index 1269047..fa9d663 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -1155,12 +1155,12 @@ class PunkRayFireLight : public LightBase {
+             return {};
+         Point3f p;
+         Float pdf;
+-        if (!medium->PunkRayFireSample(brick, u, &p, &pdf))
++        if (!medium->PunkRayFireSample(brick, u, &p, &pdf, ctx.time))
+             return {};
+         const Float r2 = DistanceSquared(p, ctx.p());
+         if (r2 == 0)
+             return {};
+-        const SampledSpectrum Le = medium->PunkRayTrackLe(p, lambda);
++        const SampledSpectrum Le = medium->PunkRayTrackLe(p, lambda, ctx.time);
+         if (!Le)
+             return {};
+         const Float l = medium->PunkRayFireLength();
+@@ -1200,12 +1200,12 @@ class PunkRayFireLight : public LightBase {
+ template <typename LS>
+ PBRT_CPU_GPU inline Float PunkRayFireLightPDF(const LS &lightSampler,
+                                               const LightSampleContext &ctx, Medium medium,
+-                                              Point3f p) {
++                                              Point3f p, Float time = 0) {
+     const NanoVDBMedium *m = medium ? medium.CastOrNullptr<NanoVDBMedium>() : nullptr;
+     if (!m)
+         return 0;
+     int brick = -1;
+-    const Float pdf = m->PunkRayFirePDF(p, &brick);
++    const Float pdf = m->PunkRayFirePDF(p, &brick, time);
+     if (pdf == 0 || brick >= int(m->punkrayFireLights.size()) ||
+         !m->punkrayFireLights[brick])
+         return 0;
+diff --git a/src/pbrt/media.cpp b/src/pbrt/media.cpp
+index ff8cda1..696e934 100644
+--- a/src/pbrt/media.cpp
++++ b/src/pbrt/media.cpp
+@@ -519,12 +519,17 @@ static nanovdb::GridHandle<Buffer> readGrid(const std::string &filename,
+     return grid;
+ }
+ 
++static void PunkRayVelocityRange(const nanovdb::NanoGrid<nanovdb::Vec3f> *g,
++                                 const nanovdb::CoordBBox &b, nanovdb::Vec3f *lo,
++                                 nanovdb::Vec3f *hi);
++
+ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a,
+                              Spectrum sigma_s, Float sigmaScale, Float g,
+                              nanovdb::GridHandle<NanoVDBBuffer> dg,
+                              nanovdb::GridHandle<NanoVDBBuffer> tg, Float LeScale,
+                              Float temperatureOffset, Float temperatureScale,
+-                             Allocator alloc)
++                             Allocator alloc, nanovdb::GridHandle<NanoVDBBuffer> vg,
++                             PunkRayMediumMotion mo)
+     : renderFromMedium(renderFromMedium),
+       sigma_a_spec(sigma_a, alloc),
+       sigma_s_spec(sigma_s, alloc),
+@@ -543,7 +548,10 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+       temperatureGrid(std::move(tg)),
+       LeScale(LeScale),
+       temperatureOffset(temperatureOffset),
+-      temperatureScale(temperatureScale) {
++      temperatureScale(temperatureScale),
++      velocityGrid(std::move(vg)),
++      motion(mo),
++      motionReach(alloc) {
+     densityFloatGrid = PunkRayMediumGrid(densityGrid);
+     if (!densityFloatGrid)
+         ErrorExit("nanovdb: the density grid isn't float, half bits (int16), Fp16 or FpN.");
+@@ -566,6 +574,21 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+         bounds = Union(bounds, temperatureFloatGrid.SampledBounds());
+     }
+ 
++    if (velocityGrid) {
++        // Smoke can leave the grids' box while the shutter is open.
++        motion.velocity = velocityGrid.grid<nanovdb::Vec3f>();
++        if (!motion.velocity)
++            ErrorExit("nanovdb: the velocity grid isn't a float vector grid.");
++        nanovdb::Vec3f lo, hi;
++        PunkRayVelocityRange(motion.velocity, motion.velocity->indexBBox(), &lo, &hi);
++        for (int k = 0; k < 3; ++k) {
++            const Float a = (motion.open - motion.reference) * motion.scale,
++                        b = (motion.close - motion.reference) * motion.scale;
++            bounds.pMin[k] += std::min({Float(0), a * lo[k], a * hi[k], b * lo[k], b * hi[k]});
++            bounds.pMax[k] += std::max({Float(0), a * lo[k], a * hi[k], b * lo[k], b * hi[k]});
++        }
++    }
++
+     majorantGrid.bounds = bounds;
+ 
+     // Initialize majorantGrid
+@@ -630,11 +653,133 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
+         // cache thrashing..
+         majorantGrid.Set(x, y, z, maxValue);
+     });
++    if (motion.velocity) {
++        PunkRaySetReach();
++        PunkRaySpread(majorantGrid.voxels.data(), true);
++    }
+ 
+     LOG_VERBOSE("Finished nanovdb grid GetMaxDensityGrid()");
+ #endif
+ }
+ 
++// Every component's least and largest value over index-space box b (0 included
++// where the grid has nothing).
++static void PunkRayVelocityRange(const nanovdb::NanoGrid<nanovdb::Vec3f> *g,
++                                 const nanovdb::CoordBBox &b, nanovdb::Vec3f *lo,
++                                 nanovdb::Vec3f *hi) {
++    *lo = *hi = nanovdb::Vec3f(0.f);
++    auto acc = g->getAccessor();
++    auto add = [&](const nanovdb::Vec3f &v) {
++        for (int k = 0; k < 3; ++k) {
++            (*lo)[k] = std::min((*lo)[k], v[k]);
++            (*hi)[k] = std::max((*hi)[k], v[k]);
++        }
++    };
++    const nanovdb::CoordBBox all = g->indexBBox();
++    nanovdb::CoordBBox box;
++    for (int k = 0; k < 3; ++k) {
++        box.min()[k] = std::max(b.min()[k], all.min()[k]);
++        box.max()[k] = std::min(b.max()[k], all.max()[k]);
++    }
++    if (box.empty())
++        return;
++    // By leaf, where there is one; a tile's value holds for all of its voxels.
++    const nanovdb::Coord a(box.min()[0] & ~7, box.min()[1] & ~7, box.min()[2] & ~7);
++    for (int z = a[2]; z <= box.max()[2]; z += 8)
++        for (int y = a[1]; y <= box.max()[1]; y += 8)
++            for (int x = a[0]; x <= box.max()[0]; x += 8) {
++                const nanovdb::Coord o(x, y, z);
++                if (!acc.probeLeaf(o)) {
++                    add(acc.getValue(o));
++                    continue;
++                }
++                for (int k = std::max(z, box.min()[2]); k <= std::min(z + 7, box.max()[2]); ++k)
++                    for (int j = std::max(y, box.min()[1]); j <= std::min(y + 7, box.max()[1]); ++j)
++                        for (int i = std::max(x, box.min()[0]); i <= std::min(x + 7, box.max()[0]);
++                             ++i)
++                            add(acc.getValue(nanovdb::Coord(i, j, k)));
++            }
++}
++
++void NanoVDBMedium::PunkRaySetReach() {
++    const Point3i res = majorantGrid.res;
++    const int n = res.x * res.y * res.z;
++    const Vector3f diag = bounds.Diagonal();
++    // The velocities that can be met in each cell...
++    std::vector<nanovdb::Vec3f> lo(n), hi(n);
++    ParallelFor(0, n, [&](int64_t index) {
++        const int x = index % res.x, y = (index / res.x) % res.y, z = index / (res.x * res.y);
++        nanovdb::CoordBBox b;
++        for (int c = 0; c < 8; ++c) {
++            const Point3f p = bounds.Lerp(Point3f(Float(x + (c & 1)) / res.x,
++                                                  Float(y + ((c >> 1) & 1)) / res.y,
++                                                  Float(z + (c >> 2)) / res.z));
++            const auto i = motion.velocity->worldToIndexF(nanovdb::Vec3f(p.x, p.y, p.z));
++            const nanovdb::Coord f(int(std::floor(i[0])), int(std::floor(i[1])),
++                                   int(std::floor(i[2])));
++            b.expand(f.offsetBy(-1));
++            b.expand(f.offsetBy(2));
++        }
++        PunkRayVelocityRange(motion.velocity, b, &lo[index], &hi[index]);
++    });
++    // ... and in the cells a lookup that starts there can pass through (Source):
++    // none is further away than the largest step.
++    const Float a = (motion.open - motion.reference) * motion.scale,
++                b = (motion.close - motion.reference) * motion.scale;
++    const Float far = std::max(std::abs(a), std::abs(b));
++    nanovdb::Vec3f most(0.f);
++    for (int i = 0; i < n; ++i)
++        for (int k = 0; k < 3; ++k)
++            most[k] = std::max({most[k], -lo[i][k], hi[i][k]});
++    for (int axis = 0; axis < 3; ++axis) {
++        const int r = int(std::ceil(far * most[axis] / (diag[axis] / res[axis]) * (1 + 1e-4f)));
++        if (r == 0)
++            continue;
++        const int stride = axis == 0 ? 1 : axis == 1 ? res.x : res.x * res.y;
++        std::vector<nanovdb::Vec3f> lo0 = lo, hi0 = hi;
++        ParallelFor(0, n, [&](int64_t index) {
++            const int at[3] = {int(index % res.x), int((index / res.x) % res.y),
++                               int(index / (res.x * res.y))};
++            for (int t = std::max(-r, -at[axis]); t <= std::min(r, res[axis] - 1 - at[axis]); ++t)
++                for (int k = 0; k < 3; ++k) {
++                    lo[index][k] = std::min(lo[index][k], lo0[index + t * stride][k]);
++                    hi[index][k] = std::max(hi[index][k], hi0[index + t * stride][k]);
++                }
++        });
++    }
++    motionReach.resize(n);
++    ParallelFor(0, n, [&](int64_t index) {
++        const int at[3] = {int(index % res.x), int((index / res.x) % res.y),
++                           int(index / (res.x * res.y))};
++        for (int k = 0; k < 3; ++k) {
++            const Float cell = diag[k] / res[k];
++            // (p - v dt, for every dt between a and b.)
++            const Float l = lo[index][k], h = hi[index][k];
++            const Float back = std::max({Float(0), a * l, a * h, b * l, b * h}) / cell;
++            const Float ahead = -std::min({Float(0), a * l, a * h, b * l, b * h}) / cell;
++            // The still cells' values hold a voxel around them: rounding is no matter.
++            motionReach[index].lo[k] = std::max(0, at[k] - int(std::ceil(back)));
++            motionReach[index].hi[k] = std::min(res[k] - 1, at[k] + int(std::ceil(ahead)));
++        }
++    });
++}
++
++void NanoVDBMedium::PunkRaySpread(float *cells, bool largest) const {
++    const Point3i res = majorantGrid.res;
++    const std::vector<float> still(cells, cells + motionReach.size());
++    ParallelFor(0, motionReach.size(), [&](int64_t index) {
++        const PunkRayCellRange &r = motionReach[index];
++        float v = still[index];
++        for (int z = r.lo[2]; z <= r.hi[2]; ++z)
++            for (int y = r.lo[1]; y <= r.hi[1]; ++y)
++                for (int x = r.lo[0]; x <= r.hi[0]; ++x) {
++                    const float w = still[x + res.x * (y + res.y * z)];
++                    v = largest ? std::max(v, w) : std::min(v, w);
++                }
++        cells[index] = v;
++    });
++}
++
+ std::string NanoVDBMedium::ToString() const {
+     return StringPrintf("[ NanoVDBMedium bounds: %s LeScale: %f "
+                         "temperatureOffset: %f temperatureScale: %f (grids elided) ]",
+@@ -675,9 +820,60 @@ NanoVDBMedium *NanoVDBMedium::Create(const ParameterDictionary &parameters,
+         sigma_s = alloc.new_object<ConstantSpectrum>(1.f);
+     Float sigmaScale = parameters.GetOneFloat("scale", 1.f);
+ 
++    // Motion blur. "velocityscale" x the vectors of "velocityname" is the
++    // distance covered per unit of ray time, in the medium's own space; the
++    // grids hold at time "punkrayreference". "punkraymotion" holds n matrices
++    // (16 numbers each, in the order of Transform), the medium's own move
++    // relative to the current transformation at the n "punkraymotiontimes".
++    // "punkrayshutter" is the first and last ray time that occurs.
++    PunkRayMediumMotion motion;
++    nanovdb::GridHandle<NanoVDBBuffer> velocityGrid;
++    const std::vector<Float> shutter = parameters.GetFloatArray("punkrayshutter");
++    motion.scale = parameters.GetOneFloat("velocityscale", 0.f);
++    motion.reference = parameters.GetOneFloat("punkrayreference", 0.f);
++    const std::string velocityName = parameters.GetOneString("velocityname", "velocity");
++    if (motion.scale != 0) {
++        if (shutter.size() != 2 || !(shutter[0] <= shutter[1]))
++            ErrorExit(loc, "\"velocityscale\" needs \"punkrayshutter\" [open close].");
++        motion.open = shutter[0];
++        motion.close = shutter[1];
++        NanoVDBBuffer buf(alloc);
++        try {
++            velocityGrid = nanovdb::io::readGrid<NanoVDBBuffer>(filename, velocityName, 0, buf);
++        } catch (const std::exception &e) {
++            ErrorExit("nanovdb: %s: %s", filename, e.what());
++        }
++        if (!velocityGrid) {
++            Warning(loc, "%s: no \"%s\" grid: no motion blur from velocities.", filename,
++                    velocityName);
++            motion.scale = 0;
++        }
++    }
++    const std::vector<Float> times = parameters.GetFloatArray("punkraymotiontimes"),
++                             matrices = parameters.GetFloatArray("punkraymotion");
++    if (!times.empty()) {
++        if (times.size() < 2 || matrices.size() != 16 * times.size())
++            ErrorExit(loc, "\"punkraymotion\": 16 numbers for each of two or more times.");
++        motion.n = int(times.size()) - 1;
++        AnimatedTransform *path = alloc.allocate_object<AnimatedTransform>(motion.n);
++        Float *ends = alloc.allocate_object<Float>(motion.n);
++        auto at = [&](int i) {
++            return Transpose(Transform(SquareMatrix<4>(pstd::MakeConstSpan(&matrices[16 * i], 16))));
++        };
++        for (int i = 0; i < motion.n; ++i) {
++            if (!(times[i] < times[i + 1]))
++                ErrorExit(loc, "\"punkraymotiontimes\" must ascend.");
++            alloc.construct(&path[i], at(i), times[i], at(i + 1), times[i + 1]);
++            ends[i] = times[i + 1];
++        }
++        motion.path = path;
++        motion.pathEnd = ends;
++    }
++
+     NanoVDBMedium *m = alloc.new_object<NanoVDBMedium>(
+         renderFromMedium, sigma_a, sigma_s, sigmaScale, g, std::move(densityGrid),
+-        std::move(temperatureGrid), LeScale, temperatureOffset, temperatureScale, alloc);
++        std::move(temperatureGrid), LeScale, temperatureOffset, temperatureScale, alloc,
++        std::move(velocityGrid), motion);
+ 
+     // CLOSUREPLAN V5: the particles' diameter ("particlesizescale" x its values
+     // are micrometres).
+@@ -789,14 +985,11 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+     pyro.nullSigma = 4 / std::max<Float>(cell, 1e-6f);
+     int gridSize = majorantGrid.res.x * majorantGrid.res.y * majorantGrid.res.z;
+     std::vector<Float> fireWeight(gridSize, 0.f);  // P6.2
+-    ParallelFor(0, gridSize, [&](size_t index) {
++    std::vector<float> hottest(pyro.fire ? gridSize : 0);
++    ParallelFor(0, hottest.size(), [&](size_t index) {
+         int x = index % majorantGrid.res.x;
+         int y = (index / majorantGrid.res.x) % majorantGrid.res.y;
+         int z = index / (majorantGrid.res.x * majorantGrid.res.y);
+-        Float v = majorantGrid.Lookup(x, y, z);
+-        if (pyro.densityHi > pyro.densityLo)
+-            v = Clamp((v - pyro.densityLo) / (pyro.densityHi - pyro.densityLo), 0, 1);
+-        if (pyro.fire) {
+             Bounds3f wb(bounds.Lerp(Point3f(Float(x) / majorantGrid.res.x,
+                                             Float(y) / majorantGrid.res.y,
+                                             Float(z) / majorantGrid.res.z)),
+@@ -814,8 +1007,20 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+             int ny1 = std::min(int(i1[1] + 1), bbox.max()[1]);
+             int nz0 = std::max(int(i0[2] - 1), bbox.min()[2]);
+             int nz1 = std::min(int(i1[2] + 1), bbox.max()[2]);
+-            float tMax = temperatureFloatGrid.Max({nx0, ny0, nz0}, {nx1, ny1, nz1},
+-                                                  -Infinity);
++            hottest[index] = temperatureFloatGrid.Max({nx0, ny0, nz0}, {nx1, ny1, nz1},
++                                                      -Infinity);
++    });
++    if (motion.velocity && pyro.fire)
++        PunkRaySpread(hottest.data(), true);
++    ParallelFor(0, gridSize, [&](size_t index) {
++        int x = index % majorantGrid.res.x;
++        int y = (index / majorantGrid.res.x) % majorantGrid.res.y;
++        int z = index / (majorantGrid.res.x * majorantGrid.res.y);
++        Float v = majorantGrid.Lookup(x, y, z);
++        if (pyro.densityHi > pyro.densityLo)
++            v = Clamp((v - pyro.densityLo) / (pyro.densityHi - pyro.densityLo), 0, 1);
++        if (pyro.fire) {
++            const float tMax = hottest[index];
+             // (Hot soot glows; where there is none nothing does. pyro.tempScale > 0.)
+             if (pyro.soot ? v > 0 && (tMax - pyro.tempOffset) * pyro.tempScale > PunkRayGlowMin
+                           : tMax > pyro.intLo) {
+@@ -853,6 +1058,14 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+                 Point3f((x + fx) / res.x, (y + fy) / res.y, (z + fz) / res.z));
+             return nanovdb::Vec3<float>(q.x, q.y, q.z);
+         };
++        // (Moving: each point at its own time, over the whole shutter.)
++        auto atTime = [&](nanovdb::Vec3<float> q, int s) {
++            if (!motion.velocity)
++                return q;
++            const Point3f y = motion.Source(Point3f(q[0], q[1], q[2]),
++                                            Lerp(RadicalInverse(0, s + 1), motion.open, motion.close));
++            return nanovdb::Vec3<float>(y.x, y.y, y.z);
++        };
+         ParallelFor(0, cells.size(), [&](size_t k) {
+                 const int i = cells[k];
+                 const int x = i % res.x, y = (i / res.x) % res.y, z = i / (res.x * res.y);
+@@ -861,7 +1074,7 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+                     const nanovdb::Vec3<float> q =
+                         cellPoint(x, y, z, (s % 4 + 0.5f) / 4, ((s / 4) % 4 + 0.5f) / 4,
+                                   (s / 16 + 0.5f) / 4);
+-                    sum += PunkRayFireWeight(q);
++                    sum += PunkRayFireWeight(atTime(q, s));
+                 }
+                 weights[k] = Float(sum / 64);
+             });
+@@ -878,7 +1091,8 @@ void NanoVDBMedium::SetPyro(const PunkRayPyro &p) {
+                     const nanovdb::Vec3<float> q = cellPoint(
+                         x, y, z, (s & 1) ? 0.75f : 0.25f, (s & 2) ? 0.75f : 0.25f,
+                         (s & 4) ? 0.75f : 0.25f);
+-                    Float d = densityFloatGrid.Sample(densityFloatGrid.worldToIndexF(q));
++                    Float d = densityFloatGrid.Sample(
++                        densityFloatGrid.worldToIndexF(atTime(q, s)));
+                     if (pyro.densityHi > pyro.densityLo)
+                         d = Clamp((d - pyro.densityLo) / (pyro.densityHi - pyro.densityLo),
+                                   0, 1);
+@@ -1012,7 +1226,7 @@ void NanoVDBMedium::PunkRaySetSizes(const PunkRayPhaseSetup &setup, Float toMicr
+     std::vector<float> least(cells, Infinity), most(cells, 0);
+     ParallelFor(0, cells, [&](int64_t index) {
+         const int x = index % res.x, y = (index / res.x) % res.y, z = index / (res.x * res.y);
+-        if (majorantGrid.Lookup(x, y, z) <= 0)
++        if (motionReach.empty() && majorantGrid.Lookup(x, y, z) <= 0)
+             return;
+         nanovdb::Coord lo, hi;
+         for (int c = 0; c < 8; ++c) {
+@@ -1031,6 +1245,10 @@ void NanoVDBMedium::PunkRaySetSizes(const PunkRayPhaseSetup &setup, Float toMicr
+         least[index] *= toMicrometres * (1 - 1e-5f);
+         most[index] *= toMicrometres * (1 + 1e-5f);
+     });
++    if (!motionReach.empty()) {
++        PunkRaySpread(least.data(), false);
++        PunkRaySpread(most.data(), true);
++    }
+     float all[2] = {Infinity, 0};
+     for (int i = 0; i < cells; ++i) {
+         all[0] = std::min(all[0], least[i]);
+diff --git a/src/pbrt/media.h b/src/pbrt/media.h
+index dd8d967..b482160 100644
+--- a/src/pbrt/media.h
++++ b/src/pbrt/media.h
+@@ -340,12 +340,13 @@ class HomogeneousMedium {
+     PBRT_CPU_GPU
+     Float PunkRayTrackMergeLength() const { return Infinity; }
+     PBRT_CPU_GPU
+-    SampledSpectrum PunkRayTrackLe(Point3f, const SampledWavelengths &lambda) const {
++    SampledSpectrum PunkRayTrackLe(Point3f, const SampledWavelengths &lambda, Float = 0) const {
+         return Le_spec.Sample(lambda);
+     }
+ 
+     PBRT_CPU_GPU
+-    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
++    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda,
++                                 Float = 0) const {
+         SampledSpectrum sigma_a = sigma_a_spec.Sample(lambda);
+         SampledSpectrum sigma_s = sigma_s_spec.Sample(lambda);
+         SampledSpectrum Le = glowPerLength ? SampledSpectrum(0.f) : Le_spec.Sample(lambda);
+@@ -412,7 +413,8 @@ class GridMedium {
+     bool IsEmissive() const { return isEmissive; }
+ 
+     PBRT_CPU_GPU
+-    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
++    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda,
++                                 Float = 0) const {
+         // Sample spectra for grid medium $\sigmaa$ and $\sigmas$
+         SampledSpectrum sigma_a = sigma_a_spec.Sample(lambda);
+         SampledSpectrum sigma_s = sigma_s_spec.Sample(lambda);
+@@ -519,7 +521,8 @@ class RGBGridMedium {
+     bool IsEmissive() const { return LeGrid && LeScale > 0; }
+ 
+     PBRT_CPU_GPU
+-    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
++    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda,
++                                 Float = 0) const {
+         p = renderFromMedium.ApplyInverse(p);
+         p = Point3f(bounds.Offset(p));
+         // Compute $\sigmaa$ and $\sigmas$ for _RGBGridMedium_
+@@ -621,7 +624,8 @@ class CloudMedium {
+     bool IsEmissive() const { return false; }
+ 
+     PBRT_CPU_GPU
+-    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
++    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda,
++                                 Float = 0) const {
+         // Compute sampled spectra for cloud $\sigmaa$ and $\sigmas$ at _p_
+         Float density = Density(renderFromMedium.ApplyInverse(p));
+         SampledSpectrum sigma_a = density * sigma_a_spec.Sample(lambda);
+@@ -975,6 +979,53 @@ struct PunkRayParticleSizes {
+     }
+ };
+ 
++// Motion blur: a medium's velocities ("velocityname") and its own moving
++// transform ("punkraymotion"). `scale` turns a velocity into medium-space
++// distance per unit of ray time; the grids hold at time `reference`, and rays
++// have times in [open, close].
++struct PunkRayMediumMotion {
++    const nanovdb::NanoGrid<nanovdb::Vec3f> *velocity = nullptr;
++    Float scale = 0, reference = 0, open = 0, close = 0;
++    int n = 0;  // pieces of the transform's path, each over its own time
++    const AnimatedTransform *path = nullptr;
++    const Float *pathEnd = nullptr;
++
++    // Where what is at medium-space p at `time` was at the reference time: the
++    // y with y + v(y) x dt = p, as points move in a mesh's velocity blur.
++    PBRT_CPU_GPU
++    Point3f Source(Point3f p, Float time) const {
++        const Float dt = (time - reference) * scale;
++        if (!velocity || dt == 0)
++            return p;
++        const auto acc = velocity->getAccessor();
++        const auto sampler =
++            nanovdb::SampleFromVoxels<std::remove_const_t<decltype(acc)>, 1, false>(acc);
++        Point3f y = p;
++        for (int i = 0; i < 4; ++i) {
++            const nanovdb::Vec3f v =
++                sampler(velocity->worldToIndexF(nanovdb::Vec3f(y.x, y.y, y.z)));
++            const Point3f next(p.x - dt * v[0], p.y - dt * v[1], p.z - dt * v[2]);
++            const bool same = next == y;
++            y = next;
++            if (same)
++                break;
++        }
++        return y;
++    }
++    // The medium's own move: medium space at the reference from that at `time`.
++    PBRT_CPU_GPU
++    Transform Moved(Float time) const {
++        int i = 0;
++        while (i + 1 < n && time > pathEnd[i])
++            ++i;
++        return path[i].Interpolate(time);
++    }
++};
++
++struct PunkRayCellRange {
++    int16_t lo[3], hi[3];  // both inclusive
++};
++
+ class NanoVDBMedium {
+   public:
+     // Punk Ray (PERFPLAN P13.5): "punkraylimitset", see PunkRayMediumLimitSet.
+@@ -1004,7 +1055,8 @@ class NanoVDBMedium {
+     NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a, Spectrum sigma_s,
+                   Float sigmaScale, Float g, nanovdb::GridHandle<NanoVDBBuffer> dg,
+                   nanovdb::GridHandle<NanoVDBBuffer> tg, Float LeScale,
+-                  Float temperatureOffset, Float temperatureScale, Allocator alloc);
++                  Float temperatureOffset, Float temperatureScale, Allocator alloc,
++                  nanovdb::GridHandle<NanoVDBBuffer> vg = {}, PunkRayMediumMotion motion = {});
+ 
+     PBRT_CPU_GPU
+     bool IsEmissive() const {
+@@ -1022,13 +1074,14 @@ class NanoVDBMedium {
+     void PunkRaySetSoot(const PunkRayPhaseSetup &setup, const FileLoc *loc);
+ 
+     PBRT_CPU_GPU
+-    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda) const {
++    MediumProperties SamplePoint(Point3f p, const SampledWavelengths &lambda,
++                                 Float time = 0) const {
+         // Sample spectra for grid $\sigmaa$ and $\sigmas$
+         SampledSpectrum sigma_a = sigma_a_spec.Sample(lambda);
+         SampledSpectrum sigma_s = sigma_s_spec.Sample(lambda);
+ 
+         // Scale scattering coefficients by medium density at _p_
+-        p = renderFromMedium.ApplyInverse(p);
++        p = PunkRaySource(p, time);
+ 
+         nanovdb::Vec3<float> pIndex =
+             densityFloatGrid.worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z));
+@@ -1067,6 +1120,8 @@ class NanoVDBMedium {
+                                   const SampledWavelengths &lambda) const {
+         // Transform ray to medium's space and compute bounds overlap
+         ray = renderFromMedium.ApplyInverse(ray, &raytMax);
++        if (motion.n > 0)
++            ray = motion.Moved(ray.time).ApplyInverse(ray, &raytMax);
+         Float tMin, tMax;
+         if (!bounds.IntersectP(ray.o, ray.d, raytMax, &tMin, &tMax))
+             return {};
+@@ -1096,8 +1151,9 @@ class NanoVDBMedium {
+     // PERFPLAN P6: fire emission per unit length at a render-space point, for
+     // SampleT_maj's track-length emission in emissive segments.
+     PBRT_CPU_GPU
+-    SampledSpectrum PunkRayTrackLe(Point3f p, const SampledWavelengths &lambda) const {
+-        return PyroLe(renderFromMedium.ApplyInverse(p), lambda);
++    SampledSpectrum PunkRayTrackLe(Point3f p, const SampledWavelengths &lambda,
++                                   Float time = 0) const {
++        return PyroLe(PunkRaySource(p, time), lambda);
+     }
+ 
+     // PERFPLAN P6.2: fire as lights (PunkRayFireLight), one per brick of
+@@ -1109,7 +1165,7 @@ class NanoVDBMedium {
+         return pyro.on && pyro.fire ? int(fireBrickPower.size()) : 0;
+     }
+     PBRT_CPU_GPU
+-    bool PunkRayFireSample(int brick, Point2f u, Point3f *p, Float *pdf) const {
++    bool PunkRayFireSample(int brick, Point2f u, Point3f *p, Float *pdf, Float time = 0) const {
+         int lo = fireBrickStart[brick], hi = fireBrickStart[brick + 1] - 1;
+         if (hi < lo)
+             return false;
+@@ -1131,17 +1187,30 @@ class NanoVDBMedium {
+         // Third coordinate: hashed from the two (uniform; the pdf is the cell's).
+         const Float w = Float(Hash(u[0], u[1]) & 0xffffff) / Float(1 << 24);
+         const Point3f q((x + uRemapped) / res.x, (y + u[1]) / res.y, (z + w) / res.z);
+-        *p = renderFromMedium(majorantGrid.bounds.Lerp(q));
++        *p = majorantGrid.bounds.Lerp(q);
+         *pdf = pmf / fireCellVolume;
++        if (motion.n > 0) {
++            const Transform moved = motion.Moved(time);
++            *p = moved(*p);
++            *pdf /= PunkRayVolumeScale(moved);
++        }
++        *p = renderFromMedium(*p);
+         return true;
+     }
+     // The pdf of render-space point p in its brick's light (0 outside fire
+     // cells), and the brick.
+     PBRT_CPU_GPU
+-    Float PunkRayFirePDF(Point3f p, int *brick) const {
++    Float PunkRayFirePDF(Point3f p, int *brick, Float time = 0) const {
+         if (fireCellBrick.size() == 0)
+             return 0;
+-        const Vector3f o = majorantGrid.bounds.Offset(renderFromMedium.ApplyInverse(p));
++        p = renderFromMedium.ApplyInverse(p);
++        Float scale = 1;
++        if (motion.n > 0) {
++            const Transform moved = motion.Moved(time);
++            p = moved.ApplyInverse(p);
++            scale = PunkRayVolumeScale(moved);
++        }
++        const Vector3f o = majorantGrid.bounds.Offset(p);
+         const Point3i res = majorantGrid.res;
+         const int x = int(o.x * res.x), y = int(o.y * res.y), z = int(o.z * res.z);
+         if (x < 0 || y < 0 || z < 0 || x >= res.x || y >= res.y || z >= res.z)
+@@ -1151,13 +1220,20 @@ class NanoVDBMedium {
+             return 0;
+         *brick = fireCellBrick[k];
+         const Float c0 = k > fireBrickStart[*brick] ? fireCdf[k - 1] : 0;
+-        return (fireCdf[k] - c0) / fireCellVolume;
++        return (fireCdf[k] - c0) / (fireCellVolume * scale);
+     }
+     // The MIS length scale: a fire cell's edge (render space).
+     PBRT_CPU_GPU Float PunkRayFireLength() const { return fireLength; }
+     Float PunkRayFirePower(int brick) const { return fireBrickPower[brick]; }
+     Bounds3f PunkRayFireBounds(int brick) const {
+-        return renderFromMedium(fireBrickBounds[brick]);
++        Bounds3f b = fireBrickBounds[brick];
++        if (motion.n > 0) {
++            Bounds3f all;
++            for (int i = 0; i < motion.n; ++i)
++                all = Union(all, motion.path[i].MotionBounds(b));
++            b = all;
++        }
++        return renderFromMedium(b);
+     }
+     // The PunkRayFireLight of each brick (keys: compared, never read).
+     pstd::vector<const void *> punkrayFireLights;
+@@ -1171,6 +1247,27 @@ class NanoVDBMedium {
+     void PunkRaySetFireCellVolume();
+ 
+   private:
++    // The medium-space point whose grid values hold at render-space p at `time`.
++    PBRT_CPU_GPU
++    Point3f PunkRaySource(Point3f p, Float time) const {
++        p = renderFromMedium.ApplyInverse(p);
++        if (motion.n > 0)
++            p = motion.Moved(time).ApplyInverse(p);
++        return motion.velocity ? motion.Source(p, time) : p;
++    }
++    PBRT_CPU_GPU
++    static Float PunkRayVolumeScale(const Transform &t) {
++        const SquareMatrix<4> &m = t.GetMatrix();
++        return std::abs(m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
++                        m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++                        m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]));
++    }
++    // With velocities: each of the majorant's cells gets the largest (or
++    // smallest) value of every cell whose contents can be in it while the
++    // shutter is open.
++    void PunkRaySpread(float *cells, bool largest) const;
++    void PunkRaySetReach();
++
+     // In micrometres, at a point in the medium's space.
+     PBRT_CPU_GPU
+     Float PunkRayDiameter(Point3f p) const {
+@@ -1314,6 +1411,10 @@ class NanoVDBMedium {
+     nanovdb::GridHandle<NanoVDBBuffer> sizeGrid;
+     PunkRayMediumGrid sizeFloatGrid;
+     PunkRayParticleSizes sizes;
++    nanovdb::GridHandle<NanoVDBBuffer> velocityGrid;
++    PunkRayMediumMotion motion;
++    // By majorant cell, the cells (first and last, x y z) its contents come from.
++    pstd::vector<PunkRayCellRange> motionReach;
+ };
+ 
+ PBRT_CPU_GPU inline bool PhaseFunction::PunkRayIsSpectral() const {
+@@ -1361,8 +1462,8 @@ PBRT_CPU_GPU inline pstd::optional<RayMajorantSegment> RayMajorantIterator::Next
+ }
+ 
+ PBRT_CPU_GPU inline MediumProperties Medium::SamplePoint(Point3f p,
+-                                            const SampledWavelengths &lambda) const {
+-    auto sample = [&](auto ptr) { return ptr->SamplePoint(p, lambda); };
++                                            const SampledWavelengths &lambda, Float time) const {
++    auto sample = [&](auto ptr) { return ptr->SamplePoint(p, lambda, time); };
+     return Dispatch(sample);
+ }
+ 
+@@ -1450,7 +1551,7 @@ struct PunkRayTrackRun {
+         if constexpr (active) {
+             if (len > 0) {
+                 const Point3f p = ray(t);
+-                const SampledSpectrum Le = medium->PunkRayTrackLe(p, lambda);
++                const SampledSpectrum Le = medium->PunkRayTrackLe(p, lambda, ray.time);
+                 if (Le)
+                     emission(p, Le, len, T);
+                 len = 0;
+@@ -1520,7 +1621,7 @@ PBRT_CPU_GPU SampledSpectrum SampleT_maj(Ray ray, Float tMax, Float u, RNG &rng,
+                     run.Add(tMin, t, T_maj, seg->sigma_maj, rng);
+                 run.Flush(medium, ray, lambda, emission);
+                 T_maj *= FastExp(-(t - tMin) * seg->sigma_maj);
+-                MediumProperties mp = medium->SamplePoint(ray(t), lambda);
++                MediumProperties mp = medium->SamplePoint(ray(t), lambda, ray.time);
+                 if (!callback(ray(t), mp, seg->sigma_maj, T_maj)) {
+                     // Returning out of doubly-nested while loop is not as good perf. wise
+                     // on the GPU vs using "done" here.
+diff --git a/src/pbrt/punkraymediaset.h b/src/pbrt/punkraymediaset.h
+index e0e6e26..44db0ad 100644
+--- a/src/pbrt/punkraymediaset.h
++++ b/src/pbrt/punkraymediaset.h
+@@ -355,8 +355,8 @@ PBRT_CPU_GPU SampledSpectrum PunkRaySampleT_maj(Ray ray, Float tMax, Float u, RN
+             const Medium m = table.entries[runs[emitter].index].medium;
+             const Point3f p = ray(tEmit);
+             const SampledSpectrum Le = m.Is<HomogeneousMedium>()
+-                                           ? m.Cast<HomogeneousMedium>()->PunkRayTrackLe(p, lambda)
+-                                           : m.Cast<NanoVDBMedium>()->PunkRayTrackLe(p, lambda);
++                                           ? m.Cast<HomogeneousMedium>()->PunkRayTrackLe(p, lambda, ray.time)
++                                           : m.Cast<NanoVDBMedium>()->PunkRayTrackLe(p, lambda, ray.time);
+             *which = m;
+             if (Le)
+                 emission(p, Le, len, TEmit);
+@@ -433,7 +433,7 @@ PBRT_CPU_GPU SampledSpectrum PunkRaySampleT_maj(Ray ray, Float tMax, Float u, RN
+             }
+             const PunkRayMajorantRun &r = runs[hit];
+             *which = table.entries[r.index].medium;
+-            const MediumProperties mp = which->SamplePoint(ray(t), lambda);
++            const MediumProperties mp = which->SamplePoint(ray(t), lambda, ray.time);
+             if (!callback(ray(t), mp, r.seg.sigma_maj, T_maj))
+                 return SampledSpectrum(1.f);
+             T_maj = SampledSpectrum(1.f);
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index 0e7fd19..bc265fb 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -199,7 +199,7 @@ void WavefrontPathIntegrator::PunkRaySampleMedia(int wavefrontDepth) {
+                     SampledSpectrum r_le(0.f);
+                     if (w.depth > 0 && !w.specularBounce)
+                         r_le = r_l * T_maj / T_maj[0] *
+-                               PunkRayFireLightPDF(lightSampler, w.prevIntrCtx, which, p);
++                               PunkRayFireLightPDF(lightSampler, w.prevIntrCtx, which, p, ray.time);
+                     if (r_e)
+                         emits();
+                     if (r_e)
+-- 
+2.43.0
+

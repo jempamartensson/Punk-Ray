@@ -1,0 +1,38 @@
+From c463b0058b27bd975cfea4f4cfbb7b1be0b11907 Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 2 Jan 2027 10:36:19 +0100
+Subject: [PATCH] Wavefront: rays keep their time past a medium's edge
+
+Moving objects seen through or behind a volume were rendered at time 0 on the
+CPU wavefront and the GPU.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/wavefront/media.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index ed31089..0e7fd19 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -277,7 +277,7 @@ void WavefrontPathIntegrator::PunkRaySampleMedia(int wavefrontDepth) {
+                         w.emitterTri, w.pv});
+                     return;
+                 }
+-                Interaction intr(w.pi, w.n);
++                Interaction intr(w.pi, w.n, ray.time);
+                 intr.mediumInterface = &w.mediumInterface;
+                 Ray newRay = intr.SpawnRay(ray.d);
+                 nextRayQueue->PushIndirectRay(
+@@ -291,7 +291,7 @@ void WavefrontPathIntegrator::PunkRaySampleMedia(int wavefrontDepth) {
+             Float etaOuter = 1;
+             if (Medium m; PunkRayNestPass(punkrayNest, w.pixelIndex, w.nest, material, lambda,
+                                           own, ray.medium, &etaOuter, &m)) {
+-                Interaction intr(w.pi, w.n);
++                Interaction intr(w.pi, w.n, ray.time);
+                 intr.mediumInterface = &w.mediumInterface;
+                 Ray newRay = intr.SpawnRay(ray.d);
+                 if constexpr (!MediaSets)
+-- 
+2.43.0
+

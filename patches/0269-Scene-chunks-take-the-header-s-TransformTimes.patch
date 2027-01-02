@@ -1,0 +1,219 @@
+From 224da04644743af2bcce19fb801f7870ef8f8dbf Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 2 Jan 2027 10:36:19 +0100
+Subject: [PATCH] Scene chunks take the header's TransformTimes
+
+Moving shapes and instances sent in chunks (the delegate's normal route) spanned
+times 0 to 1 whatever the shutter: with a centred half-frame shutter they blurred
+over about a quarter of the way. Test PunkRayAPI.ChunkTransformTimes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/pbrt/punkrayapi_test.cpp | 83 ++++++++++++++++++++++++++++++++++++
+ src/pbrt/punkraybuilder.cpp  | 23 +++++++++-
+ src/pbrt/punkraybuilder.h    |  3 +-
+ 3 files changed, 107 insertions(+), 2 deletions(-)
+
+diff --git a/src/pbrt/punkrayapi_test.cpp b/src/pbrt/punkrayapi_test.cpp
+index 216a1d9..fb16e1b 100644
+--- a/src/pbrt/punkrayapi_test.cpp
++++ b/src/pbrt/punkrayapi_test.cpp
+@@ -5015,6 +5015,89 @@ TEST(PunkRayAPI, ChunkSplats) {
+     unsetenv("PUNKRAY_PROMOTE");
+ }
+ 
++// Chunks take the header's TransformTimes: a moving shape and a moving instance render
++// as the same scene in one text, also after the shutter alone has changed.
++TEST(PunkRayAPI, ChunkTransformTimes) {
++    if (!PunkRayCacheAcrossWorlds())
++        return;
++    const std::string dir = (std::filesystem::temp_directory_path() /
++                             StringPrintf("punkray_chunktimes_%d", getpid()))
++                                .string();
++    std::filesystem::create_directories(dir);
++    auto header = [&](float a, float b) {
++        return StringPrintf(R"(Film "rgb" "integer xresolution" 32 "integer yresolution" 24 "string filename" "%s/f.pfm"
++Sampler "independent" "integer pixelsamples" 16
++Integrator "volpath" "integer maxdepth" 1
++TransformTimes %f %f
++Transform [1 0 0 0  0 1 0 0  0 0 1 0  0 0 4 1]
++Camera "perspective" "float fov" 45 "float shutteropen" %f "float shutterclose" %f
++)",
++                            dir.c_str(), a, b, a, b);
++    };
++    const std::string move =
++        "ActiveTransform StartTime Transform [1 0 0 0 0 1 0 0 0 0 1 0 -1 %Y 0 1] "
++        "ActiveTransform EndTime Transform [1 0 0 0 0 1 0 0 0 0 1 0 1 %Y 0 1] "
++        "ActiveTransform All ";
++    auto at = [&](const char *y) {
++        std::string m = move;
++        for (size_t i; (i = m.find("%Y")) != std::string::npos;)
++            m.replace(i, 2, y);
++        return m;
++    };
++    const std::string quad =
++        "Shape \"bilinearmesh\" \"point3 P\" [-.3 -.3 0 .3 -.3 0 -.3 .3 0 .3 .3 0]\n";
++    const std::vector<api::ChunkScene::Chunk> list = {
++        {"light", "LightSource \"infinite\" \"rgb L\" [1 1 1]\n"},
++        {"shape", "AttributeBegin " + at(".6") + "Material \"diffuse\"\n" + quad +
++                      "AttributeEnd\n"},
++        {"inst", "ObjectBegin \"o\"\nMaterial \"diffuse\"\n" + quad +
++                     "ObjectEnd\nAttributeBegin " + at("-.6") +
++                     "ObjectInstance \"o\"\nAttributeEnd\n"}};
++    api::SceneOptions opts;
++    opts.device = Options->useGPU ? "gpu" : "cpu";
++    api::Status st;
++    auto render = [&](api::Scene &scene) {
++        Options->imageFile = dir + "/a.pfm";
++        EXPECT_TRUE(scene.Commit().ok);
++        EXPECT_TRUE(scene.Render(nullptr).ok);
++        EXPECT_TRUE(scene.Wait().ok);
++        ImageAndMetadata im = Image::Read(dir + "/a.pfm");
++        std::vector<float> v;
++        for (int y = 0; y < 24; ++y)
++            for (int x = 0; x < 32; ++x)
++                v.push_back(im.image.GetChannel({x, y}, 0));
++        return v;
++    };
++    std::unique_ptr<api::Scene> kept = api::Scene::Create(opts, &st);
++    ASSERT_TRUE(bool(kept)) << st.message;
++    api::ChunkScene chunks(*kept, "srgb");
++    std::vector<std::vector<float>> images;
++    for (const std::pair<float, float> &t : {std::pair<float, float>{-.25f, .25f}, {0.f, .1f}, {-.25f, .25f}}) {
++        // (The second keeps the chunks' text: only the header says so.)
++        ASSERT_TRUE(chunks.Update(header(t.first, t.second), list).ok);
++        images.push_back(render(*kept));
++        punkrayWorldFromRender.reset();
++        std::unique_ptr<api::Scene> cold = api::Scene::Create(opts, &st);
++        ASSERT_TRUE(bool(cold)) << st.message;
++        api::TextScene text(*cold, "srgb");
++        std::string all = header(t.first, t.second) + "WorldBegin\n";
++        for (const auto &c : list)
++            all += c.key == "light" ? c.text : "AttributeBegin\n" + c.text + "AttributeEnd\n";
++        ASSERT_TRUE(text.Update(all).ok);
++        const std::vector<float> right = render(*cold);
++        double off = 0, sum = 0;
++        for (size_t i = 0; i < right.size(); ++i) {
++            off += std::abs(images.back()[i] - right[i]);
++            sum += right[i];
++        }
++        EXPECT_LT(off, 1e-3 * sum) << t.first << " " << t.second;
++        punkrayWorldFromRender.reset();
++    }
++    EXPECT_EQ(images[0], images[2]);
++    Options->imageFile.clear();
++    std::filesystem::remove_all(dir);
++}
++
+ TEST(PunkRayAPI, ChunkFileRewrite) {
+     if (!PunkRayCacheAcrossWorlds())
+         return;
+diff --git a/src/pbrt/punkraybuilder.cpp b/src/pbrt/punkraybuilder.cpp
+index 2c4c24c..1522ecb 100644
+--- a/src/pbrt/punkraybuilder.cpp
++++ b/src/pbrt/punkraybuilder.cpp
+@@ -914,6 +914,14 @@ bool TextScene::CanUpdate(std::string_view text) const {
+     return worldText == world;
+ }
+ 
++// A view's TransformTimes: the times of every two-key transform, the world's too.
++static std::string ViewTimes(std::string_view view) {
++    const size_t at = view.find("TransformTimes");
++    return at == std::string_view::npos
++               ? std::string()
++               : std::string(view.substr(at, view.find('\n', at) - at));
++}
++
+ Status TextScene::Replace(std::string_view text) {
+     sent = false;
+     camera = {};
+@@ -927,6 +935,10 @@ Status TextScene::Update(std::string_view text) {
+     Split(text, &view, &worldText);
+     if (sent && worldText != world)
+         return Status::Error("TextScene: the world changed (Replace takes it).");
++    std::string newTimes = ViewTimes(view);
++    if (sent && newTimes != times && worldText.find("ActiveTransform") != std::string::npos)
++        return Replace(text);
++    times = std::move(newTimes);
+     const bool first = !sent;
+     sent = false;  // (until this update succeeds)
+     SceneBuilder b(scene, colorSpace);
+@@ -1229,8 +1241,11 @@ struct ChunkScene::Impl {
+         std::vector<Buffer> buffers;
+         std::vector<ChunkOp> ops;
+         std::set<std::string> used, defined;
++        bool moves = false;  // has two-key transforms, which take the header's times
++        std::pair<Float, Float> times;
+     };
+     std::map<std::string, Kept> chunks;
++    std::pair<Float, Float> times{0, 1};  // the header's TransformTimes
+     Stats stats;
+ 
+     Impl(SceneInterface &scene, std::string colorSpace)
+@@ -1244,6 +1259,7 @@ struct ChunkScene::Impl {
+             return s;
+         if (Status s = b.Finish(); !s)
+             return s;
++        times = b.Times();
+         if (b.Camera() && camera && b.Camera() != camera)
+             if (Status s = scene.Delete(camera); !s)
+                 return s;
+@@ -1271,6 +1287,9 @@ struct ChunkScene::Impl {
+         const std::string &text = c.text;
+         ChunkRecorder rec(scene, dry);
+         SceneBuilder b(rec, colorSpace);
++        b.TransformTimes(times.first, times.second);
++        out->times = times;
++        out->moves = text.find("ActiveTransform") != std::string::npos;
+         // The chunk's buffers first, so its ops start with them (in order).
+         std::map<std::string, BufferHandle, std::less<>> table;
+         for (const Buffer &buf : c.buffers) {
+@@ -1485,6 +1504,7 @@ Status ChunkScene::Impl::Update(std::string_view header, const std::vector<Chunk
+         if (Status s = b.Finish(); !s)
+             return s;
+         camera = b.Camera();
++        times = b.Times();
+         stats.view = true;
+     } else if (newView != view) {
+         if (Status s = SendView(newView, false); !s)
+@@ -1541,7 +1561,7 @@ Status ChunkScene::Impl::Update(std::string_view header, const std::vector<Chunk
+             }
+             return true;
+         };
+-        if (k.text == c.text && sameBuffers() && !dependent) {
++        if (k.text == c.text && sameBuffers() && !dependent && !(k.moves && k.times != times)) {
+             ++stats.same;
+             continue;
+         }
+@@ -1553,6 +1573,7 @@ Status ChunkScene::Impl::Update(std::string_view header, const std::vector<Chunk
+             if (Status s = EditInPlace(k, now, &done); !s)
+                 return s;
+             if (done) {
++                k.times = times;
+                 ++stats.edited;
+                 continue;
+             }
+diff --git a/src/pbrt/punkraybuilder.h b/src/pbrt/punkraybuilder.h
+index 920e3f6..7d1a6b5 100644
+--- a/src/pbrt/punkraybuilder.h
++++ b/src/pbrt/punkraybuilder.h
+@@ -63,6 +63,7 @@ class SceneBuilder {
+     void ReverseOrientation();
+     void ActiveTransform(std::string_view which);  // StartTime | EndTime | All
+     void TransformTimes(Float start, Float end);
++    std::pair<Float, Float> Times() const { return {startTime, endTime}; }
+     void ColorSpace(std::string_view name);
+     void Option(std::string_view name, std::string_view value);
+     void Camera(std::string_view type, Params p);
+@@ -227,7 +228,7 @@ class TextScene {
+ 
+   private:
+     SceneInterface &scene;
+-    std::string colorSpace, world;
++    std::string colorSpace, world, times;
+     bool sent = false;
+     CameraHandle camera;
+     SceneBuilder::Counts n;
+-- 
+2.43.0
+
