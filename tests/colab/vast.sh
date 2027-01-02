@@ -2,6 +2,7 @@
 # Rent one machine on vast.ai, render a pack (pack.py) on it, fetch the results, destroy the machine.
 #   vast.sh <gpu name, e.g. RTX_PRO_6000_WS> <highest $/h> <pack.tar.gz> <outdir> [render.py options]
 # It takes the cheapest verified machine with one such GPU in a data centre, its power limit at least WATTS (590).
+# SKIP: offers to pass over; SKIPGEO: countries ("KR CN").
 # Needs the vastai tool with an API key, and ~/.ssh/vast_ed25519 on the account. The machine is destroyed when
 # this ends in any way, and by a timer of systemd's after LIMIT (150 min) should this script itself be killed.
 set -uo pipefail
@@ -13,7 +14,7 @@ read -r offer price where < <($V search offers "gpu_name=$gpu num_gpus=1 verifie
   W=${WATTS:-590} python3 -c "
 import json,os,sys
 for x in json.load(sys.stdin):
-    if (x.get('gpu_max_power') or 0) >= int(os.environ['W']) and x['reliability2'] > .98 and x.get('hosting_type') == 1 and str(x['id']) not in os.environ.get('SKIP','').split():
+    if (x.get('gpu_max_power') or 0) >= int(os.environ['W']) and x['reliability2'] > .98 and x.get('hosting_type') == 1 and str(x['id']) not in os.environ.get('SKIP','').split() and (x.get('geolocation') or '')[-2:] not in os.environ.get('SKIPGEO','').split():
         print(x['id'], round(x['dph_total'], 3), x['geolocation']); break")
 [ -n "${price:-}" ] || { say "no such machine now"; exit 2; }
 say "offer $offer: \$$price/h, $where"
