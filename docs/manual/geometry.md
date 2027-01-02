@@ -70,4 +70,7 @@ Karma's per-object settings are read too.
 Particles and points blur too, from their velocities or from moving positions. With `accelerations` the streaks bend;
 raise **Deformation Motion Samples** to see it. Smoke, fire and spray have [their own page](volumes.md#motion-blur).
 
-**Doesn't blur:** lights, and the changing shape of curves (curves that move as a whole do). The camera moves in a straight line during the shutter.
+Lights that move, turn or grow blur their light and shadows, and so does a sky that turns. Each light has its own
+**Motion Blur** and **Transform Motion Samples** ([light settings](settings.md#light-settings)).
+
+**Doesn't blur:** the changing shape of curves (curves that move as a whole do), and a light's brightness or color. The camera moves in a straight line during the shutter.

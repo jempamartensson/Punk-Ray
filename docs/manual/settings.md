@@ -303,6 +303,16 @@ Peak wavelength of a band light.
 *default 40; slider 1 to 400; with `pbrt:spectrum` = `band`*  
 Full width at half maximum of a band light.
 
+### Light settings: Motion Blur
+
+**Motion Blur** · `pbrt:motionBlur`  
+*default on*  
+Motion blur of this light, whatever the render setting says: off, it stands still at the frame; on, it blurs also when Motion Blur is off in the render settings.
+
+**Transform Motion Samples** · `pbrt:xformSamples`  
+*default 2; slider 1 to 16*  
+Transform keys over the shutter for this light (more than 2 follow curved motion); 1: it stands still.
+
 ### Light settings: AOVs
 
 **Light Group** · `pbrt:lightGroup`  

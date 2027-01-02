@@ -134,6 +134,14 @@ constexpr float HdPunkRay_SampleWindow = 1.f;
 GfMatrix4d HdPunkRay_XformAt(const HdTimeSampleArray<GfMatrix4d, 4> &sa, float t);
 GfMatrix4d HdPunkRay_InterpolateXform(const GfMatrix4d &a, const GfMatrix4d &b, double u);
 
+// pbrt text for transforms at times of the shutter (geom.cpp): a shape's or an
+// instance's transform, and the keys as parameters (N-key instances, lights).
+bool HdPunkRay_Moving(const std::vector<GfMatrix4d> &keys);
+std::string HdPunkRay_MotionTransform(const std::vector<GfMatrix4d> &keys,
+                                      const std::vector<float> &times, std::string *motionAttr);
+std::string HdPunkRay_MotionKeys(const std::vector<GfMatrix4d> &keys,
+                                 const std::vector<float> &times);
+
 // Sample a transform over HdPunkRay_SampleWindow for motion blur. sample(start,
 // end, &sa) wraps the scene delegate's SampleTransform/SampleInstancerTransform.
 // A time-varying transform is evaluated on a 1/16-frame grid: USD composes the
@@ -1110,7 +1118,13 @@ private:
     HdPunkRayRenderDelegate *_delegate;
     TfToken _type;
     mutable std::mutex _mutex;
-    std::string _text;
+    // Under _mutex. The light in its own space (_body; empty: none), its
+    // transform at the frame, and around it for motion blur.
+    std::string _body;
+    bool _area = false;  // _body is an area light and its shape
+    GfMatrix4d _xf{1.0};
+    HdTimeSampleArray<GfMatrix4d, 4> _xform;
+    float _ownBlur = -1.f, _ownXformSamples = -1.f;  // pbrt:motionBlur, pbrt:xformSamples
     std::atomic<int> _lightLink{-1};
 };
 

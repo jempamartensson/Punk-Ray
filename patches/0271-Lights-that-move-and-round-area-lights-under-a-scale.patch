@@ -1,0 +1,924 @@
+From ee750ebd1ea49d40f67b453ce49f2880e3afbace Mon Sep 17 00:00:00 2001
+From: jempa <jempamartensson@gmail.com>
+Date: Sat, 2 Jan 2027 17:13:14 +0100
+Subject: [PATCH] Lights that move, and round area lights under a scale
+
+LightBase::punkrayMotion gives a light's space over the shutter: sampling,
+pdfs, emission and bounds are taken in the light's own space at the ray's
+time. Point, distant and infinite lights take punkraymotionxforms and
+punkraymotiontimes; single spheres, disks and cylinders in moving instances
+are sampled as the still ones are. Escaped rays carry their time in the
+wavefront integrator.
+
+Spheres, disks and cylinders whose transform scales gave the wrong amount of
+light, standing still too (a sphere scaled 2x about a quarter of it): their
+lights are now made in the shape's own, unscaled space.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EStw8YxUtxQqJxFxrfccT3
+---
+ src/pbrt/base/light.h             |   3 +-
+ src/pbrt/cpu/integrators.cpp      |   7 +-
+ src/pbrt/cpu/render.cpp           |   1 +
+ src/pbrt/interaction.cpp          |   2 +-
+ src/pbrt/lights.cpp               | 174 ++++++++++++++++++++++++++++--
+ src/pbrt/lights.h                 | 155 +++++++++++++++++++++++---
+ src/pbrt/lights_test.cpp          | 113 +++++++++++++++++++
+ src/pbrt/scene.cpp                |  61 +++++++++--
+ src/pbrt/wavefront/integrator.cpp |   6 +-
+ src/pbrt/wavefront/media.cpp      |   2 +-
+ src/pbrt/wavefront/workitems.h    |   3 +-
+ src/pbrt/wavefront/workitems.soa  |   1 +
+ 12 files changed, 483 insertions(+), 45 deletions(-)
+
+diff --git a/src/pbrt/base/light.h b/src/pbrt/base/light.h
+index e71d366..b553d98 100644
+--- a/src/pbrt/base/light.h
++++ b/src/pbrt/base/light.h
+@@ -84,7 +84,8 @@ class Light : public TaggedPointer<  // Light Source Types
+     // Punk Ray: pv, the emitter's primvars at p (emission textures), if any.
+     PBRT_CPU_GPU inline SampledSpectrum L(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                                           const SampledWavelengths &lambda,
+-                                          const PunkRayPrimvarHit *pv = nullptr) const;
++                                          const PunkRayPrimvarHit *pv = nullptr,
++                                          Float time = 0) const;
+ 
+     // InfiniteLights only
+     PBRT_CPU_GPU inline SampledSpectrum Le(const Ray &ray,
+diff --git a/src/pbrt/cpu/integrators.cpp b/src/pbrt/cpu/integrators.cpp
+index aa6bb51..8dbc937 100644
+--- a/src/pbrt/cpu/integrators.cpp
++++ b/src/pbrt/cpu/integrators.cpp
+@@ -790,7 +790,8 @@ void LightPathIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex,
+             if (Float pdf = light.PDF_Li(cs->pLens, -cs->wi); pdf > 0) {
+                 // Add light's emitted radiance if nonzero and light is visible
+                 SampledSpectrum Le =
+-                    light.L(les->intr->p(), les->intr->n, les->intr->uv, cs->wi, lambda);
++                    light.L(les->intr->p(), les->intr->n, les->intr->uv, cs->wi, lambda,
++                            nullptr, les->intr->time);
+                 if (Le && Unoccluded(cs->pRef, cs->pLens)) {
+                     // Compute visible light's path contribution and add to film
+                     SampledSpectrum L = Le *
+@@ -2743,11 +2744,11 @@ struct Vertex {
+             // Return emitted radiance for infinite light sources
+             SampledSpectrum Le(0.f);
+             for (const auto &light : infiniteLights)
+-                Le += light.Le(Ray(p(), -w), lambda);
++                Le += light.Le(Ray(p(), -w, time()), lambda);
+             return Le;
+ 
+         } else if (si.areaLight)
+-            return si.areaLight.L(si.p(), si.n, si.uv, w, lambda);
++            return si.areaLight.L(si.p(), si.n, si.uv, w, lambda, nullptr, si.time);
+         else
+             return SampledSpectrum(0.f);
+     }
+diff --git a/src/pbrt/cpu/render.cpp b/src/pbrt/cpu/render.cpp
+index f67dd85..187338d 100644
+--- a/src/pbrt/cpu/render.cpp
++++ b/src/pbrt/cpu/render.cpp
+@@ -303,6 +303,7 @@ void PunkRayUpdateCPUAreaLights(PunkRayCPUWorld *world, int shapeIndex,
+                                     old->PunkRayAlpha(), loc, alloc);
+         if (!n || !n.Is<DiffuseAreaLight>())
+             ErrorExit(loc, "%s: area light type changed.", type);
++        n.Cast<DiffuseAreaLight>()->punkrayMotion = old->punkrayMotion;
+         made.push_back(n.Cast<DiffuseAreaLight>());
+     }
+     size_t i = 0;
+diff --git a/src/pbrt/interaction.cpp b/src/pbrt/interaction.cpp
+index 33ee5d9..f13aa81 100644
+--- a/src/pbrt/interaction.cpp
++++ b/src/pbrt/interaction.cpp
+@@ -229,7 +229,7 @@ BSSRDF SurfaceInteraction::GetBSSRDF(const RayDifferential &ray,
+ 
+ PBRT_CPU_GPU SampledSpectrum SurfaceInteraction::Le(Vector3f w,
+                                        const SampledWavelengths &lambda) const {
+-    return areaLight ? areaLight.L(p(), n, uv, w, lambda, &punkrayPrimvars) : SampledSpectrum(0.f);
++    return areaLight ? areaLight.L(p(), n, uv, w, lambda, &punkrayPrimvars, time) : SampledSpectrum(0.f);
+ }
+ 
+ std::string SurfaceInteraction::ToString() const {
+diff --git a/src/pbrt/lights.cpp b/src/pbrt/lights.cpp
+index 5c7a721..b66fe1b 100644
+--- a/src/pbrt/lights.cpp
++++ b/src/pbrt/lights.cpp
+@@ -988,7 +988,7 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::PunkRaySampleLi(
+             return {};
+         const Float pdf = pmf * areaPDF / s * d2 / cosL;
+         SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(n, -wi), Point3f(pi), n, ss->intr.uv, -wi,
+-                                      lambda, &ss->punkrayPrimvars);
++                                      lambda, &ss->punkrayPrimvars, ctx.time);
+         if (!Le && !keepDark)
+             return {};
+         Interaction intr(pi, n, ctx.time, ss->intr.uv);
+@@ -1031,7 +1031,7 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> DiffuseAreaLight::PunkRaySampleLi(
+     Vector3f wi = Normalize(ss->intr.p() - ctx.p());
+     SampledSpectrum Le = PunkRayL(PunkRayGraphTextureEvaluator::Make<TextureEvaluator>(ss->intr.n, -wi),
+                                   ss->intr.p(), ss->intr.n,
+-                                  ss->intr.uv, -wi, lambda, &ss->punkrayPrimvars);
++                                  ss->intr.uv, -wi, lambda, &ss->punkrayPrimvars, ctx.time);
+     if (!Le && !keepDark)
+         return {};
+     return LightLiSample(Le, wi, ss->pdf, ss->intr);
+@@ -2083,31 +2083,120 @@ SpotLight *SpotLight::Create(const Transform &renderFromLight, Medium medium,
+                                        coneangle - conedelta);
+ }
+ 
++// Punk Ray: a moving light's space over its motion: the cone of directions, and
++// how much larger than in its own space a light with a surface is (light
++// sampling's power; at the key where it is largest).
++DirectionCone PunkRayLightXform::MotionCone(Vector3f w, Float cosTheta) const {
++    constexpr int steps = 32;
++    DirectionCone cone;
++    Float most = 0;  // the largest turn between two steps
++    Vector3f last;
++    for (size_t j = 0; j < std::max<size_t>(segs.size(), 1); ++j)
++        for (int k = 0; k <= (segs.empty() ? 0 : steps); ++k) {
++            const Transform t = segs.empty() ? fixed
++                                             : segs[j].Interpolate(Lerp(Float(k) / steps, segs[j].startTime,
++                                                                        segs[j].endTime));
++            const SquareMatrix<4> &m = t.GetMatrix();
++            // A scale that isn't the same all ways bends cones: all directions.
++            const Vector3f c[3] = {{m[0][0], m[1][0], m[2][0]},
++                                   {m[0][1], m[1][1], m[2][1]},
++                                   {m[0][2], m[1][2], m[2][2]}};
++            const Float l = Length(c[0]);
++            for (int i = 0; i < 3; ++i)
++                if (std::abs(Length(c[i]) - l) > 1e-3f * l ||
++                    std::abs(Dot(c[i], c[(i + 1) % 3])) > 1e-3f * l * l)
++                    return DirectionCone::EntireSphere();
++            const Vector3f a = Normalize(t(w));
++            if (!cone.IsEmpty())
++                most = std::max(most, AngleBetween(last, a));
++            cone = Union(cone, DirectionCone(a));
++            last = a;
++        }
++    if (cone.IsEmpty())
++        return DirectionCone::EntireSphere();
++    const Float theta = SafeACos(cone.cosTheta) + most + SafeACos(cosTheta) + 1e-3f;
++    return theta >= Pi ? DirectionCone::EntireSphere() : DirectionCone(cone.w, std::cos(theta));
++}
++
++static Float PunkRayMotionArea(const Light &light) {
++    auto motion = [](auto ptr) { return ptr->punkrayMotion; };
++    const PunkRayLightXform *x = light.DispatchCPU(motion);
++    if (!x || !light.Is<DiffuseAreaLight>())
++        return 1;
++    Float area = 0;
++    for (size_t k = 0; k < std::max<size_t>(x->times.size(), 1); ++k) {
++        const SquareMatrix<4> m = x->At(x->times.empty() ? Float(0) : x->times[k]).GetMatrix();
++        const Float d = Determinant(SquareMatrix<3>(m[0][0], m[0][1], m[0][2], m[1][0], m[1][1],
++                                                    m[1][2], m[2][0], m[2][1], m[2][2]));
++        area = std::max(area, std::pow(std::abs(d), Float(2) / 3));
++    }
++    return area;
++}
++
+ SampledSpectrum Light::Phi(SampledWavelengths lambda) const {
+     auto phi = [&](auto ptr) { return ptr->Phi(lambda); };
+-    return DispatchCPU(phi);
++    return DispatchCPU(phi) * PunkRayMotionArea(*this);
+ }
+ 
+ void Light::Preprocess(const Bounds3f &sceneBounds) {
+-    auto preprocess = [&](auto ptr) { return ptr->Preprocess(sceneBounds); };
++    auto preprocess = [&](auto ptr) {
++        if (ptr->punkrayMotion) {
++            // Punk Ray: a light around the scene that turns (about the rendering
++            // space's origin): bounds that hold the scene however it is turned.
++            Point3f c;
++            Float r;
++            sceneBounds.BoundingSphere(&c, &r);
++            const Float h = (r + Length(Vector3f(c))) / std::sqrt(Float(3));
++            return ptr->Preprocess(Bounds3f(Point3f(-h, -h, -h), Point3f(h, h, h)));
++        }
++        return ptr->Preprocess(sceneBounds);
++    };
+     return DispatchCPU(preprocess);
+ }
+ 
+ PBRT_CPU_GPU pstd::optional<LightLeSample> Light::SampleLe(Point2f u1, Point2f u2,
+                                               SampledWavelengths &lambda,
+                                               Float time) const {
+-    auto sample = [&](auto ptr) { return ptr->SampleLe(u1, u2, lambda, time); };
++    auto sample = [&](auto ptr) -> pstd::optional<LightLeSample> {
++        pstd::optional<LightLeSample> ls = ptr->SampleLe(u1, u2, lambda, time);
++        if (ls && ptr->punkrayMotion) {  // Punk Ray (the pdfs: for motion that doesn't scale)
++            const PunkRayLightFrame f(*ptr->punkrayMotion, time);
++            ls->ray = f.renderFromLight(ls->ray);
++            if (ls->intr)
++                ls->intr = f.ToRender(*ls->intr);
++        }
++        return ls;
++    };
+     return Dispatch(sample);
+ }
+ 
+ PBRT_CPU_GPU void Light::PDF_Le(const Ray &ray, Float *pdfPos, Float *pdfDir) const {
+-    auto pdf = [&](auto ptr) { return ptr->PDF_Le(ray, pdfPos, pdfDir); };
++    auto pdf = [&](auto ptr) {
++        if (ptr->punkrayMotion) {  // Punk Ray
++            const PunkRayLightFrame f(*ptr->punkrayMotion, ray.time);
++            return ptr->PDF_Le(Ray(f.ToLight(ray.o), f.ToLight(ray.d), ray.time, ray.medium),
++                               pdfPos, pdfDir);
++        }
++        return ptr->PDF_Le(ray, pdfPos, pdfDir);
++    };
+     return Dispatch(pdf);
+ }
+ 
+ pstd::optional<LightBounds> Light::Bounds() const {
+-    auto bounds = [](auto ptr) { return ptr->Bounds(); };
+-    return DispatchCPU(bounds);
++    auto bounds = [](auto ptr) -> pstd::optional<LightBounds> {
++        pstd::optional<LightBounds> b = ptr->Bounds();
++        if (b && ptr->punkrayMotion) {  // Punk Ray: everywhere it goes
++            const DirectionCone c = ptr->punkrayMotion->MotionCone(b->w, b->cosTheta_o);
++            b->bounds = ptr->punkrayMotion->MotionBounds(b->bounds);
++            b->w = c.w;
++            b->cosTheta_o = c.cosTheta;
++        }
++        return b;
++    };
++    pstd::optional<LightBounds> b = DispatchCPU(bounds);
++    if (b)
++        b->phi *= PunkRayMotionArea(*this);
++    return b;
+ }
+ 
+ std::string Light::ToString() const {
+@@ -2120,7 +2209,16 @@ std::string Light::ToString() const {
+ 
+ PBRT_CPU_GPU void Light::PDF_Le(const Interaction &intr, Vector3f w, Float *pdfPos,
+                    Float *pdfDir) const {
+-    auto pdf = [&](auto ptr) { return ptr->PDF_Le(intr, w, pdfPos, pdfDir); };
++    auto pdf = [&](auto ptr) {
++        if (ptr->punkrayMotion) {  // Punk Ray
++            const PunkRayLightFrame f(*ptr->punkrayMotion, intr.time);
++            Interaction it = intr;
++            it.pi = Point3fi(f.ToLight(intr.p()));
++            it.n = f.ToLight(intr.n);
++            return ptr->PDF_Le(it, f.ToLight(w), pdfPos, pdfDir);
++        }
++        return ptr->PDF_Le(intr, w, pdfPos, pdfDir);
++    };
+     return Dispatch(pdf);
+ }
+ 
+@@ -2216,11 +2314,59 @@ static void PunkRayWriteDome(const std::string &name, const Image &image) {
+         PunkRayCountProduct(PunkRayProduct::Dome, 2);
+ }
+ 
++// Punk Ray: a light that moves during the shutter: "float punkraymotionxforms"
++// [16 * N] (world from light, as Transform; they take the place of the current
++// transform) and "float punkraymotiontimes" [N]. `around`: a light around the
++// scene, which only turns. Null: it stands still.
++static const PunkRayLightXform *PunkRayLightMotion(const ParameterDictionary &parameters,
++                                                   const CameraTransform &cameraTransform,
++                                                   bool around, const FileLoc *loc,
++                                                   Allocator alloc) {
++    const std::vector<Float> xf = parameters.GetFloatArray("punkraymotionxforms");
++    const std::vector<Float> tm = parameters.GetFloatArray("punkraymotiontimes");
++    if (xf.empty() && tm.empty())
++        return nullptr;
++    const size_t n = tm.size();
++    bool ok = n >= 2 && xf.size() == 16 * n;
++    for (size_t k = 1; ok && k < n; ++k)
++        ok = tm[k] > tm[k - 1];
++    if (!ok) {
++        Warning(loc, "punkraymotionxforms/punkraymotiontimes: need 16 * N and N increasing "
++                     "values (N >= 2); ignored.");
++        return nullptr;
++    }
++    PunkRayLightXform *x = alloc.new_object<PunkRayLightXform>(alloc);
++    std::vector<Transform> keys;
++    for (size_t k = 0; k < n; ++k) {
++        Transform t = cameraTransform.RenderFromWorld() *
++                      Transpose(Transform(SquareMatrix<4>(pstd::MakeConstSpan(&xf[16 * k], 16))));
++        if (around) {
++            SquareMatrix<4> m = t.GetMatrix();
++            m[0][3] = m[1][3] = m[2][3] = 0;
++            t = Transform(m);
++        }
++        keys.push_back(t);
++    }
++    for (size_t k = 0; k + 1 < n; ++k)
++        x->segs.push_back(AnimatedTransform(keys[k], tm[k], keys[k + 1], tm[k + 1]));
++    for (Float t : tm)
++        x->times.push_back(t);
++    return x;
++}
++
+ Light Light::Create(const std::string &name, const ParameterDictionary &parameters,
+-                    const Transform &renderFromLight,
++                    const Transform &renderFromStillLight,
+                     const CameraTransform &cameraTransform, Medium outsideMedium,
+                     const FileLoc *loc, Allocator alloc) {
+     Light light = nullptr;
++    const PunkRayLightXform *motion =
++        PunkRayLightMotion(parameters, cameraTransform, name == "distant" || name == "infinite",
++                           loc, alloc);
++    if (motion && !parameters.GetPoint3fArray("portal").empty()) {
++        Warning(loc, "a light through a portal can't move; its first transform is used.");
++        motion = nullptr;
++    }
++    const Transform renderFromLight = motion ? Transform() : renderFromStillLight;
+     if (name == "point")
+         light = PointLight::Create(renderFromLight, outsideMedium, parameters,
+                                    parameters.ColorSpace(), loc, alloc);
+@@ -2407,6 +2553,14 @@ Light Light::Create(const std::string &name, const ParameterDictionary &paramete
+         ErrorExit(loc, "%s: unable to create light.", name);
+ 
+     PunkRayReadLinks(light, parameters);  // Punk Ray
++    if (motion) {
++        auto move = [&](auto ptr) {
++            using T = std::remove_const_t<std::remove_pointer_t<decltype(ptr)>>;
++            const_cast<T *>(ptr)->punkrayMotion = motion;
++            return 0;
++        };
++        light.DispatchCPU(move);
++    }
+     parameters.ReportUnused();
+     return light;
+ }
+diff --git a/src/pbrt/lights.h b/src/pbrt/lights.h
+index fa9d663..b86ec79 100644
+--- a/src/pbrt/lights.h
++++ b/src/pbrt/lights.h
+@@ -163,6 +163,8 @@ inline LightBounds Union(const LightBounds &a, const LightBounds &b) {
+                        cosTheta_e, a.twoSided | b.twoSided);
+ }
+ 
++struct PunkRayLightXform;
++
+ // LightBase Definition
+ class LightBase {
+   public:
+@@ -176,7 +178,7 @@ class LightBase {
+     PBRT_CPU_GPU
+     SampledSpectrum L(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                       const SampledWavelengths &lambda,
+-                      const PunkRayPrimvarHit *pv = nullptr) const {
++                      const PunkRayPrimvarHit *pv = nullptr, Float time = 0) const {
+         return SampledSpectrum(0.f);
+     }
+ 
+@@ -196,6 +198,12 @@ class LightBase {
+     // infinite light): it lights the scene, rays from the camera that leave
+     // the scene are black. (Area lights: DiffuseAreaLight::punkrayCameraVisible.)
+     bool punkrayCameraHidden = false;
++    // A light that moves during the shutter (or an area light whose transform
++    // scales): rendering space from the light's space (the space the light
++    // itself is made in) at a time. Light's methods
++    // take the reference point there and the result back (PunkRayLightFrame),
++    // so the light classes don't know about it. Null: a plain light.
++    const PunkRayLightXform *punkrayMotion = nullptr;
+     void PunkRayReadLinks(const ParameterDictionary &parameters) {
+         punkrayCameraHidden = !parameters.GetOneBool("punkraycamera", true);
+         punkrayLightLink = parameters.GetOneInt("punkraylightlink", -1);
+@@ -586,6 +594,8 @@ struct PunkRayLightXform {
+             r = Union(r, s.MotionBounds(b));
+         return r;
+     }
++    // The directions a cone of directions takes over the motion.
++    DirectionCone MotionCone(Vector3f w, Float cosTheta) const;
+     // Area scale of a surface with unit normal n under t: |det M| |M^-T n|.
+     PBRT_CPU_GPU
+     static Float AreaScale(const Transform &t, Normal3f n) {
+@@ -596,6 +606,47 @@ struct PunkRayLightXform {
+     }
+ };
+ 
++// Punk Ray: a moving light's space (LightBase::punkrayMotion) at one time.
++struct PunkRayLightFrame {
++    PBRT_CPU_GPU
++    PunkRayLightFrame(const PunkRayLightXform &x, Float time) : renderFromLight(x.At(time)) {}
++    PBRT_CPU_GPU
++    Point3f ToLight(Point3f p) const { return renderFromLight.ApplyInverse(p); }
++    PBRT_CPU_GPU
++    Vector3f ToLight(Vector3f w) const { return Normalize(renderFromLight.ApplyInverse(w)); }
++    PBRT_CPU_GPU
++    Normal3f ToLight(Normal3f n) const {
++        return n == Normal3f(0, 0, 0) ? n : Normalize(renderFromLight.ApplyInverse(n));
++    }
++    PBRT_CPU_GPU
++    LightSampleContext ToLight(const LightSampleContext &ctx) const {
++        LightSampleContext c = ctx;
++        c.pi = Point3fi(ToLight(ctx.p()));
++        c.n = ToLight(ctx.n);
++        c.ns = ToLight(ctx.ns);
++        return c;
++    }
++    PBRT_CPU_GPU
++    Interaction ToRender(const Interaction &it) const {
++        Interaction r = it;
++        r.pi = renderFromLight(it.pi);
++        if (it.n != Normal3f(0, 0, 0))
++            r.n = Normalize(renderFromLight(it.n));
++        return r;
++    }
++    // Solid angle in the light's space per solid angle in rendering space,
++    // around direction w (of rendering space): 1 unless the motion scales.
++    PBRT_CPU_GPU
++    Float SolidAngles(Vector3f w) const {
++        const SquareMatrix<4> &m = renderFromLight.GetInverseMatrix();
++        const SquareMatrix<3> m3(m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0],
++                                 m[2][1], m[2][2]);
++        const Float l = Length(renderFromLight.ApplyInverse(w));
++        return l > 0 ? std::abs(Determinant(m3)) / (l * l * l) : Float(0);
++    }
++    Transform renderFromLight;
++};
++
+ class BVHLightSampler;
+ 
+ struct PunkRayMeshEmitter {
+@@ -662,12 +713,12 @@ class DiffuseAreaLight : public LightBase {
+     PBRT_CPU_GPU
+     SampledSpectrum L(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                       const SampledWavelengths &lambda,
+-                      const PunkRayPrimvarHit *pv = nullptr) const {
++                      const PunkRayPrimvarHit *pv = nullptr, Float time = 0) const {
+ #ifdef PBRT_IS_GPU_CODE
+-        return PunkRayL(UniversalTextureEvaluator(), p, n, uv, w, lambda, pv);
++        return PunkRayL(UniversalTextureEvaluator(), p, n, uv, w, lambda, pv, time);
+ #else
+         // (On the CPU this runs graphs too: with the direction they are seen from.)
+-        return PunkRayL(PunkRayGraphTextureEvaluator(n, w), p, n, uv, w, lambda, pv);
++        return PunkRayL(PunkRayGraphTextureEvaluator(n, w), p, n, uv, w, lambda, pv, time);
+ #endif
+     }
+     // Punk Ray (GPUPLAN L17 step 4): L with an emission texture that holds a
+@@ -676,8 +727,8 @@ class DiffuseAreaLight : public LightBase {
+     PBRT_CPU_GPU
+     SampledSpectrum PunkRayLGraph(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                                   const SampledWavelengths &lambda,
+-                                  const PunkRayPrimvarHit *pv = nullptr) const {
+-        return PunkRayL(PunkRayGraphTextureEvaluator(n, w), p, n, uv, w, lambda, pv);
++                                  const PunkRayPrimvarHit *pv = nullptr, Float time = 0) const {
++        return PunkRayL(PunkRayGraphTextureEvaluator(n, w), p, n, uv, w, lambda, pv, time);
+     }
+     PBRT_CPU_GPU
+     bool PunkRayEmissionGraph() const {
+@@ -687,10 +738,30 @@ class DiffuseAreaLight : public LightBase {
+     PBRT_CPU_GPU SampledSpectrum PunkRayL(TextureEvaluator texEval, Point3f p, Normal3f n,
+                                           Point2f uv, Vector3f w,
+                                           const SampledWavelengths &lambda,
+-                                          const PunkRayPrimvarHit *pv) const {
++                                          const PunkRayPrimvarHit *pv, Float time) const {
+         // Punk Ray: mesh mode: every triangle has the same emission parameters.
++        // (Shaping is about the light's own axis: the instance's at the time.)
+         if (punkrayMesh)
+-            return punkrayMesh->lights[0]->PunkRayL(texEval, p, n, uv, w, lambda, pv);
++            return punkrayMesh->lights[0]->PunkRayUnshapedL(texEval, p, n, uv, w, lambda, pv) *
++                   (punkrayMesh->lights[0]->shaping.active
++                        ? punkrayMesh->lights[0]->PunkRayShapingAt(
++                              punkrayXform->At(time).ApplyInverse(w), lambda)
++                        : SampledSpectrum(1.f));
++        SampledSpectrum Le = PunkRayUnshapedL(texEval, p, n, uv, w, lambda, pv);
++        // Punk Ray: USD light shaping, by the emission direction in light space.
++        if (shaping.active && Le)
++            Le *= PunkRayShapingAt(w, lambda);
++        return Le;
++    }
++    PBRT_CPU_GPU
++    SampledSpectrum PunkRayShapingAt(Vector3f w, const SampledWavelengths &lambda) const {
++        return shaping.Eval(renderFromLight.ApplyInverse(w), lambda);
++    }
++    template <typename TextureEvaluator>
++    PBRT_CPU_GPU SampledSpectrum PunkRayUnshapedL(TextureEvaluator texEval, Point3f p,
++                                                  Normal3f n, Point2f uv, Vector3f w,
++                                                  const SampledWavelengths &lambda,
++                                                  const PunkRayPrimvarHit *pv) const {
+         // Check for zero emitted radiance from point on area light
+         if (!twoSided && Dot(n, w) < 0)
+             return SampledSpectrum(0.f);
+@@ -721,9 +792,6 @@ class DiffuseAreaLight : public LightBase {
+ 
+         } else
+             Le = scale * Lemit->Sample(lambda);
+-        // Punk Ray: USD light shaping, by the emission direction in light space.
+-        if (shaping.active)
+-            Le *= shaping.Eval(renderFromLight.ApplyInverse(w), lambda);
+         return Le;
+     }
+ 
+@@ -1219,10 +1287,48 @@ PBRT_CPU_GPU inline Float PunkRayFireLightPDF(const LS &lightSampler,
+ void PunkRayAddFireLights(const std::map<std::string, Medium> &media,
+                           std::vector<Light> *lights, Allocator alloc);
+ 
++// Punk Ray: Light::SampleLi and PDF_Li for a light that moves.
++template <typename L>
++PBRT_CPU_GPU inline pstd::optional<LightLiSample> PunkRayMovingSampleLi(
++    const L *light, const LightSampleContext &ctx, Point2f u, const SampledWavelengths &lambda,
++    bool allowIncompletePDF) {
++    const PunkRayLightFrame f(*light->punkrayMotion, ctx.time);
++    pstd::optional<LightLiSample> ls =
++        light->SampleLi(f.ToLight(ctx), u, lambda, allowIncompletePDF);
++    if (!ls)
++        return {};
++    ls->wi = Normalize(f.renderFromLight(ls->wi));
++    const Interaction pLight = f.ToRender(ls->pLight);
++    // (A light at a point: L falls with the distance. Others: pdfs per solid
++    // angle; a direction without a size has none.)
++    if constexpr (std::is_same_v<L, DiffuseAreaLight>)
++        ls->pdf *= f.SolidAngles(ls->wi);
++    else if (light->Type() == LightType::DeltaPosition) {
++        const Float d2 = DistanceSquared(pLight.p(), ctx.p());
++        if (d2 == 0)
++            return {};
++        ls->L *= DistanceSquared(ls->pLight.p(), f.ToLight(ctx.p())) / d2;
++    } else if (light->Type() != LightType::DeltaDirection)
++        ls->pdf *= f.SolidAngles(ls->wi);
++    ls->pLight = pLight;
++    ls->pLight.time = ctx.time;
++    return ls;
++}
++
++template <typename L>
++PBRT_CPU_GPU inline Float PunkRayMovingPDF(const L *light, const LightSampleContext &ctx,
++                                           Vector3f wi, bool allowIncompletePDF) {
++    const PunkRayLightFrame f(*light->punkrayMotion, ctx.time);
++    return light->PDF_Li(f.ToLight(ctx), f.ToLight(wi), allowIncompletePDF) * f.SolidAngles(wi);
++}
++
+ PBRT_CPU_GPU inline pstd::optional<LightLiSample> Light::SampleLi(LightSampleContext ctx, Point2f u,
+                                                      SampledWavelengths lambda,
+                                                      bool allowIncompletePDF) const {
+-    auto sample = [&](auto ptr) {
++    auto sample = [&](auto ptr) -> pstd::optional<LightLiSample> {
++        // Punk Ray: a moving light, in its own space at the reference point's time.
++        if (ptr->punkrayMotion)
++            return PunkRayMovingSampleLi(ptr, ctx, u, lambda, allowIncompletePDF);
+         return ptr->SampleLi(ctx, u, lambda, allowIncompletePDF);
+     };
+     return Dispatch(sample);
+@@ -1230,15 +1336,25 @@ PBRT_CPU_GPU inline pstd::optional<LightLiSample> Light::SampleLi(LightSampleCon
+ 
+ PBRT_CPU_GPU inline Float Light::PDF_Li(LightSampleContext ctx, Vector3f wi,
+                            bool allowIncompletePDF) const {
+-    auto pdf = [&](auto ptr) { return ptr->PDF_Li(ctx, wi, allowIncompletePDF); };
++    auto pdf = [&](auto ptr) -> Float {
++        if (ptr->punkrayMotion)  // Punk Ray
++            return PunkRayMovingPDF(ptr, ctx, wi, allowIncompletePDF);
++        return ptr->PDF_Li(ctx, wi, allowIncompletePDF);
++    };
+     return Dispatch(pdf);
+ }
+ 
+ PBRT_CPU_GPU inline SampledSpectrum Light::L(Point3f p, Normal3f n, Point2f uv, Vector3f w,
+                                 const SampledWavelengths &lambda,
+-                                const PunkRayPrimvarHit *pv) const {
++                                const PunkRayPrimvarHit *pv, Float time) const {
+     CHECK(Type() == LightType::Area);
+-    auto l = [&](auto ptr) { return ptr->L(p, n, uv, w, lambda, pv); };
++    auto l = [&](auto ptr) -> SampledSpectrum {
++        if (ptr->punkrayMotion) {  // Punk Ray
++            const PunkRayLightFrame f(*ptr->punkrayMotion, time);
++            return ptr->L(f.ToLight(p), f.ToLight(n), uv, f.ToLight(w), lambda, pv, time);
++        }
++        return ptr->L(p, n, uv, w, lambda, pv, time);
++    };
+     return Dispatch(l);
+ }
+ 
+@@ -1303,7 +1419,14 @@ PBRT_CPU_GPU inline Float PunkRayAreaPDF(Light light, const LightSampleContext &
+ 
+ PBRT_CPU_GPU inline SampledSpectrum Light::Le(const Ray &ray,
+                                               const SampledWavelengths &lambda) const {
+-    auto le = [&](auto ptr) { return ptr->Le(ray, lambda); };
++    auto le = [&](auto ptr) -> SampledSpectrum {
++        if (ptr->punkrayMotion) {  // Punk Ray
++            const PunkRayLightFrame f(*ptr->punkrayMotion, ray.time);
++            return ptr->Le(Ray(f.ToLight(ray.o), f.ToLight(ray.d), ray.time, ray.medium),
++                           lambda);
++        }
++        return ptr->Le(ray, lambda);
++    };
+     return Dispatch(le);
+ }
+ 
+diff --git a/src/pbrt/lights_test.cpp b/src/pbrt/lights_test.cpp
+index dc45d7e..65be8c3 100644
+--- a/src/pbrt/lights_test.cpp
++++ b/src/pbrt/lights_test.cpp
+@@ -7,12 +7,14 @@
+ #include <pbrt/pbrt.h>
+ 
+ #include <pbrt/lights.h>
++#include <pbrt/shapes.h>
+ #include <pbrt/util/color.h>
+ #include <pbrt/util/colorspace.h>
+ #include <pbrt/util/image.h>
+ #include <pbrt/util/lowdiscrepancy.h>
+ #include <pbrt/util/sampling.h>
+ #include <pbrt/util/spectrum.h>
++#include <pbrt/util/rng.h>
+ #include <pbrt/util/transform.h>
+ 
+ #include <cmath>
+@@ -234,3 +236,114 @@ TEST(DistantLight, AngularSize) {
+             EXPECT_GE(inside, 0.99 * n) << angle;
+     }
+ }
++
++// Punk Ray: lights that move, and area lights whose transform scales
++// (LightBase::punkrayMotion).
++static PunkRayLightXform *TestMotion(Allocator alloc, bool scales) {
++    PunkRayLightXform *x = alloc.new_object<PunkRayLightXform>(alloc);
++    const Transform s = scales ? Scale(1.5f, .4f, .8f) : Transform();
++    const Transform keys[3] = {Translate(Vector3f(-2, 0, 1)) * Rotate(20, Vector3f(1, 0, 0)) * s,
++                               Translate(Vector3f(0, 1, 1)) * Rotate(100, Vector3f(1, .2f, 0)) * s,
++                               Translate(Vector3f(2, 0, 2)) * Rotate(210, Vector3f(.8f, .4f, 0)) * s};
++    for (int k = 0; k < 2; ++k)
++        x->segs.push_back(AnimatedTransform(keys[k], Float(k), keys[k + 1], Float(k + 1)));
++    for (int k = 0; k < 3; ++k)
++        x->times.push_back(Float(k));
++    return x;
++}
++
++TEST(PunkRayMovingLight, SamplesAgreeWithPDF) {
++    static ConstantSpectrum one(1.f);
++    static Transform identity;
++    Allocator alloc;
++    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5f);
++    Sphere sphere(&identity, &identity, false, .5f, -.5f, .5f, 360.f);
++    Disk disk(&identity, &identity, false, 0.f, .5f, 0.f, 360.f);
++    for (bool scales : {false, true})
++        for (Shape shape : {Shape(&sphere), Shape(&disk)}) {
++            DiffuseAreaLight area(identity, MediumInterface(), &one, 1.f, shape, nullptr, Image(),
++                                  nullptr, true);
++            area.punkrayMotion = TestMotion(alloc, scales);
++            Light light(&area);
++            pstd::optional<LightBounds> bounds = light.Bounds();
++            ASSERT_TRUE(bool(bounds));
++            for (Float time : {0.f, .3f, 1.f, 1.7f, 2.f}) {
++                LightSampleContext ctx(Point3fi(Point3f(.3f, -.4f, -2)), Normal3f(0, 0, 1),
++                                       Normal3f(0, 0, 1));
++                ctx.time = time;
++                const PunkRayLightFrame f(*area.punkrayMotion, time);
++                int agree = 0, n = 0;
++                // The light's solid angle, by its samples and by directions that hit it.
++                double solidAngle = 0, directions = 0;
++                constexpr int nDirections = 1 << 17;
++                for (Point2f u : Hammersley2D(nDirections))
++                    if (shape.IntersectP(Ray(f.ToLight(ctx.p()), f.ToLight(SampleUniformSphere(u)))))
++                        directions += 4 * Pi / nDirections;
++                for (Point2f u : Hammersley2D(4096)) {
++                    pstd::optional<LightLiSample> ls = light.SampleLi(ctx, u, lambda, true);
++                    if (!ls)
++                        continue;
++                    ++n;
++                    solidAngle += 1 / (4096. * ls->pdf);
++                    EXPECT_LT(AngleBetween(ls->wi, Normalize(ls->pLight.p() - ctx.p())), 1e-3f);
++                    EXPECT_TRUE(Inside(ls->pLight.p(), Expand(bounds->bounds, 1e-3f)));
++                    EXPECT_EQ(time, ls->pLight.time);
++                    if (Float pdf = light.PDF_Li(ctx, ls->wi, true); pdf > 0)
++                        agree += std::abs(pdf / ls->pdf - 1) < .02f;
++                }
++                EXPECT_GT(n, 4000);
++                EXPECT_GT(agree, .97 * n) << scales << " " << time;
++                EXPECT_NEAR(solidAngle / directions, 1, .05) << scales << " " << time;
++            }
++        }
++}
++
++TEST(PunkRayMovingLight, BoundsHoldTheMotion) {
++    // A narrow spot that turns as it moves: wherever it shines at some time, its
++    // bounds must give it importance (else the light BVH never picks it).
++    static ConstantSpectrum one(1.f);
++    Allocator alloc;
++    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5f);
++    SpotLight spot(Transform(), MediumInterface(), &one, 1.f, 12.f, 8.f);
++    spot.punkrayMotion = TestMotion(alloc, false);
++    Light light(&spot);
++    pstd::optional<LightBounds> bounds = light.Bounds();
++    ASSERT_TRUE(bool(bounds));
++    RNG rng;
++    int lit = 0, dark = 0;
++    for (int i = 0; i < 200000; ++i) {
++        const Point3f p(Lerp(rng.Uniform<Float>(), -6, 6), Lerp(rng.Uniform<Float>(), -6, 6),
++                        Lerp(rng.Uniform<Float>(), -6, 6));
++        LightSampleContext ctx(Point3fi(p), Normal3f(0, 0, 0), Normal3f(0, 0, 0));
++        ctx.time = 2 * rng.Uniform<Float>();
++        const bool picked = bounds->Importance(p, Normal3f(0, 0, 0)) > 0;
++        dark += !picked;
++        if (pstd::optional<LightLiSample> ls = light.SampleLi(ctx, Point2f(.5f, .5f), lambda, true);
++            ls && ls->L) {
++            ++lit;
++            EXPECT_TRUE(picked) << p << " at " << ctx.time;
++        }
++    }
++    EXPECT_GT(lit, 100);
++    EXPECT_GT(dark, 100);  // (the cone isn't simply every direction)
++}
++
++TEST(PunkRayMovingLight, PowerOfALampThatGrows) {
++    // From almost nothing: it must be picked by what it grows to.
++    static ConstantSpectrum one(1.f);
++    static Transform identity;
++    Allocator alloc;
++    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5f);
++    Sphere sphere(&identity, &identity, false, .5f, -.5f, .5f, 360.f);
++    DiffuseAreaLight area(identity, MediumInterface(), &one, 1.f, Shape(&sphere), nullptr, Image(),
++                          nullptr, true);
++    Light light(&area);
++    const Float still = light.Phi(lambda)[0], stillBounds = light.Bounds()->phi;
++    PunkRayLightXform *x = alloc.new_object<PunkRayLightXform>(alloc);
++    x->segs.push_back(AnimatedTransform(Scale(1e-3f, 1e-3f, 1e-3f), 0, Scale(2, 2, 2), 1));
++    x->times.push_back(0);
++    x->times.push_back(1);
++    area.punkrayMotion = x;
++    EXPECT_NEAR(light.Phi(lambda)[0] / still, 4, 1e-3);
++    EXPECT_NEAR(light.Bounds()->phi / stillBounds, 4, 1e-3);
++}
+diff --git a/src/pbrt/scene.cpp b/src/pbrt/scene.cpp
+index 12e1086..76aec40 100644
+--- a/src/pbrt/scene.cpp
++++ b/src/pbrt/scene.cpp
+@@ -1604,6 +1604,27 @@ NamedTextures BasicScene::CreateTextures() {
+     return textures;
+ }
+ 
++// Punk Ray: the lights of a sphere, disk or cylinder under a transform that
++// scales. pbrt samples those shapes as if it didn't (a lamp scaled to twice its
++// size gave the light of the small one), so their lights are made in the
++// shape's own space, where nothing scales, and reach the scene as moving
++// lights do (LightBase::punkrayMotion). *shapes become the shapes there; the
++// result is null, and nothing changes, for any other shape.
++static const PunkRayLightXform *PunkRayUnscaleLightShapes(const ShapeSceneEntity &sh,
++                                                          const NamedTextures &textures,
++                                                          pstd::vector<pbrt::Shape> *shapes,
++                                                          Allocator alloc) {
++    if (!sh.renderFromObject->HasScale() ||
++        (sh.name != "sphere" && sh.name != "disk" && sh.name != "cylinder"))
++        return nullptr;
++    PunkRayLightXform *x = alloc.new_object<PunkRayLightXform>(alloc);
++    x->fixed = *sh.renderFromObject;
++    const Transform *identity = alloc.new_object<Transform>();
++    *shapes = Shape::Create(sh.name, identity, identity, sh.reverseOrientation, sh.parameters,
++                            textures.ShapeFloatTextures(), &sh.loc, alloc);
++    return x;
++}
++
+ std::vector<Light> BasicScene::CreateLights(
+     const NamedTextures &textures,
+     std::map<int, pstd::vector<Light> *> *shapeIndexToAreaLights, bool nonAreaLater) {
+@@ -1643,7 +1664,8 @@ std::vector<Light> BasicScene::CreateLights(
+     std::vector<Light> lights;
+     // Area Lights (Punk Ray: the per-shape part as a lambda, also used for the
+     // emissive shapes of instance definitions, patch 47)
+-    auto makeAreaLights = [&](const ShapeSceneEntity &sh) -> pstd::vector<Light> * {
++    auto makeAreaLights = [&](const ShapeSceneEntity &sh,
++                              bool inDefinition = false) -> pstd::vector<Light> * {
+ 
+         std::string materialName;
+         if (!sh.materialName.empty()) {
+@@ -1671,6 +1693,9 @@ std::vector<Light> BasicScene::CreateLights(
+             sh.name, sh.renderFromObject, sh.objectFromRender, sh.reverseOrientation,
+             sh.parameters, textures.ShapeFloatTextures(), &sh.loc, alloc);
+ 
++        const PunkRayLightXform *unscaled =
++            inDefinition ? nullptr : PunkRayUnscaleLightShapes(sh, textures, &shapeObjects, alloc);
++
+         FloatTexture alphaTex = getAlphaTexture(sh.parameters, &sh.loc);
+ 
+         pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
+@@ -1694,10 +1719,13 @@ std::vector<Light> BasicScene::CreateLights(
+             }
+         }
+         for (Light area : PunkRayCreateAreaLights(
+-                 areaLightEntity.name, areaLightEntity.parameters, *sh.renderFromObject, mi,
+-                 shapeObjects, alphaTex, punkrayLTex, &areaLightEntity.loc, alloc))
+-            if (area)
++                 areaLightEntity.name, areaLightEntity.parameters,
++                 unscaled ? Transform() : *sh.renderFromObject, mi, shapeObjects, alphaTex,
++                 punkrayLTex, &areaLightEntity.loc, alloc))
++            if (area) {
++                area.Cast<DiffuseAreaLight>()->punkrayMotion = unscaled;
+                 shapeLights->push_back(area);
++            }
+ 
+         return shapeLights;
+     };
+@@ -1742,7 +1770,7 @@ std::vector<Light> BasicScene::CreateLights(
+             for (size_t i = 0; i < dshapes.size(); ++i) {
+                 if (dshapes[i].lightIndex == -1)
+                     continue;
+-                pstd::vector<Light> *tl = makeAreaLights(dshapes[i]);
++                pstd::vector<Light> *tl = makeAreaLights(dshapes[i], true);
+                 if (!tl || tl->empty())
+                     continue;
+                 PunkRayMeshEmitter *m = alloc.new_object<PunkRayMeshEmitter>(alloc);
+@@ -1832,7 +1860,15 @@ std::vector<Light> BasicScene::CreateLights(
+             for (size_t j = 0; j < it->second.size(); ++j) {
+                 DiffuseAreaLight *l =
+                     alloc.new_object<DiffuseAreaLight>(*it->second[j]->lights[0]);
+-                l->SetPunkRayMesh(it->second[j], x);
++                // A sphere, disk or cylinder (such as a USD lamp that moves): a
++                // light of its own in the definition's space, sampled as others.
++                const Shape &ls = l->PunkRayShape();
++                if (it->second[j]->lights.size() == 1 && !l->punkrayLTex &&
++                    (ls.Is<Sphere>() || ls.Is<Disk>() || ls.Is<Cylinder>())) {
++                    l->punkrayMotion = x;
++                    l->punkraySlot = l->punkrayTri = -1;
++                } else
++                    l->SetPunkRayMesh(it->second[j], x);
+                 l->punkrayInstPv = punkrayInstancePrimvars[i].first;
+                 l->punkrayInstPvCount = punkrayInstancePrimvars[i].second;
+                 arr[j] = l;
+@@ -2035,10 +2071,17 @@ Primitive PunkRayCreateShapeRoot(ShapeSceneEntity &sh, const NamedTextures &text
+             ltex = it->second;
+         }
+         bool same = shapes.size() == areaLights->size();
+-        if (same)
++        if (same) {
++            pstd::vector<pbrt::Shape> lightShapes = shapes;
++            const PunkRayLightXform *unscaled =
++                PunkRayUnscaleLightShapes(sh, textures, &lightShapes, alloc);
+             *made = PunkRayCreateAreaLights(areaLight->name, areaLight->parameters,
+-                                            *sh.renderFromObject, mi, shapes, alphaTex, ltex,
+-                                            &areaLight->loc, alloc);
++                                            unscaled ? Transform() : *sh.renderFromObject, mi,
++                                            lightShapes, alphaTex, ltex, &areaLight->loc, alloc);
++            for (Light &l : *made)
++                if (l && l.Is<DiffuseAreaLight>())
++                    l.Cast<DiffuseAreaLight>()->punkrayMotion = unscaled;
++        }
+         for (size_t j = 0; same && j < shapes.size(); ++j)
+             same = (*made)[j] && (*made)[j].Is<DiffuseAreaLight>() &&
+                    (*areaLights)[j].Is<DiffuseAreaLight>();
+diff --git a/src/pbrt/wavefront/integrator.cpp b/src/pbrt/wavefront/integrator.cpp
+index afafe2c..d117d8e 100644
+--- a/src/pbrt/wavefront/integrator.cpp
++++ b/src/pbrt/wavefront/integrator.cpp
+@@ -1033,7 +1033,7 @@ void WavefrontPathIntegrator::HandleEscapedRays() {
+                 // Punk Ray (W4): lights not linked to the previous vertex.
+                 if (w.depth > 0 && !PunkRayLit(light, w.prevIntrCtx.punkrayLinkMask))
+                     continue;
+-                if (SampledSpectrum Le = light.Le(Ray(w.rayo, w.rayd), w.lambda); Le) {
++                if (SampledSpectrum Le = light.Le(Ray(w.rayo, w.rayd, w.time), w.lambda); Le) {
+                     // Compute path radiance contribution from infinite light
+                     PBRT_DBG("L %f %f %f %f beta %f %f %f %f Le %f %f %f %f\n", L[0], L[1],
+                              L[2], L[3], w.beta[0], w.beta[1], w.beta[2], w.beta[3],
+@@ -1107,9 +1107,9 @@ void WavefrontPathIntegrator::PunkRayEmissiveHits() {
+                 const DiffuseAreaLight *gl = w.areaLight.CastOrNullptr<DiffuseAreaLight>();
+                 if (!gl || !gl->PunkRayEmissionGraph())
+                     return;
+-                Le = gl->PunkRayLGraph(w.p, w.n, w.uv, w.wo, w.lambda, &w.pv);
++                Le = gl->PunkRayLGraph(w.p, w.n, w.uv, w.wo, w.lambda, &w.pv, w.time);
+             } else
+-                Le = w.areaLight.L(w.p, w.n, w.uv, w.wo, w.lambda, &w.pv);
++                Le = w.areaLight.L(w.p, w.n, w.uv, w.wo, w.lambda, &w.pv, w.time);
+             if (!Le)
+                 return;
+             PBRT_DBG("Got Le %f %f %f %f from hit area light at depth %d\n", Le[0], Le[1],
+diff --git a/src/pbrt/wavefront/media.cpp b/src/pbrt/wavefront/media.cpp
+index bc265fb..01c3399 100644
+--- a/src/pbrt/wavefront/media.cpp
++++ b/src/pbrt/wavefront/media.cpp
+@@ -246,7 +246,7 @@ void WavefrontPathIntegrator::PunkRaySampleMedia(int wavefrontDepth) {
+                              w.pixelIndex, w.depth);
+                     escapedRayQueue->Push(EscapedRayWorkItem{
+                         ray.o, ray.d, w.depth, lambda, w.pixelIndex, beta,
+-                        (int)w.specularBounce, r_u, r_l, w.prevIntrCtx});
++                        (int)w.specularBounce, r_u, r_l, w.prevIntrCtx, ray.time});
+                 }
+                 return;
+             }
+diff --git a/src/pbrt/wavefront/workitems.h b/src/pbrt/wavefront/workitems.h
+index cb5538d..d972209 100644
+--- a/src/pbrt/wavefront/workitems.h
++++ b/src/pbrt/wavefront/workitems.h
+@@ -144,6 +144,7 @@ struct EscapedRayWorkItem {
+     int specularBounce;
+     SampledSpectrum r_u, r_l;
+     LightSampleContext prevIntrCtx;
++    Float time = 0;  // Punk Ray (moving lights)
+ };
+ 
+ // HitAreaLightWorkItem Definition
+@@ -465,7 +466,7 @@ class EscapedRayQueue : public WorkQueue<EscapedRayWorkItem> {
+ PBRT_CPU_GPU inline int EscapedRayQueue::Push(RayWorkItem r) {
+     return Push(EscapedRayWorkItem{r.ray.o, r.ray.d, r.depth, r.lambda, r.pixelIndex,
+                                    r.beta, (int)r.specularBounce, r.r_u, r.r_l,
+-                                   r.prevIntrCtx});
++                                   r.prevIntrCtx, r.ray.time});
+ }
+ 
+ // GetBSSRDFAndProbeRayQueue Definition
+diff --git a/src/pbrt/wavefront/workitems.soa b/src/pbrt/wavefront/workitems.soa
+index 002d179..7d574f1 100644
+--- a/src/pbrt/wavefront/workitems.soa
++++ b/src/pbrt/wavefront/workitems.soa
+@@ -63,6 +63,7 @@ soa EscapedRayWorkItem {
+     LightSampleContext prevIntrCtx;
+     int specularBounce;
+     int pixelIndex;
++    Float time;  // Punk Ray (moving lights)
+ };
+ 
+ soa HitAreaLightWorkItem {
+-- 
+2.43.0
+

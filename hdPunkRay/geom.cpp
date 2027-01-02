@@ -680,20 +680,30 @@ GfMatrix4d HdPunkRay_XformAt(const HdTimeSampleArray<GfMatrix4d, 4> &sa, float t
 // they're all equal, pbrt's own two-key ActiveTransform pair for two keys.
 // For more keys it returns "" and *motionAttr gets the Attribute line for
 // pbrt patch 6 (N-key instance motion; it must precede an ObjectInstance).
-static std::string _MotionTransform(const std::vector<GfMatrix4d> &keys,
-                                    const std::vector<float> &times,
-                                    std::string *motionAttr)
+std::string HdPunkRay_MotionTransform(const std::vector<GfMatrix4d> &keys,
+                                      const std::vector<float> &times, std::string *motionAttr)
 {
-    bool moving = false;
-    for (size_t k = 1; k < keys.size(); ++k)
-        moving |= keys[k] != keys[0];
-    if (!moving)
+    if (!HdPunkRay_Moving(keys))
         return "Transform " + HdPunkRay_Matrix(keys[0]);
     if (keys.size() == 2)
         return "ActiveTransform StartTime Transform " + HdPunkRay_Matrix(keys[0]) +
                " ActiveTransform EndTime Transform " + HdPunkRay_Matrix(keys[1]) +
                " ActiveTransform All";
-    std::string m = "Attribute \"shape\" \"float punkraymotionxforms\" [";
+    *motionAttr = "Attribute \"shape\" " + HdPunkRay_MotionKeys(keys, times);
+    return "";
+}
+
+bool HdPunkRay_Moving(const std::vector<GfMatrix4d> &keys)
+{
+    for (size_t k = 1; k < keys.size(); ++k)
+        if (keys[k] != keys[0])
+            return true;
+    return false;
+}
+
+std::string HdPunkRay_MotionKeys(const std::vector<GfMatrix4d> &keys, const std::vector<float> &times)
+{
+    std::string m = "\"float punkraymotionxforms\" [";
     for (const GfMatrix4d &k : keys) {
         std::string one = HdPunkRay_Matrix(k);  // "[a b ...]"
         m += " " + one.substr(1, one.size() - 2);
@@ -704,9 +714,7 @@ static std::string _MotionTransform(const std::vector<GfMatrix4d> &keys,
         snprintf(buf, sizeof(buf), " %.9g", t);
         m += buf;
     }
-    m += " ]";
-    *motionAttr = m;
-    return "";
+    return m + " ]";
 }
 
 // N evenly spaced times over the shutter (N >= 2), or {open} without blur.
@@ -1154,7 +1162,7 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
     }
     if (!_instanced) {
         std::string motionAttr;
-        const std::string xform = _MotionTransform(xf, xTimes, &motionAttr);
+        const std::string xform = HdPunkRay_MotionTransform(xf, xTimes, &motionAttr);
         // pbrt has no animated area lights outside instances: a moving
         // emitter is a one-instance object (its light follows the instance).
         const bool animated = xform.rfind("ActiveTransform", 0) == 0;
@@ -1195,7 +1203,7 @@ void HdPunkRayGeom::Write(std::ostream &os, HdRenderIndex &index,
             for (size_t k = 0; k < nx; ++k)
                 keys[k] = xf[k] * inst[k][i];
             std::string motionAttr;
-            const std::string xform = _MotionTransform(keys, xTimes, &motionAttr);
+            const std::string xform = HdPunkRay_MotionTransform(keys, xTimes, &motionAttr);
             os << "AttributeBegin " << xform << (xform.empty() ? "" : " ") << motionAttr
                << (motionAttr.empty() ? "" : " ")
                << "Attribute \"shape\" \"integer punkrayinstanceid\" " << i;

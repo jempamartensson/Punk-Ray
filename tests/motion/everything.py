@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import OpenImageIO as oiio
 ap = argparse.ArgumentParser(); ap.add_argument('dir'); ap.add_argument('--mode', default='cpu', choices=['cpu', 'cpu-wf', 'gpu'])
-ap.add_argument('--sets', default='things,lamps,cameras'); ap.add_argument('--shutter', default='-.25,.25'); ap.add_argument('--only', default='', help='regex'); ap.add_argument('--steps', type=int, default=32)
+ap.add_argument('--sets', default='things,lamps,cameras'); ap.add_argument('--shutter', default='-.25,.25'); ap.add_argument('--only', default='', help='regex'); ap.add_argument('--steps', type=int, default=32); ap.add_argument('--samples', type=float, default=1, help='times the usual')
 a = ap.parse_args(); D = os.path.abspath(a.dir); os.makedirs(D, exist_ok=True)
 T0, T1 = map(float, a.shutter.split(',')); FPS = 30; N = a.steps
 env = dict(os.environ, PUNKRAY_DEVICE='gpu' if a.mode == 'gpu' else 'cpu', PUNKRAY_INTEGRATOR_MODE='wavefront' if a.mode == 'cpu-wf' else 'volpath')
@@ -102,18 +102,31 @@ def lamp(kind, ops, more='', power=1.): return f'def {kind} "l" ( prepend apiSch
 up = still(0, 0, .7)
 lamps = {
     'sphere_lamp_moves': lambda s: lamp('SphereLight', op(up, (slide(s, (1.6, 0, 0))[0].replace('translate', 'translate:b'), 'translate:b')), 'float inputs:radius = .05\n', 60),
-    'rect_lamp_spins': lambda s: lamp('RectLight', op(up, spin(s, 120)), 'float inputs:width = 1.4\nfloat inputs:height = .1\n', 8),
+    'rect_lamp_spins': lambda s: lamp('RectLight', op(still(0, 0, .25), spin(s, 120)), 'float inputs:width = 1.4\nfloat inputs:height = .1\n', 8),
     'rect_lamp_tilts': lambda s: lamp('RectLight', op(up, spin(s, 120, axis='Y')), 'float inputs:width = .3\nfloat inputs:height = .3\n', 15),
     'disk_lamp_moves': lambda s: lamp('DiskLight', op(up, (slide(s, (0, 1.6, 0))[0].replace('translate', 'translate:b'), 'translate:b')), 'float inputs:radius = .15\n', 15),
-    'tube_lamp_spins': lambda s: lamp('CylinderLight', op(up, spin(s, 120)), 'float inputs:length = 1.2\nfloat inputs:radius = .03\n', 15),
+    'tube_lamp_spins': lambda s: lamp('CylinderLight', op(still(0, 0, .2), spin(s, 120)), 'float inputs:length = 1.2\nfloat inputs:radius = .03\n', 15),
     'spot_sweeps': lambda s: lamp('SphereLight', op(up, spin(s, 100, axis='Y')), 'float inputs:radius = .03\nfloat inputs:shaping:cone:angle = 20\nfloat inputs:shaping:cone:softness = .2\n', 200),
     'point_lamp_moves': lambda s: lamp('SphereLight', op(up, (slide(s, (1.6, 0, 0))[0].replace('translate', 'translate:b'), 'translate:b')), 'bool treatAsPoint = 1\nfloat inputs:radius = .05\n', 60),
-    'sun_turns': lambda s: lamp('DistantLight', op(spin(s, 200, axis='Y')), 'float inputs:angle = .5\n', 1) ,
+    'sun_turns': lambda s: lamp('DistantLight', op(spin(s, 200, axis='Y')), 'float inputs:angle = .5\nbool inputs:normalize = 1\n', 1),
     'lamps_parent_moves': lambda s: xf('x', op(slide(s, (1.6, 0, 0))), lamp('SphereLight', op(up), 'float inputs:radius = .05\n', 60).replace(FLOOR, '')) + FLOOR,
+    'lamp_orbits': lambda s: lamp('SphereLight', op(spin(s, 200, 16), still(.6, 0, .5)), 'float inputs:radius = .05\nint pbrt:xformSamples = 8\n', 40),
+    'lamp_grows': lambda s: lamp('SphereLight', op(still(0, 0, .6), grow(s, 1.9)), 'float inputs:radius = .15\n', 15),
+    'lamp_squashed_spins': lambda s: lamp('DiskLight', op(still(0, 0, .25), spin(s, 150), ('float3 xformOp:scale = (1, .2, 1)', 'scale')), 'float inputs:radius = .5\n', 15),
+    'spot_rect_tilts': lambda s: lamp('RectLight', op(up, spin(s, 100, axis='Y')), 'float inputs:width = .1\nfloat inputs:height = .1\nfloat inputs:shaping:cone:angle = 25\nfloat inputs:shaping:cone:softness = .2\n', 300),
+    'spot_disk_tilts': lambda s: lamp('DiskLight', op(up, spin(s, 100, axis='X')), 'float inputs:radius = .06\nfloat inputs:shaping:cone:angle = 25\nfloat inputs:shaping:focus = 4\n', 300),
+    'spot_tube_tilts': lambda s: lamp('CylinderLight', op(up, spin(s, 100, axis='Y')), 'float inputs:radius = .03\nfloat inputs:length = .1\nfloat inputs:shaping:cone:angle = 30\n', 300),
+    'spot_point_sweeps': lambda s: lamp('SphereLight', op(up, spin(s, 100, axis='Y')), 'bool treatAsPoint = 1\nfloat inputs:radius = .05\nfloat inputs:shaping:cone:angle = 20\nfloat inputs:shaping:cone:softness = .2\n', 60),
+    'picture_lamp_spins': lambda s: lamp('RectLight', op(still(0, 0, .2), spin(s, 150)), f'float inputs:width = .8\nfloat inputs:height = .8\nasset inputs:texture:file = @{D}/lamp.exr@\n', 6),
+    'sky_turns': lambda s: lamp('DomeLight', op(spin(s, 240, axis='Y')), f'asset inputs:texture:file = @{D}/sky.exr@\n', 1),
+    'seen_lamp_moves': lambda s: lamp('SphereLight', op(still(0, 0, .5), (slide(s, (1.2, 0, 0))[0].replace('translate', 'translate:b'), 'translate:b')), 'float inputs:radius = .2\nbool primvars:arnold:camera = 1\nbool visibleInPrimaryRay = 1\n', .5),
+    'seen_panel_spins': lambda s: lamp('RectLight', op(still(0, 0, .5), spin(s, 100), ('float xformOp:rotateX = 180', 'rotateX')), 'float inputs:width = 1.2\nfloat inputs:height = .2\nbool visibleInPrimaryRay = 1\n', .5),
+    'own_blur_off': lambda s: lamp('SphereLight', op(up, *([] if s.still else [(slide(s, (1.6, 0, 0))[0].replace('translate', 'translate:b'), 'translate:b')])), 'float inputs:radius = .05\nbool pbrt:motionBlur = 0\n', 60),
     'glowing_mesh_moves': lambda s: mesh(f'point3f[] points = {text([(x * .5, y * .5, 0) for x, y, _ in TRI])}\n', 'rel material:binding = </Glow>\n' + op(still(0, 0, .5), (slide(s, (1.2, 0, 0))[0].replace('translate', 'translate:b'), 'translate:b')), color='').replace('"m" {', '"m" ( prepend apiSchemas = ["MaterialBindingAPI"] ) {') + FLOOR,
     'shadow_moves': lambda s: tri(op(still(0, 0, .3), (slide(s, (1, 0, 0))[0].replace('translate', 'translate:b'), 'translate:b'))) + lamp('SphereLight', op(still(0, 0, .9)), 'float inputs:radius = .05\n', 60),
 }
 def head(s, cam, w, h, spp, more=''):
+    spp = int(spp * a.samples)
     return f'''#usda 1.0
 ( timeCodesPerSecond = {FPS}
   framesPerSecond = {FPS}
@@ -130,7 +143,7 @@ float2 clippingRange = (.01, 1000)
 double shutter:open = {0 if s.still else T0}
 double shutter:close = {0 if s.still else T1}
 {cam}}}
-def "Proto" {{
+class Xform "Proto" {{
 {tri(ARC)}}}
 def Material "Glow" {{
 token outputs:surface.connect = </Glow/s.outputs:surface>
@@ -153,25 +166,30 @@ def husk(name, still):
     except Exception: print(name, 'no picture', (r.stdout + r.stderr)[-1200:]); sys.exit(1)
     for l in sorted({l[:190] for l in (r.stdout + r.stderr).splitlines() if 'hdPunkRay' in l or 'Error in' in l}): print('  ', l)
     return p
-KNOWN = re.compile('curves_(bend|velocities)|(sphere|rect|disk|tube|point)_lamp_|spot_sweeps|sun_turns|lamps_parent')
+KNOWN = re.compile('curves_(bend|velocities)')
+STILL = re.compile('own_blur_off')  # stands still, whatever its transform does
 def judge(name, blur, steps, frame, size, limit):
     B = lambda i: i[:i.shape[0] // size * size, :i.shape[1] // size * size].reshape(i.shape[0] // size, size, i.shape[1] // size, size).mean((1, 3))
     want = B(np.mean(steps, 0)); off = np.sqrt(((B(blur) - want) ** 2).mean()); motion = np.sqrt(((B(frame) - want) ** 2).mean()); level = want.mean()
     half = np.sqrt(((B(np.mean([x for k, x in enumerate(steps) if k % 4 in (0, 3)], 0)) - B(np.mean([x for k, x in enumerate(steps) if k % 4 in (1, 2)], 0))) ** 2).mean()) / 2  # the still pictures' own steps and noise
     bad = off > max(limit * motion, 2 * half) or not motion > 3 * half
+    if STILL.match(name):
+        print(f"{'WRONG' if off > .02 * level else 'ok   '} {name}: {off / level * 100:.2f}% of the light from a still one", flush=True); return off > .02 * level
     known = bool(KNOWN.match(name)); word = ('known' if bad else 'NOW OK') if known else 'WRONG' if bad else 'ok   '
     print(f'{word} {name}: {off / motion * 100:.0f}% of the blur is off ({off / level * 100:.2f}% of the light; without blur {motion / level * 100:.0f}%)' + (' TOO LITTLE MOTION TO TELL' if not motion > 3 * half else ''), flush=True); return bad and not known
 def grid(name, cases, cols, spp, size, limit, extra):
-    rows = -(-len(cases) // cols); px = 80
+    # (Each still picture is moved by some pixels: the noise has the same pattern in all, which a mean doesn't remove.)
+    rows = -(-len(cases) // cols); px = 80; more = 32; W, H = px * cols + more, px * rows + more; shift = lambda k: (5 * (k % 6), 5 * (k // 6))
     for s in (Stage(False), Stage(True)):
-        cam = f'token projection = "orthographic"\nfloat horizontalAperture = {20 * cols}\nfloat verticalAperture = {20 * rows}\n' + op(still(cols - 1, 1 - rows, 20))
-        t = head(s, cam, px * cols, px * rows, spp if not s.still else spp // N) + extra
+        at = {k + 1: (W / px - 1 - shift(k)[0] * 2 / px, 1 - H / px + shift(k)[1] * 2 / px, 20) for k in range(N + 1 if s.still else 1)}
+        cam = f'token projection = "orthographic"\nfloat horizontalAperture = {20 * W / px}\nfloat verticalAperture = {20 * H / px}\ndouble3 xformOp:translate.timeSamples = {{ ' + ', '.join(f'{k}: {text(v)}' for k, v in at.items()) + ' }\nuniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        t = head(s, cam, W, H, spp if not s.still else spp // N) + extra
         for i, (n, f) in enumerate(cases.items()):
             at = f'/{n}'; t += xf(n, op(still(2 * (i % cols), -2 * (i // cols))), f(s)).replace('%AT%', at)
         open(f'{D}/{name}{"_still" if s.still else ""}.usda', 'w').write(t)
     with ThreadPoolExecutor(1 if a.mode == 'gpu' else 2) as ex: (blur,), steps = ex.map(lambda q: husk(name, q), (False, True))
-    cut = lambda i, k: i[px * (k // cols):px * (k // cols + 1), px * (k % cols):px * (k % cols + 1)]
-    return sum(judge(n, cut(blur, k), [cut(i, k) for i in steps[:N]], cut(steps[N], k), size, limit) for k, n in enumerate(cases))
+    def cut(i, k, n=0): (x, y) = shift(n); return i[y + px * (k // cols):y + px * (k // cols + 1), x + px * (k % cols):x + px * (k % cols + 1)]
+    return sum(judge(n, cut(blur, k), [cut(i, k, j) for j, i in enumerate(steps[:N])], cut(steps[N], k, N), size, limit) for k, n in enumerate(cases))
 SKY = 'def DomeLight "sky" {\nfloat inputs:intensity = 1\n}\n'
 def room():  # something to look at, near and far
     return SKY + ''.join(f'def Mesh "q{k}" {{\npoint3f[] points = {text([(x + X * w, y + Y * w, z) for X, Y in ((0, 0), (1, 0), (1, 1), (0, 1))])}\nint[] faceVertexCounts = [4]\nint[] faceVertexIndices = [0, 1, 2, 3]\nuniform token subdivisionScheme = "none"\n{BLACK}}}\n'
@@ -186,7 +204,14 @@ cameras = {
 wrong = 0; sets = a.sets.split(',')
 things, lamps, cameras = ({k: f for k, f in c.items() if re.search(a.only, k)} for c in (things, lamps, cameras))
 if 'things' in sets: wrong += grid('things', things, 6, 1024, 4, .05, SKY)
-if 'lamps' in sets: wrong += grid('lamps', lamps, 4, 1024, 8, .05, '')
+if 'lamps' in sets:  # (the pictures of picture_lamp_spins and sky_turns: a few bright patches)
+    y, x = np.mgrid[:64, :64] / 64.; p = np.stack([.05 + 3. * ((x < .3) & (y < .5)), .05 + 2. * ((x > .6) & (y > .6)), np.full_like(x, .05)], -1).astype(np.float32)
+    y, x = np.mgrid[:128, :256]; q = np.full((128, 256, 3), .05, np.float32); q[(abs(x - 128) < 10) & (abs(y - 50) < 10)] = (30, 25, 20); q[(abs(x - 60) < 14) & (abs(y - 64) < 14)] = (4, 8, 12)
+    for n, i in (('lamp', p), ('sky', q)):
+        o = oiio.ImageBuf(oiio.ImageSpec(i.shape[1], i.shape[0], 3, oiio.FLOAT)); o.set_pixels(oiio.ROI(), i); o.write(f'{D}/{n}.exr')
+if 'lamps' in sets:  # (few to a picture: each takes samples from the others)
+    parts = [dict(list(lamps.items())[k::6]) for k in range(6)]
+    with ThreadPoolExecutor(1 if a.mode == 'gpu' else 3) as ex: wrong += sum(ex.map(lambda k: grid(f'lamps{k}', parts[k], 2, 4096, 10, .05, '') if parts[k] else 0, range(6)))
 if 'cameras' in sets:
     def one(c):
         for s in (Stage(False), Stage(True)): open(f'{D}/{c}{"_still" if s.still else ""}.usda', 'w').write(head(s, cameras[c](s), 120, 120, 1024 // N if s.still else 1024) + room())

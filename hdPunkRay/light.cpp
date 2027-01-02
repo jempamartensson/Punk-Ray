@@ -132,7 +132,11 @@ HdPunkRayLight::HdPunkRayLight(SdfPath const &id, TfToken const &lightType,
     _delegate->Register(this);
 }
 
-HdPunkRayLight::~HdPunkRayLight() { _delegate->Unregister(this); }
+HdPunkRayLight::~HdPunkRayLight()
+{
+    _delegate->CountOwnBlur(-(_ownBlur > 0));
+    _delegate->Unregister(this);
+}
 
 void HdPunkRayLight::Finalize(HdRenderParam *renderParam)
 {
@@ -142,7 +146,43 @@ void HdPunkRayLight::Finalize(HdRenderParam *renderParam)
 void HdPunkRayLight::Write(std::ostream &os) const
 {
     std::lock_guard<std::mutex> l(_mutex);
-    os << _text;
+    if (_body.empty())
+        return;
+    const std::string id = GetId().GetString();
+    os << "# light " << id << "\n";
+    // pbrt's environment frame is +Z up with phi = atan2(y, x); USD's dome
+    // is +Y up with the lat-long image's center toward +Z and u growing
+    // toward -X (OpenEXR convention). d_usd = (p.y, p.z, -p.x).
+    const bool dome = IsDome();
+    static const GfMatrix4d domeFrame(0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1);
+
+    // Motion blur: the transform at times of the shutter, as the geometry's.
+    std::vector<float> times;
+    std::vector<GfMatrix4d> keys;
+    const int n = _ownXformSamples >= 0
+                      ? std::min(int(_ownXformSamples + 0.5f), 64)
+                      : std::max(2, _delegate->GetSetting<int>(HdPunkRaySettingsTokens->xformSamples, 2));
+    if (n > 1 && _xform.count > 1 && (_ownBlur < 0 ? _delegate->GetBlurDefault() : _ownBlur > 0)) {
+        times = HdPunkRay_ShutterTimes(_delegate->GetShutter(), n);
+        for (float t : times)
+            keys.push_back((dome ? domeFrame : GfMatrix4d(1)) * HdPunkRay_XformAt(_xform, t));
+    }
+    if (!HdPunkRay_Moving(keys)) {
+        os << "AttributeBegin\n  Transform " << HdPunkRay_Matrix(_xf) << "\n"
+           << (dome ? "  ConcatTransform [0 0 -1 0 1 0 0 0 0 1 0 0 0 0 0 1]\n" : "") << _body
+           << "\nAttributeEnd\n";
+    } else if (_area) {
+        // As moving emitters: an object with one instance, which the light follows.
+        const std::string name = HdPunkRay_Quote("punkray_lamp_" + id);
+        std::string motionAttr;
+        const std::string xform = HdPunkRay_MotionTransform(keys, times, &motionAttr);
+        os << "ObjectBegin " << name << "\n  Identity\n" << _body << "\nObjectEnd\nAttributeBegin "
+           << (motionAttr.empty() ? xform : motionAttr) << " ObjectInstance " << name
+           << " AttributeEnd\n";
+    } else {
+        os << "AttributeBegin\n" << _body << " " << HdPunkRay_MotionKeys(keys, times)
+           << "\nAttributeEnd\n";
+    }
 }
 
 void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDirtyBits *dirtyBits)
@@ -159,11 +199,24 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
                          "GlfSimpleLight");
     if (builtin || !sd->GetVisible(id)) {
         std::lock_guard<std::mutex> l(_mutex);
-        _text.clear();
+        _body.clear();
         return;
     }
 
     const GfMatrix4d xf = sd->GetTransform(id);
+    HdTimeSampleArray<GfMatrix4d, 4> samples;
+    HdPunkRay_SampleXform(
+        [&](float a, float b, HdTimeSampleArray<GfMatrix4d, 4> *sa) {
+            sd->SampleTransform(id, a, b, sa);
+        },
+        &samples);
+    // Its own motion blur, as objects have (-1: as the render settings say).
+    const VtValue blurValue = sd->GetLightParamValue(id, TfToken("pbrt:motionBlur"));
+    const float ownBlur = blurValue.IsEmpty() ? -1.f
+                          : blurValue.IsHolding<bool>()
+                              ? float(blurValue.UncheckedGet<bool>())
+                              : float(_Get<int>(sd, id, TfToken("pbrt:motionBlur"), -1));
+    const float ownSamples = _Get<float>(sd, id, TfToken("pbrt:xformSamples"), -1.f);
     const HdPunkRayWorkingSpace ws = _delegate->GetWorkingSpace();
     float intensity = _Get<float>(sd, id, HdLightTokens->intensity, 1.f);
     float exposure = _Get<float>(sd, id, HdLightTokens->exposure, 0.f);
@@ -322,7 +375,7 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
     const std::string links = lk.str();
     const std::string shaping = sh.str() + links;
 
-    os << "# light " << id.GetString() << "\n";
+    bool area = false;
     // Area lights: the emitting shape has pbrt's "interface" material, so it
     // emits but doesn't block or shadow anything, and camera rays only see it
     // with visibleInPrimaryRay (as in USD's reference renderer, Typhoon).
@@ -343,12 +396,12 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
                 emissionImage = _ReadableImage(_delegate, emissionImage);
         }
     }
-    auto areaHeader = [&](double area) {
+    auto areaHeader = [&](double surface) {
+        area = true;
         float s = scale;
-        if (normalize && area > 0)
-            s /= float(area);
-        os << "AttributeBegin\n  Transform " << HdPunkRay_Matrix(xf) << "\n"
-           << "  Material \"interface\"\n  AreaLightSource \"diffuse\"";
+        if (normalize && surface > 0)
+            s /= float(surface);
+        os << "  Material \"interface\"\n  AreaLightSource \"diffuse\"";
         if (!emissionImage.empty())
             os << " \"string filename\" " << HdPunkRay_Quote(emissionImage)
                << (emissionColorSpace.empty()
@@ -367,8 +420,7 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
     };
 
     if (_type == HdPrimTypeTokens->distantLight) {
-        os << "AttributeBegin\n  Transform " << HdPunkRay_Matrix(xf) << "\n"
-           << "  LightSource \"distant\" \"point3 from\" [0 0 0] \"point3 to\" [0 0 -1]";
+        os << "  LightSource \"distant\" \"point3 from\" [0 0 0] \"point3 to\" [0 0 -1]";
         // USD: L is the radiance (nits) of a disc of angular diameter
         // `angle`; normalize divides it by pi sin^2(half angle) (or
         // (2 - sin^2) pi beyond a hemisphere), so intensity becomes the
@@ -384,7 +436,7 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
         os << emit("L", Ld);
         if (angle > 0)
             os << " \"float punkrayangle\" " << angle;
-        os << links << "\nAttributeEnd\n";
+        os << links;
     } else if (_type == HdPrimTypeTokens->sphereLight) {
         float r = _Get<float>(sd, id, HdLightTokens->radius, 0.5f);
         bool point = _Get<bool>(sd, id, TfToken("treatAsPoint"), false) || r <= 0;
@@ -394,12 +446,10 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
             // Same power as the sphere: intensity = luminance * pi r^2, and
             // with normalize the luminance is divided by the area 4 pi r^2.
             GfVec3f I = normalize ? L / 4.f : L * float(M_PI * rr * rr);
-            os << "AttributeBegin\n  Transform " << HdPunkRay_Matrix(xf) << "\n"
-               << "  LightSource \"point\"" << emit("I", I) << shaping
-               << "\nAttributeEnd\n";
+            os << "  LightSource \"point\"" << emit("I", I) << shaping;
         } else {
             areaHeader(4 * M_PI * r * r * _ScaleUniform2(xf));
-            os << "  Shape \"sphere\" \"float radius\" " << r << "\nAttributeEnd\n";
+            os << "  Shape \"sphere\" \"float radius\" " << r;
         }
     } else if (_type == HdPrimTypeTokens->rectLight) {
         float w = _Get<float>(sd, id, HdLightTokens->width, 1.f) * 0.5f;
@@ -411,19 +461,17 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
            << " \"integer indices\" [0 1 2 0 2 3] \"normal N\" [0 0 -1 0 0 -1 0 0 -1 0 0 -1]"
            // u runs from +x to -x, v from -y to +y (pbrt flips v on lookup):
            // the texture orientation of USD's reference renderer.
-           << " \"point2 uv\" [1 0 0 0 0 1 1 1]\nAttributeEnd\n";
+           << " \"point2 uv\" [1 0 0 0 0 1 1 1]";
     } else if (_type == HdPrimTypeTokens->diskLight) {
         float r = _Get<float>(sd, id, HdLightTokens->radius, 0.5f);
         areaHeader(M_PI * r * r * _ScaleXY(xf));
-        os << "  ReverseOrientation\n  Shape \"disk\" \"float radius\" " << r
-           << "\nAttributeEnd\n";
+        os << "  ReverseOrientation\n  Shape \"disk\" \"float radius\" " << r;
     } else if (_type == HdPrimTypeTokens->cylinderLight) {
         float r = _Get<float>(sd, id, HdLightTokens->radius, 0.5f);
         float len = _Get<float>(sd, id, HdLightTokens->length, 1.f);
         areaHeader(2 * M_PI * r * len * _ScaleUniform2(xf));
         os << "  Rotate 90 0 1 0\n  Shape \"cylinder\" \"float radius\" " << r
-           << " \"float zmin\" " << -0.5f * len << " \"float zmax\" " << 0.5f * len
-           << "\nAttributeEnd\n";
+           << " \"float zmin\" " << -0.5f * len << " \"float zmax\" " << 0.5f * len;
     } else if (_type == HdPrimTypeTokens->domeLight) {
         std::string tex;
         VtValue tv = sd->GetLightParamValue(id, HdLightTokens->textureFile);
@@ -435,9 +483,6 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
                          : TfStringStartsWith(tex, "op:") ? _delegate->GetHoudiniEquiArea(tex)
                                                           : _delegate->GetEquiAreaTexture(
                                                                 _ReadableImage(_delegate, tex));
-        // pbrt's environment frame is +Z up with phi = atan2(y, x); USD's dome
-        // is +Y up with the lat-long image's center toward +Z and u growing
-        // toward -X (OpenEXR convention). d_usd = (p.y, p.z, -p.x).
         // A dome the camera doesn't see (visibleInPrimaryRay false, or Karma's
         // Render Light Geometry off): it lights the scene, camera rays that
         // leave the scene are black, and the image's alpha is the coverage.
@@ -449,26 +494,29 @@ void HdPunkRayLight::Sync(HdSceneDelegate *sd, HdRenderParam *renderParam, HdDir
                 domeVisible = false;
         }
         const std::string hidden = domeVisible ? "" : " \"bool punkraycamera\" false";
-        os << "AttributeBegin\n  Transform " << HdPunkRay_Matrix(xf) << "\n"
-           << "  ConcatTransform [0 0 -1 0 1 0 0 0 0 1 0 0 0 0 0 1]\n";
         if (!eq.empty()) {
             const float lum = ws.Luminance(color);
             os << "  LightSource \"infinite\" \"string filename\" " << HdPunkRay_Quote(eq);
             if (TfStringStartsWith(tex, "op:"))  // COPs hold working-space values
                 os << " \"string colorspace\" " << HdPunkRay_Quote(ws.pbrtName);
-            os << " \"float scale\" " << scale * lum << links << hidden << "\n";
+            os << " \"float scale\" " << scale * lum << links << hidden;
         } else {
             if (!tex.empty())
                 PUNKRAY_WARN("hdPunkRay: could not use dome texture %s", tex.c_str());
-            os << "  LightSource \"infinite\"" << emit("L", L) << links << hidden << "\n";
+            os << "  LightSource \"infinite\"" << emit("L", L) << links << hidden;
         }
-        os << "AttributeEnd\n";
     } else {
-        os << "# unsupported light type " << _type.GetString() << "\n";
+        os << "# unsupported light type " << _type.GetString();
     }
 
     std::lock_guard<std::mutex> l(_mutex);
-    _text = os.str();
+    _body = os.str();
+    _area = area;
+    _xf = xf;
+    _xform = samples;
+    _delegate->CountOwnBlur((ownBlur > 0) - (_ownBlur > 0));
+    _ownBlur = ownBlur;
+    _ownXformSamples = ownSamples;
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

@@ -118,14 +118,14 @@ def picture(e, last):
 def box(a): return a.reshape(W // 4, 4, W // 4, 4, 3).mean((1, 3))
 far = lambda a, b: abs(box(a) - box(b)).max() / a.mean()
 live = engine(); last = None; bad = 0
-def step(what, edit, same=False):
+def step(what, edit, same=False, known=False):  # known: a gap we know of; shown, not a failure
     global last, bad
     if only and last is not None and not re.search(only, what): return
     edit(); t = time.time(); now, rendered = picture(live, last); t = time.time() - t
     cold = engine(); fresh, _ = picture(cold, None); del cold
     off, changed = far(fresh, now), last is None or far(last, now) > .05
-    ok = off < .02 and changed != same; bad += not ok
-    print(f'{"ok   " if ok else "WRONG"} {what}: {100 * off:.2f}% from a fresh session' + ('' if changed != same else ', BUT THE PICTURE ' + ('CHANGED' if same else "DIDN'T CHANGE")) + ('' if rendered else ' (no new render)') + f' ({t:.2f} s)', flush=True); last = now
+    ok = off < .02 and changed != same; bad += not ok and not known
+    print(f'{("NOW OK" if known else "ok   ") if ok else "known" if known else "WRONG"} {what}: {100 * off:.2f}% from a fresh session' + ('' if changed != same else ', BUT THE PICTURE ' + ('CHANGED' if same else "DIDN'T CHANGE")) + ('' if rendered else ' (no new render)') + f' ({t:.2f} s)', flush=True); last = now
 def keys(path, v): a = attr(path); a.Clear(); [a.Set(x, t) for t, x in v.items()]
 V3 = Gf.Vec3d; slide = '/slides.xformOp:translate:move'; cam = '/cam.xformOp:translate:move'
 def setting(k, v): settings[k] = v; live.SetRendererSetting(k, v)
@@ -159,5 +159,46 @@ step('another frame', frame2)
 def more(): stage.DefinePrim('/more').GetReferences().AddInternalReference('/bends'); UsdGeom.Xformable(stage.GetPrimAtPath('/more')).GetOrderedXformOps()[0].Set(V3(-.2, 0, .5))
 step('a moving object added', more)
 step('and taken away', lambda: stage.RemovePrim('/more'))
+# Lamps, on a wall behind it all. (A lamp that moves is written another way than one that stands still.)
+def lights():
+    attr('/sky.inputs:intensity').Set(.1)
+    l = Sdf.Layer.CreateAnonymous('.usda'); l.ImportFromString('''#usda 1.0
+def Mesh "wall" {
+    point3f[] points = [(-4, -4, -.7), (4, -4, -.7), (4, 4, -.7), (-4, 4, -.7)]
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    color3f[] primvars:displayColor = [(.5, .5, .5)]
+}
+def SphereLight "lamp" {
+    float inputs:intensity = 40
+    float inputs:radius = .1
+    double3 xformOp:translate = (0, 0, .4)
+    double3 xformOp:translate:move = (0, 0, 0)
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:translate:move", "xformOp:scale"]
+}
+def DistantLight "sun" {
+    float inputs:intensity = .3
+    bool inputs:normalize = 1
+    double xformOp:rotateY = 30
+    uniform token[] xformOpOrder = ["xformOp:rotateY"]
+}
+''')
+    for n in ('/wall', '/lamp', '/sun'): Sdf.CopySpec(l, n, stage.GetRootLayer(), n)
+lamp = '/lamp.xformOp:translate:move'; sun = '/sun.xformOp:rotateY'
+go = lambda d: keys(lamp, {1: V3(-d, 0, 0), 2: V3(0), 3: V3(d, 0, 0)})
+step('a wall and lamps', lights)
+step('the lamp larger by its scale', lambda: attr('/lamp.xformOp:scale').Set(Gf.Vec3f(1.5)))
+step('the lamp moves', lambda: go(1.5)); step('the lamp faster', lambda: go(3))
+step('the moving lamp brighter', lambda: attr('/lamp.inputs:intensity').Set(70.)); step('the moving lamp larger', lambda: attr('/lamp.inputs:radius').Set(.14))
+# (USD tells a running session of changes to a light's inputs, not to our own settings on it: they come with the next edit.)
+own = lambda n, t, v: stage.GetPrimAtPath('/lamp').CreateAttribute(n, t).Set(v)
+bright = lambda v: attr('/lamp.inputs:intensity').Set(v)
+step('the lamp without blur', lambda: own('pbrt:motionBlur', Sdf.ValueTypeNames.Bool, False), known=True); step('and brighter', lambda: bright(90.))
+step('the lamp with blur, and darker', lambda: own('pbrt:motionBlur', Sdf.ValueTypeNames.Bool, True) and bright(70.))
+step('blur of the render off', lambda: setting('pbrt:motionBlur', False)); step('and on', lambda: setting('pbrt:motionBlur', True))
+step('the sun turns', lambda: keys(sun, {1: -60., 2: 30., 3: 120.})); step('the turning sun brighter', lambda: attr('/sun.inputs:intensity').Set(.6))
+step('a shorter shutter for the lamps', lambda: shutter(-.1, .1)); step('the sun stops', lambda: attr(sun).Clear() or attr(sun).Set(30.))
+step('the lamp stops', lambda: attr(lamp).Clear() or attr(lamp).Set(V3(0))); step('the lamp goes', lambda: stage.RemovePrim('/lamp'))
 step('nothing', lambda: None, same=True)
 print('PASS' if not bad else f'{bad} WRONG', flush=True); os._exit(bool(bad))

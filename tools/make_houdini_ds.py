@@ -188,6 +188,12 @@ LIGHT_SETTINGS = [
      'Peak wavelength of a band light.', ('pbrt:spectrum', 'band')),
     ('pbrt:bandwidth', 'Bandwidth (nm)', 'float', 40.0, (1, 400), 'Spectrum',
      'Full width at half maximum of a band light.', ('pbrt:spectrum', 'band')),
+    ('pbrt:motionBlur', 'Motion Blur', 'bool', True, None, 'Motion Blur',
+     'Motion blur of this light, whatever the render setting says: off, it stands still at the '
+     'frame; on, it blurs also when Motion Blur is off in the render settings.'),
+    ('pbrt:xformSamples', 'Transform Motion Samples', 'int', 2, (1, 16), 'Motion Blur',
+     "Transform keys over the shutter for this light (more than 2 follow curved motion); 1: it "
+     'stands still.'),
     ('pbrt:lightGroup', 'Light Group', 'string', '', None, 'AOVs',
      'The light group for light-group AOVs: a render var "C.*<L.\'<group>\'>" (or raw '
      'punkray:lightgroup:<group>) holds this group\'s light, and lights without a group fill '
