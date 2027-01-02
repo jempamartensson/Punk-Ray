@@ -449,6 +449,7 @@ private:
     std::vector<VtArray<TfToken>> _categories;  // by instance index
     VtArray<TfToken> _ownCategories;  // the instancer's own: all its instances
     std::map<TfToken, HdTimeSampleArray<VtValue, 4>> _primvars;
+    bool _accelerated = false;  // the positions (HdPunkRay_Accelerated)
     HdTimeSampleArray<GfMatrix4d, 4> _xform;
     bool _visible = true;
 };
@@ -474,7 +475,13 @@ constexpr const char *HdPunkRay_ObjectNPrimvar = "__punkrayNobject";
 // from one, else padded with zeros). False for types that aren't numbers.
 bool HdPunkRay_FlattenPrimvar(const VtValue &v, int width, std::vector<float> *out);
 // Points at time t from samples (mesh.cpp; linear between neighbors).
-VtVec3fArray HdPunkRay_PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, float t);
+// accelerated: along the parabola through three samples (USD moves such points by
+// v t + a t^2 / 2 but samples whole frames), see HdPunkRay_Accelerated.
+VtVec3fArray HdPunkRay_PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, float t,
+                                bool accelerated = false);
+// Whether the samples come from the prim's velocities and accelerations.
+bool HdPunkRay_Accelerated(HdSceneDelegate *sd, SdfPath const &id,
+                           const HdTimeSampleArray<VtVec3fArray, 4> &sa);
 // Primvar `name` (Houdini's Cd falls back to displayColor;
 // HdPunkRay_ObjectPPrimvar is the points) as `width` floats per element, with
 // its interpolation. False when the prim doesn't have it (*unsupported: it
@@ -747,6 +754,7 @@ private:
     // points over HdPunkRay_SampleWindow and how to rebuild the PLY from them.
     struct _Motion {
         HdTimeSampleArray<VtVec3fArray, 4> points;
+        bool accelerated = false;  // (HdPunkRay_Accelerated)
         std::vector<int> source;       // PLY vertex -> point index
         std::vector<int32_t> indices;  // PLY triangle vertex indices
         VtVec3fArray normals;          // per PLY vertex: authored (static) normals
@@ -868,6 +876,7 @@ private:
     // PERFPLAN P7: emissive points are one "punkrayparticles" shape (pbrt
     // patch 158) with per-point primvars; others a sphere each.
     mutable bool _cloud = false;
+    bool _accelerated = false;  // (HdPunkRay_Accelerated)
     mutable std::map<std::string, FloatsPtr> _pvValues;  // name#width
 };
 

@@ -269,25 +269,33 @@ static openvdb::Vec3SGrid::Ptr velocityGrid(openvdb::io::File &file, const std::
     }
     auto out = openvdb::Vec3SGrid::create(Vec3s(0.f));
     out->setTransform(to);
+    openvdb::BoolTree own(false);  // (the voxels around the smoke's own, without the margin)
     for (const openvdb::FloatGrid::Ptr &g : smoke) {
         if (!g)
             continue;
         // Every voxel of `out` that a lookup between two active voxels can read.
         auto mask = openvdb::BoolGrid::create(false);
         auto acc = mask->getAccessor();
-        auto mark = [&](const openvdb::CoordBBox &box) {
+        openvdb::tree::ValueAccessor<openvdb::BoolTree> ownAcc(own);
+        auto fill = [&](const openvdb::CoordBBox &box, int margin, double slack,
+                        openvdb::BoolTree &tree, openvdb::tree::ValueAccessor<openvdb::BoolTree> &acc) {
             openvdb::BBoxd w;
             for (int i = 0; i < 8; ++i)
                 w.expand(to->worldToIndex(g->transform().indexToWorld(
-                    Vec3d((i & 1) ? box.max().x() + 1 : box.min().x() - 1,
-                          (i & 2) ? box.max().y() + 1 : box.min().y() - 1,
-                          (i & 4) ? box.max().z() + 1 : box.min().z() - 1))));
-            const openvdb::CoordBBox r(openvdb::Coord::floor(w.min()), openvdb::Coord::ceil(w.max()));
+                    Vec3d((i & 1) ? box.max().x() + margin : box.min().x() - margin,
+                          (i & 2) ? box.max().y() + margin : box.min().y() - margin,
+                          (i & 4) ? box.max().z() + margin : box.min().z() - margin))));
+            const openvdb::CoordBBox r(openvdb::Coord::floor(w.min() + Vec3d(slack)),
+                                       openvdb::Coord::ceil(w.max() - Vec3d(slack)));
             if (r.volume() > 4096)
-                mask->sparseFill(r, true, true);
+                tree.sparseFill(r, true, true);
             else
                 for (auto it = r.begin(); it; ++it)
                     acc.setValueOn(*it, true);
+        };
+        auto mark = [&](const openvdb::CoordBBox &box) {
+            fill(box, 1, 0, mask->tree(), acc);
+            fill(box, 0, 1e-3, own, ownAcc);  // (the same grid: the voxel alone)
         };
         // (Leaves as a whole where they are full: most of a volume.)
         for (auto it = g->cbeginValueOn(); it; ++it)
@@ -306,7 +314,18 @@ static openvdb::Vec3SGrid::Ptr velocityGrid(openvdb::io::File &file, const std::
     out->tree().voxelizeActiveTiles();
     {
         openvdb::tree::LeafManager<openvdb::Vec3STree> leaves(out->tree());
+        // Around the smoke's own voxels a file may have no velocities (spray: only where particles
+        // are). Those aren't zero but unknown: carried on from inside, as further out.
+        auto known = [&](const auto &grid, const Vec3d &w) {
+            const Vec3d i = grid.transform().worldToIndex(w);
+            const openvdb::CoordBBox r(openvdb::Coord::floor(i + Vec3d(1e-3)), openvdb::Coord::ceil(i - Vec3d(1e-3)));
+            for (auto it = r.begin(); it; ++it)
+                if (grid.tree().isValueOn(*it))
+                    return true;
+            return false;
+        };
         leaves.foreach([&](openvdb::Vec3STree::LeafNodeType &leaf, size_t) {
+            openvdb::tree::ValueAccessor<const openvdb::BoolTree> inside(own);
             using Box = openvdb::tools::BoxSampler;
             using Staggered = openvdb::tools::StaggeredBoxSampler;
             auto va = v ? std::make_unique<openvdb::Vec3SGrid::ConstAccessor>(v->getConstAccessor()) : nullptr;
@@ -314,6 +333,12 @@ static openvdb::Vec3SGrid::Ptr velocityGrid(openvdb::io::File &file, const std::
             for (auto it = leaf.beginValueOn(); it; ++it) {
                 const Vec3d w = to->indexToWorld(it.getCoord());
                 Vec3s x(0.f);
+                if (!inside.isValueOn(it.getCoord()) &&
+                    !(v ? known(*v, w) : known(*c[0], w) || known(*c[1], w) || known(*c[2], w))) {
+                    it.setValue(x);
+                    it.setValueOff();
+                    continue;
+                }
                 if (v) {
                     const Vec3d i = v->transform().worldToIndex(w);
                     if (staggered)
@@ -337,7 +362,7 @@ static openvdb::Vec3SGrid::Ptr velocityGrid(openvdb::io::File &file, const std::
     double moves = 0;
     for (auto it = out->cbeginValueOn(); it; ++it)
         moves = std::max(moves, double(it->length()));
-    const int layers = moves == 0 ? 0 : int(std::ceil(moves * seconds / (voxel * larger))) + 2;
+    const int layers = moves == 0 ? 0 : int(std::ceil(moves * seconds / (voxel * larger))) + 4;
     for (int n = 0; n < layers; ++n) {
         const openvdb::BoolTree before(out->tree(), false, openvdb::TopologyCopy());
         openvdb::tools::dilateActiveValues(out->tree(), 1, openvdb::tools::NN_FACE_EDGE_VERTEX,

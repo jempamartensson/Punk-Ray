@@ -67,4 +67,7 @@ bending meshes, **Deformation Motion Samples**.
 Motion blur can be switched per object, both ways: an object can stand still in a blurred scene, or blur alone.
 Karma's per-object settings are read too.
 
-**Doesn't blur:** volumes, lights, and the changing shape of curves (curves that move as a whole do). The camera moves in a straight line during the shutter.
+Particles and points blur too, from their velocities or from moving positions. With `accelerations` the streaks bend;
+raise **Deformation Motion Samples** to see it. Smoke, fire and spray have [their own page](volumes.md#motion-blur).
+
+**Doesn't blur:** lights, and the changing shape of curves (curves that move as a whole do). The camera moves in a straight line during the shutter.

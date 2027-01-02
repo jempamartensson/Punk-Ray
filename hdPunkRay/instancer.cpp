@@ -21,6 +21,24 @@ HdPunkRayInstancer::HdPunkRayInstancer(HdSceneDelegate *delegate, SdfPath const 
 
 HdPunkRayInstancer::~HdPunkRayInstancer() = default;
 
+static VtValue _ValueAt(const HdTimeSampleArray<VtValue, 4> &sa, float t);
+
+// The samples as points (shared, not copied); none when one holds something else.
+static HdTimeSampleArray<VtVec3fArray, 4> _Points(const HdTimeSampleArray<VtValue, 4> &sa)
+{
+    HdTimeSampleArray<VtVec3fArray, 4> out;
+    out.Resize(sa.count);
+    for (size_t k = 0; k < sa.count; ++k) {
+        out.times[k] = sa.times[k];
+        if (!sa.values[k].IsHolding<VtVec3fArray>()) {
+            out.Resize(0);
+            break;
+        }
+        out.values[k] = sa.values[k].UncheckedGet<VtVec3fArray>();
+    }
+    return out;
+}
+
 void HdPunkRayInstancer::Sync(HdSceneDelegate *delegate, HdRenderParam *renderParam,
                            HdDirtyBits *dirtyBits)
 {
@@ -42,6 +60,31 @@ void HdPunkRayInstancer::Sync(HdSceneDelegate *delegate, HdRenderParam *renderPa
             if (HdChangeTracker::IsPrimvarDirty(*dirtyBits, GetId(), pv.name)) {
                 HdTimeSampleArray<VtValue, 4> sa;
                 delegate->SamplePrimvar(GetId(), pv.name, -w, w, &sa);
+                // Transforms that swing around something: at 1/16 frames, as HdPunkRay_SampleXform
+                // (not for very many instances: 33 matrices each).
+                if (pv.name == HdInstancerTokens->instanceTransforms && sa.count > 1 &&
+                    sa.values[0].GetArraySize() <= 4096) {
+                    bool varies = false;
+                    for (size_t k = 1; k < sa.count; ++k)
+                        varies |= sa.values[k] != sa.values[0];
+                    HdTimeSampleArray<VtValue, 4> dense;
+                    dense.Resize(varies ? 33 : 0);
+                    for (size_t k = 0; k < dense.count; ++k) {
+                        const float t = -w + 2.f * w * float(k) / 32.f;
+                        HdTimeSampleArray<VtValue, 4> one;
+                        delegate->SamplePrimvar(GetId(), pv.name, t, t + 1e-3f, &one);
+                        dense.times[k] = t;
+                        for (size_t j = 0; j < one.count && dense.values[k].IsEmpty(); ++j)
+                            if (std::fabs(one.times[j] - t) < 1e-4f)
+                                dense.values[k] = one.values[j];
+                        if (dense.values[k].IsEmpty())
+                            dense.values[k] = _ValueAt(sa, t);
+                    }
+                    if (varies)
+                        sa = dense;
+                }
+                if (pv.name == HdInstancerTokens->instanceTranslations)
+                    _accelerated = HdPunkRay_Accelerated(delegate, GetId(), _Points(sa));
                 if (sa.count > 0 && !sa.values[0].IsEmpty())
                     _primvars[pv.name] = sa;
             }
@@ -84,6 +127,16 @@ static VtValue _ValueAt(const HdTimeSampleArray<VtValue, 4> &sa, float t)
         VtQuatfArray r(q0.size());
         for (size_t k = 0; k < q0.size(); ++k)
             r[k] = GfQuatf(GfSlerp(double(a), GfQuatd(q0[k]), GfQuatd(q1[k])));
+        return VtValue(r);
+    }
+    // Matrices (USD's native instances): moved, turned and scaled separately.
+    if (v0.IsHolding<VtMatrix4dArray>() && v1.IsHolding<VtMatrix4dArray>() &&
+        v0.GetArraySize() == v1.GetArraySize()) {
+        const VtMatrix4dArray &m0 = v0.UncheckedGet<VtMatrix4dArray>();
+        const VtMatrix4dArray &m1 = v1.UncheckedGet<VtMatrix4dArray>();
+        VtMatrix4dArray r(m0.size());
+        for (size_t k = 0; k < m0.size(); ++k)
+            r[k] = m0[k] == m1[k] ? m0[k] : HdPunkRay_InterpolateXform(m0[k], m1[k], a);
         return VtValue(r);
     }
     if (v0.GetType() == v1.GetType() && v0.GetArraySize() == v1.GetArraySize()) {
@@ -144,7 +197,9 @@ VtMatrix4dArray HdPunkRayInstancer::ComputeInstanceTransforms(SdfPath const &pro
 
     std::map<TfToken, VtValue> values;
     for (auto const &kv : _primvars)
-        values[kv.first] = _ValueAt(kv.second, time);
+        values[kv.first] = _accelerated && kv.first == HdInstancerTokens->instanceTranslations
+                               ? VtValue(HdPunkRay_PointsAt(_Points(kv.second), time, true))
+                               : _ValueAt(kv.second, time);
     auto find = [&](TfToken const &t) -> const VtValue * {
         auto it = values.find(t);
         return it == values.end() ? nullptr : &it->second;

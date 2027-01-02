@@ -188,8 +188,24 @@ std::string HdPunkRayMesh::_PlyFile() const
 
 // Points at time t from samples (linear between neighbors; nearest when the
 // sizes differ).
-VtVec3fArray HdPunkRay_PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, float t)
+VtVec3fArray HdPunkRay_PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, float t,
+                                bool accelerated)
 {
+    if (accelerated && sa.count >= 3) {
+        size_t m = 1;  // the middle one of the three
+        while (m + 2 < sa.count && sa.times[m] < t)
+            ++m;
+        const VtVec3fArray &a = sa.values[m - 1], &b = sa.values[m], &c = sa.values[m + 1];
+        const double ta = sa.times[m - 1], tb = sa.times[m], tc = sa.times[m + 1];
+        if (ta < tb && tb < tc && a.size() == b.size() && b.size() == c.size()) {
+            const float wa = float((t - tb) * (t - tc) / ((ta - tb) * (ta - tc)));
+            const float wc = float((t - ta) * (t - tb) / ((tc - ta) * (tc - tb)));
+            VtVec3fArray r(b.size());
+            for (size_t k = 0; k < b.size(); ++k)  // (from b: exact where nothing moves)
+                r[k] = b[k] + wa * (a[k] - b[k]) + wc * (c[k] - b[k]);
+            return r;
+        }
+    }
     if (sa.count == 1 || t <= sa.times[0])
         return sa.values[0];
     if (t >= sa.times[sa.count - 1])
@@ -206,6 +222,40 @@ VtVec3fArray HdPunkRay_PointsAt(const HdTimeSampleArray<VtVec3fArray, 4> &sa, fl
     for (size_t k = 0; k < a.size(); ++k)
         r[k] = a[k] + u * (b[k] - a[k]);
     return r;
+}
+
+bool HdPunkRay_Accelerated(HdSceneDelegate *sd, SdfPath const &id,
+                           const HdTimeSampleArray<VtVec3fArray, 4> &sa)
+{
+    if (sa.count < 3)
+        return false;
+    const VtValue av = sd->Get(id, HdTokens->accelerations);
+    if (!av.IsHolding<VtVec3fArray>())
+        return false;
+    const VtVec3fArray &acc = av.UncheckedGet<VtVec3fArray>();
+    const size_t n = sa.values[0].size();
+    if (n == 0 || acc.size() < n)
+        return false;
+    for (size_t k = 0; k < sa.count; ++k)
+        if (sa.values[k].size() != n)
+            return false;
+    size_t most = 0;
+    for (size_t i = 1; i < n; ++i)
+        if (acc[i].GetLengthSq() > acc[most].GetLengthSq())
+            most = i;
+    const GfVec3d a(acc[most]);
+    if (a.GetLengthSq() == 0)
+        return false;
+    // (Points with samples of their own may have accelerations too, which USD then ignores:
+    // theirs don't bend along a, by the same amount over equal times.)
+    const size_t e = sa.count - 1, m = e / 2;
+    const double d0 = sa.times[m] - sa.times[0], d1 = sa.times[e] - sa.times[m];
+    if (d0 <= 0 || d1 <= 0)
+        return false;
+    const GfVec3d p0(sa.values[0][most]), p1(sa.values[m][most]), p2(sa.values[e][most]);
+    const GfVec3d bend = ((p2 - p1) / d1 - (p1 - p0) / d0) * 2 / (d0 + d1);
+    const double along = GfDot(bend, a) / a.GetLengthSq();
+    return along > 0 && (bend - along * a).GetLength() < 0.01 * bend.GetLength();
 }
 
 void HdPunkRayMesh::_WritePly(HdSceneDelegate *sd, HdDirtyBits dirtyBits)
@@ -469,6 +519,7 @@ void HdPunkRayMesh::_WritePly(HdSceneDelegate *sd, HdDirtyBits dirtyBits)
                 motion->points.times[k] = sa.times[k];
                 motion->points.values[k] = sa.values[k].UncheckedGet<VtVec3fArray>();
             }
+            motion->accelerated = HdPunkRay_Accelerated(sd, id, motion->points);
             motion->source = source;
             motion->indices = indices;
             const bool smooth = hasN && nVertex && !nPv.valid;
@@ -538,7 +589,7 @@ void HdPunkRayMesh::_UpdateMotion(std::vector<float> const &times) const
     const _Motion &mo = *_motion;
     std::vector<HdPunkRayPlyData> poses;
     for (size_t e = 0; e < times.size(); ++e) {
-        VtVec3fArray pts = HdPunkRay_PointsAt(mo.points, times[e]);
+        VtVec3fArray pts = HdPunkRay_PointsAt(mo.points, times[e], mo.accelerated);
         if (mo.subdiv)
             pts = mo.subdiv->RefinePoints(pts);
         if (pts.empty()) {

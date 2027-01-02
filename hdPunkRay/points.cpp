@@ -103,6 +103,7 @@ void HdPunkRayPoints::Sync(HdSceneDelegate *sceneDelegate, HdRenderParam *render
         _points = points;
         _radii = std::move(radii);
         _samples = samples;
+        _accelerated = HdPunkRay_Accelerated(sceneDelegate, id, samples);
         _pointIndex = std::move(pointIndex);
         _pvValues.clear();
         _ForgetPrimvarFiles();
@@ -133,9 +134,13 @@ std::string HdPunkRayPoints::_Shapes(std::string const &extra) const
 
 void HdPunkRayPoints::_PrepareEmitter(bool emissive) const
 {
-    if (_cloud != emissive)
+    // (Moving points too: spheres of their own stand still.)
+    const bool cloud =
+        emissive || (_samples.count > 1 &&
+                     _MotionTimes(HdPunkRaySettingsTokens->geoSamples, _ownGeoSamples).size() > 1);
+    if (_cloud != cloud)
         _ForgetPrimvarFiles();  // (spheres have none: "" was kept for them)
-    _cloud = emissive;
+    _cloud = cloud;
 }
 
 // Emissive points: all of them as one shape, the first pose at the first
@@ -148,7 +153,7 @@ std::string HdPunkRayPoints::_CloudShape(std::string const &extra) const
     std::vector<VtVec3fArray> poses;
     if (times.size() > 1 && _samples.count > 1) {
         for (float t : times)
-            poses.push_back(HdPunkRay_PointsAt(_samples, t));
+            poses.push_back(HdPunkRay_PointsAt(_samples, t, _accelerated));
     } else
         poses.push_back(_points);
     auto first = std::make_shared<const std::vector<GfVec3f>>(poses[0].begin(), poses[0].end());
